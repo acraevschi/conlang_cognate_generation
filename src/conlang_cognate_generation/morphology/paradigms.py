@@ -1,0 +1,1417 @@
+"""Full 4–6-cell inflectional paradigms, Kuryłowicz/Mańczak leveling, and citation-cell shifts.
+
+Supports all three morphological typologies in ``MorphologyProfile``:
+- ``ISOLATING``: 1 cell (``"citation"``) bare stems for every part of speech.
+- ``AGGLUTINATIVE``: 4–6 noun/verb cells with transparent ``-``-bounded affixes
+  carrying consistent class-wide affix ``etymon_id``s (1–2 cells for adjectives/function).
+- ``FUSIONAL``: 4–6 noun/verb cells with short ``-V``/``-VC``/``-C`` endings capable
+  of early boundary fusion and feature-algebraic stem-vowel metaphony.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Mapping, Sequence
+import math
+from typing import Final, Literal
+
+import numpy as np
+from pydantic import Field
+
+from conlang_cognate_generation.lexicon.initializer import (
+    ConceptProfile,
+    InitializedProtoLexicon,
+    SyllabifyFn,
+    generate_phonotactic_segments,
+    sanitize_id_fragment,
+)
+from conlang_cognate_generation.phonology.features import (
+    FeatureValue,
+    apply_feature_delta,
+    canonicalize_bipa_token,
+    get_feature_vector,
+    is_chao_tone_token,
+    validate_bipa_token,
+)
+from conlang_cognate_generation.phonology.prosody import chao_to_targets
+from conlang_cognate_generation.phonology.syllable import syllabify_word
+from conlang_cognate_generation.priors.loader import BundledPriors
+from conlang_cognate_generation.schemas.common import (
+    MorphologyProfile,
+    NonEmptyStr,
+    PartOfSpeech,
+    SynthPhyloModel,
+    validate_safe_identifier,
+)
+from conlang_cognate_generation.schemas.config import MorphologyConfig
+from conlang_cognate_generation.schemas.sidecars import SimulationEventTruth
+from conlang_cognate_generation.schemas.word_state import (
+    BoundarySlot,
+    DerivationEdge,
+    EdgeTag,
+    InflectionalParadigm,
+    LexemeEntry,
+    Morph,
+    MorphRole,
+    ParadigmCell,
+    SegSlot,
+    ToneAuto,
+    ToneLevelVal,
+    WordForm,
+)
+
+NOUN_CELL_SPECS: Final[tuple[tuple[str, tuple[str, ...], bool], ...]] = (
+    ("nom_sg", ("NOM", "SG"), True),
+    ("acc_sg", ("ACC", "SG"), False),
+    ("gen_sg", ("GEN", "SG"), False),
+    ("loc_sg", ("LOC", "SG"), False),
+    ("nom_pl", ("NOM", "PL"), False),
+    ("obl_pl", ("OBL", "PL"), False),
+)
+
+VERB_CELL_SPECS: Final[tuple[tuple[str, tuple[str, ...], bool], ...]] = (
+    ("prs_3sg", ("PRS", "3SG"), True),
+    ("prs_1sg", ("PRS", "1SG"), False),
+    ("pst_3sg", ("PST", "3SG"), False),
+    ("pfv", ("PFV",), False),
+    ("imp_2sg", ("IMP", "2SG"), False),
+    ("ptcp", ("PTCP",), False),
+)
+
+ADJECTIVE_CELL_SPECS: Final[tuple[tuple[str, tuple[str, ...], bool], ...]] = (
+    ("pred", ("PRED",), True),
+    ("attr", ("ATTR",), False),
+)
+
+FUNCTION_CELL_SPECS: Final[tuple[tuple[str, tuple[str, ...], bool], ...]] = (
+    ("citation", ("CIT",), True),
+)
+
+_METAPHONY_DELTAS: Final[dict[str, dict[str, FeatureValue]]] = {
+    "front": {"back": "-"},
+    "raise": {"high": "+", "low": "-"},
+    "round": {"round": "+"},
+}
+
+
+class ParadigmAffixSpec(SynthPhyloModel):
+    """Specification of one paradigm cell's inflectional affix and fusional effects."""
+
+    cell_id: NonEmptyStr
+    features: tuple[NonEmptyStr, ...] = ()
+    is_citation: bool = False
+    role: MorphRole = MorphRole.SUFFIX
+    etymon_id: NonEmptyStr
+    segments: tuple[NonEmptyStr, ...] = ()
+    tone_targets: tuple[ToneLevelVal, ...] | None = None
+    surface_chao: NonEmptyStr | None = None
+    tone_category: NonEmptyStr | None = None
+    fusional_metaphony: Literal["none", "front", "raise", "round"] = "none"
+    early_fuse: bool = False
+
+
+class ParadigmTemplate(SynthPhyloModel):
+    """Reusable POS-level paradigm template shared across lexemes of one language."""
+
+    template_id: NonEmptyStr
+    profile: MorphologyProfile
+    pos: PartOfSpeech
+    citation_cell_id: NonEmptyStr
+    cells: tuple[ParadigmAffixSpec, ...] = Field(min_length=1, max_length=6)
+
+
+class ParadigmTemplateSet(SynthPhyloModel):
+    """Complete POS-keyed set of active paradigm templates for one variety/lineage."""
+
+    profile: MorphologyProfile
+    templates: dict[PartOfSpeech, ParadigmTemplate]
+
+    def for_pos(self, pos: PartOfSpeech) -> ParadigmTemplate:
+        """Return the ``ParadigmTemplate`` for ``pos``."""
+        return self.templates[pos]
+
+
+class ParadigmEvolutionResult(SynthPhyloModel):
+    """Result bundle returned by analogical leveling or citation-cell shift operations."""
+
+    lexemes: dict[NonEmptyStr, LexemeEntry]
+    edges: tuple[DerivationEdge, ...] = ()
+    events: tuple[SimulationEventTruth, ...] = ()
+    affected_concept_ids: tuple[NonEmptyStr, ...] = ()
+
+
+def _sample_distinct_affix_segments(
+    skeletons: Sequence[str],
+    consonants: Sequence[str],
+    vowels: Sequence[str],
+    used_affixes: set[tuple[str, ...]],
+    rng: np.random.Generator,
+    *,
+    priors: BundledPriors | None = None,
+) -> tuple[str, ...]:
+    """Sample a phonotactically weighted affix avoiding collisions with ``used_affixes``."""
+    phonotactic = priors.phonotactic if priors is not None else None
+    for _ in range(64):
+        skel = skeletons[int(rng.integers(0, len(skeletons)))]
+        segs = generate_phonotactic_segments(
+            skel,
+            consonants,
+            vowels,
+            rng,
+            phonotactic=phonotactic,
+        )
+        if segs not in used_affixes:
+            used_affixes.add(segs)
+            return segs
+    # Fallback lengthen to CV if all short forms collided on a tiny inventory.
+    for _ in range(64):
+        segs = generate_phonotactic_segments("CVC", consonants, vowels, rng, phonotactic=None)
+        if segs not in used_affixes:
+            used_affixes.add(segs)
+            return segs
+    segs = generate_phonotactic_segments("CV", consonants, vowels, rng, phonotactic=None)
+    used_affixes.add(segs)
+    return segs
+
+
+def _pick_optional_affix_tone(
+    segments: Sequence[str],
+    tone_realization_map: Mapping[str, str] | None,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None,
+    rng: np.random.Generator,
+) -> tuple[tuple[ToneLevelVal, ...] | None, str | None, str | None]:
+    """Pick an optional tone for a vocalic affix when the language is tonal."""
+    if not tone_realization_map or not segments:
+        return None, None, None
+    has_vowel = any(get_feature_vector(s)["syllabic"] == "+" for s in segments)
+    if not has_vowel:
+        return None, None, None
+    cats = tuple(sorted(tone_realization_map))
+    cat = cats[int(rng.integers(0, len(cats)))]
+    chao = tone_realization_map[cat]
+    targets: tuple[ToneLevelVal, ...] = (
+        tone_targets_map[cat]
+        if tone_targets_map is not None and cat in tone_targets_map
+        else (chao_to_targets(chao) if is_chao_tone_token(chao) else ("M",))
+    )
+    return targets, chao, cat
+
+
+def build_paradigm_templates(
+    morphology_config: MorphologyConfig,
+    consonants: Sequence[str],
+    vowels: Sequence[str],
+    rng: np.random.Generator,
+    *,
+    priors: BundledPriors | None = None,
+    tone_realization_map: Mapping[str, str] | None = None,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+) -> ParadigmTemplateSet:
+    """Build POS-level ``ParadigmTemplate``s calibrated to ``MorphologyConfig``."""
+    profile = morphology_config.profile
+    clean_c = tuple(dict.fromkeys(validate_bipa_token(c) for c in consonants))
+    clean_v = tuple(dict.fromkeys(validate_bipa_token(v) for v in vowels))
+
+    templates: dict[PartOfSpeech, ParadigmTemplate] = {}
+
+    if profile is MorphologyProfile.ISOLATING:
+        for pos in PartOfSpeech:
+            cell_spec = ParadigmAffixSpec(
+                cell_id="citation",
+                features=("CIT",),
+                is_citation=True,
+                role=MorphRole.SUFFIX,
+                etymon_id=f"ETY_AFFIX_{pos.value.upper()}_citation",
+                segments=(),
+            )
+            templates[pos] = ParadigmTemplate(
+                template_id=f"TMPL_ISO_{pos.value.upper()}",
+                profile=profile,
+                pos=pos,
+                citation_cell_id="citation",
+                cells=(cell_spec,),
+            )
+        return ParadigmTemplateSet(profile=profile, templates=templates)
+
+    pos_cell_plans: dict[PartOfSpeech, tuple[tuple[str, tuple[str, ...], bool], ...]] = {
+        PartOfSpeech.NOUN: NOUN_CELL_SPECS[: morphology_config.noun_paradigm_cells],
+        PartOfSpeech.VERB: VERB_CELL_SPECS[: morphology_config.verb_paradigm_cells],
+        PartOfSpeech.ADJECTIVE: ADJECTIVE_CELL_SPECS,
+        PartOfSpeech.FUNCTION: FUNCTION_CELL_SPECS,
+    }
+
+    for pos, raw_cells in pos_cell_plans.items():
+        used_affixes: set[tuple[str, ...]] = set()
+        cell_specs: list[ParadigmAffixSpec] = []
+        citation_cell_id = raw_cells[0][0]
+
+        for cell_idx, (cell_id, features, is_citation) in enumerate(raw_cells):
+            affix_etymon = f"ETY_AFFIX_{pos.value.upper()}_{cell_id}"
+
+            if pos is PartOfSpeech.FUNCTION:
+                cell_specs.append(
+                    ParadigmAffixSpec(
+                        cell_id=cell_id,
+                        features=features,
+                        is_citation=True,
+                        role=MorphRole.SUFFIX,
+                        etymon_id=affix_etymon,
+                        segments=(),
+                    )
+                )
+                continue
+
+            if profile is MorphologyProfile.AGGLUTINATIVE:
+                if is_citation:
+                    segs: tuple[str, ...] = ()
+                    role = MorphRole.SUFFIX
+                else:
+                    # Transparent CV / VC / CVC agglutinative affixes; occasional verb prefix.
+                    if pos is PartOfSpeech.VERB and cell_id in ("pfv", "pst_3sg") and float(rng.random()) < 0.25:
+                        role = MorphRole.PREFIX
+                        skels = ("CV", "V")
+                    else:
+                        role = MorphRole.SUFFIX
+                        skels = ("CV", "VC", "CVC", "V")
+                    segs = _sample_distinct_affix_segments(
+                        skels, clean_c, clean_v, used_affixes, rng, priors=priors
+                    )
+                t_targets, t_chao, t_cat = _pick_optional_affix_tone(
+                    segs, tone_realization_map, tone_targets_map, rng
+                )
+                cell_specs.append(
+                    ParadigmAffixSpec(
+                        cell_id=cell_id,
+                        features=features,
+                        is_citation=is_citation,
+                        role=role,
+                        etymon_id=affix_etymon,
+                        segments=segs,
+                        tone_targets=t_targets,
+                        surface_chao=t_chao,
+                        tone_category=t_cat,
+                        fusional_metaphony="none",
+                        early_fuse=False,
+                    )
+                )
+            else:
+                # FUSIONAL profile: short -V / -VC / -C endings, including short citation
+                # endings on nouns/verbs plus optional stem-vowel metaphony & early fusion.
+                role = MorphRole.SUFFIX
+                if is_citation and pos is PartOfSpeech.ADJECTIVE:
+                    segs = ()
+                    metaphony: Literal["none", "front", "raise", "round"] = "none"
+                    early_fuse = False
+                elif is_citation:
+                    # Short fusional citation ending (e.g. Latin -s / -a / -t).
+                    segs = _sample_distinct_affix_segments(
+                        ("V", "C", "VC"), clean_c, clean_v, used_affixes, rng, priors=priors
+                    )
+                    metaphony = "none"
+                    early_fuse = False
+                else:
+                    segs = _sample_distinct_affix_segments(
+                        ("V", "VC", "C"), clean_c, clean_v, used_affixes, rng, priors=priors
+                    )
+                    # Trigger stem-vowel metaphony on ~35% of oblique fusional cells.
+                    if float(rng.random()) < 0.35:
+                        metaphony_choices: tuple[Literal["front", "raise", "round"], ...] = (
+                            "front",
+                            "raise",
+                            "round",
+                        )
+                        metaphony = metaphony_choices[int(rng.integers(0, len(metaphony_choices)))]
+                    else:
+                        metaphony = "none"
+                    # Early boundary fusion on ~25% of short non-citation fusional cells.
+                    early_fuse = cell_idx >= 2 and float(rng.random()) < 0.25
+
+                t_targets, t_chao, t_cat = _pick_optional_affix_tone(
+                    segs, tone_realization_map, tone_targets_map, rng
+                )
+                cell_specs.append(
+                    ParadigmAffixSpec(
+                        cell_id=cell_id,
+                        features=features,
+                        is_citation=is_citation,
+                        role=role,
+                        etymon_id=affix_etymon,
+                        segments=segs,
+                        tone_targets=t_targets,
+                        surface_chao=t_chao,
+                        tone_category=t_cat,
+                        fusional_metaphony=metaphony,
+                        early_fuse=early_fuse,
+                    )
+                )
+
+        templates[pos] = ParadigmTemplate(
+            template_id=f"TMPL_{profile.value.upper()}_{pos.value.upper()}",
+            profile=profile,
+            pos=pos,
+            citation_cell_id=citation_cell_id,
+            cells=tuple(cell_specs),
+        )
+
+    return ParadigmTemplateSet(profile=profile, templates=templates)
+
+
+def _apply_fusional_metaphony_to_slots(
+    slots: list[SegSlot],
+    metaphony: Literal["none", "front", "raise", "round"],
+    available_vowels: Sequence[str] | None,
+) -> list[SegSlot]:
+    """Apply feature-algebraic stem-vowel metaphony to the last vowel slot if valid."""
+    if metaphony == "none" or not available_vowels:
+        return slots
+    delta = _METAPHONY_DELTAS[metaphony]
+    vowel_inv = tuple(
+        dict.fromkeys(
+            canon
+            for v in available_vowels
+            if get_feature_vector(canon := canonicalize_bipa_token(v))["syllabic"] == "+"
+        )
+    )
+    if not vowel_inv:
+        return slots
+    for idx in range(len(slots) - 1, -1, -1):
+        sym = slots[idx].symbol
+        sym_fv = get_feature_vector(sym)
+        if sym_fv["syllabic"] == "+":
+            if sym_fv.matches(delta):
+                return slots
+            eligible_vowels = tuple(
+                v for v in vowel_inv if v != sym and get_feature_vector(v).matches(delta)
+            )
+            if not eligible_vowels:
+                return slots
+            shifted = apply_feature_delta(
+                sym,
+                delta,
+                allow_nearest_fallback=True,
+                target_inventory=eligible_vowels,
+            )
+            if shifted is not None and shifted != sym:
+                updated = list(slots)
+                updated[idx] = slots[idx].model_copy(update={"symbol": shifted})
+                return updated
+            return slots
+    return slots
+
+
+def inflect_stem(
+    stem_form: WordForm,
+    template: ParadigmTemplate,
+    *,
+    variety_id: str | None = None,
+    concept_id: str | None = None,
+    form_id_prefix: str | None = None,
+    available_vowels: Sequence[str] | None = None,
+    syllabify_fn: SyllabifyFn | None = None,
+) -> InflectionalParadigm:
+    """Inflect a stem ``WordForm`` across every cell of ``template``."""
+    target_variety = validate_safe_identifier(
+        variety_id if variety_id is not None else stem_form.variety_id,
+        field_name="variety_id",
+    )
+    target_concept = validate_safe_identifier(
+        concept_id if concept_id is not None else stem_form.concept_id,
+        field_name="concept_id",
+    )
+    base_prefix = (
+        sanitize_id_fragment(form_id_prefix)
+        if form_id_prefix is not None
+        else f"F_{sanitize_id_fragment(target_variety)}_{sanitize_id_fragment(target_concept)}"
+    )
+
+    cells: list[ParadigmCell] = []
+    for cell_spec in template.cells:
+        cell_frag = sanitize_id_fragment(cell_spec.cell_id)
+        cell_form_id = validate_safe_identifier(f"{base_prefix}_{cell_frag}", field_name="form_id")
+
+        # Clone stem morphs, slots, boundaries, tones with cell-unique IDs.
+        morph_id_map: dict[str, str] = {}
+        cloned_morphs: list[Morph] = []
+        for m_idx, m in enumerate(stem_form.morphs):
+            new_mid = f"M_{cell_form_id}_{m_idx}"
+            morph_id_map[m.morph_id] = new_mid
+            cloned_morphs.append(m.model_copy(update={"morph_id": new_mid}))
+
+        slot_id_map: dict[str, str] = {}
+        cloned_stem_slots: list[SegSlot] = []
+        for s_idx, slot in enumerate(stem_form.slots):
+            new_sid = f"S_{cell_form_id}_stem_{s_idx}"
+            slot_id_map[slot.slot_id] = new_sid
+            cloned_stem_slots.append(
+                slot.model_copy(
+                    update={
+                        "slot_id": new_sid,
+                        "morph_id": morph_id_map[slot.morph_id],
+                    }
+                )
+            )
+
+        if cell_spec.fusional_metaphony != "none":
+            cloned_stem_slots = _apply_fusional_metaphony_to_slots(
+                cloned_stem_slots,
+                cell_spec.fusional_metaphony,
+                available_vowels,
+            )
+
+        cloned_boundaries: list[BoundarySlot] = []
+        for b_idx, b in enumerate(stem_form.boundaries):
+            cloned_boundaries.append(
+                BoundarySlot(
+                    boundary_id=f"B_{cell_form_id}_stem_{b_idx}",
+                    symbol=b.symbol,
+                    after_slot_index=b.after_slot_index,
+                    left_morph_id=morph_id_map[b.left_morph_id],
+                    right_morph_id=morph_id_map[b.right_morph_id],
+                )
+            )
+
+        cloned_tones: list[ToneAuto] = []
+        for t_idx, tone in enumerate(stem_form.tones):
+            docked = (
+                slot_id_map[tone.docked_nucleus_slot_id]
+                if tone.docked_nucleus_slot_id is not None and tone.docked_nucleus_slot_id in slot_id_map
+                else None
+            )
+            cloned_tones.append(
+                tone.model_copy(
+                    update={
+                        "tone_id": f"T_{cell_form_id}_stem_{t_idx}",
+                        "docked_nucleus_slot_id": docked,
+                    }
+                )
+            )
+
+        all_slots: list[SegSlot]
+        all_morphs: list[Morph]
+        all_boundaries: list[BoundarySlot]
+        all_tones: list[ToneAuto] = list(cloned_tones)
+
+        if cell_spec.segments:
+            affix_morph_id = f"M_{cell_form_id}_affix"
+            affix_morph = Morph(
+                morph_id=affix_morph_id,
+                etymon_id=cell_spec.etymon_id,
+                role=cell_spec.role,
+                gloss=cell_spec.cell_id,
+                is_borrowed=False,
+            )
+            affix_slots: list[SegSlot] = []
+            affix_tone_idx = 0
+            for a_idx, seg in enumerate(cell_spec.segments):
+                a_sid = f"S_{cell_form_id}_affix_{a_idx}"
+                affix_slots.append(
+                    SegSlot(
+                        slot_id=a_sid,
+                        symbol=seg,
+                        morph_id=affix_morph_id,
+                        origin_etymon_id=cell_spec.etymon_id,
+                        is_borrowed=False,
+                    )
+                )
+                if (
+                    cell_spec.surface_chao is not None
+                    and cell_spec.tone_targets is not None
+                    and get_feature_vector(seg)["syllabic"] == "+"
+                ):
+                    all_tones.append(
+                        ToneAuto(
+                            tone_id=f"T_{cell_form_id}_affix_{affix_tone_idx}",
+                            targets=cell_spec.tone_targets,
+                            docked_nucleus_slot_id=a_sid,
+                            surface_chao=cell_spec.surface_chao,
+                            tone_category=cell_spec.tone_category,
+                        )
+                    )
+                    affix_tone_idx += 1
+
+            if cell_spec.role is MorphRole.PREFIX:
+                shift = len(affix_slots)
+                shifted_boundaries = [
+                    b.model_copy(update={"after_slot_index": b.after_slot_index + shift})
+                    for b in cloned_boundaries
+                ]
+                all_slots = affix_slots + cloned_stem_slots
+                all_morphs = [affix_morph] + cloned_morphs
+                if cell_spec.early_fuse:
+                    all_boundaries = shifted_boundaries
+                else:
+                    affix_boundary = BoundarySlot(
+                        boundary_id=f"B_{cell_form_id}_affix",
+                        symbol="-",
+                        after_slot_index=shift - 1,
+                        left_morph_id=affix_morph_id,
+                        right_morph_id=cloned_stem_slots[0].morph_id,
+                    )
+                    all_boundaries = [affix_boundary] + shifted_boundaries
+            else:
+                all_slots = cloned_stem_slots + affix_slots
+                all_morphs = cloned_morphs + [affix_morph]
+                if cell_spec.early_fuse:
+                    all_boundaries = cloned_boundaries
+                else:
+                    affix_boundary = BoundarySlot(
+                        boundary_id=f"B_{cell_form_id}_affix",
+                        symbol="-",
+                        after_slot_index=len(cloned_stem_slots) - 1,
+                        left_morph_id=cloned_stem_slots[-1].morph_id,
+                        right_morph_id=affix_morph_id,
+                    )
+                    all_boundaries = cloned_boundaries + [affix_boundary]
+        else:
+            all_slots = cloned_stem_slots
+            all_morphs = cloned_morphs
+            all_boundaries = cloned_boundaries
+
+        all_boundaries = [
+            b.model_copy(
+                update={
+                    "left_morph_id": all_slots[b.after_slot_index].morph_id,
+                    "right_morph_id": all_slots[b.after_slot_index + 1].morph_id,
+                }
+            )
+            for b in sorted(all_boundaries, key=lambda item: item.after_slot_index)
+            if 0 <= b.after_slot_index < len(all_slots) - 1
+        ]
+
+        cell_form = WordForm(
+            form_id=cell_form_id,
+            variety_id=target_variety,
+            concept_id=target_concept,
+            cell_id=cell_spec.cell_id,
+            slots=tuple(all_slots),
+            boundaries=tuple(all_boundaries),
+            morphs=tuple(all_morphs),
+            tones=tuple(all_tones),
+            syllables=(),
+            etymon_id=stem_form.etymon_id,
+            is_loan=stem_form.is_loan,
+            loan_event_id=stem_form.loan_event_id,
+            has_noise=stem_form.has_noise,
+        )
+        if syllabify_fn is not None:
+            cell_form = syllabify_fn(cell_form)
+
+        cells.append(
+            ParadigmCell(
+                cell_id=cell_spec.cell_id,
+                features=cell_spec.features,
+                is_citation=cell_spec.is_citation,
+                form=cell_form,
+            )
+        )
+
+    paradigm_id = validate_safe_identifier(
+        f"PAR_{sanitize_id_fragment(target_variety)}_{sanitize_id_fragment(target_concept)}",
+        field_name="paradigm_id",
+    )
+    return InflectionalParadigm(
+        paradigm_id=paradigm_id,
+        variety_id=target_variety,
+        concept_id=target_concept,
+        pos=template.pos,
+        stem_etymon_id=stem_form.etymon_id,
+        citation_cell_id=template.citation_cell_id,
+        cells=tuple(cells),
+    )
+
+
+def initialize_paradigms(
+    proto_lexicon: InitializedProtoLexicon,
+    morphology_config: MorphologyConfig,
+    consonants: Sequence[str],
+    vowels: Sequence[str],
+    rng: np.random.Generator,
+    *,
+    priors: BundledPriors | None = None,
+    syllabify_fn: SyllabifyFn | None = None,
+) -> tuple[dict[str, LexemeEntry], dict[str, LexemeEntry], ParadigmTemplateSet]:
+    """Build paradigm templates and inflect every core and latent-pool root lexeme."""
+    templates = build_paradigm_templates(
+        morphology_config,
+        consonants,
+        vowels,
+        rng,
+        priors=priors,
+        tone_realization_map=proto_lexicon.tone_realization_map or None,
+        tone_targets_map=proto_lexicon.tone_targets_map or None,
+    )
+
+    def _inflect_map(entries: Mapping[str, LexemeEntry]) -> dict[str, LexemeEntry]:
+        updated: dict[str, LexemeEntry] = {}
+        for cid, entry in entries.items():
+            stem_form = entry.citation_forms[0]
+            tmpl = templates.for_pos(entry.pos)
+            paradigm = inflect_stem(
+                stem_form,
+                tmpl,
+                variety_id=proto_lexicon.variety_id,
+                concept_id=cid,
+                available_vowels=vowels,
+                syllabify_fn=syllabify_fn,
+            )
+            citation_cell = next(c for c in paradigm.cells if c.cell_id == paradigm.citation_cell_id)
+            updated[cid] = entry.model_copy(
+                update={
+                    "citation_forms": (citation_cell.form,),
+                    "paradigm": paradigm,
+                }
+            )
+        return updated
+
+    new_core = _inflect_map(proto_lexicon.core_lexicon)
+    new_pool = _inflect_map(proto_lexicon.latent_pool)
+    return new_core, new_pool, templates
+
+
+# ---------------------------------------------------------------------------
+# Kuryłowicz / Mańczak Analogical Leveling
+# ---------------------------------------------------------------------------
+
+
+def leveling_resistance_multiplier(stability_gamma: float) -> float:
+    """Return leveling susceptibility in ``(0, 1]`` decreasing for high-stability relics.
+
+    High-stability / high-frequency core items (``stability_gamma <= 0.65``) strongly
+    resist analogical leveling (multiplier ``<= 0.15``), preserving authentic
+    irregular allomorphy relics on bundled priors (where ``min(gamma) ~= 0.44``);
+    low-stability items level readily.
+    """
+    gamma = max(0.01, float(stability_gamma))
+    if gamma <= 0.65:
+        return 0.04 + 0.11 * (gamma / 0.65)
+    return min(1.0, 0.15 + 0.85 * (((gamma - 0.65) / 0.55) ** 1.2))
+
+
+def _extract_morph_span(
+    form: WordForm,
+    target_morph_id: str,
+) -> tuple[int, int, tuple[SegSlot, ...]] | None:
+    """Return contiguous ``(start_idx, end_idx_exclusive, slots)`` for ``target_morph_id``."""
+    indices = [idx for idx, s in enumerate(form.slots) if s.morph_id == target_morph_id]
+    if not indices:
+        return None
+    start, end = indices[0], indices[-1] + 1
+    if end - start != len(indices):
+        return None
+    return start, end, tuple(form.slots[start:end])
+
+
+def _find_root_morph_id(form: WordForm, stem_etymon_id: str | None = None) -> str | None:
+    """Locate the primary ``MorphRole.ROOT`` morph ID in ``form``."""
+    if stem_etymon_id is not None:
+        for m in form.morphs:
+            if m.role is MorphRole.ROOT and m.etymon_id == stem_etymon_id:
+                return m.morph_id
+    for m in form.morphs:
+        if m.role is MorphRole.ROOT:
+            return m.morph_id
+    return form.morphs[0].morph_id if form.morphs else None
+
+
+def _replace_morph_slots_by_analogy(
+    target_form: WordForm,
+    target_morph_id: str,
+    model_slots: Sequence[SegSlot],
+    *,
+    new_form_id: str,
+    model_form: WordForm | None = None,
+    syllabify_fn: SyllabifyFn | None = None,
+) -> tuple[WordForm, tuple[str, ...], tuple[str, ...]] | None:
+    """Replace ``target_morph_id``'s slots in ``target_form`` with cloned ``model_slots``."""
+    span = _extract_morph_span(target_form, target_morph_id)
+    if span is None or not model_slots:
+        return None
+    start, end, old_span_slots = span
+    old_symbols = tuple(s.symbol for s in old_span_slots)
+    model_symbols = tuple(s.symbol for s in model_slots)
+    if old_symbols == model_symbols:
+        return None
+
+    old_slot_ids = tuple(s.slot_id for s in old_span_slots)
+    delta_len = len(model_slots) - len(old_span_slots)
+    safe_fid = sanitize_id_fragment(new_form_id)
+
+    new_span_slots: list[SegSlot] = []
+    for idx, m_slot in enumerate(model_slots):
+        new_span_slots.append(
+            SegSlot(
+                slot_id=f"S_{safe_fid}_lvl_{idx}",
+                symbol=m_slot.symbol,
+                morph_id=target_morph_id,
+                origin_etymon_id=old_span_slots[0].origin_etymon_id or m_slot.origin_etymon_id,
+                is_borrowed=old_span_slots[0].is_borrowed,
+                features=m_slot.features,
+            )
+        )
+    new_slot_ids = tuple(s.slot_id for s in new_span_slots)
+
+    rebuilt_slots = (
+        list(target_form.slots[:start])
+        + new_span_slots
+        + list(target_form.slots[end:])
+    )
+    surviving_slot_ids = {s.slot_id for s in rebuilt_slots}
+
+    # Shift boundaries strictly after the replaced span; keep boundaries at start-1 and end-1 valid
+    # with left_morph_id / right_morph_id synchronized to adjacent slots.
+    rebuilt_boundaries: list[BoundarySlot] = []
+    seen_boundary_pos: set[int] = set()
+    for b in sorted(target_form.boundaries, key=lambda item: item.after_slot_index):
+        if b.after_slot_index < start:
+            new_after = b.after_slot_index
+        elif b.after_slot_index >= end - 1:
+            new_after = b.after_slot_index + delta_len
+        else:
+            # Boundary internal to the replaced morph span is dropped.
+            continue
+        if 0 <= new_after < len(rebuilt_slots) - 1 and new_after not in seen_boundary_pos:
+            seen_boundary_pos.add(new_after)
+            rebuilt_boundaries.append(
+                b.model_copy(
+                    update={
+                        "after_slot_index": new_after,
+                        "left_morph_id": rebuilt_slots[new_after].morph_id,
+                        "right_morph_id": rebuilt_slots[new_after + 1].morph_id,
+                    }
+                )
+            )
+
+    # Deduplicate and remap tones strictly 1-to-1 per vowel nucleus slot.
+    old_span_pos = {sid: idx for idx, sid in enumerate(old_slot_ids)}
+    old_span_tone_by_pos: dict[int, ToneAuto] = {}
+    other_tones: list[ToneAuto] = []
+    used_tone_ids: set[str] = set()
+    docked_seen: set[str] = set()
+
+    for tone in target_form.tones:
+        docked = tone.docked_nucleus_slot_id
+        if docked is not None and docked in old_span_pos:
+            pos = old_span_pos[docked]
+            if pos not in old_span_tone_by_pos:
+                old_span_tone_by_pos[pos] = tone
+        elif docked is None:
+            if tone.tone_id not in used_tone_ids:
+                used_tone_ids.add(tone.tone_id)
+                other_tones.append(tone)
+        elif docked in surviving_slot_ids and docked not in docked_seen:
+            docked_seen.add(docked)
+            used_tone_ids.add(tone.tone_id)
+            other_tones.append(tone)
+
+    old_span_tones = [old_span_tone_by_pos[pos] for pos in sorted(old_span_tone_by_pos)]
+
+    model_tone_by_slot: dict[str, ToneAuto] = {}
+    if model_form is not None:
+        for tone in model_form.tones:
+            if (
+                tone.docked_nucleus_slot_id is not None
+                and tone.docked_nucleus_slot_id not in model_tone_by_slot
+            ):
+                model_tone_by_slot[tone.docked_nucleus_slot_id] = tone
+
+    new_span_vowels = [
+        (new_slot.slot_id, m_slot.slot_id)
+        for new_slot, m_slot in zip(new_span_slots, model_slots, strict=True)
+        if get_feature_vector(new_slot.symbol)["syllabic"] == "+"
+    ]
+    span_rebuilt_tones: list[ToneAuto] = []
+    for v_idx, (new_sid, model_sid) in enumerate(new_span_vowels):
+        if new_sid in docked_seen:
+            continue
+        src_tone: ToneAuto | None = None
+        if model_sid in model_tone_by_slot:
+            src_tone = model_tone_by_slot[model_sid]
+        elif v_idx < len(old_span_tones):
+            src_tone = old_span_tones[v_idx]
+        elif old_span_tones:
+            src_tone = old_span_tones[-1]
+        if src_tone is None:
+            continue
+        tid = f"T_{safe_fid}_lvl_{v_idx}"
+        while tid in used_tone_ids:
+            tid = f"{tid}_x"
+        used_tone_ids.add(tid)
+        docked_seen.add(new_sid)
+        span_rebuilt_tones.append(
+            src_tone.model_copy(
+                update={
+                    "tone_id": tid,
+                    "docked_nucleus_slot_id": new_sid,
+                }
+            )
+        )
+
+    slot_order = {s.slot_id: idx for idx, s in enumerate(rebuilt_slots)}
+    rebuilt_tones = sorted(
+        other_tones + span_rebuilt_tones,
+        key=lambda t: (
+            slot_order.get(t.docked_nucleus_slot_id, len(rebuilt_slots))
+            if t.docked_nucleus_slot_id is not None
+            else len(rebuilt_slots) + 1
+        ),
+    )
+
+    rebuilt = WordForm(
+        form_id=validate_safe_identifier(new_form_id, field_name="form_id"),
+        variety_id=target_form.variety_id,
+        concept_id=target_form.concept_id,
+        cell_id=target_form.cell_id,
+        slots=tuple(rebuilt_slots),
+        boundaries=tuple(rebuilt_boundaries),
+        morphs=target_form.morphs,
+        tones=tuple(rebuilt_tones),
+        syllables=(),
+        etymon_id=target_form.etymon_id,
+        is_loan=target_form.is_loan,
+        loan_event_id=target_form.loan_event_id,
+        has_noise=target_form.has_noise,
+    )
+    if syllabify_fn is not None:
+        rebuilt = syllabify_fn(rebuilt)
+    else:
+        rebuilt = syllabify_word(rebuilt)
+    return rebuilt, old_slot_ids, new_slot_ids
+
+
+def apply_analogical_leveling(
+    lexemes: Mapping[str, LexemeEntry],
+    concept_profiles: Mapping[str, ConceptProfile],
+    *,
+    branch_id: str,
+    step_order: int,
+    time_from_root_ky: float,
+    rng: np.random.Generator,
+    leveling_rate_per_ky: float = 0.40,
+    dt_effective_ky: float = 1.0,
+    leveling_probability: float | None = None,
+    strategy: Literal["citation", "majority", "auto"] = "auto",
+    include_compound_leveling: bool = True,
+    syllabify_fn: SyllabifyFn | None = None,
+) -> ParadigmEvolutionResult:
+    """Apply Kuryłowicz / Mańczak analogical leveling across paradigms and compounds.
+
+    When sound changes create divergent stem allomorphs across cells of an
+    ``InflectionalParadigm`` (or between a simplex word and a compound sharing an
+    ``etymon_id``), oblique/derived stems are leveled back to the unmarked
+    ``citation_cell_id`` or majority stem allomorph, emitting ``EdgeTag.ANALOGY``.
+    High-stability core items (``stability_gamma < 0.4``) resist leveling proportionally.
+    """
+    base_prob = (
+        float(leveling_probability)
+        if leveling_probability is not None
+        else (1.0 - math.exp(-max(0.0, float(leveling_rate_per_ky)) * max(0.0, float(dt_effective_ky))))
+    )
+    if base_prob <= 0.0:
+        return ParadigmEvolutionResult(lexemes=dict(lexemes))
+
+    safe_branch = sanitize_id_fragment(branch_id)
+    event_id = f"EVT_ANALOGY_{safe_branch}_{step_order}"
+
+    updated: dict[str, LexemeEntry] = dict(lexemes)
+    edges: list[DerivationEdge] = []
+    affected_concepts: list[str] = []
+    affected_form_ids: list[str] = []
+    edge_counter = 0
+
+    # Index simplex citation root stems by etymon_id for simplex -> compound leveling.
+    simplex_stem_by_etymon: dict[str, tuple[str, tuple[SegSlot, ...], WordForm]] = {}
+    for entry in lexemes.values():
+        cit_form = entry.citation_forms[0]
+        if len([m for m in cit_form.morphs if m.role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM)]) == 1:
+            root_mid = _find_root_morph_id(cit_form, cit_form.etymon_id)
+            if root_mid is not None:
+                span = _extract_morph_span(cit_form, root_mid)
+                if span is not None:
+                    simplex_stem_by_etymon[cit_form.etymon_id] = (cit_form.form_id, span[2], cit_form)
+
+    for cid in sorted(lexemes):
+        entry = lexemes[cid]
+        prof = concept_profiles.get(cid)
+        gamma = prof.stability_gamma if prof is not None else 1.0
+        eff_prob = min(1.0, base_prob * leveling_resistance_multiplier(gamma))
+
+        # 1. Intra-paradigm stem allomorph leveling.
+        if entry.paradigm is not None and len(entry.paradigm.cells) >= 2:
+            paradigm = entry.paradigm
+            cell_stems: dict[str, tuple[str, tuple[SegSlot, ...]]] = {}
+            for cell in paradigm.cells:
+                rmid = _find_root_morph_id(cell.form, paradigm.stem_etymon_id)
+                if rmid is None:
+                    continue
+                span = _extract_morph_span(cell.form, rmid)
+                if span is not None:
+                    cell_stems[cell.cell_id] = (rmid, span[2])
+
+            distinct_stems = {
+                tuple(s.symbol for s in slots) for _, slots in cell_stems.values()
+            }
+            if len(distinct_stems) > 1 and float(rng.random()) < eff_prob:
+                chosen_strategy = strategy
+                if chosen_strategy == "auto":
+                    chosen_strategy = "citation" if float(rng.random()) < 0.70 else "majority"
+
+                if chosen_strategy == "citation" and paradigm.citation_cell_id in cell_stems:
+                    model_cell_id = paradigm.citation_cell_id
+                    model_slots = cell_stems[model_cell_id][1]
+                else:
+                    counts = Counter(
+                        tuple(s.symbol for s in slots) for _, slots in cell_stems.values()
+                    )
+                    cit_syms = (
+                        tuple(s.symbol for s in cell_stems[paradigm.citation_cell_id][1])
+                        if paradigm.citation_cell_id in cell_stems
+                        else None
+                    )
+                    # Break ties toward citation_cell_id (Kuryłowicz unmarked base).
+                    best_syms = max(
+                        counts.keys(),
+                        key=lambda syms: (counts[syms], 1 if syms == cit_syms else 0),
+                    )
+                    model_cell_id = next(
+                        cid_k
+                        for cid_k, (_, sls) in cell_stems.items()
+                        if tuple(s.symbol for s in sls) == best_syms
+                    )
+                    model_slots = cell_stems[model_cell_id][1]
+
+                model_form = next(c.form for c in paradigm.cells if c.cell_id == model_cell_id)
+                new_cells: list[ParadigmCell] = []
+                leveled_any = False
+                for cell in paradigm.cells:
+                    if cell.cell_id == model_cell_id or cell.cell_id not in cell_stems:
+                        new_cells.append(cell)
+                        continue
+                    rmid = cell_stems[cell.cell_id][0]
+                    new_fid = f"F_{sanitize_id_fragment(cell.form.variety_id)}_{sanitize_id_fragment(cid)}_{sanitize_id_fragment(cell.cell_id)}_lvl{step_order}"
+                    replaced = _replace_morph_slots_by_analogy(
+                        cell.form,
+                        rmid,
+                        model_slots,
+                        new_form_id=new_fid,
+                        model_form=model_form,
+                        syllabify_fn=syllabify_fn,
+                    )
+                    if replaced is None:
+                        new_cells.append(cell)
+                        continue
+                    new_form, old_sids, new_sids = replaced
+                    leveled_any = True
+                    new_cells.append(cell.model_copy(update={"form": new_form}))
+                    affected_form_ids.append(new_form.form_id)
+                    edges.append(
+                        DerivationEdge(
+                            edge_id=f"E_{safe_branch}_{step_order}_ANALOGY_{edge_counter}",
+                            branch_id=branch_id,
+                            event_id=event_id,
+                            tag=EdgeTag.ANALOGY,
+                            source_form_id=cell.form.form_id,
+                            target_form_id=new_form.form_id,
+                            source_slot_ids=old_sids,
+                            target_slot_ids=new_sids,
+                            note=f"paradigm_leveling:{chosen_strategy}:from_{model_cell_id}",
+                        )
+                    )
+                    edge_counter += 1
+
+                if leveled_any:
+                    new_paradigm = paradigm.model_copy(update={"cells": tuple(new_cells)})
+                    cit_cell = next(
+                        c for c in new_paradigm.cells if c.cell_id == new_paradigm.citation_cell_id
+                    )
+                    new_cit_forms = (cit_cell.form,) + entry.citation_forms[1:]
+                    updated[cid] = entry.model_copy(
+                        update={
+                            "paradigm": new_paradigm,
+                            "citation_forms": new_cit_forms,
+                        }
+                    )
+                    affected_concepts.append(cid)
+                    continue
+
+        # 2. Simplex -> Compound analogical leveling across shared etymon_id.
+        if include_compound_leveling:
+            cit_form = entry.citation_forms[0]
+            all_stem_morphs = [
+                m for m in cit_form.morphs if m.role in (MorphRole.COMPOUND_STEM, MorphRole.ROOT)
+            ]
+            if len(all_stem_morphs) >= 2:
+                for cm_ord, cm in enumerate(all_stem_morphs):
+                    if cm.etymon_id not in simplex_stem_by_etymon:
+                        continue
+                    simplex_fid, simplex_slots, simplex_form = simplex_stem_by_etymon[cm.etymon_id]
+                    if simplex_fid == cit_form.form_id:
+                        continue
+                    span = _extract_morph_span(cit_form, cm.morph_id)
+                    if span is None:
+                        continue
+                    cur_syms = tuple(s.symbol for s in span[2])
+                    model_syms = tuple(s.symbol for s in simplex_slots)
+                    if cur_syms != model_syms and float(rng.random()) < eff_prob:
+                        if entry.paradigm is not None:
+                            new_cells_cmpd: list[ParadigmCell] = []
+                            leveled_cmpd = False
+                            for cell in entry.paradigm.cells:
+                                cell_stem_morphs = [
+                                    m
+                                    for m in cell.form.morphs
+                                    if m.role in (MorphRole.COMPOUND_STEM, MorphRole.ROOT)
+                                ]
+                                target_m: Morph | None = None
+                                if (
+                                    cm_ord < len(cell_stem_morphs)
+                                    and cell_stem_morphs[cm_ord].etymon_id == cm.etymon_id
+                                ):
+                                    target_m = cell_stem_morphs[cm_ord]
+                                else:
+                                    target_m = next(
+                                        (
+                                            m
+                                            for m in cell_stem_morphs
+                                            if m.etymon_id == cm.etymon_id and m.role is cm.role
+                                        ),
+                                        None,
+                                    ) or next(
+                                        (m for m in cell_stem_morphs if m.etymon_id == cm.etymon_id),
+                                        None,
+                                    )
+                                if target_m is None:
+                                    new_cells_cmpd.append(cell)
+                                    continue
+                                cell_new_fid = (
+                                    f"F_{sanitize_id_fragment(cell.form.variety_id)}_{sanitize_id_fragment(cid)}_"
+                                    f"{sanitize_id_fragment(cell.cell_id)}_cmpdlvl{step_order}"
+                                )
+                                replaced = _replace_morph_slots_by_analogy(
+                                    cell.form,
+                                    target_m.morph_id,
+                                    simplex_slots,
+                                    new_form_id=cell_new_fid,
+                                    model_form=simplex_form,
+                                    syllabify_fn=syllabify_fn,
+                                )
+                                if replaced is None:
+                                    new_cells_cmpd.append(cell)
+                                    continue
+                                new_cell_form, old_sids, new_sids = replaced
+                                leveled_cmpd = True
+                                new_cells_cmpd.append(cell.model_copy(update={"form": new_cell_form}))
+                                affected_form_ids.append(new_cell_form.form_id)
+                                edges.append(
+                                    DerivationEdge(
+                                        edge_id=f"E_{safe_branch}_{step_order}_ANALOGY_{edge_counter}",
+                                        branch_id=branch_id,
+                                        event_id=event_id,
+                                        tag=EdgeTag.ANALOGY,
+                                        source_form_id=cell.form.form_id,
+                                        target_form_id=new_cell_form.form_id,
+                                        source_slot_ids=old_sids,
+                                        target_slot_ids=new_sids,
+                                        note=f"compound_leveling_from_simplex:{simplex_fid}",
+                                    )
+                                )
+                                edge_counter += 1
+
+                            if leveled_cmpd:
+                                new_paradigm = entry.paradigm.model_copy(
+                                    update={"cells": tuple(new_cells_cmpd)}
+                                )
+                                cit_cell = next(
+                                    c
+                                    for c in new_paradigm.cells
+                                    if c.cell_id == new_paradigm.citation_cell_id
+                                )
+                                updated[cid] = entry.model_copy(
+                                    update={
+                                        "citation_forms": (cit_cell.form,) + entry.citation_forms[1:],
+                                        "paradigm": new_paradigm,
+                                    }
+                                )
+                                affected_concepts.append(cid)
+                                break
+                        else:
+                            new_fid = f"F_{sanitize_id_fragment(cit_form.variety_id)}_{sanitize_id_fragment(cid)}_cmpdlvl{step_order}"
+                            replaced = _replace_morph_slots_by_analogy(
+                                cit_form,
+                                cm.morph_id,
+                                simplex_slots,
+                                new_form_id=new_fid,
+                                model_form=simplex_form,
+                                syllabify_fn=syllabify_fn,
+                            )
+                            if replaced is not None:
+                                new_form, old_sids, new_sids = replaced
+                                updated[cid] = entry.model_copy(
+                                    update={
+                                        "citation_forms": (new_form,) + entry.citation_forms[1:],
+                                        "paradigm": None,
+                                    }
+                                )
+                                affected_concepts.append(cid)
+                                affected_form_ids.append(new_form.form_id)
+                                edges.append(
+                                    DerivationEdge(
+                                        edge_id=f"E_{safe_branch}_{step_order}_ANALOGY_{edge_counter}",
+                                        branch_id=branch_id,
+                                        event_id=event_id,
+                                        tag=EdgeTag.ANALOGY,
+                                        source_form_id=cit_form.form_id,
+                                        target_form_id=new_form.form_id,
+                                        source_slot_ids=old_sids,
+                                        target_slot_ids=new_sids,
+                                        note=f"compound_leveling_from_simplex:{simplex_fid}",
+                                    )
+                                )
+                                edge_counter += 1
+                                break
+
+    events: tuple[SimulationEventTruth, ...] = ()
+    if affected_concepts:
+        events = (
+            SimulationEventTruth(
+                event_id=event_id,
+                branch_id=branch_id,
+                step_order=step_order,
+                time_from_root_ky=time_from_root_ky,
+                event_kind="morphology",
+                affected_concept_ids=tuple(affected_concepts),
+                affected_form_ids=tuple(affected_form_ids),
+                details={
+                    "operation": "analogical_leveling",
+                    "strategy": strategy,
+                    "leveled_concept_count": len(affected_concepts),
+                    "leveled_form_count": len(affected_form_ids),
+                },
+            ),
+        )
+
+    return ParadigmEvolutionResult(
+        lexemes=updated,
+        edges=tuple(edges),
+        events=events,
+        affected_concept_ids=tuple(affected_concepts),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Citation-Cell Shift (Romance accusative -> citation pattern)
+# ---------------------------------------------------------------------------
+
+
+def apply_citation_cell_shift(
+    lexemes: Mapping[str, LexemeEntry],
+    *,
+    branch_id: str,
+    step_order: int,
+    time_from_root_ky: float,
+    rng: np.random.Generator,
+    target_pos: PartOfSpeech | None = None,
+    target_cell_id: str | None = None,
+    subset_fraction: float = 1.0,
+    prefer_eroded_or_syncretized: bool = True,
+    syllabify_fn: SyllabifyFn | None = None,
+) -> ParadigmEvolutionResult:
+    """Switch ``citation_cell_id`` on a declension class or lexical subset.
+
+    Models the Romance accusative -> citation shift (e.g. ``nom_sg`` -> ``acc_sg``
+    after nominative erosion or syncretism), emitting ``EdgeTag.CITATION_SHIFT``
+    derivation edges and a ``SimulationEventTruth`` record.
+    """
+    if float(subset_fraction) <= 0.0:
+        return ParadigmEvolutionResult(lexemes=dict(lexemes))
+
+    # Identify eligible lexemes with multi-cell paradigms.
+    eligible_by_pos: dict[PartOfSpeech, list[str]] = {}
+    for cid in sorted(lexemes):
+        entry = lexemes[cid]
+        if entry.paradigm is None or len(entry.paradigm.cells) < 2:
+            continue
+        if target_pos is not None and entry.pos is not target_pos:
+            continue
+        if target_cell_id is not None:
+            cell_ids = {c.cell_id for c in entry.paradigm.cells}
+            if target_cell_id not in cell_ids or entry.paradigm.citation_cell_id == target_cell_id:
+                continue
+        eligible_by_pos.setdefault(entry.pos, []).append(cid)
+
+    if not eligible_by_pos:
+        return ParadigmEvolutionResult(lexemes=dict(lexemes))
+
+    if target_pos is not None:
+        chosen_pos = target_pos
+    else:
+        # Prefer NOUN (classic Romance nom_sg -> acc_sg) then VERB, ADJECTIVE, FUNCTION.
+        pos_order = [
+            p
+            for p in (PartOfSpeech.NOUN, PartOfSpeech.VERB, PartOfSpeech.ADJECTIVE, PartOfSpeech.FUNCTION)
+            if p in eligible_by_pos
+        ]
+        if len(pos_order) == 1:
+            chosen_pos = pos_order[0]
+        else:
+            pos_weight_map = {
+                PartOfSpeech.NOUN: 0.65,
+                PartOfSpeech.VERB: 0.30,
+                PartOfSpeech.ADJECTIVE: 0.04,
+                PartOfSpeech.FUNCTION: 0.01,
+            }
+            weights = np.array([pos_weight_map[p] for p in pos_order], dtype=np.float64)
+            weights /= float(np.sum(weights))
+            chosen_pos = pos_order[int(rng.choice(len(pos_order), p=weights))]
+
+    candidates = eligible_by_pos[chosen_pos]
+    # Rank eroded / syncretized citation forms higher when taking a lexical subset.
+    if prefer_eroded_or_syncretized:
+        def _erosion_priority(cid: str) -> tuple[int, int, str]:
+            par = lexemes[cid].paradigm
+            assert par is not None
+            cit = next(c for c in par.cells if c.cell_id == par.citation_cell_id)
+            cit_tokens = cit.form.serialize_tokens()
+            syncretized = any(
+                c.cell_id != par.citation_cell_id and c.form.serialize_tokens() == cit_tokens
+                for c in par.cells
+            )
+            max_other_len = max(
+                (len(c.form.slots) for c in par.cells if c.cell_id != par.citation_cell_id),
+                default=len(cit.form.slots),
+            )
+            eroded = len(cit.form.slots) < max_other_len
+            return (0 if (syncretized or eroded) else 1, len(cit.form.slots), cid)
+
+        candidates = sorted(candidates, key=_erosion_priority)
+
+    n_select = max(1, int(round(len(candidates) * min(1.0, max(0.0, float(subset_fraction))))))
+    selected_cids = candidates[:n_select]
+
+    # Pick consistent destination cell across the shifted class (e.g. acc_sg for nouns).
+    sample_par = lexemes[selected_cids[0]].paradigm
+    assert sample_par is not None
+    non_cit_cells = [c.cell_id for c in sample_par.cells if c.cell_id != sample_par.citation_cell_id]
+    if target_cell_id is not None:
+        dest_cell_id = target_cell_id
+    elif chosen_pos is PartOfSpeech.NOUN and "acc_sg" in non_cit_cells:
+        dest_cell_id = "acc_sg"
+    elif chosen_pos is PartOfSpeech.VERB and "pst_3sg" in non_cit_cells:
+        dest_cell_id = "pst_3sg"
+    else:
+        dest_cell_id = non_cit_cells[int(rng.integers(0, len(non_cit_cells)))]
+
+    safe_branch = sanitize_id_fragment(branch_id)
+    event_id = f"EVT_CITSHIFT_{safe_branch}_{step_order}"
+
+    updated: dict[str, LexemeEntry] = dict(lexemes)
+    edges: list[DerivationEdge] = []
+    affected_concepts: list[str] = []
+    affected_forms: list[str] = []
+    from_cells: set[str] = set()
+
+    for idx, cid in enumerate(selected_cids):
+        entry = lexemes[cid]
+        par = entry.paradigm
+        if par is None:
+            continue
+        cell_map = {c.cell_id: c for c in par.cells}
+        if dest_cell_id not in cell_map or par.citation_cell_id == dest_cell_id:
+            continue
+
+        old_cit_cell = cell_map[par.citation_cell_id]
+        new_cit_cell = cell_map[dest_cell_id]
+        from_cells.add(par.citation_cell_id)
+
+        shifted_form_id = validate_safe_identifier(
+            f"F_{sanitize_id_fragment(new_cit_cell.form.variety_id)}_{sanitize_id_fragment(cid)}_{sanitize_id_fragment(dest_cell_id)}_cs{step_order}",
+            field_name="form_id",
+        )
+        shifted_form = new_cit_cell.form.model_copy(
+            update={
+                "form_id": shifted_form_id,
+                "cell_id": dest_cell_id,
+            }
+        )
+        if syllabify_fn is not None:
+            shifted_form = syllabify_fn(shifted_form)
+
+        new_cells: list[ParadigmCell] = []
+        for c in par.cells:
+            if c.cell_id == dest_cell_id:
+                new_cells.append(c.model_copy(update={"is_citation": True, "form": shifted_form}))
+            else:
+                new_cells.append(c.model_copy(update={"is_citation": False}))
+
+        new_par = par.model_copy(
+            update={
+                "citation_cell_id": dest_cell_id,
+                "cells": tuple(new_cells),
+            }
+        )
+        updated[cid] = entry.model_copy(
+            update={
+                "citation_forms": (shifted_form,) + entry.citation_forms[1:],
+                "paradigm": new_par,
+            }
+        )
+        affected_concepts.append(cid)
+        affected_forms.append(shifted_form.form_id)
+        edges.append(
+            DerivationEdge(
+                edge_id=f"E_{safe_branch}_{step_order}_CITSHIFT_{idx}",
+                branch_id=branch_id,
+                event_id=event_id,
+                tag=EdgeTag.CITATION_SHIFT,
+                source_form_id=old_cit_cell.form.form_id,
+                target_form_id=shifted_form.form_id,
+                source_slot_ids=tuple(s.slot_id for s in old_cit_cell.form.slots),
+                target_slot_ids=tuple(s.slot_id for s in shifted_form.slots),
+                note=f"citation_shift:{par.citation_cell_id}->{dest_cell_id}",
+            )
+        )
+
+    events: tuple[SimulationEventTruth, ...] = ()
+    if affected_concepts:
+        events = (
+            SimulationEventTruth(
+                event_id=event_id,
+                branch_id=branch_id,
+                step_order=step_order,
+                time_from_root_ky=time_from_root_ky,
+                event_kind="morphology",
+                affected_concept_ids=tuple(affected_concepts),
+                affected_form_ids=tuple(affected_forms),
+                details={
+                    "operation": "citation_cell_shift",
+                    "pos": chosen_pos.value,
+                    "from_cell_id": ",".join(sorted(from_cells)),
+                    "to_cell_id": dest_cell_id,
+                    "shifted_count": len(affected_concepts),
+                },
+            ),
+        )
+
+    return ParadigmEvolutionResult(
+        lexemes=updated,
+        edges=tuple(edges),
+        events=events,
+        affected_concept_ids=tuple(affected_concepts),
+    )
+
+
+__all__ = [
+    "ADJECTIVE_CELL_SPECS",
+    "FUNCTION_CELL_SPECS",
+    "NOUN_CELL_SPECS",
+    "VERB_CELL_SPECS",
+    "ParadigmAffixSpec",
+    "ParadigmEvolutionResult",
+    "ParadigmTemplate",
+    "ParadigmTemplateSet",
+    "apply_analogical_leveling",
+    "apply_citation_cell_shift",
+    "build_paradigm_templates",
+    "inflect_stem",
+    "initialize_paradigms",
+    "leveling_resistance_multiplier",
+]

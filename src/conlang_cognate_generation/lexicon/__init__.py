@@ -1,0 +1,73 @@
+"""Root proto-lexicon, 3x latent pool, semantic replacement, ContacTrees borrowing, and micro-noise."""
+
+from conlang_cognate_generation.lexicon.borrowing import (
+    EXTERNAL_SUBSTRATE_NODE_ID,
+    BorrowingResult,
+    LoanCognacyMetadata,
+    assign_loan_cognacy_metadata,
+    execute_borrowing_event,
+    nativize_segment,
+    sample_branch_borrowing_baseline,
+    simulate_time_slice_borrowing,
+)
+from conlang_cognate_generation.lexicon.initializer import (
+    ConceptProfile,
+    InitializedProtoLexicon,
+    SyllabifyFn,
+    build_stem_word_form,
+    generate_phonotactic_segments,
+    generate_unique_root_form,
+    initialize_proto_lexicon,
+    sample_concept_profiles,
+    sample_cv_skeleton,
+    sanitize_id_fragment,
+)
+from conlang_cognate_generation.lexicon.noise import (
+    NoiseApplicationResult,
+    apply_leaf_transcription_noise,
+    apply_sporadic_branch_mutation,
+    perturb_chao_tone_slip,
+    sample_miller_nicely_confusion,
+    should_skip_rule_diffusion,
+)
+from conlang_cognate_generation.lexicon.replacement import (
+    LexicalReplacementResult,
+    ReplacementMechanism,
+    compute_effective_shift_probabilities,
+    compute_mean_segment_length,
+    replace_single_concept,
+    trigger_lexical_replacement,
+)
+
+__all__ = [
+    "EXTERNAL_SUBSTRATE_NODE_ID",
+    "BorrowingResult",
+    "ConceptProfile",
+    "InitializedProtoLexicon",
+    "LexicalReplacementResult",
+    "LoanCognacyMetadata",
+    "NoiseApplicationResult",
+    "ReplacementMechanism",
+    "SyllabifyFn",
+    "apply_leaf_transcription_noise",
+    "apply_sporadic_branch_mutation",
+    "assign_loan_cognacy_metadata",
+    "build_stem_word_form",
+    "compute_effective_shift_probabilities",
+    "compute_mean_segment_length",
+    "execute_borrowing_event",
+    "generate_phonotactic_segments",
+    "generate_unique_root_form",
+    "initialize_proto_lexicon",
+    "nativize_segment",
+    "perturb_chao_tone_slip",
+    "replace_single_concept",
+    "sample_branch_borrowing_baseline",
+    "sample_concept_profiles",
+    "sample_cv_skeleton",
+    "sample_miller_nicely_confusion",
+    "sanitize_id_fragment",
+    "should_skip_rule_diffusion",
+    "simulate_time_slice_borrowing",
+    "trigger_lexical_replacement",
+]

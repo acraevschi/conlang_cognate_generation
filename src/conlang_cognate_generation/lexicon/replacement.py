@@ -1,0 +1,1017 @@
+"""Co-evolving latent-pool semantic shifts, compounding, fresh coinage, and synonymy.
+
+Drives lexical replacement along each branch proportionally to:
+``stability_gamma * base_replacement_rate_per_ky * r_lex_branch``.
+
+Mechanisms:
+1. **Latent-pool semantic shift** (``shift_prob_pool``, default ``0.65``): Promotes a
+   co-evolved latent pool lexeme on the current branch weighted by matching ``pos_class``
+   and ``priors.concept.cluster_adjacency`` (``EdgeTag.SEM_SHIFT``), retiring it on that
+   branch while preserving sister branches' independent pool clones (naturally enabling
+   rare parallel pool-shift homoplasies logged with ``proto_pool_etymon_id``).
+2. **Compounding** (``shift_prob_compound``, default ``0.25``): Joins two active stems
+   with a ``+`` ``BoundarySlot`` (``EdgeTag.COMPOUND``), preserving both component
+   ``etymon_id``s in ``morphs`` for multi-morpheme partial cognates and automatically
+   boosting when mean word segment length falls below ``erosion_compounding_threshold_segments``.
+3. **Fresh coinage** (``shift_prob_coinage``, default ``0.10``): Generates a fresh
+   phonotactically licit stem in the branch's current inventory and inflects it.
+4. **Synonymy** (``synonymy_rate`` ~7%): Retains the displaced inherited lexeme alongside
+   the replacement as a secondary synonym in ``LexemeEntry.citation_forms``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import math
+from typing import Literal
+
+import numpy as np
+from pydantic import Field
+
+from conlang_cognate_generation.lexicon.initializer import (
+    ConceptProfile,
+    SyllabifyFn,
+    build_stem_word_form,
+    generate_phonotactic_segments,
+    sample_cv_skeleton,
+    sanitize_id_fragment,
+)
+from conlang_cognate_generation.morphology.paradigms import (
+    ParadigmTemplateSet,
+    inflect_stem,
+)
+from conlang_cognate_generation.priors.loader import BundledPriors, ConceptPriors
+from conlang_cognate_generation.schemas.common import (
+    NonEmptyStr,
+    SynthPhyloModel,
+    validate_safe_identifier,
+)
+from conlang_cognate_generation.schemas.config import LexiconConfig
+from conlang_cognate_generation.schemas.sidecars import SimulationEventTruth
+from conlang_cognate_generation.schemas.word_state import (
+    BoundarySlot,
+    DerivationEdge,
+    EdgeTag,
+    InflectionalParadigm,
+    LexemeEntry,
+    Morph,
+    MorphRole,
+    ParadigmCell,
+    SegSlot,
+    ToneAuto,
+    ToneLevelVal,
+    WordForm,
+)
+
+ReplacementMechanism = Literal["pool_shift", "compound", "coinage"]
+
+
+class LexicalReplacementResult(SynthPhyloModel):
+    """Result bundle returned by ``trigger_lexical_replacement`` or ``replace_single_concept``."""
+
+    core_lexicon: dict[NonEmptyStr, LexemeEntry]
+    latent_pool: dict[NonEmptyStr, LexemeEntry]
+    retired_pool_ids: tuple[NonEmptyStr, ...] = ()
+    replaced_concept_ids: tuple[NonEmptyStr, ...] = ()
+    edges: tuple[DerivationEdge, ...] = ()
+    events: tuple[SimulationEventTruth, ...] = ()
+    mean_segment_length: float = 0.0
+    erosion_compounding_boosted: bool = False
+
+
+def compute_mean_segment_length(lexemes: Mapping[str, LexemeEntry]) -> float:
+    """Return mean segmental slot count across primary citation forms in ``lexemes``."""
+    if not lexemes:
+        return 0.0
+    total = sum(len(entry.citation_forms[0].slots) for entry in lexemes.values())
+    return total / float(len(lexemes))
+
+
+def compute_effective_shift_probabilities(
+    lexicon_config: LexiconConfig,
+    mean_segment_length: float,
+    *,
+    erosion_compounding_threshold_segments: float = 2.8,
+) -> tuple[float, float, float, bool]:
+    """Return ``(p_pool, p_compound, p_coinage, boosted)`` with erosion compounding boost.
+
+    When ``mean_segment_length < erosion_compounding_threshold_segments`` (and
+    compounding is enabled with ``shift_prob_compound > 0``), compounding probability
+    increases automatically to counteract extreme monosyllabic erosion.
+    """
+    p_pool = float(lexicon_config.shift_prob_pool)
+    p_comp = float(lexicon_config.shift_prob_compound)
+    p_coin = float(lexicon_config.shift_prob_coinage)
+
+    boosted = False
+    if (
+        p_comp > 0.0
+        and mean_segment_length > 0.0
+        and mean_segment_length < erosion_compounding_threshold_segments
+    ):
+        deficit = (erosion_compounding_threshold_segments - mean_segment_length) / max(
+            erosion_compounding_threshold_segments, 1e-6
+        )
+        boost = min(0.50, 0.25 + 0.55 * deficit)
+        new_comp = min(0.80, p_comp + boost)
+        remainder_old = p_pool + p_coin
+        remainder_new = max(0.0, 1.0 - new_comp)
+        if remainder_old > 1e-12:
+            scale = remainder_new / remainder_old
+            p_pool *= scale
+            p_coin *= scale
+        else:
+            p_pool = 0.0
+            p_coin = 0.0
+        p_comp = new_comp
+        boosted = True
+
+    total = p_pool + p_comp + p_coin
+    if total <= 0.0:
+        return 0.0, 0.0, 1.0, boosted
+    return p_pool / total, p_comp / total, p_coin / total, boosted
+
+
+def _cluster_adjacency_weight(
+    cluster_a: int,
+    cluster_b: int,
+    concept_priors: ConceptPriors | None,
+) -> float:
+    """Return semantic-cluster shift weight (> 0 for same or CLICS3-adjacent clusters)."""
+    if cluster_a >= 0 and cluster_b >= 0 and cluster_a == cluster_b:
+        return 6.0
+    if concept_priors is None or cluster_a < 0 or cluster_b < 0:
+        return 0.0
+    a_key = str(cluster_a)
+    b_key = str(cluster_b)
+    adj_ab = float(concept_priors.cluster_adjacency.get(a_key, {}).get(b_key, 0.0))
+    adj_ba = float(concept_priors.cluster_adjacency.get(b_key, {}).get(a_key, 0.0))
+    adj = max(adj_ab, adj_ba)
+    if adj > 0.0:
+        return 1.0 + 12.0 * adj
+    return 0.0
+
+
+def _extract_stem_only_form(
+    form: WordForm,
+    *,
+    new_form_id: str,
+    variety_id: str,
+    concept_id: str,
+    syllabify_fn: SyllabifyFn | None = None,
+) -> WordForm:
+    """Strip inflectional prefixes/suffixes, keeping root/compound stem slots and tones."""
+    stem_morphs = [
+        m for m in form.morphs if m.role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM, MorphRole.REDUPLICANT)
+    ]
+    if not stem_morphs:
+        stem_morphs = [form.morphs[0]]
+    stem_mid_set = {m.morph_id for m in stem_morphs}
+
+    kept_indices = [idx for idx, s in enumerate(form.slots) if s.morph_id in stem_mid_set]
+    if not kept_indices:
+        kept_indices = list(range(len(form.slots)))
+        stem_morphs = list(form.morphs)
+        stem_mid_set = {m.morph_id for m in stem_morphs}
+
+    old_to_new_idx = {old_i: new_i for new_i, old_i in enumerate(kept_indices)}
+    kept_slots = tuple(form.slots[i] for i in kept_indices)
+    kept_slot_ids = {s.slot_id for s in kept_slots}
+    kept_morph_ids = {s.morph_id for s in kept_slots}
+    kept_morphs = tuple(m for m in stem_morphs if m.morph_id in kept_morph_ids) or tuple(stem_morphs)
+
+    kept_boundaries: list[BoundarySlot] = []
+    seen_after: set[int] = set()
+    for b in sorted(form.boundaries, key=lambda item: item.after_slot_index):
+        if (
+            b.after_slot_index in old_to_new_idx
+            and b.left_morph_id in stem_mid_set
+            and b.right_morph_id in stem_mid_set
+        ):
+            new_after = old_to_new_idx[b.after_slot_index]
+            if 0 <= new_after < len(kept_slots) - 1 and new_after not in seen_after:
+                seen_after.add(new_after)
+                kept_boundaries.append(
+                    b.model_copy(
+                        update={
+                            "after_slot_index": new_after,
+                            "left_morph_id": kept_slots[new_after].morph_id,
+                            "right_morph_id": kept_slots[new_after + 1].morph_id,
+                        }
+                    )
+                )
+
+    kept_tones = tuple(
+        t for t in form.tones if t.docked_nucleus_slot_id is None or t.docked_nucleus_slot_id in kept_slot_ids
+    )
+
+    stem = WordForm(
+        form_id=validate_safe_identifier(new_form_id, field_name="form_id"),
+        variety_id=validate_safe_identifier(variety_id, field_name="variety_id"),
+        concept_id=validate_safe_identifier(concept_id, field_name="concept_id"),
+        cell_id="citation",
+        slots=kept_slots,
+        boundaries=tuple(kept_boundaries),
+        morphs=kept_morphs,
+        tones=kept_tones,
+        syllables=(),
+        etymon_id=form.etymon_id,
+        is_loan=form.is_loan,
+        loan_event_id=form.loan_event_id,
+        has_noise=form.has_noise,
+    )
+    if syllabify_fn is not None:
+        stem = syllabify_fn(stem)
+    return stem
+
+
+def _clone_form_for_concept(
+    form: WordForm,
+    *,
+    new_form_id: str,
+    variety_id: str,
+    concept_id: str,
+    syllabify_fn: SyllabifyFn | None = None,
+) -> WordForm:
+    """Clone ``form`` onto a new ``(variety_id, concept_id, form_id)`` preserving etymon & structure."""
+    safe_fid = sanitize_id_fragment(new_form_id)
+    morph_map: dict[str, str] = {}
+    new_morphs: list[Morph] = []
+    for idx, m in enumerate(form.morphs):
+        nmid = f"M_{safe_fid}_{idx}"
+        morph_map[m.morph_id] = nmid
+        new_morphs.append(m.model_copy(update={"morph_id": nmid}))
+
+    slot_map: dict[str, str] = {}
+    new_slots: list[SegSlot] = []
+    for idx, s in enumerate(form.slots):
+        nsid = f"S_{safe_fid}_{idx}"
+        slot_map[s.slot_id] = nsid
+        new_slots.append(
+            s.model_copy(update={"slot_id": nsid, "morph_id": morph_map[s.morph_id]})
+        )
+
+    new_bounds = tuple(
+        BoundarySlot(
+            boundary_id=f"B_{safe_fid}_{idx}",
+            symbol=b.symbol,
+            after_slot_index=b.after_slot_index,
+            left_morph_id=new_slots[b.after_slot_index].morph_id,
+            right_morph_id=new_slots[b.after_slot_index + 1].morph_id,
+        )
+        for idx, b in enumerate(form.boundaries)
+        if 0 <= b.after_slot_index < len(new_slots) - 1
+    )
+    new_tones = tuple(
+        t.model_copy(
+            update={
+                "tone_id": f"T_{safe_fid}_{idx}",
+                "docked_nucleus_slot_id": (
+                    slot_map[t.docked_nucleus_slot_id]
+                    if t.docked_nucleus_slot_id is not None and t.docked_nucleus_slot_id in slot_map
+                    else None
+                ),
+            }
+        )
+        for idx, t in enumerate(form.tones)
+    )
+
+    cloned = WordForm(
+        form_id=validate_safe_identifier(new_form_id, field_name="form_id"),
+        variety_id=validate_safe_identifier(variety_id, field_name="variety_id"),
+        concept_id=validate_safe_identifier(concept_id, field_name="concept_id"),
+        cell_id=form.cell_id,
+        slots=tuple(new_slots),
+        boundaries=new_bounds,
+        morphs=tuple(new_morphs),
+        tones=new_tones,
+        syllables=(),
+        etymon_id=form.etymon_id,
+        is_loan=form.is_loan,
+        loan_event_id=form.loan_event_id,
+        has_noise=form.has_noise,
+    )
+    if syllabify_fn is not None:
+        cloned = syllabify_fn(cloned)
+    return cloned
+
+
+def _build_compound_stem_form(
+    left_form: WordForm,
+    right_form: WordForm,
+    *,
+    new_form_id: str,
+    variety_id: str,
+    concept_id: str,
+    compound_etymon_id: str,
+    syllabify_fn: SyllabifyFn | None = None,
+) -> tuple[WordForm, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Join two active stems with a ``+`` ``BoundarySlot`` preserving both component ``etymon_id``s."""
+    left_stem = _extract_stem_only_form(
+        left_form,
+        new_form_id=f"{new_form_id}_Ltmp",
+        variety_id=variety_id,
+        concept_id=concept_id,
+    )
+    right_stem = _extract_stem_only_form(
+        right_form,
+        new_form_id=f"{new_form_id}_Rtmp",
+        variety_id=variety_id,
+        concept_id=concept_id,
+    )
+
+    safe_fid = sanitize_id_fragment(new_form_id)
+    left_morph_map: dict[str, str] = {}
+    right_morph_map: dict[str, str] = {}
+    morphs: list[Morph] = []
+
+    for idx, m in enumerate(left_stem.morphs):
+        nmid = f"M_{safe_fid}_L{idx}"
+        left_morph_map[m.morph_id] = nmid
+        # Mark modifier component as COMPOUND_STEM while preserving its etymon_id.
+        morphs.append(m.model_copy(update={"morph_id": nmid, "role": MorphRole.COMPOUND_STEM}))
+
+    for idx, m in enumerate(right_stem.morphs):
+        nmid = f"M_{safe_fid}_R{idx}"
+        right_morph_map[m.morph_id] = nmid
+        # Head component retains ROOT on its primary morph (preserving its etymon_id).
+        role = MorphRole.ROOT if idx == len(right_stem.morphs) - 1 else MorphRole.COMPOUND_STEM
+        morphs.append(m.model_copy(update={"morph_id": nmid, "role": role}))
+
+    left_slot_map: dict[str, str] = {}
+    right_slot_map: dict[str, str] = {}
+    slots: list[SegSlot] = []
+
+    for idx, s in enumerate(left_stem.slots):
+        nsid = f"S_{safe_fid}_L{idx}"
+        left_slot_map[s.slot_id] = nsid
+        slots.append(
+            s.model_copy(
+                update={
+                    "slot_id": nsid,
+                    "morph_id": left_morph_map[s.morph_id],
+                    "origin_etymon_id": s.origin_etymon_id or left_stem.etymon_id,
+                }
+            )
+        )
+    left_len = len(slots)
+
+    for idx, s in enumerate(right_stem.slots):
+        nsid = f"S_{safe_fid}_R{idx}"
+        right_slot_map[s.slot_id] = nsid
+        slots.append(
+            s.model_copy(
+                update={
+                    "slot_id": nsid,
+                    "morph_id": right_morph_map[s.morph_id],
+                    "origin_etymon_id": s.origin_etymon_id or right_stem.etymon_id,
+                }
+            )
+        )
+
+    boundaries: list[BoundarySlot] = []
+    for idx, b in enumerate(left_stem.boundaries):
+        if 0 <= b.after_slot_index < len(slots) - 1:
+            boundaries.append(
+                BoundarySlot(
+                    boundary_id=f"B_{safe_fid}_L{idx}",
+                    symbol=b.symbol,
+                    after_slot_index=b.after_slot_index,
+                    left_morph_id=slots[b.after_slot_index].morph_id,
+                    right_morph_id=slots[b.after_slot_index + 1].morph_id,
+                )
+            )
+
+    join_boundary = BoundarySlot(
+        boundary_id=f"B_{safe_fid}_plus",
+        symbol="+",
+        after_slot_index=left_len - 1,
+        left_morph_id=slots[left_len - 1].morph_id,
+        right_morph_id=slots[left_len].morph_id,
+    )
+    boundaries.append(join_boundary)
+
+    for idx, b in enumerate(right_stem.boundaries):
+        shifted_idx = b.after_slot_index + left_len
+        if 0 <= shifted_idx < len(slots) - 1:
+            boundaries.append(
+                BoundarySlot(
+                    boundary_id=f"B_{safe_fid}_R{idx}",
+                    symbol=b.symbol,
+                    after_slot_index=shifted_idx,
+                    left_morph_id=slots[shifted_idx].morph_id,
+                    right_morph_id=slots[shifted_idx + 1].morph_id,
+                )
+            )
+
+    tones: list[ToneAuto] = []
+    for idx, t in enumerate(left_stem.tones):
+        docked = (
+            left_slot_map[t.docked_nucleus_slot_id]
+            if t.docked_nucleus_slot_id is not None and t.docked_nucleus_slot_id in left_slot_map
+            else None
+        )
+        tones.append(t.model_copy(update={"tone_id": f"T_{safe_fid}_L{idx}", "docked_nucleus_slot_id": docked}))
+
+    for idx, t in enumerate(right_stem.tones):
+        docked = (
+            right_slot_map[t.docked_nucleus_slot_id]
+            if t.docked_nucleus_slot_id is not None and t.docked_nucleus_slot_id in right_slot_map
+            else None
+        )
+        tones.append(t.model_copy(update={"tone_id": f"T_{safe_fid}_R{idx}", "docked_nucleus_slot_id": docked}))
+
+    # Compounding is a native word-formation event: keep form.is_loan=False (loan_event_id=None)
+    # while each constituent Morph and SegSlot strictly preserves its own is_borrowed provenance.
+    compound_form = WordForm(
+        form_id=validate_safe_identifier(new_form_id, field_name="form_id"),
+        variety_id=validate_safe_identifier(variety_id, field_name="variety_id"),
+        concept_id=validate_safe_identifier(concept_id, field_name="concept_id"),
+        cell_id="citation",
+        slots=tuple(slots),
+        boundaries=tuple(sorted(boundaries, key=lambda b: b.after_slot_index)),
+        morphs=tuple(morphs),
+        tones=tuple(tones),
+        syllables=(),
+        etymon_id=compound_etymon_id,
+        is_loan=False,
+        loan_event_id=None,
+        has_noise=left_stem.has_noise or right_stem.has_noise,
+    )
+    if syllabify_fn is not None:
+        compound_form = syllabify_fn(compound_form)
+
+    left_src_ids = tuple(s.slot_id for s in left_stem.slots)
+    left_tgt_ids = tuple(left_slot_map[s.slot_id] for s in left_stem.slots)
+    right_src_ids = tuple(s.slot_id for s in right_stem.slots)
+    right_tgt_ids = tuple(right_slot_map[s.slot_id] for s in right_stem.slots)
+    return compound_form, left_src_ids, left_tgt_ids, right_src_ids, right_tgt_ids
+
+
+def _select_pool_candidate(
+    target_profile: ConceptProfile,
+    latent_pool: Mapping[str, LexemeEntry],
+    concept_profiles: Mapping[str, ConceptProfile],
+    concept_priors: ConceptPriors | None,
+    rng: np.random.Generator,
+) -> tuple[str | None, bool]:
+    """Select an available latent-pool item weighted by POS & CLICS3 cluster adjacency."""
+    if not latent_pool:
+        return None, True
+
+    pool_ids = sorted(latent_pool)
+    primary_ids: list[str] = []
+    primary_weights: list[float] = []
+    fallback_weights: list[float] = []
+
+    for pid in pool_ids:
+        p_entry = latent_pool[pid]
+        p_prof = concept_profiles.get(pid)
+        pos_w = 4.0 if p_entry.pos is target_profile.pos else 0.25
+        fallback_weights.append(pos_w)
+        if p_prof is not None:
+            c_w = _cluster_adjacency_weight(
+                target_profile.semantic_cluster_id,
+                p_prof.semantic_cluster_id,
+                concept_priors,
+            )
+            if c_w > 0.0:
+                primary_ids.append(pid)
+                primary_weights.append(pos_w * c_w)
+
+    if primary_ids:
+        w = np.asarray(primary_weights, dtype=np.float64)
+        w /= float(np.sum(w))
+        return primary_ids[int(rng.choice(len(primary_ids), p=w))], False
+
+    # Cluster exhausted on this branch (only flagged when target belongs to a semantic cluster >= 0):
+    # fall back to any remaining pool item weighted by POS.
+    fw = np.asarray(fallback_weights, dtype=np.float64)
+    fw /= float(np.sum(fw))
+    cluster_exhausted = target_profile.semantic_cluster_id >= 0
+    return pool_ids[int(rng.choice(len(pool_ids), p=fw))], cluster_exhausted
+
+
+def replace_single_concept(
+    target_concept_id: str,
+    core_lexicon: Mapping[str, LexemeEntry],
+    latent_pool: Mapping[str, LexemeEntry],
+    concept_profiles: Mapping[str, ConceptProfile],
+    consonants: Sequence[str],
+    vowels: Sequence[str],
+    *,
+    variety_id: str,
+    branch_id: str,
+    step_order: int,
+    time_from_root_ky: float,
+    lexicon_config: LexiconConfig,
+    rng: np.random.Generator,
+    priors: BundledPriors | None = None,
+    paradigm_templates: ParadigmTemplateSet | None = None,
+    tone_realization_map: Mapping[str, str] | None = None,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    forced_mechanism: ReplacementMechanism | None = None,
+    erosion_compounding_threshold_segments: float = 2.8,
+    max_synonyms: int = 2,
+    syllabify_fn: SyllabifyFn | None = None,
+) -> LexicalReplacementResult:
+    """Replace one core concept via pool shift, compounding, or fresh coinage."""
+    if target_concept_id not in core_lexicon:
+        raise KeyError(f"Unknown core concept_id: {target_concept_id!r}")
+
+    old_entry = core_lexicon[target_concept_id]
+    target_prof = concept_profiles.get(
+        target_concept_id,
+        ConceptProfile(
+            concept_id=target_concept_id,
+            is_latent=False,
+            pos=old_entry.pos,
+            stability_gamma=1.0,
+            borrowability_b=0.2,
+            semantic_cluster_id=-1,
+        ),
+    )
+
+    mean_len = compute_mean_segment_length(core_lexicon)
+    p_pool, p_comp, p_coin, erosion_boosted = compute_effective_shift_probabilities(
+        lexicon_config,
+        mean_len,
+        erosion_compounding_threshold_segments=erosion_compounding_threshold_segments,
+    )
+
+    if forced_mechanism is not None:
+        mechanism: ReplacementMechanism = forced_mechanism
+    else:
+        r = float(rng.random())
+        if r < p_pool:
+            mechanism = "pool_shift"
+        elif r < p_pool + p_comp:
+            mechanism = "compound"
+        else:
+            mechanism = "coinage"
+
+    safe_branch = sanitize_id_fragment(branch_id)
+    safe_cid = sanitize_id_fragment(target_concept_id)
+    event_id = f"EVT_LEXREP_{safe_branch}_{step_order}_{safe_cid}"
+
+    new_core = dict(core_lexicon)
+    new_pool = dict(latent_pool)
+    retired_pool_ids: list[str] = []
+    edges: list[DerivationEdge] = []
+    pool_exhaustion = False
+
+    # If pool_shift requested but pool is completely empty, fall back cleanly to compound/coinage.
+    if mechanism == "pool_shift" and not new_pool:
+        pool_exhaustion = True
+        mechanism = "compound" if len(new_core) >= 2 and lexicon_config.shift_prob_compound > 0.0 else "coinage"
+
+    new_paradigm: InflectionalParadigm | None = None
+    new_primary_form: WordForm
+    event_details: dict[str, str | int | float | bool | None] = {
+        "concept_id": target_concept_id,
+        "old_etymon_id": old_entry.citation_forms[0].etymon_id,
+        "erosion_compounding_boosted": erosion_boosted,
+    }
+
+    if mechanism == "pool_shift":
+        pool_id, cluster_exhausted = _select_pool_candidate(
+            target_prof,
+            new_pool,
+            concept_profiles,
+            priors.concept if priors is not None else None,
+            rng,
+        )
+        assert pool_id is not None
+        pool_exhaustion = cluster_exhausted
+        pool_entry = new_pool.pop(pool_id)
+        retired_pool_ids.append(pool_id)
+        src_pool_form = pool_entry.citation_forms[0]
+        proto_pool_etymon_id = src_pool_form.etymon_id
+
+        if pool_entry.paradigm is not None and pool_entry.pos is old_entry.pos:
+            # Preserve the co-evolved paradigm directly under the new concept_id.
+            cloned_cells: list[ParadigmCell] = []
+            for cell in pool_entry.paradigm.cells:
+                cfid = f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_{sanitize_id_fragment(cell.cell_id)}_ps{step_order}"
+                cform = _clone_form_for_concept(
+                    cell.form,
+                    new_form_id=cfid,
+                    variety_id=variety_id,
+                    concept_id=target_concept_id,
+                    syllabify_fn=syllabify_fn,
+                )
+                cloned_cells.append(cell.model_copy(update={"form": cform}))
+            new_paradigm = InflectionalParadigm(
+                paradigm_id=validate_safe_identifier(
+                    f"PAR_{sanitize_id_fragment(variety_id)}_{safe_cid}_ps{step_order}",
+                    field_name="paradigm_id",
+                ),
+                variety_id=variety_id,
+                concept_id=target_concept_id,
+                pos=old_entry.pos,
+                stem_etymon_id=proto_pool_etymon_id,
+                citation_cell_id=pool_entry.paradigm.citation_cell_id,
+                cells=tuple(cloned_cells),
+            )
+            cit_cell = next(c for c in new_paradigm.cells if c.cell_id == new_paradigm.citation_cell_id)
+            new_primary_form = cit_cell.form
+        elif paradigm_templates is not None:
+            stem_only = _extract_stem_only_form(
+                src_pool_form,
+                new_form_id=f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_pstem{step_order}",
+                variety_id=variety_id,
+                concept_id=target_concept_id,
+            )
+            new_paradigm = inflect_stem(
+                stem_only,
+                paradigm_templates.for_pos(old_entry.pos),
+                variety_id=variety_id,
+                concept_id=target_concept_id,
+                form_id_prefix=f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_ps{step_order}",
+                available_vowels=vowels,
+                syllabify_fn=syllabify_fn,
+            )
+            cit_cell = next(c for c in new_paradigm.cells if c.cell_id == new_paradigm.citation_cell_id)
+            new_primary_form = cit_cell.form
+        else:
+            new_primary_form = _clone_form_for_concept(
+                src_pool_form,
+                new_form_id=f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_ps{step_order}",
+                variety_id=variety_id,
+                concept_id=target_concept_id,
+                syllabify_fn=syllabify_fn,
+            )
+
+        edges.append(
+            DerivationEdge(
+                edge_id=f"E_{safe_branch}_{step_order}_SEMSHIFT_{safe_cid}",
+                branch_id=branch_id,
+                event_id=event_id,
+                tag=EdgeTag.SEM_SHIFT,
+                source_form_id=src_pool_form.form_id,
+                target_form_id=new_primary_form.form_id,
+                source_slot_ids=tuple(s.slot_id for s in src_pool_form.slots),
+                target_slot_ids=tuple(s.slot_id for s in new_primary_form.slots),
+                note=f"pool_shift:{pool_id}->{target_concept_id}:etymon={proto_pool_etymon_id}",
+            )
+        )
+        event_details.update(
+            {
+                "mechanism": "pool_shift",
+                "source_pool_id": pool_id,
+                "proto_pool_etymon_id": proto_pool_etymon_id,
+                "pool_exhaustion": pool_exhaustion,
+            }
+        )
+
+    elif mechanism == "compound":
+        # Pick two distinct active stems on this branch (preferring simplex stems to avoid >= 3 morphs).
+        simplex_candidates: list[tuple[str, WordForm]] = []
+        shallow_candidates: list[tuple[str, WordForm]] = []
+        for cid_k, ent_k in sorted(new_core.items()):
+            f0 = ent_k.citation_forms[0]
+            n_stem_morphs = len(
+                [m for m in f0.morphs if m.role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM)]
+            )
+            if n_stem_morphs <= 1:
+                simplex_candidates.append((cid_k, f0))
+            if n_stem_morphs <= 2:
+                shallow_candidates.append((cid_k, f0))
+        stem_candidates = simplex_candidates if len(simplex_candidates) >= 2 else shallow_candidates
+        if len(stem_candidates) < 2:
+            for pid_k, ent_k in sorted(new_pool.items()):
+                stem_candidates.append((pid_k, ent_k.citation_forms[0]))
+
+        if len(stem_candidates) < 2:
+            # Extreme fallback: single-word lexicon cannot form a 2-stem compound.
+            mechanism = "coinage"
+        else:
+            # Prefer distinct etymon_ids for authentic multi-morpheme partial cognates.
+            idx_a = int(rng.integers(0, len(stem_candidates)))
+            left_cid, left_form = stem_candidates[idx_a]
+            left_stem_count = len(
+                [m for m in left_form.morphs if m.role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM)]
+            )
+            other_candidates = [
+                pair
+                for i, pair in enumerate(stem_candidates)
+                if i != idx_a
+                and pair[1].etymon_id != left_form.etymon_id
+                and left_stem_count
+                + len([m for m in pair[1].morphs if m.role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM)])
+                <= 3
+            ]
+            if not other_candidates:
+                other_candidates = [
+                    pair
+                    for i, pair in enumerate(stem_candidates)
+                    if i != idx_a and pair[1].etymon_id != left_form.etymon_id
+                ]
+            if not other_candidates:
+                other_candidates = [pair for i, pair in enumerate(stem_candidates) if i != idx_a]
+            right_cid, right_form = other_candidates[int(rng.integers(0, len(other_candidates)))]
+
+            cmpd_etymon = f"ETY_CMPD_{safe_branch}_{step_order}_{safe_cid}"
+            cmpd_stem_fid = f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_cmpd{step_order}"
+            cmpd_stem, l_src, l_tgt, r_src, r_tgt = _build_compound_stem_form(
+                left_form,
+                right_form,
+                new_form_id=cmpd_stem_fid,
+                variety_id=variety_id,
+                concept_id=target_concept_id,
+                compound_etymon_id=cmpd_etymon,
+                syllabify_fn=syllabify_fn if paradigm_templates is None else None,
+            )
+
+            if paradigm_templates is not None:
+                new_paradigm = inflect_stem(
+                    cmpd_stem,
+                    paradigm_templates.for_pos(old_entry.pos),
+                    variety_id=variety_id,
+                    concept_id=target_concept_id,
+                    form_id_prefix=f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_cmpd{step_order}",
+                    available_vowels=vowels,
+                    syllabify_fn=syllabify_fn,
+                )
+                cit_cell = next(
+                    c for c in new_paradigm.cells if c.cell_id == new_paradigm.citation_cell_id
+                )
+                new_primary_form = cit_cell.form
+                # Target slots on the inflected citation form corresponding to compound stems
+                # (skipping any inflectional PREFIX/SUFFIX slots cleanly).
+                morph_roles = {m.morph_id: m.role for m in new_primary_form.morphs}
+                stem_tgt_sids = tuple(
+                    s.slot_id
+                    for s in new_primary_form.slots
+                    if morph_roles.get(s.morph_id) not in (MorphRole.PREFIX, MorphRole.SUFFIX)
+                )
+                l_edge_tgt = stem_tgt_sids[: len(l_tgt)]
+                r_edge_tgt = stem_tgt_sids[len(l_tgt) : len(l_tgt) + len(r_tgt)]
+            else:
+                new_primary_form = cmpd_stem
+                l_edge_tgt = l_tgt
+                r_edge_tgt = r_tgt
+
+            cmpd_morph_etymons = {m.etymon_id for m in cmpd_stem.morphs}
+            logged_left_etymon = (
+                left_form.etymon_id
+                if left_form.etymon_id in cmpd_morph_etymons
+                else cmpd_stem.morphs[0].etymon_id
+            )
+            logged_right_etymon = (
+                right_form.etymon_id
+                if right_form.etymon_id in cmpd_morph_etymons
+                else cmpd_stem.morphs[-1].etymon_id
+            )
+
+            edges.append(
+                DerivationEdge(
+                    edge_id=f"E_{safe_branch}_{step_order}_COMPOUND_L_{safe_cid}",
+                    branch_id=branch_id,
+                    event_id=event_id,
+                    tag=EdgeTag.COMPOUND,
+                    source_form_id=left_form.form_id,
+                    target_form_id=new_primary_form.form_id,
+                    source_slot_ids=l_src,
+                    target_slot_ids=l_edge_tgt,
+                    note=f"compound_left:{left_cid}:{logged_left_etymon}",
+                )
+            )
+            edges.append(
+                DerivationEdge(
+                    edge_id=f"E_{safe_branch}_{step_order}_COMPOUND_R_{safe_cid}",
+                    branch_id=branch_id,
+                    event_id=event_id,
+                    tag=EdgeTag.COMPOUND,
+                    source_form_id=right_form.form_id,
+                    target_form_id=new_primary_form.form_id,
+                    source_slot_ids=r_src,
+                    target_slot_ids=r_edge_tgt,
+                    note=f"compound_right:{right_cid}:{logged_right_etymon}",
+                )
+            )
+            event_details.update(
+                {
+                    "mechanism": "compound",
+                    "left_source_concept_id": left_cid,
+                    "right_source_concept_id": right_cid,
+                    "left_etymon_id": logged_left_etymon,
+                    "right_etymon_id": logged_right_etymon,
+                    "new_etymon_id": cmpd_etymon,
+                    "pool_exhaustion": pool_exhaustion,
+                }
+            )
+
+    if mechanism == "coinage":
+        coin_etymon = f"ETY_COIN_{safe_branch}_{step_order}_{safe_cid}"
+        phonotactic = priors.phonotactic if priors is not None else None
+        skel = sample_cv_skeleton(phonotactic, rng, min_length=2, max_length=6)
+        segs = generate_phonotactic_segments(
+            skel,
+            consonants,
+            vowels,
+            rng,
+            phonotactic=phonotactic,
+        )
+        coin_stem = build_stem_word_form(
+            form_id=f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_coin{step_order}",
+            variety_id=variety_id,
+            concept_id=target_concept_id,
+            etymon_id=coin_etymon,
+            segments=segs,
+            rng=rng,
+            tone_realization_map=tone_realization_map,
+            tone_targets_map=tone_targets_map,
+            syllabify_fn=syllabify_fn if paradigm_templates is None else None,
+        )
+        if paradigm_templates is not None:
+            new_paradigm = inflect_stem(
+                coin_stem,
+                paradigm_templates.for_pos(old_entry.pos),
+                variety_id=variety_id,
+                concept_id=target_concept_id,
+                form_id_prefix=f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_coin{step_order}",
+                available_vowels=vowels,
+                syllabify_fn=syllabify_fn,
+            )
+            cit_cell = next(
+                c for c in new_paradigm.cells if c.cell_id == new_paradigm.citation_cell_id
+            )
+            new_primary_form = cit_cell.form
+        else:
+            new_primary_form = coin_stem
+
+        edges.append(
+            DerivationEdge(
+                edge_id=f"E_{safe_branch}_{step_order}_COIN_{safe_cid}",
+                branch_id=branch_id,
+                event_id=event_id,
+                tag=EdgeTag.SEM_SHIFT,
+                source_form_id=old_entry.citation_forms[0].form_id,
+                target_form_id=new_primary_form.form_id,
+                source_slot_ids=(),
+                target_slot_ids=tuple(s.slot_id for s in new_primary_form.slots),
+                note=f"fresh_coinage:{coin_etymon}",
+            )
+        )
+        event_details.update(
+            {
+                "mechanism": "coinage",
+                "new_etymon_id": coin_etymon,
+                "pool_exhaustion": pool_exhaustion,
+            }
+        )
+
+    # Synonymy retention: retain displaced inherited lexeme alongside replacement with synonymy_rate.
+    retain_synonym = (
+        lexicon_config.synonymy_rate > 0.0
+        and max_synonyms >= 2
+        and float(rng.random()) < float(lexicon_config.synonymy_rate)
+    )
+    if retain_synonym:
+        retained_forms = tuple(
+            f.model_copy(update={"variety_id": variety_id}) if f.variety_id != variety_id else f
+            for f in old_entry.citation_forms
+            if f.form_id != new_primary_form.form_id
+            and f.serialize_tokens() != new_primary_form.serialize_tokens()
+        )
+        citation_forms = (new_primary_form,) + retained_forms[: max_synonyms - 1]
+    else:
+        citation_forms = (new_primary_form,)
+
+    event_details["retained_synonym"] = len(citation_forms) > 1
+    new_core[target_concept_id] = old_entry.model_copy(
+        update={
+            "citation_forms": citation_forms,
+            "paradigm": new_paradigm,
+        }
+    )
+
+    event = SimulationEventTruth(
+        event_id=event_id,
+        branch_id=branch_id,
+        step_order=step_order,
+        time_from_root_ky=time_from_root_ky,
+        event_kind="semantic_shift",
+        affected_concept_ids=(target_concept_id,),
+        affected_form_ids=(new_primary_form.form_id,),
+        details=event_details,
+    )
+
+    return LexicalReplacementResult(
+        core_lexicon=new_core,
+        latent_pool=new_pool,
+        retired_pool_ids=tuple(retired_pool_ids),
+        replaced_concept_ids=(target_concept_id,),
+        edges=tuple(edges),
+        events=(event,),
+        mean_segment_length=mean_len,
+        erosion_compounding_boosted=erosion_boosted,
+    )
+
+
+def trigger_lexical_replacement(
+    core_lexicon: Mapping[str, LexemeEntry],
+    latent_pool: Mapping[str, LexemeEntry],
+    concept_profiles: Mapping[str, ConceptProfile],
+    consonants: Sequence[str],
+    vowels: Sequence[str],
+    *,
+    variety_id: str,
+    branch_id: str,
+    step_order_start: int,
+    time_from_root_ky: float,
+    dt_ky: float,
+    r_lex_branch: float,
+    lexicon_config: LexiconConfig,
+    rng: np.random.Generator,
+    priors: BundledPriors | None = None,
+    paradigm_templates: ParadigmTemplateSet | None = None,
+    tone_realization_map: Mapping[str, str] | None = None,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    erosion_compounding_threshold_segments: float = 2.8,
+    max_synonyms: int = 2,
+    syllabify_fn: SyllabifyFn | None = None,
+) -> LexicalReplacementResult:
+    """Sweep core concepts on one branch/interval and trigger replacements by concept stability."""
+    current_core = dict(core_lexicon)
+    current_pool = dict(latent_pool)
+    mean_len = compute_mean_segment_length(current_core)
+    _, _, _, boosted = compute_effective_shift_probabilities(
+        lexicon_config,
+        mean_len,
+        erosion_compounding_threshold_segments=erosion_compounding_threshold_segments,
+    )
+
+    if dt_ky <= 0.0 or r_lex_branch <= 0.0 or lexicon_config.base_replacement_rate_per_ky <= 0.0:
+        return LexicalReplacementResult(
+            core_lexicon=current_core,
+            latent_pool=current_pool,
+            mean_segment_length=mean_len,
+            erosion_compounding_boosted=boosted,
+        )
+
+    retired: list[str] = []
+    replaced: list[str] = []
+    all_edges: list[DerivationEdge] = []
+    all_events: list[SimulationEventTruth] = []
+    step_cursor = step_order_start
+
+    for cid in sorted(current_core):
+        prof = concept_profiles.get(cid)
+        gamma = prof.stability_gamma if prof is not None else 1.0
+        rate = gamma * float(lexicon_config.base_replacement_rate_per_ky) * float(r_lex_branch)
+        p_replace = 1.0 - math.exp(-max(0.0, rate) * float(dt_ky))
+        if float(rng.random()) >= p_replace:
+            continue
+
+        res = replace_single_concept(
+            cid,
+            current_core,
+            current_pool,
+            concept_profiles,
+            consonants,
+            vowels,
+            variety_id=variety_id,
+            branch_id=branch_id,
+            step_order=step_cursor,
+            time_from_root_ky=time_from_root_ky,
+            lexicon_config=lexicon_config,
+            rng=rng,
+            priors=priors,
+            paradigm_templates=paradigm_templates,
+            tone_realization_map=tone_realization_map,
+            tone_targets_map=tone_targets_map,
+            erosion_compounding_threshold_segments=erosion_compounding_threshold_segments,
+            max_synonyms=max_synonyms,
+            syllabify_fn=syllabify_fn,
+        )
+        current_core = dict(res.core_lexicon)
+        current_pool = dict(res.latent_pool)
+        retired.extend(res.retired_pool_ids)
+        replaced.extend(res.replaced_concept_ids)
+        all_edges.extend(res.edges)
+        all_events.extend(res.events)
+        boosted = boosted or res.erosion_compounding_boosted
+        step_cursor += 1
+
+    return LexicalReplacementResult(
+        core_lexicon=current_core,
+        latent_pool=current_pool,
+        retired_pool_ids=tuple(retired),
+        replaced_concept_ids=tuple(replaced),
+        edges=tuple(all_edges),
+        events=tuple(all_events),
+        mean_segment_length=mean_len,
+        erosion_compounding_boosted=boosted,
+    )
+
+
+__all__ = [
+    "LexicalReplacementResult",
+    "ReplacementMechanism",
+    "compute_effective_shift_probabilities",
+    "compute_mean_segment_length",
+    "replace_single_concept",
+    "trigger_lexical_replacement",
+]

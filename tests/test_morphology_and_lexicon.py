@@ -1,0 +1,2362 @@
+"""Comprehensive unit tests for morphology/ and lexicon/ (Wave C1)."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+from conlang_cognate_generation.lexicon import (
+    EXTERNAL_SUBSTRATE_NODE_ID,
+    ConceptProfile,
+    apply_leaf_transcription_noise,
+    apply_sporadic_branch_mutation,
+    assign_loan_cognacy_metadata,
+    build_stem_word_form,
+    compute_effective_shift_probabilities,
+    execute_borrowing_event,
+    initialize_proto_lexicon,
+    nativize_segment,
+    perturb_chao_tone_slip,
+    replace_single_concept,
+    sample_branch_borrowing_baseline,
+    sample_miller_nicely_confusion,
+    should_skip_rule_diffusion,
+    simulate_time_slice_borrowing,
+    trigger_lexical_replacement,
+)
+from conlang_cognate_generation.morphology import (
+    apply_analogical_leveling,
+    apply_boundary_fusion,
+    apply_citation_cell_shift,
+    apply_clade_affixation,
+    apply_reduplication,
+    build_paradigm_templates,
+    initialize_paradigms,
+    leveling_resistance_multiplier,
+)
+from conlang_cognate_generation.phonology.features import (
+    feature_distance,
+    get_feature_vector,
+    is_boundary_token,
+    is_chao_tone_token,
+    is_valid_bipa_token,
+)
+from conlang_cognate_generation.priors.loader import load_bundled_priors
+from conlang_cognate_generation.rng import SeedHierarchy
+from conlang_cognate_generation.schemas.common import (
+    LoanCognacyMode,
+    MorphologyProfile,
+    NoiseLevel,
+    PartOfSpeech,
+    PresetName,
+)
+from conlang_cognate_generation.schemas.config import (
+    BorrowingConfig,
+    GeographyRateConfig,
+    LexiconConfig,
+    MorphologyConfig,
+    NoiseConfig,
+    ProsodyToneConfig,
+    SimulationConfig,
+    TreeConfig,
+)
+from conlang_cognate_generation.schemas.word_state import (
+    BoundarySlot,
+    DerivedSyllable,
+    EdgeTag,
+    LexemeEntry,
+    Morph,
+    MorphRole,
+    SegSlot,
+    ToneAuto,
+    WordForm,
+)
+from conlang_cognate_generation.tree.geography import simulate_geography
+from conlang_cognate_generation.tree.phylo import simulate_phylogeny
+
+SAMPLE_CONSONANTS = ("p", "t", "k", "b", "d", "g", "m", "n", "s", "h", "l", "r", "w", "j")
+SAMPLE_VOWELS = ("a", "e", "i", "o", "u")
+
+
+def _dummy_syllabify(form: WordForm) -> WordForm:
+    """Minimal deterministic syllabifier callback for verifying syllabify_fn plumbing."""
+    vowel_idxs = [
+        idx for idx, s in enumerate(form.slots) if get_feature_vector(s.symbol)["syllabic"] == "+"
+    ]
+    if not vowel_idxs:
+        return form
+    tone_by_slot = {
+        t.docked_nucleus_slot_id: t.tone_id
+        for t in form.tones
+        if t.docked_nucleus_slot_id is not None
+    }
+    syls: list[DerivedSyllable] = []
+    prev_end = 0
+    for s_idx, v_idx in enumerate(vowel_idxs):
+        onset_ids = tuple(s.slot_id for s in form.slots[prev_end:v_idx])
+        nuc_id = form.slots[v_idx].slot_id
+        if s_idx == len(vowel_idxs) - 1:
+            coda_ids = tuple(s.slot_id for s in form.slots[v_idx + 1 :])
+            prev_end = len(form.slots)
+        else:
+            coda_ids = ()
+            prev_end = v_idx + 1
+        syls.append(
+            DerivedSyllable(
+                syllable_index=s_idx,
+                onset_slot_ids=onset_ids,
+                nucleus_slot_ids=(nuc_id,),
+                coda_slot_ids=coda_ids,
+                stressed=(s_idx == 0),
+                tone_id=tone_by_slot.get(nuc_id),
+                heavy=bool(coda_ids),
+            )
+        )
+    return form.model_copy(update={"syllables": tuple(syls)})
+
+
+# ---------------------------------------------------------------------------
+# 1. Root Proto-Lexicon & 3x Latent Pool Non-Homophony
+# ---------------------------------------------------------------------------
+
+
+def test_proto_lexicon_3x_pool_strict_non_homophony_and_blind_glosses() -> None:
+    priors = load_bundled_priors()
+    cfg = SimulationConfig.from_preset(
+        PresetName.STANDARD,
+        lexicon=LexiconConfig(num_core_concepts=100, latent_pool_multiplier=3, debug_glosses=False),
+    )
+    rng = SeedHierarchy(cfg.seed).generator("proto_lexicon")
+
+    init = initialize_proto_lexicon(
+        cfg,
+        priors,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        rng,
+        syllabify_fn=_dummy_syllabify,
+    )
+
+    assert len(init.core_concepts) == 100
+    assert len(init.pool_concepts) == 300
+    assert len(init.core_lexicon) == 100
+    assert len(init.latent_pool) == 300
+    assert init.debug_glosses == {}  # Blind mode leaks zero glosses!
+
+    assert "CONCEPT_001" in init.core_lexicon
+    assert "CONCEPT_100" in init.core_lexicon
+    assert "POOL_0001" in init.latent_pool
+    assert "POOL_0300" in init.latent_pool
+
+    # Strict surface non-homophony across all 400 core + pool roots at t=0.
+    surfaces = [ent.citation_forms[0].serialize_tokens() for ent in init.all_lexemes().values()]
+    assert len(surfaces) == 400
+    assert len(set(surfaces)) == 400
+
+    # Verify syllabify_fn callback ran and every token is canonical valid BIPA.
+    for ent in init.all_lexemes().values():
+        f = ent.citation_forms[0]
+        assert len(f.syllables) >= 1
+        for tok in f.serialize_tokens():
+            assert is_valid_bipa_token(tok)
+
+    # Determinism under CRN.
+    rng_repeat = SeedHierarchy(cfg.seed).generator("proto_lexicon")
+    init_repeat = initialize_proto_lexicon(
+        cfg,
+        priors,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        rng_repeat,
+        syllabify_fn=_dummy_syllabify,
+    )
+    assert [
+        init.core_lexicon[k].citation_forms[0].serialize_tokens() for k in sorted(init.core_lexicon)
+    ] == [
+        init_repeat.core_lexicon[k].citation_forms[0].serialize_tokens()
+        for k in sorted(init_repeat.core_lexicon)
+    ]
+
+
+def test_proto_lexicon_debug_glosses_and_initial_tonal() -> None:
+    priors = load_bundled_priors()
+    cfg = SimulationConfig.from_preset(
+        PresetName.STANDARD,
+        lexicon=LexiconConfig(num_core_concepts=25, latent_pool_multiplier=3, debug_glosses=True),
+        prosody_tone=ProsodyToneConfig(initial_tonal=True, initial_tone_count=4, max_targets_per_tbu=2),
+    )
+    rng = SeedHierarchy(77).generator("proto_lexicon")
+    init = initialize_proto_lexicon(
+        cfg,
+        priors,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        rng,
+        syllabify_fn=_dummy_syllabify,
+    )
+
+    assert len(init.debug_glosses) == 100
+    assert len(init.tone_realization_map) == 4
+    assert all(is_chao_tone_token(chao) for chao in init.tone_realization_map.values())
+
+    for ent in init.all_lexemes().values():
+        form = ent.citation_forms[0]
+        vowel_count = sum(1 for s in form.slots if get_feature_vector(s.symbol)["syllabic"] == "+")
+        assert len(form.tones) == vowel_count
+        tokens = form.serialize_tokens()
+        assert any(is_chao_tone_token(t) for t in tokens)
+        # Morpheme slices cover every non-boundary token including standalone Chao tones.
+        slices = form.compute_morpheme_slices()
+        covered = sum(end - start + 1 for _, start, end, _ in slices)
+        assert covered == len(tokens)
+
+
+# ---------------------------------------------------------------------------
+# 2. Isolating vs. Agglutinative vs. Fusional Inflectional Paradigms
+# ---------------------------------------------------------------------------
+
+
+def test_isolating_vs_agglutinative_vs_fusional_paradigms() -> None:
+    priors = load_bundled_priors()
+
+    # 1. ISOLATING: 1 bare citation cell, zero affixes/boundaries.
+    cfg_iso = SimulationConfig.from_preset(
+        PresetName.TONAL_SINOSPHERE,
+        lexicon=LexiconConfig(num_core_concepts=20, latent_pool_multiplier=1),
+    )
+    init_iso = initialize_proto_lexicon(
+        cfg_iso, priors, SAMPLE_CONSONANTS, SAMPLE_VOWELS, SeedHierarchy(1).generator("proto_lexicon")
+    )
+    core_iso, _, tmpl_iso = initialize_paradigms(
+        init_iso,
+        cfg_iso.morphology,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        SeedHierarchy(1).generator("morphology"),
+        priors=priors,
+        syllabify_fn=_dummy_syllabify,
+    )
+    assert tmpl_iso.profile is MorphologyProfile.ISOLATING
+    for ent in core_iso.values():
+        assert ent.paradigm is not None
+        assert len(ent.paradigm.cells) == 1
+        assert ent.paradigm.citation_cell_id == "citation"
+        assert ent.citation_forms[0].boundaries == ()
+        assert len(ent.citation_forms[0].morphs) == 1
+
+    # 2. AGGLUTINATIVE: 4-6 noun/verb cells with consistent - bounded affix etymon_ids.
+    cfg_agg = SimulationConfig.from_preset(
+        PresetName.STANDARD,
+        morphology=MorphologyConfig(
+            profile=MorphologyProfile.AGGLUTINATIVE,
+            noun_paradigm_cells=5,
+            verb_paradigm_cells=6,
+        ),
+        lexicon=LexiconConfig(num_core_concepts=30, latent_pool_multiplier=1),
+    )
+    init_agg = initialize_proto_lexicon(
+        cfg_agg, priors, SAMPLE_CONSONANTS, SAMPLE_VOWELS, SeedHierarchy(2).generator("proto_lexicon")
+    )
+    core_agg, _, _ = initialize_paradigms(
+        init_agg,
+        cfg_agg.morphology,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        SeedHierarchy(2).generator("morphology"),
+        priors=priors,
+        syllabify_fn=_dummy_syllabify,
+    )
+    nouns = [e for e in core_agg.values() if e.pos is PartOfSpeech.NOUN]
+    verbs = [e for e in core_agg.values() if e.pos is PartOfSpeech.VERB]
+    assert len(nouns) >= 2 and len(verbs) >= 2
+
+    acc_etymons = set()
+    for n_ent in nouns:
+        assert n_ent.paradigm is not None
+        assert len(n_ent.paradigm.cells) == 5
+        assert n_ent.paradigm.citation_cell_id == "nom_sg"
+        acc_cell = next(c for c in n_ent.paradigm.cells if c.cell_id == "acc_sg")
+        assert any(b.symbol == "-" for b in acc_cell.form.boundaries)
+        affix_m = next(m for m in acc_cell.form.morphs if m.role in (MorphRole.SUFFIX, MorphRole.PREFIX))
+        acc_etymons.add(affix_m.etymon_id)
+    # Consistent affix etymon_id across every noun in the paradigm class!
+    assert len(acc_etymons) == 1
+
+    for v_ent in verbs:
+        assert v_ent.paradigm is not None
+        assert len(v_ent.paradigm.cells) == 6
+        assert v_ent.paradigm.citation_cell_id == "prs_3sg"
+
+    # 3. FUSIONAL: 6 noun/verb cells with short -V/-VC/-C endings and metaphony/early fusion.
+    cfg_fus = SimulationConfig.from_preset(
+        PresetName.FUSIONAL_PARADIGMATIC,
+        lexicon=LexiconConfig(num_core_concepts=30, latent_pool_multiplier=1),
+    )
+    init_fus = initialize_proto_lexicon(
+        cfg_fus, priors, SAMPLE_CONSONANTS, SAMPLE_VOWELS, SeedHierarchy(3).generator("proto_lexicon")
+    )
+    core_fus, _, tmpl_fus = initialize_paradigms(
+        init_fus,
+        cfg_fus.morphology,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        SeedHierarchy(3).generator("morphology"),
+        priors=priors,
+        syllabify_fn=_dummy_syllabify,
+    )
+    noun_tmpl = tmpl_fus.for_pos(PartOfSpeech.NOUN)
+    assert len(noun_tmpl.cells) == 6
+    assert all(1 <= len(c.segments) <= 2 for c in noun_tmpl.cells)
+    # Every fusional cell form validates and has complete disjoint morpheme slices.
+    for ent in core_fus.values():
+        assert ent.paradigm is not None
+        for cell in ent.paradigm.cells:
+            slices = cell.form.compute_morpheme_slices()
+            non_bound = [t for t in cell.form.serialize_tokens() if not is_boundary_token(t)]
+            assert sum(len(toks) for _, _, _, toks in slices) == len(non_bound)
+
+
+# ---------------------------------------------------------------------------
+# 3. Sturtevant's Paradox: Analogical Leveling & Citation-Cell Shift
+# ---------------------------------------------------------------------------
+
+
+def _induce_oblique_stem_allomorphy(entry: LexemeEntry, mutated_vowel: str = "e") -> LexemeEntry:
+    """Simulate a conditioned sound change mutating the stem vowel in oblique cells only."""
+    assert entry.paradigm is not None
+    new_cells = []
+    for cell in entry.paradigm.cells:
+        if cell.cell_id == entry.paradigm.citation_cell_id:
+            new_cells.append(cell)
+            continue
+        root_mid = next(m.morph_id for m in cell.form.morphs if m.role is MorphRole.ROOT)
+        new_slots = list(cell.form.slots)
+        for idx, s in enumerate(new_slots):
+            if s.morph_id == root_mid and get_feature_vector(s.symbol)["syllabic"] == "+":
+                alt = mutated_vowel if s.symbol != mutated_vowel else "i"
+                new_slots[idx] = s.model_copy(update={"symbol": alt})
+                break
+        new_cells.append(
+            cell.model_copy(update={"form": cell.form.model_copy(update={"slots": tuple(new_slots), "syllables": ()})})
+        )
+    new_par = entry.paradigm.model_copy(update={"cells": tuple(new_cells)})
+    return entry.model_copy(update={"paradigm": new_par})
+
+
+def test_analogical_leveling_and_high_stability_relic_resistance() -> None:
+    priors = load_bundled_priors()
+    cfg = SimulationConfig.from_preset(
+        PresetName.STANDARD,
+        lexicon=LexiconConfig(num_core_concepts=40, latent_pool_multiplier=1),
+    )
+    init = initialize_proto_lexicon(
+        cfg, priors, SAMPLE_CONSONANTS, SAMPLE_VOWELS, SeedHierarchy(11).generator("proto_lexicon")
+    )
+    core, _, _ = initialize_paradigms(
+        init,
+        cfg.morphology,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        SeedHierarchy(11).generator("morphology"),
+        priors=priors,
+    )
+
+    # Induce stem allomorphy on every multi-cell noun/verb.
+    divergent_lex = {
+        cid: (_induce_oblique_stem_allomorphy(ent) if ent.paradigm and len(ent.paradigm.cells) >= 2 else ent)
+        for cid, ent in core.items()
+    }
+    profiles = init.concept_profiles_by_id()
+
+    # Deterministic full leveling restores uniform citation stem across all cells.
+    res = apply_analogical_leveling(
+        divergent_lex,
+        profiles,
+        branch_id="N00->N01",
+        step_order=1,
+        time_from_root_ky=1.2,
+        rng=np.random.default_rng(123),
+        leveling_probability=10.0,  # Forces leveling even after resistance scaling
+        strategy="citation",
+        syllabify_fn=_dummy_syllabify,
+    )
+    assert len(res.affected_concept_ids) >= 20
+    assert len(res.edges) > 0
+    assert all(e.tag is EdgeTag.ANALOGY for e in res.edges)
+    assert len(res.events) == 1
+    assert res.events[0].event_kind == "morphology"
+    assert res.events[0].details["operation"] == "analogical_leveling"
+
+    for cid in res.affected_concept_ids:
+        par = res.lexemes[cid].paradigm
+        assert par is not None
+        stems = set()
+        for cell in par.cells:
+            rmid = next(m.morph_id for m in cell.form.morphs if m.role is MorphRole.ROOT)
+            stems.add(tuple(s.symbol for s in cell.form.slots if s.morph_id == rmid))
+        assert len(stems) == 1  # All oblique cells leveled back to citation stem!
+
+    # Monte Carlo test: high-stability relics (gamma < 0.4) resist leveling much more than unstable items!
+    assert leveling_resistance_multiplier(0.20) <= 0.15
+    assert leveling_resistance_multiplier(1.40) == 1.0
+
+    multi_cids = [cid for cid, ent in divergent_lex.items() if ent.paradigm and len(ent.paradigm.cells) >= 2]
+    half = len(multi_cids) // 2
+    relic_cids = set(multi_cids[:half])
+    unstable_cids = set(multi_cids[half:])
+
+    biased_profiles = dict(profiles)
+    for cid in relic_cids:
+        biased_profiles[cid] = profiles[cid].model_copy(update={"stability_gamma": 0.25})
+    for cid in unstable_cids:
+        biased_profiles[cid] = profiles[cid].model_copy(update={"stability_gamma": 1.40})
+
+    relic_leveled = 0
+    unstable_leveled = 0
+    trials = 60
+    rng_mc = np.random.default_rng(999)
+    for t_idx in range(trials):
+        r_mc = apply_analogical_leveling(
+            divergent_lex,
+            biased_profiles,
+            branch_id="N00->N01",
+            step_order=t_idx,
+            time_from_root_ky=1.0,
+            rng=rng_mc,
+            leveling_probability=0.65,
+            strategy="citation",
+        )
+        aff = set(r_mc.affected_concept_ids)
+        relic_leveled += len(aff & relic_cids)
+        unstable_leveled += len(aff & unstable_cids)
+
+    relic_rate = relic_leveled / (trials * len(relic_cids))
+    unstable_rate = unstable_leveled / (trials * len(unstable_cids))
+    assert relic_rate < 0.15
+    assert unstable_rate > 0.50
+    assert unstable_rate > 4.0 * relic_rate
+
+
+def test_citation_cell_shift_romance_accusative_pattern() -> None:
+    priors = load_bundled_priors()
+    cfg = SimulationConfig.from_preset(
+        PresetName.STANDARD,
+        lexicon=LexiconConfig(num_core_concepts=25, latent_pool_multiplier=1),
+    )
+    init = initialize_proto_lexicon(
+        cfg, priors, SAMPLE_CONSONANTS, SAMPLE_VOWELS, SeedHierarchy(21).generator("proto_lexicon")
+    )
+    core, _, _ = initialize_paradigms(
+        init,
+        cfg.morphology,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        SeedHierarchy(21).generator("morphology"),
+        priors=priors,
+    )
+
+    res = apply_citation_cell_shift(
+        core,
+        branch_id="N00->N02",
+        step_order=5,
+        time_from_root_ky=2.1,
+        rng=np.random.default_rng(42),
+        target_pos=PartOfSpeech.NOUN,
+        subset_fraction=1.0,
+        syllabify_fn=_dummy_syllabify,
+    )
+
+    noun_cids = [cid for cid, ent in core.items() if ent.pos is PartOfSpeech.NOUN]
+    assert set(res.affected_concept_ids) == set(noun_cids)
+    assert all(e.tag is EdgeTag.CITATION_SHIFT for e in res.edges)
+    assert len(res.events) == 1
+    assert res.events[0].details["to_cell_id"] == "acc_sg"
+
+    for cid in noun_cids:
+        ent = res.lexemes[cid]
+        assert ent.paradigm is not None
+        assert ent.paradigm.citation_cell_id == "acc_sg"
+        assert ent.citation_forms[0].cell_id == "acc_sg"
+        # Accusative citation form now carries the old acc_sg suffix!
+        assert any(b.symbol == "-" for b in ent.citation_forms[0].boundaries)
+        assert sum(1 for c in ent.paradigm.cells if c.is_citation) == 1
+
+
+# ---------------------------------------------------------------------------
+# 4. Clade Affixation, Reduplication & Boundary Fusion
+# ---------------------------------------------------------------------------
+
+
+def test_clade_affixation_reduplication_and_boundary_fusion() -> None:
+    priors = load_bundled_priors()
+    cfg = SimulationConfig.from_preset(
+        PresetName.STANDARD,
+        lexicon=LexiconConfig(num_core_concepts=20, latent_pool_multiplier=1),
+    )
+    init = initialize_proto_lexicon(
+        cfg, priors, SAMPLE_CONSONANTS, SAMPLE_VOWELS, SeedHierarchy(31).generator("proto_lexicon")
+    )
+    core, _, _ = initialize_paradigms(
+        init,
+        cfg.morphology,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        SeedHierarchy(31).generator("morphology"),
+        priors=priors,
+    )
+    profiles = init.concept_profiles_by_id()
+    target_cids = sorted(core)[:4]
+
+    # 1. Clade prefixation (P3 peripheral morpheme scenario).
+    aff_res = apply_clade_affixation(
+        core,
+        profiles,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        branch_id="N00->N01",
+        step_order=2,
+        time_from_root_ky=0.8,
+        rng=np.random.default_rng(7),
+        role=MorphRole.PREFIX,
+        affix_segments=("k", "a"),
+        target_concept_ids=target_cids,
+        syllabify_fn=_dummy_syllabify,
+    )
+    assert set(aff_res.affected_concept_ids) == set(target_cids)
+    assert all(e.tag is EdgeTag.AFFIX for e in aff_res.edges)
+    affix_etymon = aff_res.events[0].details["affix_etymon_id"]
+    for cid in target_cids:
+        f = aff_res.lexemes[cid].citation_forms[0]
+        assert f.serialize_tokens()[:3] == ("k", "a", "-")
+        assert f.morphs[0].role is MorphRole.PREFIX
+        assert f.morphs[0].etymon_id == affix_etymon
+        slices = f.compute_morpheme_slices()
+        assert len(slices) >= 2
+        assert slices[0][3] == ("k", "a")
+
+    # 2. Partial CV- reduplication & Full stem reduplication.
+    part_res = apply_reduplication(
+        core,
+        branch_id="N00->N02",
+        step_order=3,
+        time_from_root_ky=1.1,
+        rng=np.random.default_rng(8),
+        mode="partial_cv",
+        target_concept_ids=[target_cids[0]],
+        syllabify_fn=_dummy_syllabify,
+    )
+    assert all(e.tag is EdgeTag.REDUP for e in part_res.edges)
+    f_part = part_res.lexemes[target_cids[0]].citation_forms[0]
+    assert f_part.morphs[0].role is MorphRole.REDUPLICANT
+    assert f_part.boundaries[0].symbol == "-"
+    assert len(f_part.slots) > len(core[target_cids[0]].citation_forms[0].slots)
+
+    full_res = apply_reduplication(
+        core,
+        branch_id="N00->N02",
+        step_order=4,
+        time_from_root_ky=1.2,
+        rng=np.random.default_rng(9),
+        mode="full",
+        target_concept_ids=[target_cids[1]],
+        syllabify_fn=_dummy_syllabify,
+    )
+    f_full = full_res.lexemes[target_cids[1]].citation_forms[0]
+    assert f_full.morphs[0].role is MorphRole.REDUPLICANT
+    assert f_full.boundaries[0].symbol == "+"
+    orig_root_len = len(
+        [
+            s
+            for s in core[target_cids[1]].citation_forms[0].slots
+            if s.morph_id == core[target_cids[1]].citation_forms[0].morphs[0].morph_id
+        ]
+    )
+    redup_len = len([s for s in f_full.slots if s.morph_id == f_full.morphs[0].morph_id])
+    assert redup_len == orig_root_len
+
+    # 3. Boundary fusion (- > Ø, + > Ø) removes BoundarySlots while keeping SegSlot.morph_id intact!
+    fus_res = apply_boundary_fusion(
+        aff_res.lexemes,
+        branch_id="N00->N01",
+        step_order=6,
+        time_from_root_ky=1.9,
+        rng=np.random.default_rng(10),
+        fusion_probability=1.0,
+        boundary_symbol="-",
+        target_concept_ids=target_cids,
+        syllabify_fn=_dummy_syllabify,
+    )
+    assert all(e.tag is EdgeTag.FUSION for e in fus_res.edges)
+    for cid in target_cids:
+        f_fused = fus_res.lexemes[cid].citation_forms[0]
+        assert "-" not in f_fused.serialize_tokens()
+        assert f_fused.boundaries == ()
+        # SegSlot.morph_id stays intact so morpheme slices remain cleanly disjoint!
+        slices = f_fused.compute_morpheme_slices()
+        assert len(slices) >= 2
+        assert slices[0][3] == ("k", "a")
+        assert sum(end - start + 1 for _, start, end, _ in slices) == len(f_fused.slots)
+
+
+# ---------------------------------------------------------------------------
+# 5. Co-Evolving Pool Shift, Compound Partial Cognates, Coinage & Synonymy
+# ---------------------------------------------------------------------------
+
+
+def test_lexical_replacement_pool_shift_compound_coinage_and_synonymy() -> None:
+    priors = load_bundled_priors()
+    cfg = SimulationConfig.from_preset(
+        PresetName.STANDARD,
+        lexicon=LexiconConfig(
+            num_core_concepts=25,
+            latent_pool_multiplier=3,
+            synonymy_rate=0.5,  # High for deterministic test coverage
+        ),
+    )
+    init = initialize_proto_lexicon(
+        cfg, priors, SAMPLE_CONSONANTS, SAMPLE_VOWELS, SeedHierarchy(41).generator("proto_lexicon")
+    )
+    core, pool, tmpls = initialize_paradigms(
+        init,
+        cfg.morphology,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        SeedHierarchy(41).generator("morphology"),
+        priors=priors,
+    )
+    profiles = init.concept_profiles_by_id()
+    target_cid = "CONCEPT_001"
+
+    # A. Pool shift retires item on branch A, leaving sister branch B's clone independent!
+    pool_branch_a = dict(pool)
+    pool_branch_b = dict(pool)
+    res_pool = replace_single_concept(
+        target_cid,
+        core,
+        pool_branch_a,
+        profiles,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        variety_id="N01",
+        branch_id="N00->N01",
+        step_order=1,
+        time_from_root_ky=1.0,
+        lexicon_config=cfg.lexicon,
+        rng=np.random.default_rng(101),
+        priors=priors,
+        paradigm_templates=tmpls,
+        forced_mechanism="pool_shift",
+        syllabify_fn=_dummy_syllabify,
+    )
+    assert len(res_pool.retired_pool_ids) == 1
+    retired_pid = res_pool.retired_pool_ids[0]
+    assert retired_pid not in res_pool.latent_pool
+    assert retired_pid in pool_branch_b  # Sister branch still owns its independent pool clone!
+    assert res_pool.edges[0].tag is EdgeTag.SEM_SHIFT
+    assert res_pool.events[0].details["proto_pool_etymon_id"] == pool[retired_pid].citation_forms[0].etymon_id
+    assert res_pool.core_lexicon[target_cid].citation_forms[0].etymon_id == pool[retired_pid].citation_forms[0].etymon_id
+
+    # Pool exhaustion fallback when pool only has an unrelated cluster item.
+    unrelated_pid = next(
+        pid
+        for pid in pool
+        if profiles[pid].semantic_cluster_id != profiles[target_cid].semantic_cluster_id
+        and str(profiles[pid].semantic_cluster_id)
+        not in priors.concept.cluster_adjacency.get(str(profiles[target_cid].semantic_cluster_id), {})
+    )
+    res_exhaust = replace_single_concept(
+        target_cid,
+        core,
+        {unrelated_pid: pool[unrelated_pid]},
+        profiles,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        variety_id="N01",
+        branch_id="N00->N01",
+        step_order=2,
+        time_from_root_ky=1.1,
+        lexicon_config=cfg.lexicon,
+        rng=np.random.default_rng(102),
+        priors=priors,
+        paradigm_templates=tmpls,
+        forced_mechanism="pool_shift",
+    )
+    assert res_exhaust.events[0].details["pool_exhaustion"] is True
+
+    # B. Compounding preserves both component etymon_ids with '+' boundary (partial cognates!).
+    res_cmpd = replace_single_concept(
+        "CONCEPT_002",
+        core,
+        pool,
+        profiles,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        variety_id="N01",
+        branch_id="N00->N01",
+        step_order=3,
+        time_from_root_ky=1.3,
+        lexicon_config=cfg.lexicon,
+        rng=np.random.default_rng(103),
+        priors=priors,
+        paradigm_templates=tmpls,
+        forced_mechanism="compound",
+        syllabify_fn=_dummy_syllabify,
+    )
+    cmpd_form = res_cmpd.core_lexicon["CONCEPT_002"].citation_forms[0]
+    assert "+" in cmpd_form.serialize_tokens()
+    assert all(e.tag is EdgeTag.COMPOUND for e in res_cmpd.edges)
+    assert len(res_cmpd.edges) == 2
+    slices = cmpd_form.compute_morpheme_slices()
+    assert len(slices) >= 2
+    # Boundaries are never inside slices, and component etymon_ids are preserved in morphs.
+    for _, _, _, toks in slices:
+        assert "+" not in toks and "-" not in toks
+    morph_etymons = {m.etymon_id for m in cmpd_form.morphs}
+    assert res_cmpd.events[0].details["left_etymon_id"] in morph_etymons
+    assert res_cmpd.events[0].details["right_etymon_id"] in morph_etymons
+
+    # C. Coinage produces a valid inflected form with fresh etymon_id.
+    res_coin = replace_single_concept(
+        "CONCEPT_003",
+        core,
+        pool,
+        profiles,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        variety_id="N01",
+        branch_id="N00->N01",
+        step_order=4,
+        time_from_root_ky=1.4,
+        lexicon_config=cfg.lexicon,
+        rng=np.random.default_rng(104),
+        priors=priors,
+        paradigm_templates=tmpls,
+        forced_mechanism="coinage",
+        syllabify_fn=_dummy_syllabify,
+    )
+    assert res_coin.events[0].details["mechanism"] == "coinage"
+    assert res_coin.core_lexicon["CONCEPT_003"].paradigm is not None
+    assert res_coin.core_lexicon["CONCEPT_003"].citation_forms[0].etymon_id != core["CONCEPT_003"].citation_forms[0].etymon_id
+
+    # D. Erosion compounding boost triggers when mean segment length < threshold.
+    p_pool_norm, p_comp_norm, _, boosted_norm = compute_effective_shift_probabilities(
+        cfg.lexicon, 3.8, erosion_compounding_threshold_segments=2.8
+    )
+    p_pool_low, p_comp_low, _, boosted_low = compute_effective_shift_probabilities(
+        cfg.lexicon, 1.9, erosion_compounding_threshold_segments=2.8
+    )
+    assert not boosted_norm
+    assert boosted_low
+    assert p_comp_low > p_comp_norm + 0.20
+    assert p_pool_low < p_pool_norm
+
+    # E. Branch sweep triggers replacements and retains synonyms at synonymy_rate > 0.
+    sweep_res = trigger_lexical_replacement(
+        core,
+        pool,
+        profiles,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        variety_id="N01",
+        branch_id="N00->N01",
+        step_order_start=10,
+        time_from_root_ky=2.0,
+        dt_ky=5.0,
+        r_lex_branch=1.5,
+        lexicon_config=cfg.lexicon,
+        rng=np.random.default_rng(202),
+        priors=priors,
+        paradigm_templates=tmpls,
+    )
+    assert len(sweep_res.replaced_concept_ids) >= 5
+    synonym_entries = [e for e in sweep_res.core_lexicon.values() if len(e.citation_forms) > 1]
+    assert len(synonym_entries) >= 1
+
+
+# ---------------------------------------------------------------------------
+# 6. ContacTrees Borrowing, Feature-Distance Nativization & LoanCognacyMode
+# ---------------------------------------------------------------------------
+
+
+def test_nativization_and_loan_cognacy_modes() -> None:
+    recipient_c = ("p", "t", "k", "m", "n", "s", "l", "r")
+    recipient_v = ("a", "e", "i", "o", "u")
+    recipient_inv = recipient_c + recipient_v
+
+    # Out-of-inventory consonants nativize to closest articulatory consonant; vowels to closest vowel.
+    q_map, q_dist = nativize_segment("q", recipient_inv)
+    assert q_map == "k" and q_dist > 0.0
+    b_map, _ = nativize_segment("b", recipient_inv)
+    assert b_map == "p"
+    y_map, _ = nativize_segment("y", recipient_inv)
+    assert y_map in ("i", "u") and get_feature_vector(y_map)["syllabic"] == "+"
+    # Exact in-inventory match has zero distance.
+    assert nativize_segment("t", recipient_inv) == ("t", 0.0)
+    assert feature_distance("q", "k") == pytest.approx(q_dist)
+
+    # Test STRATIFIED early cryptic vs late detectable + ALWAYS_LUMPED + ALWAYS_SEPARATE + FLAGGED_DOUBT.
+    cfg_strat = BorrowingConfig(loan_cognacy_mode=LoanCognacyMode.STRATIFIED, cryptic_loan_age_fraction=0.35)
+    early_meta = assign_loan_cognacy_metadata(
+        loan_event_id="EVT_1",
+        recipient_branch_id="N00->N02",
+        donor_branch_id="N00->N01",
+        donor_node_id="N01",
+        concept_id="CONCEPT_001",
+        t_loan_ky=1.0,  # age = 3.0 / 4.0 = 0.75 >= 0.35 -> cryptic!
+        total_depth_ky=4.0,
+        true_donor_etymon_id="ETY_DONOR_1",
+        borrowing_config=cfg_strat,
+    )
+    assert early_meta.is_cryptic is True
+    assert early_meta.exported_cognateset_id == "ETY_DONOR_1"
+    assert early_meta.doubt is False
+
+    late_meta = assign_loan_cognacy_metadata(
+        loan_event_id="EVT_2",
+        recipient_branch_id="N02->L04",
+        donor_branch_id="N01->L01",
+        donor_node_id="L01",
+        concept_id="CONCEPT_001",
+        t_loan_ky=3.6,  # age = 0.4 / 4.0 = 0.10 < 0.35 -> separated!
+        total_depth_ky=4.0,
+        true_donor_etymon_id="ETY_DONOR_1",
+        borrowing_config=cfg_strat,
+    )
+    assert late_meta.is_cryptic is False
+    assert late_meta.exported_cognateset_id != "ETY_DONOR_1"
+    assert late_meta.doubt is False
+
+    lumped_meta = assign_loan_cognacy_metadata(
+        loan_event_id="EVT_3",
+        recipient_branch_id="N02->L04",
+        donor_branch_id="N01->L01",
+        donor_node_id="L01",
+        concept_id="CONCEPT_001",
+        t_loan_ky=3.8,
+        total_depth_ky=4.0,
+        true_donor_etymon_id="ETY_DONOR_1",
+        borrowing_config=BorrowingConfig(loan_cognacy_mode=LoanCognacyMode.ALWAYS_LUMPED),
+    )
+    assert lumped_meta.exported_cognateset_id == "ETY_DONOR_1" and lumped_meta.is_cryptic is True
+
+    sep_meta = assign_loan_cognacy_metadata(
+        loan_event_id="EVT_4",
+        recipient_branch_id="N00->N02",
+        donor_branch_id="N00->N01",
+        donor_node_id="N01",
+        concept_id="CONCEPT_001",
+        t_loan_ky=0.5,
+        total_depth_ky=4.0,
+        true_donor_etymon_id="ETY_DONOR_1",
+        borrowing_config=BorrowingConfig(loan_cognacy_mode=LoanCognacyMode.ALWAYS_SEPARATE),
+    )
+    assert sep_meta.exported_cognateset_id != "ETY_DONOR_1" and sep_meta.is_cryptic is False
+
+    doubt_meta = assign_loan_cognacy_metadata(
+        loan_event_id="EVT_5",
+        recipient_branch_id="N00->N02",
+        donor_branch_id="N00->N01",
+        donor_node_id="N01",
+        concept_id="CONCEPT_001",
+        t_loan_ky=3.0,
+        total_depth_ky=4.0,
+        true_donor_etymon_id="ETY_DONOR_1",
+        borrowing_config=BorrowingConfig(loan_cognacy_mode=LoanCognacyMode.FLAGGED_DOUBT),
+    )
+    assert doubt_meta.doubt is True
+    assert doubt_meta.exported_cognateset_id == "ETY_DONOR_1"
+
+    # Execute full borrowing event with donor multi-morph form -> collapsed + nativized + re-inflected.
+    donor_form = WordForm(
+        form_id="F_N01_CONCEPT_001",
+        variety_id="N01",
+        concept_id="CONCEPT_001",
+        slots=(
+            SegSlot(slot_id="S0", symbol="q", morph_id="M0", origin_etymon_id="ETY_D0"),
+            SegSlot(slot_id="S1", symbol="y", morph_id="M0", origin_etymon_id="ETY_D0"),
+            SegSlot(slot_id="S2", symbol="b", morph_id="M1", origin_etymon_id="ETY_D1"),
+            SegSlot(slot_id="S3", symbol="a", morph_id="M1", origin_etymon_id="ETY_D1"),
+        ),
+        boundaries=(
+            BoundarySlot(boundary_id="B0", symbol="+", after_slot_index=1, left_morph_id="M0", right_morph_id="M1"),
+        ),
+        morphs=(
+            Morph(morph_id="M0", etymon_id="ETY_D0", role=MorphRole.COMPOUND_STEM),
+            Morph(morph_id="M1", etymon_id="ETY_D1", role=MorphRole.ROOT),
+        ),
+        etymon_id="ETY_DONOR_CMPD",
+    )
+    tmpls = build_paradigm_templates(
+        MorphologyConfig(profile=MorphologyProfile.AGGLUTINATIVE, noun_paradigm_cells=4, verb_paradigm_cells=4),
+        recipient_c,
+        recipient_v,
+        np.random.default_rng(5),
+    )
+    recip_entry = LexemeEntry(
+        concept_id="CONCEPT_001",
+        pos=PartOfSpeech.NOUN,
+        citation_forms=(
+            build_stem_word_form(
+                form_id="F_N02_CONCEPT_001",
+                variety_id="N02",
+                concept_id="CONCEPT_001",
+                etymon_id="ETY_OLD",
+                segments=("t", "a", "p", "a"),
+                rng=np.random.default_rng(1),
+            ),
+        ),
+    )
+    new_entry, meta, edge, evt = execute_borrowing_event(
+        concept_id="CONCEPT_001",
+        donor_form=donor_form,
+        recipient_entry=recip_entry,
+        recipient_variety_id="N02",
+        recipient_branch_id="N00->N02",
+        donor_branch_id="N00->N01",
+        donor_node_id="N01",
+        recipient_consonants=recipient_c,
+        recipient_vowels=recipient_v,
+        t_loan_ky=1.0,
+        total_depth_ky=4.0,
+        step_order=3,
+        borrowing_config=cfg_strat,
+        collapse_donor_morphs=True,
+        recipient_paradigm_templates=tmpls,
+        syllabify_fn=_dummy_syllabify,
+    )
+    assert edge.tag is EdgeTag.LOAN
+    assert evt.event_kind == "borrowing"
+    assert meta.nativized_segment_count == 3  # q, y, b nativized; a kept
+    borrowed_cit = new_entry.citation_forms[0]
+    assert borrowed_cit.is_loan is True
+    assert all(s.symbol in recipient_inv for s in borrowed_cit.slots)
+    assert len(borrowed_cit.morphs) == 1  # Donor internal morphs collapsed into single borrowed root!
+    assert borrowed_cit.morphs[0].is_borrowed is True
+    assert new_entry.paradigm is not None and len(new_entry.paradigm.cells) == 4
+    # Oblique cell carries native (non-borrowed) recipient affix!
+    acc_cell = next(c for c in new_entry.paradigm.cells if c.cell_id == "acc_sg")
+    assert any(s.is_borrowed for s in acc_cell.form.slots)
+    assert any(not s.is_borrowed for s in acc_cell.form.slots)
+
+
+def test_contactrees_time_slice_borrowing_contemporaneous_and_island_suppression() -> None:
+    priors = load_bundled_priors()
+    seed_h = SeedHierarchy(55)
+    tree_cfg = TreeConfig(num_leaves=8, root_depth_ky=4.0, polytomy_probability=0.0)
+    geo_cfg = GeographyRateConfig(
+        domain_radius=4.5,
+        island_jump_probability=0.25,
+        island_jump_distance=7.0,
+        contact_bandwidth=3.0,
+    )
+    bor_cfg = BorrowingConfig(
+        enabled=True,
+        lognormal_mu=math.log(25.0),  # Boosted for deterministic multi-loan firing in test
+        lognormal_sigma=0.2,
+        spatial_decay_scale=3.0,
+        external_substrate_rate_per_100_ky=2.0,
+        loan_cognacy_mode=LoanCognacyMode.STRATIFIED,
+    )
+    phylo = simulate_phylogeny(tree_cfg, seed_h)
+    geo = simulate_geography(phylo, geo_cfg, seed_h, borrowing_config=bor_cfg)
+
+    sim_cfg = SimulationConfig(
+        seed=55,
+        tree=tree_cfg,
+        geography_rate=geo_cfg,
+        borrowing=bor_cfg,
+        lexicon=LexiconConfig(num_core_concepts=40, latent_pool_multiplier=1),
+    )
+    init = initialize_proto_lexicon(
+        sim_cfg, priors, SAMPLE_CONSONANTS, SAMPLE_VOWELS, seed_h.generator("proto_lexicon")
+    )
+    profiles = init.concept_profiles_by_id()
+
+    # Query at t_slice = [3.0, 4.0] (terminal slice where all 8 leaves are contemporaneous).
+    t_start, t_end = 3.0, 4.0
+    t_mid = 3.5
+    active_edges = phylo.active_branches_at(t_mid)
+    assert len(active_edges) >= 4
+
+    # Give each active branch distinct etymons so borrowed stems are unmistakable.
+    contemp_lex: dict[str, dict[str, LexemeEntry]] = {}
+    for edge in active_edges:
+        branch_lex: dict[str, LexemeEntry] = {}
+        for cid, ent in init.core_lexicon.items():
+            f0 = ent.citation_forms[0]
+            new_ety = f"ETY_{edge.child_id}_{cid}"
+            f_branch = f0.model_copy(
+                update={
+                    "form_id": f"F_{edge.child_id}_{cid}",
+                    "variety_id": edge.child_id,
+                    "etymon_id": new_ety,
+                    "morphs": tuple(m.model_copy(update={"etymon_id": new_ety}) for m in f0.morphs),
+                }
+            )
+            branch_lex[cid] = ent.model_copy(update={"citation_forms": (f_branch,)})
+        contemp_lex[edge.branch_id] = branch_lex
+
+    # Pick a mainland branch with highest contact factor.
+    mainland_edge = max(
+        active_edges,
+        key=lambda e: geo.normalized_contact_factor(e.branch_id, t_mid),
+    )
+    b100 = sample_branch_borrowing_baseline(bor_cfg, seed_h, branch_id=mainland_edge.branch_id)
+    assert b100 > 0.0
+
+    res = simulate_time_slice_borrowing(
+        recipient_branch_id=mainland_edge.branch_id,
+        recipient_variety_id=mainland_edge.child_id,
+        recipient_lexicon=contemp_lex[mainland_edge.branch_id],
+        contemporaneous_lexicons=contemp_lex,
+        concept_profiles=profiles,
+        geography=geo,
+        borrowing_config=bor_cfg,
+        branch_baseline_b100=b100,
+        t_start_ky=t_start,
+        t_end_ky=t_end,
+        step_order_start=1,
+        recipient_consonants=SAMPLE_CONSONANTS,
+        recipient_vowels=SAMPLE_VOWELS,
+        rng=seed_h.branch_generator("borrowing", mainland_edge.branch_id),
+        priors=priors,
+    )
+    assert len(res.loan_records) >= 1
+    active_branch_ids = {e.branch_id for e in active_edges}
+    for rec in res.loan_records:
+        if not rec.is_external_substrate:
+            assert rec.donor_branch_id in active_branch_ids
+            assert rec.donor_branch_id != mainland_edge.branch_id
+        else:
+            assert rec.donor_node_id == EXTERNAL_SUBSTRATE_NODE_ID
+
+
+# ---------------------------------------------------------------------------
+# 7. Micro-Noise: STERILE (0%) vs. LIGHT_DEFAULT (~2.5%) vs. FIELDWORK_NOISY
+# ---------------------------------------------------------------------------
+
+
+def test_micro_noise_sterile_vs_light_default_and_fieldwork_calibration() -> None:
+    priors = load_bundled_priors()
+    cfg = SimulationConfig.from_preset(
+        PresetName.STANDARD,
+        lexicon=LexiconConfig(num_core_concepts=100, latent_pool_multiplier=1),
+        prosody_tone=ProsodyToneConfig(initial_tonal=True, initial_tone_count=3),
+    )
+    init = initialize_proto_lexicon(
+        cfg, priors, SAMPLE_CONSONANTS, SAMPLE_VOWELS, SeedHierarchy(61).generator("proto_lexicon")
+    )
+    inv = SAMPLE_CONSONANTS + SAMPLE_VOWELS
+
+    # 1. STERILE produces strict 0.0% noise across all channels.
+    sterile_cfg = NoiseConfig.for_level(NoiseLevel.STERILE)
+    rng_s = np.random.default_rng(1)
+    assert not any(should_skip_rule_diffusion(sterile_cfg, 0.5, rng_s) for _ in range(500))
+
+    sp_sterile = apply_sporadic_branch_mutation(
+        init.core_lexicon,
+        sterile_cfg,
+        branch_id="N00->L01",
+        step_order=1,
+        time_from_root_ky=3.0,
+        rng=rng_s,
+        inventory=inv,
+    )
+    assert sp_sterile.edges == () and sp_sterile.events == ()
+
+    leaf_sterile = apply_leaf_transcription_noise(
+        init.core_lexicon,
+        sterile_cfg,
+        branch_id="N00->L01",
+        step_order=2,
+        time_from_root_ky=4.0,
+        rng=rng_s,
+        inventory=inv,
+    )
+    assert leaf_sterile.edges == () and leaf_sterile.events == ()
+    assert sum(1 for e in leaf_sterile.lexemes.values() if e.citation_forms[0].has_noise) == 0
+
+    # 2. LIGHT_DEFAULT (~2.5%) and FIELDWORK_NOISY (~8.0%) leaf calibration over 40 leaves (4000 words).
+    light_cfg = NoiseConfig.for_level(NoiseLevel.LIGHT_DEFAULT)
+    noisy_cfg = NoiseConfig.for_level(NoiseLevel.FIELDWORK_NOISY)
+    rng_cal = np.random.default_rng(2026)
+
+    total_words = 0
+    light_affected = 0
+    noisy_affected = 0
+    for leaf_idx in range(40):
+        res_light = apply_leaf_transcription_noise(
+            init.core_lexicon,
+            light_cfg,
+            branch_id=f"N01->L{leaf_idx:02d}",
+            step_order=leaf_idx,
+            time_from_root_ky=4.0,
+            rng=rng_cal,
+            inventory=inv,
+            syllabify_fn=_dummy_syllabify,
+        )
+        res_noisy = apply_leaf_transcription_noise(
+            init.core_lexicon,
+            noisy_cfg,
+            branch_id=f"N01->L{leaf_idx:02d}",
+            step_order=leaf_idx,
+            time_from_root_ky=4.0,
+            rng=rng_cal,
+            inventory=inv,
+            syllabify_fn=_dummy_syllabify,
+        )
+        total_words += len(init.core_lexicon)
+        light_affected += sum(1 for e in res_light.lexemes.values() if e.citation_forms[0].has_noise)
+        noisy_affected += sum(1 for e in res_noisy.lexemes.values() if e.citation_forms[0].has_noise)
+        assert all(edge.tag is EdgeTag.NOISE for edge in res_light.edges)
+        for ent in res_light.lexemes.values():
+            for tok in ent.citation_forms[0].serialize_tokens():
+                assert is_valid_bipa_token(tok, allow_chao_tone=True)
+
+    light_rate = light_affected / total_words
+    noisy_rate = noisy_affected / total_words
+    assert 0.017 <= light_rate <= 0.035, f"LIGHT_DEFAULT rate {light_rate:.4f} outside calibrated ~2.5% band"
+    assert 0.065 <= noisy_rate <= 0.095, f"FIELDWORK_NOISY rate {noisy_rate:.4f} outside calibrated ~8.0% band"
+
+    # 3. Lexical diffusion skip rate modulated by stability_gamma.
+    rng_diff = np.random.default_rng(77)
+    skips_stable = sum(should_skip_rule_diffusion(light_cfg, 0.35, rng_diff) for _ in range(4000))
+    skips_unstable = sum(should_skip_rule_diffusion(light_cfg, 2.0, rng_diff) for _ in range(4000))
+    assert skips_stable > skips_unstable > 0
+
+    # 4. Direct Miller-Nicely confusion, Chao tone slip, metathesis, and liquid dissimilation checks.
+    rng_u = np.random.default_rng(19)
+    for sym in ("p", "t", "s", "a", "i", "u"):
+        confused = sample_miller_nicely_confusion(sym, rng_u, inventory=inv)
+        assert confused != sym and is_valid_bipa_token(confused)
+        assert (get_feature_vector(confused)["syllabic"] == "+") == (get_feature_vector(sym)["syllabic"] == "+")
+
+    for chao in ("⁵⁵", "¹¹", "³⁵", "²¹⁴"):
+        slipped = perturb_chao_tone_slip(chao, rng_u)
+        assert slipped != chao and is_chao_tone_token(slipped)
+
+    # Liquid dissimilation: r...r -> r...l.
+    rr_form = build_stem_word_form(
+        form_id="F_L01_RR",
+        variety_id="L01",
+        concept_id="CONCEPT_001",
+        etymon_id="ETY_RR",
+        segments=("r", "a", "r", "a"),
+        rng=rng_u,
+    )
+    rr_entry = LexemeEntry(concept_id="CONCEPT_001", pos=PartOfSpeech.NOUN, citation_forms=(rr_form,))
+    dissim_res = apply_sporadic_branch_mutation(
+        {"CONCEPT_001": rr_entry},
+        light_cfg,
+        branch_id="N01->L01",
+        step_order=9,
+        time_from_root_ky=3.5,
+        rng=rng_u,
+        inventory=inv,
+        kind="liquid_dissimilation",
+        target_concept_ids=["CONCEPT_001"],
+    )
+    assert dissim_res.edges[0].tag is EdgeTag.NOISE
+    assert dissim_res.lexemes["CONCEPT_001"].citation_forms[0].serialize_tokens() == ("r", "a", "l", "a")
+
+    # Metathesis: p a t a -> swaps two adjacent distinct segments.
+    pata_form = build_stem_word_form(
+        form_id="F_L01_PATA",
+        variety_id="L01",
+        concept_id="CONCEPT_002",
+        etymon_id="ETY_PATA",
+        segments=("p", "a", "t", "a"),
+        rng=rng_u,
+    )
+    pata_entry = LexemeEntry(concept_id="CONCEPT_002", pos=PartOfSpeech.NOUN, citation_forms=(pata_form,))
+    meta_res = apply_sporadic_branch_mutation(
+        {"CONCEPT_002": pata_entry},
+        light_cfg,
+        branch_id="N01->L01",
+        step_order=10,
+        time_from_root_ky=3.6,
+        rng=rng_u,
+        inventory=inv,
+        kind="metathesis",
+        target_concept_ids=["CONCEPT_002"],
+    )
+    assert meta_res.edges[0].tag is EdgeTag.NOISE
+    mut_toks = meta_res.lexemes["CONCEPT_002"].citation_forms[0].serialize_tokens()
+    assert mut_toks != ("p", "a", "t", "a")
+    assert sorted(mut_toks) == sorted(("p", "a", "t", "a"))
+
+
+def test_tiny_inventory_strict_non_homophony_escalation() -> None:
+    priors = load_bundled_priors()
+    cfg = SimulationConfig.from_preset(
+        PresetName.STANDARD,
+        lexicon=LexiconConfig(num_core_concepts=40, latent_pool_multiplier=3),
+    )
+    init = initialize_proto_lexicon(
+        cfg,
+        priors,
+        ("p", "t", "k"),
+        ("a", "i"),
+        SeedHierarchy(808).generator("proto_lexicon"),
+    )
+    surfaces = [e.citation_forms[0].serialize_tokens() for e in init.all_lexemes().values()]
+    assert len(surfaces) == 160
+    assert len(set(surfaces)) == 160
+
+
+def test_simplex_to_compound_analogical_leveling_and_majority_strategy() -> None:
+    rng = np.random.default_rng(17)
+    simplex_form = build_stem_word_form(
+        form_id="F_N01_C001",
+        variety_id="N01",
+        concept_id="CONCEPT_001",
+        etymon_id="ETY_SIMP",
+        segments=("k", "a", "t", "a"),
+        rng=rng,
+    )
+    # Compound sharing ETY_SIMP as modifier, whose stem diverged to ("g", "a", "d", "a").
+    cmpd_form = WordForm(
+        form_id="F_N01_C002",
+        variety_id="N01",
+        concept_id="CONCEPT_002",
+        slots=(
+            SegSlot(slot_id="S0", symbol="g", morph_id="M0", origin_etymon_id="ETY_SIMP"),
+            SegSlot(slot_id="S1", symbol="a", morph_id="M0", origin_etymon_id="ETY_SIMP"),
+            SegSlot(slot_id="S2", symbol="d", morph_id="M0", origin_etymon_id="ETY_SIMP"),
+            SegSlot(slot_id="S3", symbol="a", morph_id="M0", origin_etymon_id="ETY_SIMP"),
+            SegSlot(slot_id="S4", symbol="m", morph_id="M1", origin_etymon_id="ETY_HEAD"),
+            SegSlot(slot_id="S5", symbol="u", morph_id="M1", origin_etymon_id="ETY_HEAD"),
+        ),
+        boundaries=(
+            BoundarySlot(boundary_id="B0", symbol="+", after_slot_index=3, left_morph_id="M0", right_morph_id="M1"),
+        ),
+        morphs=(
+            Morph(morph_id="M0", etymon_id="ETY_SIMP", role=MorphRole.COMPOUND_STEM),
+            Morph(morph_id="M1", etymon_id="ETY_HEAD", role=MorphRole.ROOT),
+        ),
+        etymon_id="ETY_CMPD_1",
+    )
+    lex = {
+        "CONCEPT_001": LexemeEntry(concept_id="CONCEPT_001", pos=PartOfSpeech.NOUN, citation_forms=(simplex_form,)),
+        "CONCEPT_002": LexemeEntry(concept_id="CONCEPT_002", pos=PartOfSpeech.NOUN, citation_forms=(cmpd_form,)),
+    }
+    profiles = {
+        "CONCEPT_001": ConceptProfile(
+            concept_id="CONCEPT_001", pos=PartOfSpeech.NOUN, stability_gamma=1.2, borrowability_b=0.2, semantic_cluster_id=1
+        ),
+        "CONCEPT_002": ConceptProfile(
+            concept_id="CONCEPT_002", pos=PartOfSpeech.NOUN, stability_gamma=1.2, borrowability_b=0.2, semantic_cluster_id=1
+        ),
+    }
+    res = apply_analogical_leveling(
+        lex,
+        profiles,
+        branch_id="N00->N01",
+        step_order=12,
+        time_from_root_ky=2.0,
+        rng=rng,
+        leveling_probability=1.0,
+        include_compound_leveling=True,
+    )
+    assert "CONCEPT_002" in res.affected_concept_ids
+    assert res.edges[0].tag is EdgeTag.ANALOGY
+    leveled_tokens = res.lexemes["CONCEPT_002"].citation_forms[0].serialize_tokens()
+    assert leveled_tokens == ("k", "a", "t", "a", "+", "m", "u")
+
+
+def test_parallel_sister_pool_shift_homoplasy_and_tonal_borrowing_nativization() -> None:
+    priors = load_bundled_priors()
+    cfg = SimulationConfig.from_preset(
+        PresetName.STANDARD,
+        lexicon=LexiconConfig(num_core_concepts=15, latent_pool_multiplier=2, synonymy_rate=0.0),
+    )
+    init = initialize_proto_lexicon(
+        cfg, priors, SAMPLE_CONSONANTS, SAMPLE_VOWELS, SeedHierarchy(91).generator("proto_lexicon")
+    )
+    profiles = init.concept_profiles_by_id()
+    single_pool_id = next(iter(init.latent_pool))
+    single_pool = {single_pool_id: init.latent_pool[single_pool_id]}
+
+    # Sister branches with independent pool clones both promote the same pool item -> parallel homoplasy!
+    res_a = replace_single_concept(
+        "CONCEPT_001",
+        init.core_lexicon,
+        dict(single_pool),
+        profiles,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        variety_id="N01",
+        branch_id="N00->N01",
+        step_order=1,
+        time_from_root_ky=1.5,
+        lexicon_config=cfg.lexicon,
+        rng=np.random.default_rng(1),
+        priors=priors,
+        forced_mechanism="pool_shift",
+    )
+    res_b = replace_single_concept(
+        "CONCEPT_001",
+        init.core_lexicon,
+        dict(single_pool),
+        profiles,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        variety_id="N02",
+        branch_id="N00->N02",
+        step_order=1,
+        time_from_root_ky=1.5,
+        lexicon_config=cfg.lexicon,
+        rng=np.random.default_rng(2),
+        priors=priors,
+        forced_mechanism="pool_shift",
+    )
+    assert res_a.events[0].details["proto_pool_etymon_id"] == res_b.events[0].details["proto_pool_etymon_id"]
+    assert res_a.core_lexicon["CONCEPT_001"].citation_forms[0].etymon_id == res_b.core_lexicon["CONCEPT_001"].citation_forms[0].etymon_id
+
+    # Tonal donor -> atonal recipient strips tones; atonal donor -> tonal recipient assigns valid Chao tone!
+    tonal_donor = build_stem_word_form(
+        form_id="F_D1_C001",
+        variety_id="N01",
+        concept_id="CONCEPT_001",
+        etymon_id="ETY_TD",
+        segments=("p", "a", "t", "a"),
+        rng=np.random.default_rng(3),
+        tone_realization_map={"T1": "⁵⁵", "T2": "¹¹"},
+        tone_targets_map={"T1": ("H",), "T2": ("L",)},
+    )
+    atonal_donor = build_stem_word_form(
+        form_id="F_D2_C001",
+        variety_id="N01",
+        concept_id="CONCEPT_001",
+        etymon_id="ETY_AD",
+        segments=("k", "a", "m", "a"),
+        rng=np.random.default_rng(4),
+    )
+    recip_ent = init.core_lexicon["CONCEPT_001"]
+    bor_cfg = BorrowingConfig()
+
+    ent_atonal, _, _, _ = execute_borrowing_event(
+        concept_id="CONCEPT_001",
+        donor_form=tonal_donor,
+        recipient_entry=recip_ent,
+        recipient_variety_id="N02",
+        recipient_branch_id="N00->N02",
+        donor_branch_id="N00->N01",
+        donor_node_id="N01",
+        recipient_consonants=SAMPLE_CONSONANTS,
+        recipient_vowels=SAMPLE_VOWELS,
+        t_loan_ky=1.0,
+        total_depth_ky=4.0,
+        step_order=1,
+        borrowing_config=bor_cfg,
+        recipient_tone_realization_map=None,
+    )
+    assert ent_atonal.citation_forms[0].tones == ()
+
+    ent_tonal, _, _, _ = execute_borrowing_event(
+        concept_id="CONCEPT_001",
+        donor_form=atonal_donor,
+        recipient_entry=recip_ent,
+        recipient_variety_id="N02",
+        recipient_branch_id="N00->N02",
+        donor_branch_id="N00->N01",
+        donor_node_id="N01",
+        recipient_consonants=SAMPLE_CONSONANTS,
+        recipient_vowels=SAMPLE_VOWELS,
+        t_loan_ky=1.0,
+        total_depth_ky=4.0,
+        step_order=2,
+        borrowing_config=bor_cfg,
+        recipient_tone_realization_map={"A": "³³", "B": "⁵¹"},
+        recipient_tone_targets_map={"A": ("M",), "B": ("H", "L")},
+    )
+    assert len(ent_tonal.citation_forms[0].tones) == 2
+    assert all(t.surface_chao == "³³" for t in ent_tonal.citation_forms[0].tones)
+
+
+def test_island_barrier_deterministically_suppresses_borrowing() -> None:
+    priors = load_bundled_priors()
+    seed_h = SeedHierarchy(101)
+    tree_cfg = TreeConfig(num_leaves=10, root_depth_ky=4.0, polytomy_probability=0.0)
+    geo_cfg = GeographyRateConfig(
+        domain_radius=4.5,
+        island_jump_probability=0.25,
+        island_jump_distance=8.0,
+        contact_bandwidth=2.5,
+    )
+    bor_cfg = BorrowingConfig(
+        enabled=True,
+        lognormal_mu=math.log(30.0),
+        lognormal_sigma=0.1,
+        spatial_decay_scale=2.5,
+        external_substrate_rate_per_100_ky=1.0,
+    )
+    phylo = simulate_phylogeny(tree_cfg, seed_h)
+    geo = simulate_geography(phylo, geo_cfg, seed_h, borrowing_config=bor_cfg)
+
+    t_start, t_end = 3.0, 4.0
+    t_mid = 3.5
+    active = phylo.active_branches_at(t_mid)
+    group_counts: dict[str | None, int] = {}
+    for e in active:
+        grp = geo.branch(e.branch_id).island_group_id
+        group_counts[grp] = group_counts.get(grp, 0) + 1
+    # Select a genuinely isolated island lineage (unique island_group_id among active peers)
+    # and a high-contact mainland lineage (normalized_contact_factor > 0.5).
+    island_edges = [
+        e
+        for e in active
+        if geo.branch(e.branch_id).is_island_barrier
+        and group_counts.get(geo.branch(e.branch_id).island_group_id, 0) == 1
+    ]
+    mainland_edges = [
+        e
+        for e in active
+        if not geo.branch(e.branch_id).is_island_barrier
+        and geo.normalized_contact_factor(e.branch_id, t_mid) > 0.5
+    ]
+    assert island_edges and mainland_edges
+    island_edge = island_edges[0]
+    assert geo.normalized_contact_factor(island_edge.branch_id, t_mid) < 1e-4
+
+    sim_cfg = SimulationConfig(
+        seed=303,
+        tree=tree_cfg,
+        geography_rate=geo_cfg,
+        borrowing=bor_cfg,
+        lexicon=LexiconConfig(num_core_concepts=50, latent_pool_multiplier=1),
+    )
+    init = initialize_proto_lexicon(
+        sim_cfg, priors, SAMPLE_CONSONANTS, SAMPLE_VOWELS, seed_h.generator("proto_lexicon")
+    )
+    profiles = init.concept_profiles_by_id()
+    contemp = {e.branch_id: init.core_lexicon for e in active}
+
+    mainland_edge = max(mainland_edges, key=lambda e: geo.normalized_contact_factor(e.branch_id, t_mid))
+
+    res_island = simulate_time_slice_borrowing(
+        recipient_branch_id=island_edge.branch_id,
+        recipient_variety_id=island_edge.child_id,
+        recipient_lexicon=init.core_lexicon,
+        contemporaneous_lexicons=contemp,
+        concept_profiles=profiles,
+        geography=geo,
+        borrowing_config=bor_cfg,
+        branch_baseline_b100=30.0,
+        t_start_ky=t_start,
+        t_end_ky=t_end,
+        step_order_start=1,
+        recipient_consonants=SAMPLE_CONSONANTS,
+        recipient_vowels=SAMPLE_VOWELS,
+        rng=np.random.default_rng(701),
+    )
+    res_mainland = simulate_time_slice_borrowing(
+        recipient_branch_id=mainland_edge.branch_id,
+        recipient_variety_id=mainland_edge.child_id,
+        recipient_lexicon=init.core_lexicon,
+        contemporaneous_lexicons=contemp,
+        concept_profiles=profiles,
+        geography=geo,
+        borrowing_config=bor_cfg,
+        branch_baseline_b100=30.0,
+        t_start_ky=t_start,
+        t_end_ky=t_end,
+        step_order_start=1,
+        recipient_consonants=SAMPLE_CONSONANTS,
+        recipient_vowels=SAMPLE_VOWELS,
+        rng=np.random.default_rng(701),
+    )
+    assert len(res_island.loan_records) == 0
+    assert len(res_mainland.loan_records) >= 2
+
+
+# ---------------------------------------------------------------------------
+# 8. Remediation Regression Tests (B4, S12-S18 & Minor Guards)
+# ---------------------------------------------------------------------------
+
+
+def test_b4_analogical_leveling_tonal_shorten_lengthen_and_syllable_consistency() -> None:
+    from conlang_cognate_generation.morphology.paradigms import _replace_morph_slots_by_analogy
+    from conlang_cognate_generation.phonology.syllable import syllabify_word
+
+    # 2-vowel tonal stem (k a ⁵⁵ t a ¹¹) + suffix (- s i ³³) leveled onto 1-vowel model (k a ³³).
+    short_model = syllabify_word(
+        WordForm(
+            form_id="F_MODEL_SHORT",
+            variety_id="N01",
+            concept_id="CONCEPT_001",
+            cell_id="nom_sg",
+            slots=(
+                SegSlot(slot_id="MS0", symbol="k", morph_id="MM0", origin_etymon_id="ETY_1"),
+                SegSlot(slot_id="MS1", symbol="a", morph_id="MM0", origin_etymon_id="ETY_1"),
+            ),
+            morphs=(Morph(morph_id="MM0", etymon_id="ETY_1", role=MorphRole.ROOT),),
+            tones=(
+                ToneAuto(
+                    tone_id="MT0",
+                    targets=("M",),
+                    docked_nucleus_slot_id="MS1",
+                    surface_chao="³³",
+                    tone_category="T1",
+                ),
+            ),
+            etymon_id="ETY_1",
+        )
+    )
+    long_target = syllabify_word(
+        WordForm(
+            form_id="F_TARGET_LONG",
+            variety_id="N01",
+            concept_id="CONCEPT_001",
+            cell_id="acc_sg",
+            slots=(
+                SegSlot(slot_id="TS0", symbol="k", morph_id="TM0", origin_etymon_id="ETY_1"),
+                SegSlot(slot_id="TS1", symbol="a", morph_id="TM0", origin_etymon_id="ETY_1"),
+                SegSlot(slot_id="TS2", symbol="t", morph_id="TM0", origin_etymon_id="ETY_1"),
+                SegSlot(slot_id="TS3", symbol="a", morph_id="TM0", origin_etymon_id="ETY_1"),
+                SegSlot(slot_id="TS4", symbol="s", morph_id="TM1", origin_etymon_id="ETY_AFF"),
+                SegSlot(slot_id="TS5", symbol="i", morph_id="TM1", origin_etymon_id="ETY_AFF"),
+            ),
+            boundaries=(
+                BoundarySlot(
+                    boundary_id="TB0",
+                    symbol="-",
+                    after_slot_index=3,
+                    left_morph_id="TM0",
+                    right_morph_id="TM1",
+                ),
+            ),
+            morphs=(
+                Morph(morph_id="TM0", etymon_id="ETY_1", role=MorphRole.ROOT),
+                Morph(morph_id="TM1", etymon_id="ETY_AFF", role=MorphRole.SUFFIX),
+            ),
+            tones=(
+                ToneAuto(
+                    tone_id="TT0",
+                    targets=("H",),
+                    docked_nucleus_slot_id="TS1",
+                    surface_chao="⁵⁵",
+                    tone_category="T2",
+                ),
+                ToneAuto(
+                    tone_id="TT1",
+                    targets=("L",),
+                    docked_nucleus_slot_id="TS3",
+                    surface_chao="¹¹",
+                    tone_category="T3",
+                ),
+                ToneAuto(
+                    tone_id="TT2",
+                    targets=("M",),
+                    docked_nucleus_slot_id="TS5",
+                    surface_chao="³³",
+                    tone_category="T1",
+                ),
+            ),
+            etymon_id="ETY_1",
+        )
+    )
+
+    res_short = _replace_morph_slots_by_analogy(
+        long_target,
+        "TM0",
+        short_model.slots,
+        new_form_id="F_LEVELED_SHORT",
+        model_form=short_model,
+    )
+    assert res_short is not None
+    rebuilt_short, _, _ = res_short
+    # Strict 1-to-1 docking (never 2 tones on the same vowel slot) & full revalidation!
+    docked_ids = [t.docked_nucleus_slot_id for t in rebuilt_short.tones]
+    assert len(docked_ids) == len(set(docked_ids)) == 2
+    assert rebuilt_short.serialize_tokens() == ("k", "a", "³³", "-", "s", "i", "³³")
+    tone_ids = {t.tone_id for t in rebuilt_short.tones}
+    assert all(syl.tone_id in tone_ids for syl in rebuilt_short.syllables)
+    assert WordForm.model_validate(rebuilt_short.model_dump()) == rebuilt_short
+
+    # Lengthened tonal stem: 1-vowel stem leveled onto 2-vowel model copies BOTH model tones!
+    long_model = syllabify_word(
+        WordForm(
+            form_id="F_MODEL_LONG",
+            variety_id="N01",
+            concept_id="CONCEPT_001",
+            cell_id="nom_sg",
+            slots=(
+                SegSlot(slot_id="LM0", symbol="k", morph_id="LMM0", origin_etymon_id="ETY_1"),
+                SegSlot(slot_id="LM1", symbol="a", morph_id="LMM0", origin_etymon_id="ETY_1"),
+                SegSlot(slot_id="LM2", symbol="t", morph_id="LMM0", origin_etymon_id="ETY_1"),
+                SegSlot(slot_id="LM3", symbol="i", morph_id="LMM0", origin_etymon_id="ETY_1"),
+            ),
+            morphs=(Morph(morph_id="LMM0", etymon_id="ETY_1", role=MorphRole.ROOT),),
+            tones=(
+                ToneAuto(
+                    tone_id="LMT0",
+                    targets=("H",),
+                    docked_nucleus_slot_id="LM1",
+                    surface_chao="⁵⁵",
+                    tone_category="T2",
+                ),
+                ToneAuto(
+                    tone_id="LMT1",
+                    targets=("H", "L"),
+                    docked_nucleus_slot_id="LM3",
+                    surface_chao="⁵¹",
+                    tone_category="T4",
+                ),
+            ),
+            etymon_id="ETY_1",
+        )
+    )
+    res_long = _replace_morph_slots_by_analogy(
+        short_model,
+        "MM0",
+        long_model.slots,
+        new_form_id="F_LEVELED_LONG",
+        model_form=long_model,
+    )
+    assert res_long is not None
+    rebuilt_long, _, _ = res_long
+    assert len(rebuilt_long.tones) == 2
+    assert rebuilt_long.serialize_tokens() == ("k", "a", "⁵⁵", "t", "i", "⁵¹")
+    assert all(syl.tone_id is not None for syl in rebuilt_long.syllables)
+    assert WordForm.model_validate(rebuilt_long.model_dump()) == rebuilt_long
+
+
+def test_s12_borrowing_borrowability_normalization_matches_calibrated_b100() -> None:
+    seed_h = SeedHierarchy(314)
+    tree_cfg = TreeConfig(num_leaves=4, root_depth_ky=4.0, polytomy_probability=0.0)
+    geo_cfg = GeographyRateConfig(
+        domain_radius=2.0,
+        island_jump_probability=0.0,
+        contact_bandwidth=5.0,
+    )
+    bor_cfg = BorrowingConfig(
+        enabled=True,
+        lognormal_mu=math.log(15.0),
+        lognormal_sigma=0.01,
+        spatial_decay_scale=5.0,
+        external_substrate_rate_per_100_ky=0.0,
+    )
+    phylo = simulate_phylogeny(tree_cfg, seed_h)
+    geo = simulate_geography(phylo, geo_cfg, seed_h, borrowing_config=bor_cfg)
+    t_start, t_end = 3.0, 4.0
+    t_mid = 3.5
+    active_edges = phylo.active_branches_at(t_mid)
+    rec_edge = active_edges[0]
+    c_factor = geo.normalized_contact_factor(rec_edge.branch_id, t_mid)
+    assert c_factor > 0.5
+
+    # Build 100 synthetic concepts whose raw WOLD borrowability_b has mean 0.25 (50 low=0.10, 50 high=0.40).
+    rng_init = np.random.default_rng(12)
+    profiles: dict[str, ConceptProfile] = {}
+    base_lex: dict[str, LexemeEntry] = {}
+    for i in range(1, 101):
+        cid = f"CONCEPT_{i:03d}"
+        b_val = 0.10 if i <= 50 else 0.40
+        profiles[cid] = ConceptProfile(
+            concept_id=cid,
+            pos=PartOfSpeech.NOUN,
+            stability_gamma=1.0,
+            borrowability_b=b_val,
+            semantic_cluster_id=1,
+        )
+        form = build_stem_word_form(
+            form_id=f"F_N00_{cid}",
+            variety_id="N00",
+            concept_id=cid,
+            etymon_id=f"ETY_{cid}",
+            segments=("p", "a", "t", "a"),
+            rng=rng_init,
+        )
+        base_lex[cid] = LexemeEntry(concept_id=cid, pos=PartOfSpeech.NOUN, citation_forms=(form,))
+
+    contemp = {e.branch_id: base_lex for e in active_edges}
+    b100 = 15.0
+    expected_per_trial = sum(
+        1.0 - math.exp(-(b100 / 100.0) * c_factor * (profiles[f"CONCEPT_{i:03d}"].borrowability_b / 0.25))
+        for i in range(1, 101)
+    )
+
+    total_loans = 0
+    low_b_loans = 0
+    high_b_loans = 0
+    trials = 40
+    rng_mc = np.random.default_rng(2026)
+    for t_idx in range(trials):
+        res = simulate_time_slice_borrowing(
+            recipient_branch_id=rec_edge.branch_id,
+            recipient_variety_id=rec_edge.child_id,
+            recipient_lexicon=base_lex,
+            contemporaneous_lexicons=contemp,
+            concept_profiles=profiles,
+            geography=geo,
+            borrowing_config=bor_cfg,
+            branch_baseline_b100=b100,
+            t_start_ky=t_start,
+            t_end_ky=t_end,
+            step_order_start=t_idx * 100,
+            recipient_consonants=SAMPLE_CONSONANTS,
+            recipient_vowels=SAMPLE_VOWELS,
+            rng=rng_mc,
+        )
+        total_loans += len(res.loan_records)
+        for rec in res.loan_records:
+            assert t_start <= rec.t_loan_ky <= t_end
+            if profiles[rec.concept_id].borrowability_b < 0.25:
+                low_b_loans += 1
+            else:
+                high_b_loans += 1
+
+    mean_loans = total_loans / trials
+    # Mean loans should closely match normalized expected_per_trial (~13-15), NOT deflated (~3.7)!
+    assert abs(mean_loans - expected_per_trial) < 2.5, (
+        f"Expected ~{expected_per_trial:.2f} loans/trial after borrowability_b normalization, got {mean_loans:.2f}"
+    )
+    assert high_b_loans > 2.5 * low_b_loans
+
+
+def test_s13_hybrid_compound_and_multimorph_loan_cognacy_hygiene() -> None:
+    from conlang_cognate_generation.lexicon.replacement import _build_compound_stem_form
+
+    # 1. Hybrid compound (borrowed left + native right) preserves per-morph is_borrowed strictly.
+    borrowed_left = WordForm(
+        form_id="F_L_LOAN",
+        variety_id="N01",
+        concept_id="CONCEPT_001",
+        slots=(
+            SegSlot(slot_id="SL0", symbol="k", morph_id="ML0", origin_etymon_id="ETY_LOAN_1", is_borrowed=True),
+            SegSlot(slot_id="SL1", symbol="a", morph_id="ML0", origin_etymon_id="ETY_LOAN_1", is_borrowed=True),
+        ),
+        morphs=(Morph(morph_id="ML0", etymon_id="ETY_LOAN_1", role=MorphRole.ROOT, is_borrowed=True, donor_node_id="N02"),),
+        etymon_id="ETY_LOAN_1",
+        is_loan=True,
+        loan_event_id="EVT_LOAN_1",
+    )
+    native_right = WordForm(
+        form_id="F_R_NAT",
+        variety_id="N01",
+        concept_id="CONCEPT_002",
+        slots=(
+            SegSlot(slot_id="SR0", symbol="t", morph_id="MR0", origin_etymon_id="ETY_NAT_2", is_borrowed=False),
+            SegSlot(slot_id="SR1", symbol="u", morph_id="MR0", origin_etymon_id="ETY_NAT_2", is_borrowed=False),
+        ),
+        morphs=(Morph(morph_id="MR0", etymon_id="ETY_NAT_2", role=MorphRole.ROOT, is_borrowed=False),),
+        etymon_id="ETY_NAT_2",
+        is_loan=False,
+    )
+    hybrid, *_ = _build_compound_stem_form(
+        borrowed_left,
+        native_right,
+        new_form_id="F_HYBRID_01",
+        variety_id="N01",
+        concept_id="CONCEPT_003",
+        compound_etymon_id="ETY_CMPD_HYB",
+    )
+    assert hybrid.is_loan is False
+    assert hybrid.loan_event_id is None
+    assert hybrid.morphs[0].is_borrowed is True and hybrid.morphs[0].donor_node_id == "N02"
+    assert hybrid.morphs[1].is_borrowed is False and hybrid.morphs[1].donor_node_id is None
+    assert all(s.is_borrowed for s in hybrid.slots if s.morph_id == hybrid.morphs[0].morph_id)
+    assert all(not s.is_borrowed for s in hybrid.slots if s.morph_id == hybrid.morphs[1].morph_id)
+
+    # 2. Multi-morph donor with collapse_donor_morphs=False across all 4 LoanCognacyModes.
+    donor_cmpd = WordForm(
+        form_id="F_D_CMPD",
+        variety_id="N01",
+        concept_id="CONCEPT_001",
+        slots=(
+            SegSlot(slot_id="DS0", symbol="p", morph_id="DM0", origin_etymon_id="ETY_L"),
+            SegSlot(slot_id="DS1", symbol="a", morph_id="DM0", origin_etymon_id="ETY_L"),
+            SegSlot(slot_id="DS2", symbol="t", morph_id="DM1", origin_etymon_id="ETY_R"),
+            SegSlot(slot_id="DS3", symbol="o", morph_id="DM1", origin_etymon_id="ETY_R"),
+        ),
+        boundaries=(
+            BoundarySlot(boundary_id="DB0", symbol="+", after_slot_index=1, left_morph_id="DM0", right_morph_id="DM1"),
+        ),
+        morphs=(
+            Morph(morph_id="DM0", etymon_id="ETY_L", role=MorphRole.COMPOUND_STEM),
+            Morph(morph_id="DM1", etymon_id="ETY_R", role=MorphRole.ROOT),
+        ),
+        etymon_id="ETY_DONOR_CMPD",
+    )
+    tmpls = build_paradigm_templates(
+        MorphologyConfig(profile=MorphologyProfile.AGGLUTINATIVE, noun_paradigm_cells=4, verb_paradigm_cells=4),
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        np.random.default_rng(7),
+    )
+    recip_entry = LexemeEntry(
+        concept_id="CONCEPT_001",
+        pos=PartOfSpeech.NOUN,
+        citation_forms=(native_right.model_copy(update={"concept_id": "CONCEPT_001"}),),
+    )
+
+    mode_cases = [
+        (LoanCognacyMode.STRATIFIED, 1.0, False),  # early cryptic -> lumped
+        (LoanCognacyMode.STRATIFIED, 3.8, True),   # late -> separated
+        (LoanCognacyMode.ALWAYS_LUMPED, 3.8, False),
+        (LoanCognacyMode.ALWAYS_SEPARATE, 1.0, True),
+        (LoanCognacyMode.FLAGGED_DOUBT, 3.0, False),
+    ]
+    for step_i, (mode, t_loan, expect_separated) in enumerate(mode_cases):
+        b_cfg = BorrowingConfig(loan_cognacy_mode=mode, cryptic_loan_age_fraction=0.35)
+        for collapse in (True, False):
+            ent, meta, _, _ = execute_borrowing_event(
+                concept_id="CONCEPT_001",
+                donor_form=donor_cmpd,
+                recipient_entry=recip_entry,
+                recipient_variety_id="N02",
+                recipient_branch_id="N00->N02",
+                donor_branch_id="N00->N01",
+                donor_node_id="N01",
+                recipient_consonants=SAMPLE_CONSONANTS,
+                recipient_vowels=SAMPLE_VOWELS,
+                t_loan_ky=t_loan,
+                total_depth_ky=4.0,
+                step_order=step_i * 2 + (0 if collapse else 1),
+                borrowing_config=b_cfg,
+                collapse_donor_morphs=collapse,
+                recipient_paradigm_templates=tmpls,
+            )
+            cit = ent.citation_forms[0]
+            if collapse:
+                assert len(cit.morphs) == 1
+                assert cit.morphs[0].etymon_id == meta.exported_cognateset_id
+            else:
+                assert len(cit.morphs) == 2
+                if expect_separated:
+                    assert cit.morphs[0].etymon_id != "ETY_L"
+                    assert cit.morphs[1].etymon_id != "ETY_R"
+                    assert cit.morphs[0].etymon_id.startswith("ETY_LOAN_")
+                    assert cit.morphs[1].etymon_id.startswith("ETY_LOAN_")
+                    assert cit.morphs[0].etymon_id != cit.morphs[1].etymon_id
+                else:
+                    # Lumped / cryptic / flagged-doubt preserves each constituent donor etymon!
+                    assert cit.morphs[0].etymon_id == "ETY_L"
+                    assert cit.morphs[1].etymon_id == "ETY_R"
+
+            # Native recipient paradigm affixes on oblique cells are NEVER marked is_borrowed!
+            assert ent.paradigm is not None
+            for cell in ent.paradigm.cells:
+                for m in cell.form.morphs:
+                    if m.role in (MorphRole.PREFIX, MorphRole.SUFFIX):
+                        assert m.is_borrowed is False
+                        assert all(not s.is_borrowed for s in cell.form.slots if s.morph_id == m.morph_id)
+                    else:
+                        assert m.is_borrowed is True
+
+
+def test_s14_s17_clade_affixation_single_tone_and_derived_chao_targets() -> None:
+    from conlang_cognate_generation.phonology.prosody import chao_to_targets
+
+    priors = load_bundled_priors()
+    cfg = SimulationConfig.from_preset(
+        PresetName.STANDARD,
+        lexicon=LexiconConfig(num_core_concepts=15, latent_pool_multiplier=1),
+    )
+    init = initialize_proto_lexicon(
+        cfg, priors, SAMPLE_CONSONANTS, SAMPLE_VOWELS, SeedHierarchy(71).generator("proto_lexicon")
+    )
+    core, _, _ = initialize_paradigms(
+        init,
+        cfg.morphology,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        SeedHierarchy(71).generator("morphology"),
+        priors=priors,
+    )
+    profiles = init.concept_profiles_by_id()
+    tone_map = {"T1": "⁵⁵", "T2": "¹¹", "T3": "³⁵", "T4": "⁵¹"}
+    targets_cids = [cid for cid, e in sorted(core.items()) if e.paradigm and len(e.paradigm.cells) >= 4][:3]
+    assert len(targets_cids) >= 2
+
+    aff_res = apply_clade_affixation(
+        core,
+        profiles,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        branch_id="N00->N01",
+        step_order=5,
+        time_from_root_ky=1.2,
+        rng=np.random.default_rng(13),
+        role=MorphRole.PREFIX,
+        affix_segments=("k", "a"),
+        target_concept_ids=targets_cids,
+        tone_realization_map=tone_map,
+        tone_targets_map=None,  # Exercises S17 fallback!
+    )
+    observed_affix_tones: set[tuple[str | None, str | None, tuple[str, ...]]] = set()
+    for cid in targets_cids:
+        par = aff_res.lexemes[cid].paradigm
+        assert par is not None
+        for cell in par.cells:
+            aff_m = cell.form.morphs[0]
+            aff_sids = {s.slot_id for s in cell.form.slots if s.morph_id == aff_m.morph_id}
+            aff_tones = [t for t in cell.form.tones if t.docked_nucleus_slot_id in aff_sids]
+            assert len(aff_tones) == 1
+            t = aff_tones[0]
+            assert t.surface_chao is not None
+            assert t.targets == chao_to_targets(t.surface_chao)
+            observed_affix_tones.add((t.tone_category, t.surface_chao, t.targets))
+
+    # Exactly ONE tonal specification reused across EVERY target concept and EVERY paradigm cell!
+    assert len(observed_affix_tones) == 1
+
+    # Also verify S17 on build_stem_word_form, build_paradigm_templates, and execute_borrowing_event.
+    stem = build_stem_word_form(
+        form_id="F_S17_STEM",
+        variety_id="N00",
+        concept_id="CONCEPT_001",
+        etymon_id="ETY_1",
+        segments=("p", "a"),
+        rng=np.random.default_rng(1),
+        tone_realization_map={"T_FALL": "⁵¹"},
+        tone_targets_map=None,
+    )
+    assert stem.tones[0].surface_chao == "⁵¹"
+    assert stem.tones[0].targets == ("H", "L")
+
+    tmpl_set = build_paradigm_templates(
+        MorphologyConfig(profile=MorphologyProfile.AGGLUTINATIVE, noun_paradigm_cells=4, verb_paradigm_cells=4),
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        np.random.default_rng(2),
+        tone_realization_map={"T_HIGH": "⁵⁵"},
+        tone_targets_map=None,
+    )
+    for cell_spec in tmpl_set.for_pos(PartOfSpeech.NOUN).cells:
+        if cell_spec.surface_chao is not None:
+            assert cell_spec.tone_targets == ("H",)
+
+    bor_ent, _, _, _ = execute_borrowing_event(
+        concept_id="CONCEPT_001",
+        donor_form=stem,
+        recipient_entry=LexemeEntry(concept_id="CONCEPT_001", pos=PartOfSpeech.NOUN, citation_forms=(stem,)),
+        recipient_variety_id="N02",
+        recipient_branch_id="N00->N02",
+        donor_branch_id="N00->N01",
+        donor_node_id="N01",
+        recipient_consonants=SAMPLE_CONSONANTS,
+        recipient_vowels=SAMPLE_VOWELS,
+        t_loan_ky=1.0,
+        total_depth_ky=4.0,
+        step_order=1,
+        borrowing_config=BorrowingConfig(),
+        recipient_tone_realization_map={"T_FALL": "⁵¹", "T_HIGH": "⁵⁵"},
+        recipient_tone_targets_map=None,
+    )
+    assert bor_ent.citation_forms[0].tones[0].surface_chao == "⁵¹"
+    assert bor_ent.citation_forms[0].tones[0].targets == ("H", "L")
+
+
+def test_s15_simplex_to_compound_leveling_updates_all_paradigm_cells() -> None:
+    from conlang_cognate_generation.morphology.paradigms import inflect_stem
+
+    rng = np.random.default_rng(23)
+    simplex_form = build_stem_word_form(
+        form_id="F_N01_C001",
+        variety_id="N01",
+        concept_id="CONCEPT_001",
+        etymon_id="ETY_MOD",
+        segments=("k", "a"),
+        rng=rng,
+    )
+    cmpd_stem = WordForm(
+        form_id="F_N01_C002_STEM",
+        variety_id="N01",
+        concept_id="CONCEPT_002",
+        slots=(
+            SegSlot(slot_id="S0", symbol="p", morph_id="M0", origin_etymon_id="ETY_MOD"),
+            SegSlot(slot_id="S1", symbol="a", morph_id="M0", origin_etymon_id="ETY_MOD"),
+            SegSlot(slot_id="S2", symbol="t", morph_id="M1", origin_etymon_id="ETY_HEAD"),
+            SegSlot(slot_id="S3", symbol="a", morph_id="M1", origin_etymon_id="ETY_HEAD"),
+        ),
+        boundaries=(
+            BoundarySlot(boundary_id="B0", symbol="+", after_slot_index=1, left_morph_id="M0", right_morph_id="M1"),
+        ),
+        morphs=(
+            Morph(morph_id="M0", etymon_id="ETY_MOD", role=MorphRole.COMPOUND_STEM),
+            Morph(morph_id="M1", etymon_id="ETY_HEAD", role=MorphRole.ROOT),
+        ),
+        etymon_id="ETY_CMPD_1",
+    )
+    tmpls = build_paradigm_templates(
+        MorphologyConfig(profile=MorphologyProfile.AGGLUTINATIVE, noun_paradigm_cells=4, verb_paradigm_cells=4),
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        np.random.default_rng(9),
+    )
+    cmpd_par = inflect_stem(
+        cmpd_stem,
+        tmpls.for_pos(PartOfSpeech.NOUN),
+        variety_id="N01",
+        concept_id="CONCEPT_002",
+    )
+    cit_cell = next(c for c in cmpd_par.cells if c.cell_id == cmpd_par.citation_cell_id)
+    lex = {
+        "CONCEPT_001": LexemeEntry(concept_id="CONCEPT_001", pos=PartOfSpeech.NOUN, citation_forms=(simplex_form,)),
+        "CONCEPT_002": LexemeEntry(
+            concept_id="CONCEPT_002",
+            pos=PartOfSpeech.NOUN,
+            citation_forms=(cit_cell.form,),
+            paradigm=cmpd_par,
+        ),
+    }
+    profiles = {
+        "CONCEPT_001": ConceptProfile(
+            concept_id="CONCEPT_001", pos=PartOfSpeech.NOUN, stability_gamma=1.3, borrowability_b=0.2, semantic_cluster_id=1
+        ),
+        "CONCEPT_002": ConceptProfile(
+            concept_id="CONCEPT_002", pos=PartOfSpeech.NOUN, stability_gamma=1.3, borrowability_b=0.2, semantic_cluster_id=1
+        ),
+    }
+    res = apply_analogical_leveling(
+        lex,
+        profiles,
+        branch_id="N00->N01",
+        step_order=3,
+        time_from_root_ky=1.5,
+        rng=rng,
+        leveling_probability=1.0,
+        include_compound_leveling=True,
+    )
+    assert "CONCEPT_002" in res.affected_concept_ids
+    leveled_par = res.lexemes["CONCEPT_002"].paradigm
+    assert leveled_par is not None
+    assert len(leveled_par.cells) == 4
+    for cell in leveled_par.cells:
+        mod_morph = next(m for m in cell.form.morphs if m.etymon_id == "ETY_MOD")
+        mod_syms = tuple(s.symbol for s in cell.form.slots if s.morph_id == mod_morph.morph_id)
+        assert mod_syms == ("k", "a"), f"Cell {cell.cell_id} remained unleveled: {mod_syms}"
+    new_cit = next(c for c in leveled_par.cells if c.cell_id == leveled_par.citation_cell_id)
+    assert res.lexemes["CONCEPT_002"].citation_forms[0] == new_cit.form
+
+
+def test_s16_fusional_metaphony_firing_and_reachable_relic_threshold() -> None:
+    from conlang_cognate_generation.morphology.paradigms import _apply_fusional_metaphony_to_slots
+
+    five_vowels = ("a", "e", "i", "o", "u")
+    seven_vowels = ("a", "e", "i", "o", "u", "y", "ø")
+
+    def _run_metaphony(v: str, kind: str, inv: tuple[str, ...]) -> str:
+        slots = [
+            SegSlot(slot_id="S0", symbol="p", morph_id="M0"),
+            SegSlot(slot_id="S1", symbol=v, morph_id="M0"),
+        ]
+        out = _apply_fusional_metaphony_to_slots(slots, kind, inv)  # type: ignore[arg-type]
+        return out[1].symbol
+
+    # Fronting fires on back vowels even on a 5-vowel inventory (o->e, u->i) and exact-matches y/ø when present!
+    assert _run_metaphony("o", "front", five_vowels) == "e"
+    assert _run_metaphony("u", "front", five_vowels) == "i"
+    assert _run_metaphony("i", "front", five_vowels) == "i"
+    assert _run_metaphony("u", "front", seven_vowels) == "y"
+    assert _run_metaphony("o", "front", seven_vowels) == "ø"
+
+    # Rounding fires on unrounded vowels (i->u, e->o, a->o) and exact-matches y/ø when present!
+    assert _run_metaphony("i", "round", five_vowels) == "u"
+    assert _run_metaphony("e", "round", five_vowels) == "o"
+    assert _run_metaphony("a", "round", five_vowels) == "o"
+    assert _run_metaphony("u", "round", five_vowels) == "u"
+    assert _run_metaphony("i", "round", seven_vowels) == "y"
+
+    # Raising fires on non-high vowels (e->i, o->u, a->i).
+    assert _run_metaphony("e", "raise", five_vowels) == "i"
+    assert _run_metaphony("o", "raise", five_vowels) == "u"
+    assert _run_metaphony("a", "raise", five_vowels) in ("i", "u")
+    assert _run_metaphony("i", "raise", five_vowels) == "i"
+
+    # Relic resistance threshold is genuinely reached on empirical low-gamma core concepts (~0.45-0.65)!
+    assert leveling_resistance_multiplier(0.45) <= 0.15
+    assert leveling_resistance_multiplier(0.65) == pytest.approx(0.15)
+    assert leveling_resistance_multiplier(1.20) == pytest.approx(1.0)
+
+
+def test_s18_noise_liquid_dissimilation_tone_remap_slip_rate_and_sporadic_decoupling() -> None:
+    from conlang_cognate_generation.lexicon.noise import _MILLER_NICELY_NEIGHBORS
+
+    # 1. Zero cross-syllabic entries in _MILLER_NICELY_NEIGHBORS (w/j never map to u/i).
+    for src, neighbors in _MILLER_NICELY_NEIGHBORS.items():
+        src_syl = get_feature_vector(src)["syllabic"] == "+"
+        for nb in neighbors:
+            assert (get_feature_vector(nb)["syllabic"] == "+") == src_syl, (
+                f"Cross-syllabic Miller-Nicely pair: {src!r} -> {nb!r}"
+            )
+    rng = np.random.default_rng(99)
+    for glide in ("w", "j"):
+        for _ in range(20):
+            c = sample_miller_nicely_confusion(glide, rng, inventory=SAMPLE_CONSONANTS + SAMPLE_VOWELS)
+            assert get_feature_vector(c)["syllabic"] != "+"
+
+    # 2. Liquid dissimilation remaps docked ToneAuto slot_id cleanly on syllabic sonorant!
+    rr_tonal = WordForm(
+        form_id="F_RR_TONAL",
+        variety_id="L01",
+        concept_id="CONCEPT_001",
+        slots=(
+            SegSlot(slot_id="S0", symbol="r", morph_id="M0", origin_etymon_id="ETY_RR"),
+            SegSlot(slot_id="S1", symbol="a", morph_id="M0", origin_etymon_id="ETY_RR"),
+            SegSlot(slot_id="S2", symbol="r", morph_id="M0", origin_etymon_id="ETY_RR"),
+        ),
+        morphs=(Morph(morph_id="M0", etymon_id="ETY_RR", role=MorphRole.ROOT),),
+        tones=(
+            ToneAuto(
+                tone_id="T0",
+                targets=("H",),
+                docked_nucleus_slot_id="S2",
+                surface_chao="⁵⁵",
+                tone_category="T1",
+            ),
+        ),
+        etymon_id="ETY_RR",
+    )
+    rr_entry = LexemeEntry(concept_id="CONCEPT_001", pos=PartOfSpeech.NOUN, citation_forms=(rr_tonal,))
+    # Also test sporadic mutation decoupled from leaf_word_noise_rate=0.0!
+    decoupled_cfg = NoiseConfig(
+        level=NoiseLevel.LIGHT_DEFAULT,
+        leaf_word_noise_rate=0.0,
+        lexical_diffusion_exception_rate=0.20,
+        transcription_slip_rate=0.0,
+        cognate_lumping_error_rate=0.0,
+    )
+    sp_res = apply_sporadic_branch_mutation(
+        {"CONCEPT_001": rr_entry},
+        decoupled_cfg,
+        branch_id="N01->L01",
+        step_order=1,
+        time_from_root_ky=3.0,
+        rng=rng,
+        inventory=SAMPLE_CONSONANTS + SAMPLE_VOWELS,
+        kind="liquid_dissimilation",
+        target_concept_ids=["CONCEPT_001"],
+    )
+    assert "CONCEPT_001" in sp_res.affected_concept_ids
+    mut_form = sp_res.lexemes["CONCEPT_001"].citation_forms[0]
+    assert WordForm.model_validate(mut_form.model_dump()) == mut_form
+    assert mut_form.tones[0].docked_nucleus_slot_id == mut_form.slots[2].slot_id
+    assert mut_form.serialize_tokens() == ("r", "a", "l", "⁵⁵")
+
+    # 3. transcription_slip_rate=0.0 suppresses leaf slips even when leaf_word_noise_rate=0.25!
+    lex_50 = {
+        f"CONCEPT_{i:03d}": LexemeEntry(
+            concept_id=f"CONCEPT_{i:03d}",
+            pos=PartOfSpeech.NOUN,
+            citation_forms=(
+                build_stem_word_form(
+                    form_id=f"F_L01_C{i:03d}",
+                    variety_id="L01",
+                    concept_id=f"CONCEPT_{i:03d}",
+                    etymon_id=f"ETY_{i:03d}",
+                    segments=("p", "a", "t", "a"),
+                    rng=rng,
+                ),
+            ),
+        )
+        for i in range(1, 51)
+    }
+    zero_slip_cfg = NoiseConfig(
+        level=NoiseLevel.LIGHT_DEFAULT,
+        leaf_word_noise_rate=0.25,
+        lexical_diffusion_exception_rate=0.01,
+        transcription_slip_rate=0.0,
+        cognate_lumping_error_rate=0.0,
+    )
+    res_zero = apply_leaf_transcription_noise(
+        lex_50,
+        zero_slip_cfg,
+        branch_id="N01->L01",
+        step_order=2,
+        time_from_root_ky=4.0,
+        rng=rng,
+        inventory=SAMPLE_CONSONANTS + SAMPLE_VOWELS,
+    )
+    assert res_zero.affected_form_ids == ()
+    assert res_zero.edges == ()
+
+    # Conversely, transcription_slip_rate=0.30 with leaf_word_noise_rate=0.0 fires slips!
+    slip_only_cfg = NoiseConfig(
+        level=NoiseLevel.LIGHT_DEFAULT,
+        leaf_word_noise_rate=0.0,
+        lexical_diffusion_exception_rate=0.0,
+        transcription_slip_rate=0.30,
+        cognate_lumping_error_rate=0.0,
+    )
+    res_slip = apply_leaf_transcription_noise(
+        lex_50,
+        slip_only_cfg,
+        branch_id="N01->L01",
+        step_order=3,
+        time_from_root_ky=4.0,
+        rng=rng,
+        inventory=SAMPLE_CONSONANTS + SAMPLE_VOWELS,
+    )
+    assert len(res_slip.affected_form_ids) >= 5
+
+
+def test_minor_guards_zero_rates_empty_affix_ccv_redup_and_level_tones() -> None:
+    from conlang_cognate_generation.lexicon.initializer import _build_initial_tone_inventory
+    from conlang_cognate_generation.lexicon.replacement import _extract_stem_only_form
+
+    rng = np.random.default_rng(33)
+    ccv_form = build_stem_word_form(
+        form_id="F_CCV",
+        variety_id="N01",
+        concept_id="CONCEPT_001",
+        etymon_id="ETY_PRATA",
+        segments=("p", "r", "a", "t", "a"),
+        rng=rng,
+    )
+    tmpls = build_paradigm_templates(
+        MorphologyConfig(profile=MorphologyProfile.AGGLUTINATIVE, noun_paradigm_cells=4, verb_paradigm_cells=4),
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        rng,
+    )
+    from conlang_cognate_generation.morphology.paradigms import inflect_stem
+
+    par = inflect_stem(ccv_form, tmpls.for_pos(PartOfSpeech.NOUN), variety_id="N01", concept_id="CONCEPT_001")
+    cit_f = next(c.form for c in par.cells if c.cell_id == par.citation_cell_id)
+    lex = {"CONCEPT_001": LexemeEntry(concept_id="CONCEPT_001", pos=PartOfSpeech.NOUN, citation_forms=(cit_f,), paradigm=par)}
+    profs = {
+        "CONCEPT_001": ConceptProfile(
+            concept_id="CONCEPT_001", pos=PartOfSpeech.NOUN, stability_gamma=1.0, borrowability_b=0.2, semantic_cluster_id=1
+        )
+    }
+
+    # 1. subset_fraction == 0.0 shifts 0 concepts.
+    cs_res = apply_citation_cell_shift(
+        lex,
+        branch_id="N00->N01",
+        step_order=1,
+        time_from_root_ky=1.0,
+        rng=rng,
+        subset_fraction=0.0,
+    )
+    assert cs_res.affected_concept_ids == ()
+
+    # 2. Empty affix_segments=() returns cleanly with 0 changes.
+    aff_res = apply_clade_affixation(
+        lex,
+        profs,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        branch_id="N00->N01",
+        step_order=2,
+        time_from_root_ky=1.0,
+        rng=rng,
+        role=MorphRole.PREFIX,
+        affix_segments=(),
+        target_concept_ids=["CONCEPT_001"],
+    )
+    assert aff_res.affected_concept_ids == ()
+
+    # 3. fusion_probability <= 0.0 returns immediately even with target_concept_ids.
+    fus_res = apply_boundary_fusion(
+        lex,
+        branch_id="N00->N01",
+        step_order=3,
+        time_from_root_ky=1.0,
+        rng=rng,
+        fusion_probability=0.0,
+        target_concept_ids=["CONCEPT_001"],
+    )
+    assert fus_res.affected_concept_ids == ()
+
+    # 4. Partial CV- reduplication on CCV ("p r a t a") copies C1V ("p a"), NOT C2V ("r a")!
+    red_res = apply_reduplication(
+        lex,
+        branch_id="N00->N01",
+        step_order=4,
+        time_from_root_ky=1.0,
+        rng=rng,
+        mode="partial_cv",
+        target_concept_ids=["CONCEPT_001"],
+    )
+    red_toks = red_res.lexemes["CONCEPT_001"].citation_forms[0].serialize_tokens()
+    assert red_toks[:3] == ("p", "a", "-")
+
+    # 5. _extract_stem_only_form fallback when all slots belong to non-stem morph stays valid!
+    suffix_only = WordForm(
+        form_id="F_SUF_ONLY",
+        variety_id="N01",
+        concept_id="CONCEPT_001",
+        slots=(SegSlot(slot_id="S0", symbol="a", morph_id="M_SUF"),),
+        morphs=(
+            Morph(morph_id="M_ROOT", etymon_id="ETY_R", role=MorphRole.ROOT),
+            Morph(morph_id="M_SUF", etymon_id="ETY_S", role=MorphRole.SUFFIX),
+        ),
+        etymon_id="ETY_R",
+    )
+    extracted = _extract_stem_only_form(
+        suffix_only, new_form_id="F_EXT_SAFE", variety_id="N01", concept_id="CONCEPT_001"
+    )
+    assert WordForm.model_validate(extracted.model_dump()) == extracted
+
+    # 6. _build_initial_tone_inventory with max_targets_per_tbu=1 uses strictly level tones!
+    rmap, tmap = _build_initial_tone_inventory(
+        ProsodyToneConfig(initial_tonal=True, initial_tone_count=5, max_targets_per_tbu=1)
+    )
+    assert len(rmap) == 5 and len(set(rmap.values())) == 5
+    for cat, chao in rmap.items():
+        assert len(set(chao)) == 1  # Strictly level Chao tone (⁵⁵, ¹¹, ³³, ⁴⁴, ²²)
+        assert len(tmap[cat]) == 1
+
+    # 7. sample_concept_profiles enforces both NOUN and VERB without double-overwriting [-1]!
+    from conlang_cognate_generation.lexicon.initializer import sample_concept_profiles
+    from conlang_cognate_generation.priors.loader import ConceptPriorEntry, ConceptPriors
+
+    synth_entries = tuple(
+        ConceptPriorEntry(
+            wold_id=f"W_{i}",
+            concepticon_id=str(i),
+            gloss=f"adj_{i}",
+            pos_class=PartOfSpeech.ADJECTIVE,
+            stability_gamma=1.0,
+            borrowability_b=0.2,
+            semantic_cluster_id=1,
+            core_list=True,
+        )
+        for i in range(10)
+    ) + (
+        ConceptPriorEntry(
+            wold_id="W_N",
+            concepticon_id="100",
+            gloss="noun_0",
+            pos_class=PartOfSpeech.NOUN,
+            stability_gamma=1.0,
+            borrowability_b=0.2,
+            semantic_cluster_id=1,
+            core_list=False,
+        ),
+        ConceptPriorEntry(
+            wold_id="W_V",
+            concepticon_id="101",
+            gloss="verb_0",
+            pos_class=PartOfSpeech.VERB,
+            stability_gamma=1.0,
+            borrowability_b=0.2,
+            semantic_cluster_id=1,
+            core_list=False,
+        ),
+    )
+    synth_priors = ConceptPriors(
+        schema_version="test",
+        sources=("synthetic",),
+        wold_concept_count=len(synth_entries),
+        pos_class_distributions={},
+        category_pair_family_weights={},
+        clics3_clusters=(),
+        cluster_adjacency={},
+        concepts=synth_entries,
+    )
+    core_p, _, _ = sample_concept_profiles(
+        LexiconConfig(num_core_concepts=10, latent_pool_multiplier=1),
+        synth_priors,
+        np.random.default_rng(1),
+    )
+    core_pos = {p.pos for p in core_p}
+    assert PartOfSpeech.NOUN in core_pos and PartOfSpeech.VERB in core_pos
+
+
