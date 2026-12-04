@@ -1,0 +1,147 @@
+{
+  "$defs": {
+    "SimulationEventTruth": {
+      "additionalProperties": false,
+      "description": "Chronological event-ledger record enabling deterministic counterfactual replay and ablation.",
+      "properties": {
+        "affected_concept_ids": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Affected Concept Ids",
+          "type": "array"
+        },
+        "affected_form_ids": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Affected Form Ids",
+          "type": "array"
+        },
+        "branch_id": {
+          "minLength": 1,
+          "title": "Branch Id",
+          "type": "string"
+        },
+        "details": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": "Details",
+          "type": "object"
+        },
+        "donor_node_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Donor Node Id"
+        },
+        "event_id": {
+          "minLength": 1,
+          "title": "Event Id",
+          "type": "string"
+        },
+        "event_kind": {
+          "enum": [
+            "sound_change",
+            "tonogenesis",
+            "tone_drift",
+            "morphology",
+            "semantic_shift",
+            "borrowing",
+            "noise"
+          ],
+          "title": "Event Kind",
+          "type": "string"
+        },
+        "rule_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rule Id"
+        },
+        "step_order": {
+          "minimum": 0,
+          "title": "Step Order",
+          "type": "integer"
+        },
+        "time_from_root_ky": {
+          "minimum": 0.0,
+          "title": "Time From Root Ky",
+          "type": "number"
+        }
+      },
+      "required": [
+        "event_id",
+        "branch_id",
+        "step_order",
+        "time_from_root_ky",
+        "event_kind"
+      ],
+      "title": "SimulationEventTruth",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Serialized `truth/events.json`.",
+  "properties": {
+    "events": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/SimulationEventTruth"
+      },
+      "title": "Events",
+      "type": "array"
+    },
+    "family_id": {
+      "minLength": 1,
+      "title": "Family Id",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "synthphylo-truth-v1",
+      "default": "synthphylo-truth-v1",
+      "title": "Schema Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "family_id"
+  ],
+  "title": "EventsTruthFile",
+  "type": "object"
+}

@@ -1,0 +1,199 @@
+{
+  "$defs": {
+    "ChronologicalRuleTruth": {
+      "additionalProperties": false,
+      "description": "One chronological sound-change rule with feature algebra and `$CLASS_ID`/`{a,b}` DSL projection.",
+      "properties": {
+        "affected_form_count": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Affected Form Count",
+          "type": "integer"
+        },
+        "branch_id": {
+          "minLength": 1,
+          "title": "Branch Id",
+          "type": "string"
+        },
+        "caused_merger": {
+          "default": false,
+          "title": "Caused Merger",
+          "type": "boolean"
+        },
+        "caused_split": {
+          "default": false,
+          "title": "Caused Split",
+          "type": "boolean"
+        },
+        "caused_tonogenesis": {
+          "default": false,
+          "title": "Caused Tonogenesis",
+          "type": "boolean"
+        },
+        "dsl_projection": {
+          "minLength": 1,
+          "title": "Dsl Projection",
+          "type": "string"
+        },
+        "feature_delta": {
+          "additionalProperties": {
+            "enum": [
+              "+",
+              "-",
+              "0"
+            ],
+            "type": "string"
+          },
+          "propertyNames": {
+            "minLength": 1
+          },
+          "title": "Feature Delta",
+          "type": "object"
+        },
+        "left_context_predicate": {
+          "additionalProperties": {
+            "enum": [
+              "+",
+              "-",
+              "0"
+            ],
+            "type": "string"
+          },
+          "propertyNames": {
+            "minLength": 1
+          },
+          "title": "Left Context Predicate",
+          "type": "object"
+        },
+        "referenced_class_ids": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Referenced Class Ids",
+          "type": "array"
+        },
+        "right_context_predicate": {
+          "additionalProperties": {
+            "enum": [
+              "+",
+              "-",
+              "0"
+            ],
+            "type": "string"
+          },
+          "propertyNames": {
+            "minLength": 1
+          },
+          "title": "Right Context Predicate",
+          "type": "object"
+        },
+        "rule_family": {
+          "$ref": "#/$defs/RuleFamily"
+        },
+        "rule_id": {
+          "minLength": 1,
+          "title": "Rule Id",
+          "type": "string"
+        },
+        "step_order": {
+          "minimum": 0,
+          "title": "Step Order",
+          "type": "integer"
+        },
+        "syllable_position": {
+          "default": "any",
+          "enum": [
+            "any",
+            "onset",
+            "nucleus",
+            "coda",
+            "word_initial",
+            "word_final",
+            "intervocalic",
+            "stressed",
+            "unstressed"
+          ],
+          "title": "Syllable Position",
+          "type": "string"
+        },
+        "target_predicate": {
+          "additionalProperties": {
+            "enum": [
+              "+",
+              "-",
+              "0"
+            ],
+            "type": "string"
+          },
+          "propertyNames": {
+            "minLength": 1
+          },
+          "title": "Target Predicate",
+          "type": "object"
+        },
+        "time_from_root_ky": {
+          "minimum": 0.0,
+          "title": "Time From Root Ky",
+          "type": "number"
+        }
+      },
+      "required": [
+        "rule_id",
+        "branch_id",
+        "step_order",
+        "time_from_root_ky",
+        "rule_family",
+        "target_predicate",
+        "feature_delta",
+        "dsl_projection"
+      ],
+      "title": "ChronologicalRuleTruth",
+      "type": "object"
+    },
+    "RuleFamily": {
+      "description": "Eight feature-algebraic diachronic rule families for Dirichlet family propensities.",
+      "enum": [
+        "lenition",
+        "fortition",
+        "palatalization",
+        "assimilation",
+        "vowel_shift",
+        "deletion_epenthesis",
+        "merger_split",
+        "prosody_tonogenesis"
+      ],
+      "title": "RuleFamily",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Serialized `truth/branch_rules.json`.",
+  "properties": {
+    "family_id": {
+      "minLength": 1,
+      "title": "Family Id",
+      "type": "string"
+    },
+    "rules": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ChronologicalRuleTruth"
+      },
+      "title": "Rules",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": "synthphylo-truth-v1",
+      "default": "synthphylo-truth-v1",
+      "title": "Schema Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "family_id"
+  ],
+  "title": "BranchRulesTruthFile",
+  "type": "object"
+}

@@ -1,0 +1,145 @@
+{
+  "$defs": {
+    "PhonemeClassDefinition": {
+      "additionalProperties": false,
+      "description": "Named phonological class expanded deterministically for `$CLASS_ID`.",
+      "properties": {
+        "class_id": {
+          "minLength": 1,
+          "title": "Class Id",
+          "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "features": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Features",
+          "type": "array"
+        },
+        "members": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Members",
+          "type": "array"
+        },
+        "scope_node_ids": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Scope Node Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "class_id",
+        "members"
+      ],
+      "title": "PhonemeClassDefinition",
+      "type": "object"
+    },
+    "PhonemeEntrySpec": {
+      "additionalProperties": false,
+      "description": "Phoneme-first entry matching `cognate-reconstruction`'s `PhonemeEntrySpec` verbatim.",
+      "properties": {
+        "classes": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Classes",
+          "type": "array"
+        },
+        "features": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Features",
+          "type": "array"
+        },
+        "scope_node_ids": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Scope Node Ids",
+          "type": "array"
+        },
+        "token": {
+          "minLength": 1,
+          "title": "Token",
+          "type": "string"
+        }
+      },
+      "required": [
+        "token"
+      ],
+      "title": "PhonemeEntrySpec",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Serialized `phoneme-classes-v1` file matching `PhonemeClassFileSpec` verbatim.",
+  "properties": {
+    "classes": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/PhonemeClassDefinition"
+      },
+      "title": "Classes",
+      "type": "array"
+    },
+    "family_id": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Family Id"
+    },
+    "phonemes": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/PhonemeEntrySpec"
+      },
+      "title": "Phonemes",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": "phoneme-classes-v1",
+      "default": "phoneme-classes-v1",
+      "title": "Schema Version",
+      "type": "string"
+    }
+  },
+  "title": "PhonemeClassFile",
+  "type": "object"
+}

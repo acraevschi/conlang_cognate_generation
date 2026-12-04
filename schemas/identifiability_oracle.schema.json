@@ -1,0 +1,703 @@
+{
+  "$defs": {
+    "ConceptNodeOracleRecord": {
+      "additionalProperties": false,
+      "description": "Complete multi-level oracle assessment for one ``(node_id, concept_id)`` pair.",
+      "properties": {
+        "concept_id": {
+          "minLength": 1,
+          "title": "Concept Id",
+          "type": "string"
+        },
+        "level_0": {
+          "$ref": "#/$defs/Level0LexicalAssessment"
+        },
+        "level_i_by_view": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/LevelIFormReplayResult"
+          },
+          "title": "Level I By View",
+          "type": "array"
+        },
+        "level_ii_by_view": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/LevelIIReferenceResult"
+          },
+          "title": "Level Ii By View",
+          "type": "array"
+        },
+        "node_id": {
+          "minLength": 1,
+          "title": "Node Id",
+          "type": "string"
+        },
+        "paradigm_comparison": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ParadigmRecoverabilityComparison"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "node_id",
+        "concept_id",
+        "level_0"
+      ],
+      "title": "ConceptNodeOracleRecord",
+      "type": "object"
+    },
+    "EvaluationRegime": {
+      "description": "Scope of observed descendant/outgroup data exposed to a blind reconstructor.",
+      "enum": [
+        "blind_observed__subtree_only",
+        "blind_observed__with_outgroups",
+        "oracle_cognacy"
+      ],
+      "title": "EvaluationRegime",
+      "type": "string"
+    },
+    "EvaluationView": {
+      "description": "Evaluator-matched token projection views published by the identifiability oracle.",
+      "enum": [
+        "raw_tokens",
+        "segmental_only",
+        "boundary_stripped_relabel"
+      ],
+      "title": "EvaluationView",
+      "type": "string"
+    },
+    "IdentifiabilityFailureMode": {
+      "description": "Fine-grained theoretical identifiability and ambiguity classifications.",
+      "enum": [
+        "identifiable",
+        "identifiable_up_to_relabel",
+        "pan_clade_merger",
+        "pan_clade_deletion",
+        "secondary_split_trigger_lost",
+        "complementary_grouping_ambiguity",
+        "lexical_etymon_tie",
+        "parallel_semantic_shift_homoplasy",
+        "cryptic_loan_masking",
+        "noise_corruption",
+        "unattested_cognate"
+      ],
+      "title": "IdentifiabilityFailureMode",
+      "type": "string"
+    },
+    "Level0LexicalAssessment": {
+      "additionalProperties": false,
+      "description": "Level 0 (onomasiological): concept-to-etymon identifiability and latent-pool homoplasy.",
+      "properties": {
+        "cognate_leaf_fraction": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Cognate Leaf Fraction",
+          "type": "number"
+        },
+        "etymon_identifiable": {
+          "title": "Etymon Identifiable",
+          "type": "boolean"
+        },
+        "etymon_tie_probability": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Etymon Tie Probability",
+          "type": "number"
+        },
+        "fully_cognate_across_children": {
+          "title": "Fully Cognate Across Children",
+          "type": "boolean"
+        },
+        "num_competing_etymons": {
+          "minimum": 0,
+          "title": "Num Competing Etymons",
+          "type": "integer"
+        },
+        "parallel_semantic_shift_homoplasy": {
+          "default": false,
+          "title": "Parallel Semantic Shift Homoplasy",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "etymon_identifiable",
+        "num_competing_etymons",
+        "etymon_tie_probability",
+        "fully_cognate_across_children",
+        "cognate_leaf_fraction"
+      ],
+      "title": "Level0LexicalAssessment",
+      "type": "object"
+    },
+    "LevelIFormReplayResult": {
+      "additionalProperties": false,
+      "description": "Level I form-level identifiability conditional on the true regular cascade being known.",
+      "properties": {
+        "bayes_tie_expectation": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Bayes Tie Expectation",
+          "type": "number"
+        },
+        "candidate_inventory_size": {
+          "exclusiveMinimum": 0,
+          "title": "Candidate Inventory Size",
+          "type": "integer"
+        },
+        "consistent_tie_upper_bound": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Consistent Tie Upper Bound",
+          "type": "number"
+        },
+        "dominant_failure_modes": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/IdentifiabilityFailureMode"
+          },
+          "title": "Dominant Failure Modes",
+          "type": "array"
+        },
+        "exact_fiber_size": {
+          "exclusiveMinimum": 0,
+          "title": "Exact Fiber Size",
+          "type": "integer"
+        },
+        "recommended_validity": {
+          "$ref": "#/$defs/TargetValidity"
+        },
+        "regime": {
+          "$ref": "#/$defs/EvaluationRegime"
+        },
+        "slot_results": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/LevelISlotReplayResult"
+          },
+          "title": "Slot Results",
+          "type": "array"
+        },
+        "validity_note": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Validity Note"
+        },
+        "view": {
+          "$ref": "#/$defs/EvaluationView"
+        }
+      },
+      "required": [
+        "view",
+        "regime",
+        "candidate_inventory_size",
+        "exact_fiber_size",
+        "consistent_tie_upper_bound",
+        "bayes_tie_expectation",
+        "recommended_validity"
+      ],
+      "title": "LevelIFormReplayResult",
+      "type": "object"
+    },
+    "LevelIIReferenceResult": {
+      "additionalProperties": false,
+      "description": "Level II reference reconstructor ceilings: Sankoff, LOO-CTMC posterior, Hoenigswald, naturalness.",
+      "properties": {
+        "bcubed_f1": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bcubed F1"
+        },
+        "directional_naturalness_score": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Directional Naturalness Score"
+        },
+        "hoenigswald_split_free_score": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Hoenigswald Split Free Score"
+        },
+        "loan_ablation_delta_ned": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Loan Ablation Delta Ned"
+        },
+        "loo_ctmc_exact_match": {
+          "title": "Loo Ctmc Exact Match",
+          "type": "boolean"
+        },
+        "loo_ctmc_map_tokens": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Loo Ctmc Map Tokens",
+          "type": "array"
+        },
+        "loo_ctmc_ned": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Loo Ctmc Ned",
+          "type": "number"
+        },
+        "loo_ctmc_posterior_of_truth": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Loo Ctmc Posterior Of Truth",
+          "type": "number"
+        },
+        "noise_ablation_delta_ned": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Noise Ablation Delta Ned"
+        },
+        "regime": {
+          "$ref": "#/$defs/EvaluationRegime"
+        },
+        "sankoff_exact_match": {
+          "title": "Sankoff Exact Match",
+          "type": "boolean"
+        },
+        "sankoff_ned": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Sankoff Ned",
+          "type": "number"
+        },
+        "sankoff_predicted_tokens": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Sankoff Predicted Tokens",
+          "type": "array"
+        },
+        "view": {
+          "$ref": "#/$defs/EvaluationView"
+        }
+      },
+      "required": [
+        "view",
+        "regime",
+        "sankoff_exact_match",
+        "sankoff_ned",
+        "loo_ctmc_exact_match",
+        "loo_ctmc_ned",
+        "loo_ctmc_posterior_of_truth"
+      ],
+      "title": "LevelIIReferenceResult",
+      "type": "object"
+    },
+    "LevelISlotReplayResult": {
+      "additionalProperties": false,
+      "description": "Level I slot-level open-inventory counterfactual replay & ledger split check (Patch P1).",
+      "properties": {
+        "complementary_grouping_ambiguity": {
+          "default": false,
+          "title": "Complementary Grouping Ambiguity",
+          "type": "boolean"
+        },
+        "failure_mode": {
+          "$ref": "#/$defs/IdentifiabilityFailureMode",
+          "default": "identifiable"
+        },
+        "fiber_candidates": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Fiber Candidates",
+          "type": "array"
+        },
+        "fiber_size": {
+          "exclusiveMinimum": 0,
+          "title": "Fiber Size",
+          "type": "integer"
+        },
+        "natural_predicate_separable": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Natural Predicate Separable"
+        },
+        "slot_index": {
+          "minimum": 0,
+          "title": "Slot Index",
+          "type": "integer"
+        },
+        "split_ledger_separable": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Split Ledger Separable"
+        },
+        "true_token": {
+          "minLength": 1,
+          "title": "True Token",
+          "type": "string"
+        },
+        "zero_reflex_trigger_count": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Zero Reflex Trigger Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "slot_index",
+        "true_token",
+        "fiber_size",
+        "fiber_candidates"
+      ],
+      "title": "LevelISlotReplayResult",
+      "type": "object"
+    },
+    "ParadigmRecoverabilityComparison": {
+      "additionalProperties": false,
+      "description": "Contrast between citation-only vs. paradigm-assisted proto-form recoverability.",
+      "properties": {
+        "citation_only_fiber_size": {
+          "exclusiveMinimum": 0,
+          "title": "Citation Only Fiber Size",
+          "type": "integer"
+        },
+        "citation_only_loo_ctmc_posterior": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Citation Only Loo Ctmc Posterior",
+          "type": "number"
+        },
+        "paradigm_resolves_ambiguity": {
+          "title": "Paradigm Resolves Ambiguity",
+          "type": "boolean"
+        },
+        "with_paradigms_fiber_size": {
+          "exclusiveMinimum": 0,
+          "title": "With Paradigms Fiber Size",
+          "type": "integer"
+        },
+        "with_paradigms_loo_ctmc_posterior": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "With Paradigms Loo Ctmc Posterior",
+          "type": "number"
+        }
+      },
+      "required": [
+        "citation_only_fiber_size",
+        "with_paradigms_fiber_size",
+        "citation_only_loo_ctmc_posterior",
+        "with_paradigms_loo_ctmc_posterior",
+        "paradigm_resolves_ambiguity"
+      ],
+      "title": "ParadigmRecoverabilityComparison",
+      "type": "object"
+    },
+    "TargetValidity": {
+      "description": "Target binding validity matching downstream `cognate_reconstruction.schemas.historical`.",
+      "enum": [
+        "validated_target",
+        "provisional_proxy",
+        "underdetermined"
+      ],
+      "title": "TargetValidity",
+      "type": "string"
+    },
+    "ViewSliceSummary": {
+      "additionalProperties": false,
+      "description": "Aggregated oracle metrics for one ``(regime, view, subset)`` slice.",
+      "properties": {
+        "binomial_tie_calibration_pvalue": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Binomial Tie Calibration Pvalue"
+        },
+        "failure_mode_counts": {
+          "additionalProperties": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "propertyNames": {
+            "$ref": "#/$defs/IdentifiabilityFailureMode"
+          },
+          "title": "Failure Mode Counts",
+          "type": "object"
+        },
+        "level_0_etymon_identifiable_rate": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Level 0 Etymon Identifiable Rate",
+          "type": "number"
+        },
+        "level_i_bayes_tie_expectation": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Level I Bayes Tie Expectation",
+          "type": "number"
+        },
+        "level_i_consistent_tie_upper_bound": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Level I Consistent Tie Upper Bound",
+          "type": "number"
+        },
+        "level_i_exact_identifiable_rate": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Level I Exact Identifiable Rate",
+          "type": "number"
+        },
+        "level_i_up_to_relabel_rate": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Level I Up To Relabel Rate",
+          "type": "number"
+        },
+        "level_ii_bcubed_f1": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Level Ii Bcubed F1"
+        },
+        "level_ii_directional_naturalness_mean": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Level Ii Directional Naturalness Mean"
+        },
+        "level_ii_hoenigswald_mean": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Level Ii Hoenigswald Mean"
+        },
+        "level_ii_loo_ctmc_exact_rate": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Level Ii Loo Ctmc Exact Rate",
+          "type": "number"
+        },
+        "level_ii_loo_ctmc_mean_ned": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Level Ii Loo Ctmc Mean Ned",
+          "type": "number"
+        },
+        "level_ii_sankoff_exact_rate": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Level Ii Sankoff Exact Rate",
+          "type": "number"
+        },
+        "level_ii_sankoff_mean_ned": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Level Ii Sankoff Mean Ned",
+          "type": "number"
+        },
+        "num_evaluated": {
+          "minimum": 0,
+          "title": "Num Evaluated",
+          "type": "integer"
+        },
+        "paradigm_gain_exact_rate": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Paradigm Gain Exact Rate"
+        },
+        "regime": {
+          "$ref": "#/$defs/EvaluationRegime"
+        },
+        "subset": {
+          "enum": [
+            "all_concepts",
+            "fully_cognate_at_node"
+          ],
+          "title": "Subset",
+          "type": "string"
+        },
+        "view": {
+          "$ref": "#/$defs/EvaluationView"
+        }
+      },
+      "required": [
+        "regime",
+        "view",
+        "subset",
+        "num_evaluated",
+        "level_0_etymon_identifiable_rate",
+        "level_i_exact_identifiable_rate",
+        "level_i_up_to_relabel_rate",
+        "level_i_consistent_tie_upper_bound",
+        "level_i_bayes_tie_expectation",
+        "level_ii_sankoff_exact_rate",
+        "level_ii_sankoff_mean_ned",
+        "level_ii_loo_ctmc_exact_rate",
+        "level_ii_loo_ctmc_mean_ned"
+      ],
+      "title": "ViewSliceSummary",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Serialized `identifiability_oracle.json` (`identifiability-oracle-v1`).",
+  "properties": {
+    "dataset_id": {
+      "minLength": 1,
+      "title": "Dataset Id",
+      "type": "string"
+    },
+    "family_id": {
+      "minLength": 1,
+      "title": "Family Id",
+      "type": "string"
+    },
+    "k_max_alternatives": {
+      "default": 4,
+      "exclusiveMinimum": 0,
+      "title": "K Max Alternatives",
+      "type": "integer"
+    },
+    "level_i_scope_note": {
+      "default": "Level I measures proto-form identifiability conditional on the true regular cascade being known; joint (proto, laws) non-identifiability is measured by Level II reference reconstructors (Sankoff, LOO-CTMC posterior, Hoenigswald, and directional naturalness).",
+      "minLength": 1,
+      "title": "Level I Scope Note",
+      "type": "string"
+    },
+    "records": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ConceptNodeOracleRecord"
+      },
+      "title": "Records",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": "identifiability-oracle-v1",
+      "default": "identifiability-oracle-v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "summaries": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ViewSliceSummary"
+      },
+      "title": "Summaries",
+      "type": "array"
+    }
+  },
+  "required": [
+    "family_id",
+    "dataset_id"
+  ],
+  "title": "IdentifiabilityOracleFile",
+  "type": "object"
+}

@@ -1,0 +1,579 @@
+{
+  "$defs": {
+    "BoundarySlot": {
+      "additionalProperties": false,
+      "description": "First-class morphological boundary (`+` or `-`) anchored after a skeletal slot.",
+      "properties": {
+        "after_slot_index": {
+          "description": "0-based index into WordForm.slots immediately preceding this boundary.",
+          "minimum": 0,
+          "title": "After Slot Index",
+          "type": "integer"
+        },
+        "boundary_id": {
+          "minLength": 1,
+          "title": "Boundary Id",
+          "type": "string"
+        },
+        "left_morph_id": {
+          "minLength": 1,
+          "title": "Left Morph Id",
+          "type": "string"
+        },
+        "right_morph_id": {
+          "minLength": 1,
+          "title": "Right Morph Id",
+          "type": "string"
+        },
+        "symbol": {
+          "enum": [
+            "+",
+            "-"
+          ],
+          "title": "Symbol",
+          "type": "string"
+        }
+      },
+      "required": [
+        "boundary_id",
+        "symbol",
+        "after_slot_index",
+        "left_morph_id",
+        "right_morph_id"
+      ],
+      "title": "BoundarySlot",
+      "type": "object"
+    },
+    "DerivedSyllable": {
+      "additionalProperties": false,
+      "description": "Deterministic syllabic parse (`O/M/N/C`) recomputed after every phonological or fusion step.",
+      "properties": {
+        "coda_slot_ids": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Coda Slot Ids",
+          "type": "array"
+        },
+        "heavy": {
+          "default": false,
+          "title": "Heavy",
+          "type": "boolean"
+        },
+        "medial_slot_ids": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Medial Slot Ids",
+          "type": "array"
+        },
+        "nucleus_slot_ids": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Nucleus Slot Ids",
+          "type": "array"
+        },
+        "onset_slot_ids": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Onset Slot Ids",
+          "type": "array"
+        },
+        "stressed": {
+          "default": false,
+          "title": "Stressed",
+          "type": "boolean"
+        },
+        "syllable_index": {
+          "minimum": 0,
+          "title": "Syllable Index",
+          "type": "integer"
+        },
+        "tone_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tone Id"
+        }
+      },
+      "required": [
+        "syllable_index",
+        "nucleus_slot_ids"
+      ],
+      "title": "DerivedSyllable",
+      "type": "object"
+    },
+    "InflectionalParadigm": {
+      "additionalProperties": false,
+      "description": "1–6 cell inflectional paradigm tracking stem allomorphy, leveling, and citation shifts.",
+      "properties": {
+        "cells": {
+          "items": {
+            "$ref": "#/$defs/ParadigmCell"
+          },
+          "maxItems": 6,
+          "minItems": 1,
+          "title": "Cells",
+          "type": "array"
+        },
+        "citation_cell_id": {
+          "minLength": 1,
+          "title": "Citation Cell Id",
+          "type": "string"
+        },
+        "concept_id": {
+          "minLength": 1,
+          "title": "Concept Id",
+          "type": "string"
+        },
+        "paradigm_id": {
+          "minLength": 1,
+          "title": "Paradigm Id",
+          "type": "string"
+        },
+        "pos": {
+          "$ref": "#/$defs/PartOfSpeech"
+        },
+        "stem_etymon_id": {
+          "minLength": 1,
+          "title": "Stem Etymon Id",
+          "type": "string"
+        },
+        "variety_id": {
+          "minLength": 1,
+          "title": "Variety Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "paradigm_id",
+        "variety_id",
+        "concept_id",
+        "pos",
+        "stem_etymon_id",
+        "citation_cell_id",
+        "cells"
+      ],
+      "title": "InflectionalParadigm",
+      "type": "object"
+    },
+    "Morph": {
+      "additionalProperties": false,
+      "description": "Morpheme-level metadata linked by `morph_id` to `SegSlot`s and `BoundarySlot`s.",
+      "properties": {
+        "donor_node_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Donor Node Id"
+        },
+        "etymon_id": {
+          "minLength": 1,
+          "title": "Etymon Id",
+          "type": "string"
+        },
+        "gloss": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Gloss"
+        },
+        "is_borrowed": {
+          "default": false,
+          "title": "Is Borrowed",
+          "type": "boolean"
+        },
+        "morph_id": {
+          "minLength": 1,
+          "title": "Morph Id",
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/MorphRole",
+          "default": "root"
+        }
+      },
+      "required": [
+        "morph_id",
+        "etymon_id"
+      ],
+      "title": "Morph",
+      "type": "object"
+    },
+    "MorphRole": {
+      "description": "Structural role of a morpheme inside a word form.",
+      "enum": [
+        "root",
+        "prefix",
+        "suffix",
+        "infix",
+        "reduplicant",
+        "compound_stem"
+      ],
+      "title": "MorphRole",
+      "type": "string"
+    },
+    "MorphologyProfile": {
+      "description": "Morphological typology controlling paradigm cell counts and fusion dynamics.",
+      "enum": [
+        "isolating",
+        "agglutinative",
+        "fusional"
+      ],
+      "title": "MorphologyProfile",
+      "type": "string"
+    },
+    "ParadigmCell": {
+      "additionalProperties": false,
+      "description": "One inflected cell inside a noun or verb paradigm.",
+      "properties": {
+        "cell_id": {
+          "minLength": 1,
+          "title": "Cell Id",
+          "type": "string"
+        },
+        "features": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Features",
+          "type": "array"
+        },
+        "form": {
+          "$ref": "#/$defs/WordForm"
+        },
+        "is_citation": {
+          "default": false,
+          "title": "Is Citation",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "cell_id",
+        "form"
+      ],
+      "title": "ParadigmCell",
+      "type": "object"
+    },
+    "PartOfSpeech": {
+      "description": "Lexical part-of-speech classes governing paradigm attachment and replacement stability.",
+      "enum": [
+        "noun",
+        "verb",
+        "adjective",
+        "function"
+      ],
+      "title": "PartOfSpeech",
+      "type": "string"
+    },
+    "SegSlot": {
+      "additionalProperties": false,
+      "description": "One linear skeletal segmental slot in the Orthogonal Annotation-Graph word spine.",
+      "properties": {
+        "features": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "enum": [
+                  "+",
+                  "-",
+                  "0"
+                ],
+                "type": "string"
+              },
+              "propertyNames": {
+                "minLength": 1
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Features"
+        },
+        "is_borrowed": {
+          "default": false,
+          "title": "Is Borrowed",
+          "type": "boolean"
+        },
+        "morph_id": {
+          "minLength": 1,
+          "title": "Morph Id",
+          "type": "string"
+        },
+        "origin_etymon_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Origin Etymon Id"
+        },
+        "slot_id": {
+          "minLength": 1,
+          "title": "Slot Id",
+          "type": "string"
+        },
+        "symbol": {
+          "minLength": 1,
+          "title": "Symbol",
+          "type": "string"
+        }
+      },
+      "required": [
+        "slot_id",
+        "symbol",
+        "morph_id"
+      ],
+      "title": "SegSlot",
+      "type": "object"
+    },
+    "ToneAuto": {
+      "additionalProperties": false,
+      "description": "Autosegmental H/M/L tone sequence docked to a nucleus slot with Chao realization.",
+      "properties": {
+        "docked_nucleus_slot_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Docked Nucleus Slot Id"
+        },
+        "surface_chao": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Surface Chao"
+        },
+        "targets": {
+          "items": {
+            "enum": [
+              "H",
+              "M",
+              "L"
+            ],
+            "type": "string"
+          },
+          "maxItems": 3,
+          "minItems": 1,
+          "title": "Targets",
+          "type": "array"
+        },
+        "tone_category": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tone Category"
+        },
+        "tone_id": {
+          "minLength": 1,
+          "title": "Tone Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tone_id",
+        "targets"
+      ],
+      "title": "ToneAuto",
+      "type": "object"
+    },
+    "WordForm": {
+      "additionalProperties": false,
+      "description": "Complete orthogonal annotation-graph representation of one word form at a tree node.",
+      "properties": {
+        "boundaries": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/BoundarySlot"
+          },
+          "title": "Boundaries",
+          "type": "array"
+        },
+        "cell_id": {
+          "default": "citation",
+          "minLength": 1,
+          "title": "Cell Id",
+          "type": "string"
+        },
+        "concept_id": {
+          "minLength": 1,
+          "title": "Concept Id",
+          "type": "string"
+        },
+        "etymon_id": {
+          "minLength": 1,
+          "title": "Etymon Id",
+          "type": "string"
+        },
+        "form_id": {
+          "minLength": 1,
+          "title": "Form Id",
+          "type": "string"
+        },
+        "has_noise": {
+          "default": false,
+          "title": "Has Noise",
+          "type": "boolean"
+        },
+        "is_loan": {
+          "default": false,
+          "title": "Is Loan",
+          "type": "boolean"
+        },
+        "loan_event_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Loan Event Id"
+        },
+        "morphs": {
+          "items": {
+            "$ref": "#/$defs/Morph"
+          },
+          "minItems": 1,
+          "title": "Morphs",
+          "type": "array"
+        },
+        "slots": {
+          "items": {
+            "$ref": "#/$defs/SegSlot"
+          },
+          "minItems": 1,
+          "title": "Slots",
+          "type": "array"
+        },
+        "syllables": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/DerivedSyllable"
+          },
+          "title": "Syllables",
+          "type": "array"
+        },
+        "tones": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ToneAuto"
+          },
+          "title": "Tones",
+          "type": "array"
+        },
+        "variety_id": {
+          "minLength": 1,
+          "title": "Variety Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "form_id",
+        "variety_id",
+        "concept_id",
+        "slots",
+        "morphs",
+        "etymon_id"
+      ],
+      "title": "WordForm",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Serialized `truth/paradigms.json`.",
+  "properties": {
+    "family_id": {
+      "minLength": 1,
+      "title": "Family Id",
+      "type": "string"
+    },
+    "morphology_profile": {
+      "$ref": "#/$defs/MorphologyProfile"
+    },
+    "paradigms": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/InflectionalParadigm"
+      },
+      "title": "Paradigms",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": "synthphylo-truth-v1",
+      "default": "synthphylo-truth-v1",
+      "title": "Schema Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "family_id",
+    "morphology_profile"
+  ],
+  "title": "ParadigmTableTruth",
+  "type": "object"
+}

@@ -1,0 +1,701 @@
+{
+  "$defs": {
+    "BorrowingConfig": {
+      "additionalProperties": false,
+      "description": "ContacTrees contemporaneous horizontal borrowing calibrated to WOLD/Bowern/IE.",
+      "properties": {
+        "cryptic_loan_age_fraction": {
+          "default": 0.35,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Cryptic Loan Age Fraction",
+          "type": "number"
+        },
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "external_substrate_rate_per_100_ky": {
+          "default": 0.35,
+          "minimum": 0.0,
+          "title": "External Substrate Rate Per 100 Ky",
+          "type": "number"
+        },
+        "loan_cognacy_mode": {
+          "$ref": "#/$defs/LoanCognacyMode",
+          "default": "stratified"
+        },
+        "lognormal_mu": {
+          "default": 0.4054651081081644,
+          "title": "Lognormal Mu",
+          "type": "number"
+        },
+        "lognormal_sigma": {
+          "default": 1.0,
+          "minimum": 0.0,
+          "title": "Lognormal Sigma",
+          "type": "number"
+        },
+        "nativize_segments": {
+          "default": true,
+          "title": "Nativize Segments",
+          "type": "boolean"
+        },
+        "spatial_decay_scale": {
+          "default": 2.5,
+          "exclusiveMinimum": 0.0,
+          "title": "Spatial Decay Scale",
+          "type": "number"
+        }
+      },
+      "title": "BorrowingConfig",
+      "type": "object"
+    },
+    "EvaluationRegime": {
+      "description": "Scope of observed descendant/outgroup data exposed to a blind reconstructor.",
+      "enum": [
+        "blind_observed__subtree_only",
+        "blind_observed__with_outgroups",
+        "oracle_cognacy"
+      ],
+      "title": "EvaluationRegime",
+      "type": "string"
+    },
+    "EvaluationView": {
+      "description": "Evaluator-matched token projection views published by the identifiability oracle.",
+      "enum": [
+        "raw_tokens",
+        "segmental_only",
+        "boundary_stripped_relabel"
+      ],
+      "title": "EvaluationView",
+      "type": "string"
+    },
+    "GeographyRateConfig": {
+      "additionalProperties": false,
+      "description": "Bounded 2D Ornstein-Uhlenbeck habitat, island jumps, and shifted lognormal clock.\n\nBranch evolutionary rates follow the shifted lognormal hyperdistribution:\n``log r_e ~ Normal(mu_0 - beta_iso * s_e, sigma_clock^2)``, optionally\nmean-normalized across contemporaneous branches. Coordinates stay strictly\ninternal / in ``truth/`` and are never exposed in blind ``languages.csv``.",
+      "properties": {
+        "beta_iso": {
+          "default": 0.45,
+          "minimum": 0.0,
+          "title": "Beta Iso",
+          "type": "number"
+        },
+        "contact_bandwidth": {
+          "default": 2.5,
+          "exclusiveMinimum": 0.0,
+          "title": "Contact Bandwidth",
+          "type": "number"
+        },
+        "domain_radius": {
+          "default": 10.0,
+          "exclusiveMinimum": 0.0,
+          "title": "Domain Radius",
+          "type": "number"
+        },
+        "expose_geography_in_truth": {
+          "default": true,
+          "title": "Expose Geography In Truth",
+          "type": "boolean"
+        },
+        "island_jump_distance": {
+          "default": 6.0,
+          "minimum": 0.0,
+          "title": "Island Jump Distance",
+          "type": "number"
+        },
+        "island_jump_probability": {
+          "default": 0.12,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Island Jump Probability",
+          "type": "number"
+        },
+        "mean_preserving_rate_norm": {
+          "default": true,
+          "title": "Mean Preserving Rate Norm",
+          "type": "boolean"
+        },
+        "mu_0": {
+          "default": 0.0,
+          "title": "Mu 0",
+          "type": "number"
+        },
+        "ou_sigma": {
+          "default": 1.2,
+          "exclusiveMinimum": 0.0,
+          "title": "Ou Sigma",
+          "type": "number"
+        },
+        "ou_theta": {
+          "default": 0.35,
+          "exclusiveMinimum": 0.0,
+          "title": "Ou Theta",
+          "type": "number"
+        },
+        "sigma_clock": {
+          "default": 0.35,
+          "minimum": 0.0,
+          "title": "Sigma Clock",
+          "type": "number"
+        }
+      },
+      "title": "GeographyRateConfig",
+      "type": "object"
+    },
+    "LexiconConfig": {
+      "additionalProperties": false,
+      "description": "Core concept wordlist, 3x latent semantic-shift pool, and synonymy parameters.",
+      "properties": {
+        "base_replacement_rate_per_ky": {
+          "default": 0.14,
+          "minimum": 0.0,
+          "title": "Base Replacement Rate Per Ky",
+          "type": "number"
+        },
+        "debug_glosses": {
+          "default": false,
+          "title": "Debug Glosses",
+          "type": "boolean"
+        },
+        "latent_pool_multiplier": {
+          "default": 3,
+          "maximum": 10,
+          "minimum": 1,
+          "title": "Latent Pool Multiplier",
+          "type": "integer"
+        },
+        "num_core_concepts": {
+          "default": 100,
+          "maximum": 1000,
+          "minimum": 10,
+          "title": "Num Core Concepts",
+          "type": "integer"
+        },
+        "shift_prob_coinage": {
+          "default": 0.1,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Shift Prob Coinage",
+          "type": "number"
+        },
+        "shift_prob_compound": {
+          "default": 0.25,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Shift Prob Compound",
+          "type": "number"
+        },
+        "shift_prob_pool": {
+          "default": 0.65,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Shift Prob Pool",
+          "type": "number"
+        },
+        "synonymy_rate": {
+          "default": 0.0724,
+          "maximum": 0.5,
+          "minimum": 0.0,
+          "title": "Synonymy Rate",
+          "type": "number"
+        }
+      },
+      "title": "LexiconConfig",
+      "type": "object"
+    },
+    "LoanCognacyMode": {
+      "description": "How horizontal loans are coded in CLDF `CognateTable.Cognateset_ID`.",
+      "enum": [
+        "stratified",
+        "always_separate",
+        "always_lumped",
+        "flagged_doubt"
+      ],
+      "title": "LoanCognacyMode",
+      "type": "string"
+    },
+    "MorphologyConfig": {
+      "additionalProperties": false,
+      "description": "4–6-cell noun/verb inflectional paradigms, fusion, leveling, and citation shifts.",
+      "properties": {
+        "affix_innovation_rate_per_ky": {
+          "default": 0.35,
+          "minimum": 0.0,
+          "title": "Affix Innovation Rate Per Ky",
+          "type": "number"
+        },
+        "analogical_leveling_rate_per_ky": {
+          "default": 0.4,
+          "minimum": 0.0,
+          "title": "Analogical Leveling Rate Per Ky",
+          "type": "number"
+        },
+        "boundary_fusion_rate_per_ky": {
+          "default": 0.3,
+          "minimum": 0.0,
+          "title": "Boundary Fusion Rate Per Ky",
+          "type": "number"
+        },
+        "citation_shift_rate_per_ky": {
+          "default": 0.12,
+          "minimum": 0.0,
+          "title": "Citation Shift Rate Per Ky",
+          "type": "number"
+        },
+        "export_paradigms": {
+          "default": false,
+          "title": "Export Paradigms",
+          "type": "boolean"
+        },
+        "noun_paradigm_cells": {
+          "default": 4,
+          "maximum": 6,
+          "minimum": 1,
+          "title": "Noun Paradigm Cells",
+          "type": "integer"
+        },
+        "profile": {
+          "$ref": "#/$defs/MorphologyProfile",
+          "default": "agglutinative"
+        },
+        "reduplication_rate_per_ky": {
+          "default": 0.08,
+          "minimum": 0.0,
+          "title": "Reduplication Rate Per Ky",
+          "type": "number"
+        },
+        "verb_paradigm_cells": {
+          "default": 5,
+          "maximum": 6,
+          "minimum": 1,
+          "title": "Verb Paradigm Cells",
+          "type": "integer"
+        }
+      },
+      "title": "MorphologyConfig",
+      "type": "object"
+    },
+    "MorphologyProfile": {
+      "description": "Morphological typology controlling paradigm cell counts and fusion dynamics.",
+      "enum": [
+        "isolating",
+        "agglutinative",
+        "fusional"
+      ],
+      "title": "MorphologyProfile",
+      "type": "string"
+    },
+    "NoiseConfig": {
+      "additionalProperties": false,
+      "description": "Leaf/diffusion micro-noise presets (`sterile`, `light_default`, `fieldwork_noisy`).",
+      "properties": {
+        "cognate_lumping_error_rate": {
+          "default": 0.003,
+          "maximum": 0.2,
+          "minimum": 0.0,
+          "title": "Cognate Lumping Error Rate",
+          "type": "number"
+        },
+        "leaf_word_noise_rate": {
+          "default": 0.025,
+          "maximum": 0.5,
+          "minimum": 0.0,
+          "title": "Leaf Word Noise Rate",
+          "type": "number"
+        },
+        "level": {
+          "$ref": "#/$defs/NoiseLevel",
+          "default": "light_default"
+        },
+        "lexical_diffusion_exception_rate": {
+          "default": 0.012,
+          "maximum": 0.5,
+          "minimum": 0.0,
+          "title": "Lexical Diffusion Exception Rate",
+          "type": "number"
+        },
+        "transcription_slip_rate": {
+          "default": 0.01,
+          "maximum": 0.5,
+          "minimum": 0.0,
+          "title": "Transcription Slip Rate",
+          "type": "number"
+        }
+      },
+      "title": "NoiseConfig",
+      "type": "object"
+    },
+    "NoiseLevel": {
+      "description": "Leaf/diffusion micro-noise intensity preset.",
+      "enum": [
+        "sterile",
+        "light_default",
+        "fieldwork_noisy"
+      ],
+      "title": "NoiseLevel",
+      "type": "string"
+    },
+    "OracleConfig": {
+      "additionalProperties": false,
+      "description": "Multi-level identifiability oracle configuration.",
+      "properties": {
+        "compute_level_ii": {
+          "default": true,
+          "title": "Compute Level Ii",
+          "type": "boolean"
+        },
+        "compute_paradigm_comparison": {
+          "default": true,
+          "title": "Compute Paradigm Comparison",
+          "type": "boolean"
+        },
+        "default_adapter_regime": {
+          "$ref": "#/$defs/EvaluationRegime",
+          "default": "blind_observed__subtree_only"
+        },
+        "default_adapter_view": {
+          "$ref": "#/$defs/EvaluationView",
+          "default": "raw_tokens"
+        },
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "k_max_alternatives": {
+          "default": 4,
+          "maximum": 16,
+          "minimum": 1,
+          "title": "K Max Alternatives",
+          "type": "integer"
+        },
+        "max_zero_reflex_subset": {
+          "default": 4,
+          "maximum": 8,
+          "minimum": 0,
+          "title": "Max Zero Reflex Subset",
+          "type": "integer"
+        }
+      },
+      "title": "OracleConfig",
+      "type": "object"
+    },
+    "PhonologyConfig": {
+      "additionalProperties": false,
+      "description": "Root inventory bounds, per-family rule-family Dirichlet, and Wedel homeostasis.",
+      "properties": {
+        "chain_shift_probability": {
+          "default": 0.22,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Chain Shift Probability",
+          "type": "number"
+        },
+        "consonant_inventory_max": {
+          "default": 32,
+          "maximum": 100,
+          "minimum": 8,
+          "title": "Consonant Inventory Max",
+          "type": "integer"
+        },
+        "consonant_inventory_min": {
+          "default": 14,
+          "maximum": 80,
+          "minimum": 6,
+          "title": "Consonant Inventory Min",
+          "type": "integer"
+        },
+        "dirichlet_concentration": {
+          "default": 1.5,
+          "exclusiveMinimum": 0.0,
+          "title": "Dirichlet Concentration",
+          "type": "number"
+        },
+        "erosion_compounding_threshold_segments": {
+          "default": 2.8,
+          "minimum": 1.5,
+          "title": "Erosion Compounding Threshold Segments",
+          "type": "number"
+        },
+        "homeostasis_max_inventory": {
+          "default": 65,
+          "minimum": 15,
+          "title": "Homeostasis Max Inventory",
+          "type": "integer"
+        },
+        "homeostasis_min_consonants": {
+          "default": 10,
+          "minimum": 5,
+          "title": "Homeostasis Min Consonants",
+          "type": "integer"
+        },
+        "homeostasis_min_vowels": {
+          "default": 3,
+          "minimum": 2,
+          "title": "Homeostasis Min Vowels",
+          "type": "integer"
+        },
+        "rule_family_alpha": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "exclusiveMinimum": 0.0,
+                "type": "number"
+              },
+              "propertyNames": {
+                "$ref": "#/$defs/RuleFamily"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Rule Family Alpha"
+        },
+        "rule_rate_per_ky": {
+          "default": 3.0,
+          "maximum": 30.0,
+          "minimum": 0.0,
+          "title": "Rule Rate Per Ky",
+          "type": "number"
+        },
+        "vowel_inventory_max": {
+          "default": 10,
+          "maximum": 35,
+          "minimum": 3,
+          "title": "Vowel Inventory Max",
+          "type": "integer"
+        },
+        "vowel_inventory_min": {
+          "default": 4,
+          "maximum": 30,
+          "minimum": 3,
+          "title": "Vowel Inventory Min",
+          "type": "integer"
+        },
+        "wedel_functional_load_strength": {
+          "default": 0.65,
+          "maximum": 5.0,
+          "minimum": 0.0,
+          "title": "Wedel Functional Load Strength",
+          "type": "number"
+        }
+      },
+      "title": "PhonologyConfig",
+      "type": "object"
+    },
+    "PresetName": {
+      "description": "Built-in typological and benchmark simulation presets.",
+      "enum": [
+        "standard",
+        "icelandic_isolate",
+        "tonal_sinosphere",
+        "fusional_paradigmatic",
+        "high_contact_sprachbund",
+        "golden_fixture"
+      ],
+      "title": "PresetName",
+      "type": "string"
+    },
+    "ProsodyToneConfig": {
+      "additionalProperties": false,
+      "description": "Stress, 3-stage tonogenesis/registrogenesis, and autosegmental tone docking.",
+      "properties": {
+        "float_dock_direction": {
+          "default": "left",
+          "enum": [
+            "left",
+            "right"
+          ],
+          "title": "Float Dock Direction",
+          "type": "string"
+        },
+        "initial_tonal": {
+          "default": false,
+          "title": "Initial Tonal",
+          "type": "boolean"
+        },
+        "initial_tone_count": {
+          "default": 0,
+          "maximum": 8,
+          "minimum": 0,
+          "title": "Initial Tone Count",
+          "type": "integer"
+        },
+        "max_targets_per_tbu": {
+          "default": 3,
+          "maximum": 3,
+          "minimum": 1,
+          "title": "Max Targets Per Tbu",
+          "type": "integer"
+        },
+        "registrogenesis_probability": {
+          "default": 0.15,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Registrogenesis Probability",
+          "type": "number"
+        },
+        "stress_system": {
+          "default": "penultimate",
+          "enum": [
+            "initial",
+            "penultimate",
+            "final",
+            "weight_sensitive",
+            "none"
+          ],
+          "title": "Stress System",
+          "type": "string"
+        },
+        "tone_contour_drift_rate": {
+          "default": 0.25,
+          "minimum": 0.0,
+          "title": "Tone Contour Drift Rate",
+          "type": "number"
+        },
+        "tonogenesis_probability": {
+          "default": 0.2,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Tonogenesis Probability",
+          "type": "number"
+        }
+      },
+      "title": "ProsodyToneConfig",
+      "type": "object"
+    },
+    "RuleFamily": {
+      "description": "Eight feature-algebraic diachronic rule families for Dirichlet family propensities.",
+      "enum": [
+        "lenition",
+        "fortition",
+        "palatalization",
+        "assimilation",
+        "vowel_shift",
+        "deletion_epenthesis",
+        "merger_split",
+        "prosody_tonogenesis"
+      ],
+      "title": "RuleFamily",
+      "type": "string"
+    },
+    "TreeConfig": {
+      "additionalProperties": false,
+      "description": "Time-calibrated phylogeny and polytomy parameters.",
+      "properties": {
+        "birth_rate": {
+          "default": 0.8,
+          "exclusiveMinimum": 0.0,
+          "title": "Birth Rate",
+          "type": "number"
+        },
+        "death_rate": {
+          "default": 0.2,
+          "minimum": 0.0,
+          "title": "Death Rate",
+          "type": "number"
+        },
+        "include_outgroup": {
+          "default": false,
+          "title": "Include Outgroup",
+          "type": "boolean"
+        },
+        "max_polytomy_degree": {
+          "default": 4,
+          "maximum": 8,
+          "minimum": 3,
+          "title": "Max Polytomy Degree",
+          "type": "integer"
+        },
+        "min_branch_length_ky": {
+          "default": 0.15,
+          "exclusiveMinimum": 0.0,
+          "title": "Min Branch Length Ky",
+          "type": "number"
+        },
+        "num_leaves": {
+          "default": 12,
+          "maximum": 200,
+          "minimum": 3,
+          "title": "Num Leaves",
+          "type": "integer"
+        },
+        "polytomy_probability": {
+          "default": 0.08,
+          "maximum": 0.5,
+          "minimum": 0.0,
+          "title": "Polytomy Probability",
+          "type": "number"
+        },
+        "root_depth_ky": {
+          "default": 4.0,
+          "exclusiveMinimum": 0.1,
+          "maximum": 20.0,
+          "title": "Root Depth Ky",
+          "type": "number"
+        }
+      },
+      "title": "TreeConfig",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Complete immutable configuration for one SynthPhylo synthetic family generation run.",
+  "properties": {
+    "borrowing": {
+      "$ref": "#/$defs/BorrowingConfig"
+    },
+    "emit_workbench_payload": {
+      "default": false,
+      "title": "Emit Workbench Payload",
+      "type": "boolean"
+    },
+    "family_id": {
+      "default": "SYNTH_FAM_001",
+      "minLength": 1,
+      "title": "Family Id",
+      "type": "string"
+    },
+    "geography_rate": {
+      "$ref": "#/$defs/GeographyRateConfig"
+    },
+    "lexicon": {
+      "$ref": "#/$defs/LexiconConfig"
+    },
+    "morphology": {
+      "$ref": "#/$defs/MorphologyConfig"
+    },
+    "noise": {
+      "$ref": "#/$defs/NoiseConfig"
+    },
+    "oracle": {
+      "$ref": "#/$defs/OracleConfig"
+    },
+    "phonology": {
+      "$ref": "#/$defs/PhonologyConfig"
+    },
+    "preset": {
+      "$ref": "#/$defs/PresetName",
+      "default": "standard"
+    },
+    "prosody_tone": {
+      "$ref": "#/$defs/ProsodyToneConfig"
+    },
+    "seed": {
+      "default": 42,
+      "minimum": 0,
+      "title": "Seed",
+      "type": "integer"
+    },
+    "tree": {
+      "$ref": "#/$defs/TreeConfig"
+    }
+  },
+  "title": "SimulationConfig",
+  "type": "object"
+}

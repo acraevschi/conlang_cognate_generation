@@ -1,0 +1,151 @@
+{
+  "$defs": {
+    "DerivationEdge": {
+      "additionalProperties": false,
+      "description": "Directed multi-tier position-derivation edge recording exact slot/tone ancestry.",
+      "properties": {
+        "branch_id": {
+          "minLength": 1,
+          "title": "Branch Id",
+          "type": "string"
+        },
+        "edge_id": {
+          "minLength": 1,
+          "title": "Edge Id",
+          "type": "string"
+        },
+        "event_id": {
+          "minLength": 1,
+          "title": "Event Id",
+          "type": "string"
+        },
+        "note": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Note"
+        },
+        "source_form_id": {
+          "minLength": 1,
+          "title": "Source Form Id",
+          "type": "string"
+        },
+        "source_slot_ids": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Source Slot Ids",
+          "type": "array"
+        },
+        "source_tone_ids": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Source Tone Ids",
+          "type": "array"
+        },
+        "tag": {
+          "$ref": "#/$defs/EdgeTag"
+        },
+        "target_form_id": {
+          "minLength": 1,
+          "title": "Target Form Id",
+          "type": "string"
+        },
+        "target_slot_ids": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Target Slot Ids",
+          "type": "array"
+        },
+        "target_tone_ids": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Target Tone Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "edge_id",
+        "branch_id",
+        "event_id",
+        "tag",
+        "source_form_id",
+        "target_form_id"
+      ],
+      "title": "DerivationEdge",
+      "type": "object"
+    },
+    "EdgeTag": {
+      "description": "All vertical derivation-DAG edge tags linking parent and child forms/slots.",
+      "enum": [
+        "COPY",
+        "SUB",
+        "DEL",
+        "INS",
+        "COAL",
+        "SPLIT",
+        "META",
+        "TRANSPHON",
+        "COMP_LEN",
+        "REDOCK",
+        "FUSION",
+        "AFFIX",
+        "COMPOUND",
+        "REDUP",
+        "ANALOGY",
+        "CITATION_SHIFT",
+        "SEM_SHIFT",
+        "LOAN",
+        "NOISE"
+      ],
+      "title": "EdgeTag",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Serialized `truth/derivation_traces.json`.",
+  "properties": {
+    "edges": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/DerivationEdge"
+      },
+      "title": "Edges",
+      "type": "array"
+    },
+    "family_id": {
+      "minLength": 1,
+      "title": "Family Id",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "synthphylo-truth-v1",
+      "default": "synthphylo-truth-v1",
+      "title": "Schema Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "family_id"
+  ],
+  "title": "DerivationTracesTruthFile",
+  "type": "object"
+}

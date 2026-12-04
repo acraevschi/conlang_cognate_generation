@@ -1,0 +1,378 @@
+{
+  "$defs": {
+    "EvaluationRegime": {
+      "description": "Scope of observed descendant/outgroup data exposed to a blind reconstructor.",
+      "enum": [
+        "blind_observed__subtree_only",
+        "blind_observed__with_outgroups",
+        "oracle_cognacy"
+      ],
+      "title": "EvaluationRegime",
+      "type": "string"
+    },
+    "EvaluationView": {
+      "description": "Evaluator-matched token projection views published by the identifiability oracle.",
+      "enum": [
+        "raw_tokens",
+        "segmental_only",
+        "boundary_stripped_relabel"
+      ],
+      "title": "EvaluationView",
+      "type": "string"
+    },
+    "GoldEvidenceKind": {
+      "description": "Provenance kind for gold historical forms (verbatim match with downstream).",
+      "enum": [
+        "attested",
+        "reconstructed",
+        "synthetic"
+      ],
+      "title": "GoldEvidenceKind",
+      "type": "string"
+    },
+    "MorphRole": {
+      "description": "Structural role of a morpheme inside a word form.",
+      "enum": [
+        "root",
+        "prefix",
+        "suffix",
+        "infix",
+        "reduplicant",
+        "compound_stem"
+      ],
+      "title": "MorphRole",
+      "type": "string"
+    },
+    "MorphemeSliceTruth": {
+      "additionalProperties": false,
+      "description": "1-based inclusive morpheme slice covering all non-boundary tokens including tones.",
+      "properties": {
+        "end_index": {
+          "exclusiveMinimum": 0,
+          "title": "End Index",
+          "type": "integer"
+        },
+        "etymon_id": {
+          "minLength": 1,
+          "title": "Etymon Id",
+          "type": "string"
+        },
+        "morph_id": {
+          "minLength": 1,
+          "title": "Morph Id",
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/MorphRole",
+          "default": "root"
+        },
+        "start_index": {
+          "exclusiveMinimum": 0,
+          "title": "Start Index",
+          "type": "integer"
+        },
+        "tokens": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Tokens",
+          "type": "array"
+        }
+      },
+      "required": [
+        "morph_id",
+        "etymon_id",
+        "start_index",
+        "end_index",
+        "tokens"
+      ],
+      "title": "MorphemeSliceTruth",
+      "type": "object"
+    },
+    "NodeGeographyTruth": {
+      "additionalProperties": false,
+      "description": "Internal-only 2D OU coordinates, isolation score, and realized clock multiplier.",
+      "properties": {
+        "branch_rate_multiplier": {
+          "exclusiveMinimum": 0.0,
+          "title": "Branch Rate Multiplier",
+          "type": "number"
+        },
+        "island_jump": {
+          "default": false,
+          "title": "Island Jump",
+          "type": "boolean"
+        },
+        "isolation_score": {
+          "title": "Isolation Score",
+          "type": "number"
+        },
+        "node_id": {
+          "minLength": 1,
+          "title": "Node Id",
+          "type": "string"
+        },
+        "time_from_root_ky": {
+          "minimum": 0.0,
+          "title": "Time From Root Ky",
+          "type": "number"
+        },
+        "x": {
+          "title": "X",
+          "type": "number"
+        },
+        "y": {
+          "title": "Y",
+          "type": "number"
+        }
+      },
+      "required": [
+        "node_id",
+        "time_from_root_ky",
+        "x",
+        "y",
+        "isolation_score",
+        "branch_rate_multiplier"
+      ],
+      "title": "NodeGeographyTruth",
+      "type": "object"
+    },
+    "ProtoFormTruth": {
+      "additionalProperties": false,
+      "description": "Ground-truth proto-form at an internal tree node with tone-inclusive morpheme slices.",
+      "properties": {
+        "cell_id": {
+          "default": "citation",
+          "minLength": 1,
+          "title": "Cell Id",
+          "type": "string"
+        },
+        "concept_id": {
+          "minLength": 1,
+          "title": "Concept Id",
+          "type": "string"
+        },
+        "etymon_id": {
+          "minLength": 1,
+          "title": "Etymon Id",
+          "type": "string"
+        },
+        "form_id": {
+          "minLength": 1,
+          "title": "Form Id",
+          "type": "string"
+        },
+        "gold_evidence_kind": {
+          "$ref": "#/$defs/GoldEvidenceKind",
+          "default": "synthetic"
+        },
+        "morpheme_slices": {
+          "items": {
+            "$ref": "#/$defs/MorphemeSliceTruth"
+          },
+          "minItems": 1,
+          "title": "Morpheme Slices",
+          "type": "array"
+        },
+        "node_id": {
+          "minLength": 1,
+          "title": "Node Id",
+          "type": "string"
+        },
+        "tokens": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Tokens",
+          "type": "array"
+        },
+        "validity_by_view": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ViewValidityRecord"
+          },
+          "title": "Validity By View",
+          "type": "array"
+        }
+      },
+      "required": [
+        "form_id",
+        "node_id",
+        "concept_id",
+        "tokens",
+        "morpheme_slices",
+        "etymon_id"
+      ],
+      "title": "ProtoFormTruth",
+      "type": "object"
+    },
+    "TargetValidity": {
+      "description": "Target binding validity matching downstream `cognate_reconstruction.schemas.historical`.",
+      "enum": [
+        "validated_target",
+        "provisional_proxy",
+        "underdetermined"
+      ],
+      "title": "TargetValidity",
+      "type": "string"
+    },
+    "ViewValidityRecord": {
+      "additionalProperties": false,
+      "description": "Target validity keyed by ``(regime, view)`` with up to ``K_max`` tie alternatives.",
+      "properties": {
+        "note": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Note"
+        },
+        "regime": {
+          "$ref": "#/$defs/EvaluationRegime"
+        },
+        "tie_alternatives": {
+          "default": [],
+          "items": {
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": "Tie Alternatives",
+          "type": "array"
+        },
+        "validity": {
+          "$ref": "#/$defs/TargetValidity"
+        },
+        "view": {
+          "$ref": "#/$defs/EvaluationView"
+        }
+      },
+      "required": [
+        "regime",
+        "view",
+        "validity"
+      ],
+      "title": "ViewValidityRecord",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Serialized `truth/proto_lexicons.json`.",
+  "properties": {
+    "blind_cognateset_map": {
+      "additionalProperties": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "propertyNames": {
+        "minLength": 1
+      },
+      "title": "Blind Cognateset Map",
+      "type": "object"
+    },
+    "blind_form_id_map": {
+      "additionalProperties": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "propertyNames": {
+        "minLength": 1
+      },
+      "title": "Blind Form Id Map",
+      "type": "object"
+    },
+    "dataset_id": {
+      "minLength": 1,
+      "title": "Dataset Id",
+      "type": "string"
+    },
+    "family_id": {
+      "minLength": 1,
+      "title": "Family Id",
+      "type": "string"
+    },
+    "newick": {
+      "minLength": 1,
+      "title": "Newick",
+      "type": "string"
+    },
+    "node_geographies": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/NodeGeographyTruth"
+      },
+      "title": "Node Geographies",
+      "type": "array"
+    },
+    "node_inventories": {
+      "additionalProperties": {
+        "items": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "propertyNames": {
+        "minLength": 1
+      },
+      "title": "Node Inventories",
+      "type": "object"
+    },
+    "node_tone_realizations": {
+      "additionalProperties": {
+        "additionalProperties": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "propertyNames": {
+          "minLength": 1
+        },
+        "type": "object"
+      },
+      "propertyNames": {
+        "minLength": 1
+      },
+      "title": "Node Tone Realizations",
+      "type": "object"
+    },
+    "proto_forms": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ProtoFormTruth"
+      },
+      "title": "Proto Forms",
+      "type": "array"
+    },
+    "root_node_id": {
+      "minLength": 1,
+      "title": "Root Node Id",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "synthphylo-truth-v1",
+      "default": "synthphylo-truth-v1",
+      "title": "Schema Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "family_id",
+    "dataset_id",
+    "root_node_id",
+    "newick"
+  ],
+  "title": "ProtoLexiconTruthFile",
+  "type": "object"
+}

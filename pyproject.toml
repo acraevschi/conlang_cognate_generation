@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "conlang-cognate-generation"
+version = "0.1.0"
+description = "Standalone de-contaminated root-to-tip synthetic phylogenetic data generator for historical linguistics"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "src/conlang_cognate_generation/data/priors/LICENSE-DATA"]
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.6",
+    "numpy>=1.26",
+    "pycldf>=1.38",
+    "newick>=1.9",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+contract = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+synthphylo = "conlang_cognate_generation.cli:main"
+synthphylo-rebuild-priors = "conlang_cognate_generation.priors.loader:rebuild_priors_cli_entry"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+conlang_cognate_generation = [
+    "data/priors/*.json",
+    "data/priors/LICENSE-DATA",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
