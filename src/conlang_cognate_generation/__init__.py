@@ -33,6 +33,12 @@ if TYPE_CHECKING:
     )
     from conlang_cognate_generation.oracle import compute_identifiability_oracle
     from conlang_cognate_generation.priors import load_bundled_priors
+    from conlang_cognate_generation.viz import (
+        extract_family_view_payload,
+        extract_multi_family_payload,
+        render_family_inspector_html,
+        write_family_inspector,
+    )
 
 __version__ = "0.1.0"
 
@@ -43,10 +49,14 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "build_golden_fixture_bundle": ("conlang_cognate_generation.golden", "build_golden_fixture_bundle"),
     "compute_identifiability_oracle": ("conlang_cognate_generation.oracle", "compute_identifiability_oracle"),
     "export_simulation_bundle": ("conlang_cognate_generation.engine", "export_simulation_bundle"),
+    "extract_family_view_payload": ("conlang_cognate_generation.viz", "extract_family_view_payload"),
+    "extract_multi_family_payload": ("conlang_cognate_generation.viz", "extract_multi_family_payload"),
     "load_bundled_priors": ("conlang_cognate_generation.priors.loader", "load_bundled_priors"),
+    "render_family_inspector_html": ("conlang_cognate_generation.viz", "render_family_inspector_html"),
     "simulate_family": ("conlang_cognate_generation.engine", "simulate_family"),
     "validate_bundle": ("conlang_cognate_generation.export.validator", "validate_bundle"),
     "write_bundle_to_dir": ("conlang_cognate_generation.engine", "write_bundle_to_dir"),
+    "write_family_inspector": ("conlang_cognate_generation.viz", "write_family_inspector"),
     "write_golden_fixture": ("conlang_cognate_generation.golden", "write_golden_fixture"),
 }
 
@@ -81,9 +91,13 @@ __all__ = [
     "compute_identifiability_oracle",
     "export_json_schemas",
     "export_simulation_bundle",
+    "extract_family_view_payload",
+    "extract_multi_family_payload",
     "load_bundled_priors",
+    "render_family_inspector_html",
     "simulate_family",
     "validate_bundle",
     "write_bundle_to_dir",
+    "write_family_inspector",
     "write_golden_fixture",
 ]

@@ -1,0 +1,1322 @@
+"""Extract compact, JSON-serializable multi-family payloads from SynthPhylo bundles.
+
+Reads a generated SynthPhylo bundle directory (CLDF CSVs, ``tree.nwk``,
+``generation_manifest.json``, ``phoneme_classes.json``,
+``identifiability_oracle.json``, and ``truth/*.json``) using strictly Python
+standard-library modules (zero ``matplotlib``, ``PIL``, ``lingpy``, or
+``scipy`` runtime dependencies).
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+import csv
+import json
+import math
+from pathlib import Path
+import re
+from typing import Any
+
+from conlang_cognate_generation.phonology.features import (
+    is_boundary_token,
+    is_chao_tone_token,
+)
+
+INSPECTOR_SCHEMA_VERSION = "synthphylo-inspector-v1"
+_MAX_SLOT_CANDIDATES_DISPLAY = 6
+
+
+def _round_opt(val: Any, digits: int = 4) -> float | None:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(f) or math.isinf(f):
+        return None
+    return round(f, digits)
+
+
+def _load_json_if_exists(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _read_csv_if_exists(path: Path) -> list[dict[str, str]]:
+    if not path.is_file():
+        return []
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python rooted Newick parser (supports arbitrary polytomies & lengths)
+# ---------------------------------------------------------------------------
+
+
+def _tokenize_newick(newick: str) -> list[tuple[str, bool]]:
+    text = newick.strip()
+    if text.endswith(";"):
+        text = text[:-1].strip()
+    tokens: list[tuple[str, bool]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == ";":
+            raise ValueError(f"Unexpected ';' inside Newick string at index {i}")
+        if ch in "(),:":
+            tokens.append((ch, False))
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            buf: list[str] = []
+            closed = False
+            while i < n:
+                if text[i] == quote:
+                    if i + 1 < n and text[i + 1] == quote:
+                        buf.append(quote)
+                        i += 2
+                        continue
+                    i += 1  # consume closing quote
+                    closed = True
+                    break
+                buf.append(text[i])
+                i += 1
+            if not closed:
+                raise ValueError("Unterminated quoted label in Newick string")
+            tokens.append(("".join(buf), True))
+            continue
+        start = i
+        while i < n and text[i] not in "(),: \t\r\n;'\"":
+            i += 1
+        tokens.append((text[start:i], False))
+    return tokens
+
+
+def parse_newick_tree(newick: str) -> dict[str, Any]:
+    """Parse a rooted Newick string into exact node timestamps, branches, and cladogram y-order."""
+    tokens = _tokenize_newick(newick)
+    if not tokens:
+        raise ValueError("Empty Newick string")
+
+    pos = 0
+    anon_counter = 0
+
+    def _next_anon() -> str:
+        nonlocal anon_counter
+        anon_counter += 1
+        return f"INT_{anon_counter:02d}"
+
+    def _is_delim(idx: int, delim: str) -> bool:
+        return idx < len(tokens) and not tokens[idx][1] and tokens[idx][0] == delim
+
+    def _parse_subtree() -> dict[str, Any]:
+        nonlocal pos
+        children: list[dict[str, Any]] = []
+        if _is_delim(pos, "("):
+            pos += 1  # consume '('
+            if _is_delim(pos, ")"):
+                raise ValueError(f"Empty parentheses '()' in Newick at token index {pos}")
+            while True:
+                children.append(_parse_subtree())
+                if _is_delim(pos, ","):
+                    pos += 1
+                    continue
+                if _is_delim(pos, ")"):
+                    pos += 1
+                    break
+                raise ValueError(f"Malformed Newick near token index {pos}: {tokens[pos:pos + 4]!r}")
+
+        name = ""
+        has_name = False
+        if pos < len(tokens) and (tokens[pos][1] or tokens[pos][0] not in ("(", ")", ",", ":")):
+            name = tokens[pos][0]
+            has_name = True
+            pos += 1
+
+        length = 0.0
+        has_length = False
+        if _is_delim(pos, ":"):
+            pos += 1
+            if pos >= len(tokens) or (not tokens[pos][1] and tokens[pos][0] in ("(", ")", ",", ":")):
+                raise ValueError("Expected branch length after ':' in Newick")
+            raw_len = tokens[pos][0]
+            length = float(raw_len)
+            if not math.isfinite(length):
+                raise ValueError(f"Non-finite branch length in Newick: {raw_len!r}")
+            has_length = True
+            pos += 1
+
+        if not children and not has_name and not has_length:
+            raise ValueError(f"Empty node in Newick near token index {pos}: {tokens[pos:pos + 4]!r}")
+
+        if not name:
+            name = _next_anon()
+        return {"id": name, "length": max(0.0, length), "children": children}
+
+    root_raw = _parse_subtree()
+    if pos != len(tokens):
+        raise ValueError(f"Unexpected trailing token in Newick at index {pos}: {tokens[pos:pos + 4]!r}")
+
+    nodes: list[dict[str, Any]] = []
+    branches: list[dict[str, Any]] = []
+    leaf_counter = 0
+    max_time = 0.0
+
+    def _assign_layout(raw: dict[str, Any], parent_id: str | None, t_start: float, depth: int) -> float:
+        nonlocal leaf_counter, max_time
+        node_id = str(raw["id"])
+        length = float(raw["length"]) if parent_id is not None else 0.0
+        t_end = t_start + length
+        if t_end > max_time:
+            max_time = t_end
+
+        children_raw = raw["children"]
+        is_leaf = len(children_raw) == 0
+        is_root = parent_id is None
+
+        node_rec: dict[str, Any] = {
+            "id": node_id,
+            "parent_id": parent_id,
+            "children": [str(c["id"]) for c in children_raw],
+            "branch_length_ky": round(length, 6),
+            "t_start_ky": round(t_start, 6),
+            "t_end_ky": round(t_end, 6),
+            "is_leaf": is_leaf,
+            "is_root": is_root,
+            "depth": depth,
+            "y_order": 0.0,
+        }
+        nodes.append(node_rec)
+
+        if parent_id is not None:
+            branches.append(
+                {
+                    "id": f"{parent_id}->{node_id}",
+                    "parent_id": parent_id,
+                    "child_id": node_id,
+                    "t_start_ky": round(t_start, 6),
+                    "t_end_ky": round(t_end, 6),
+                    "duration_ky": round(length, 6),
+                    "is_terminal": is_leaf,
+                }
+            )
+
+        if is_leaf:
+            y_val = float(leaf_counter)
+            leaf_counter += 1
+        else:
+            child_ys = [_assign_layout(child, node_id, t_end, depth + 1) for child in children_raw]
+            y_val = sum(child_ys) / len(child_ys)
+
+        node_rec["y_order"] = round(y_val, 4)
+        return y_val
+
+    _assign_layout(root_raw, None, 0.0, 0)
+
+    return {
+        "root_id": str(root_raw["id"]),
+        "root_depth_ky": round(max_time, 6),
+        "newick": newick.strip(),
+        "nodes": nodes,
+        "branches": branches,
+    }
+
+
+def _parse_segment_slice(slice_str: str, n_tokens: int) -> tuple[int, int]:
+    text = (slice_str or "").strip()
+    if ":" in text:
+        parts = text.split(":", 1)
+        return int(parts[0]), int(parts[1])
+    if text.isdigit():
+        idx = int(text)
+        return idx, idx
+    return 1, max(1, n_tokens)
+
+
+def _infer_leaf_slice_roles(
+    tokens: list[str],
+    slices: list[dict[str, Any]],
+    *,
+    truth_slice_roles: Mapping[tuple[int, int], str] | None = None,
+) -> None:
+    """Populate `role` on each leaf morpheme slice using paradigm truth or boundary tokens."""
+    if not slices:
+        return
+    for idx, sl in enumerate(slices):
+        start = sl["start"]
+        end = sl["end"]
+        if truth_slice_roles and (start, end) in truth_slice_roles:
+            sl["role"] = truth_slice_roles[(start, end)]
+            continue
+        if len(slices) == 1:
+            sl["role"] = "root"
+            continue
+        left_tok = tokens[start - 2] if start >= 2 and start - 2 < len(tokens) else None
+        right_tok = tokens[end] if end < len(tokens) else None
+        if left_tok == "-":
+            sl["role"] = "suffix"
+        elif right_tok == "-":
+            sl["role"] = "prefix"
+        elif right_tok == "+" or (left_tok == "+" and idx == 0):
+            sl["role"] = "compound_stem"
+        elif left_tok == "+":
+            sl["role"] = "root"
+        else:
+            # Fused compound or multi-morph form without explicit boundary:
+            # match SynthPhylo convention (first slice compound_stem when 2+ stems).
+            etymon = str(sl.get("etymon") or "")
+            if "_AFF_" in etymon or etymon.startswith("AFF_"):
+                sl["role"] = "prefix" if idx == 0 else "suffix"
+            elif "_REDUP" in etymon:
+                sl["role"] = "reduplicant"
+            elif idx == 0 and len(slices) >= 2:
+                sl["role"] = "compound_stem"
+            else:
+                sl["role"] = "root"
+
+
+def _extract_concept_id_from_form_id(form_id: str, known_concepts: set[str]) -> str | None:
+    match = re.search(r"(CONCEPT_\d+)", form_id)
+    if match and match.group(1) in known_concepts:
+        return match.group(1)
+    for cid in sorted(known_concepts, key=lambda c: (-len(c), c)):
+        if cid in form_id:
+            return cid
+    return None
+
+
+def _slices_from_blind_paradigm_tokens(
+    tokens: list[str],
+    etymon_id: str,
+    *,
+    citation_stem_tokens: tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
+    """Infer 1-based contiguous morpheme slices for a blind CLDF paradigm cell."""
+    spans: list[tuple[int, int]] = []
+    start: int | None = None
+    for one_idx, tok in enumerate(tokens, start=1):
+        if is_boundary_token(tok):
+            if start is not None:
+                spans.append((start, one_idx - 1))
+                start = None
+        elif start is None:
+            start = one_idx
+    if start is not None:
+        spans.append((start, len(tokens)))
+    if not spans:
+        return []
+    if len(spans) == 1:
+        s0, e0 = spans[0]
+        return [{"start": s0, "end": e0, "role": "root", "etymon": etymon_id}]
+
+    # Identify the root span (match citation stem tokens if available; else first span)
+    root_idx = 0
+    if citation_stem_tokens:
+        cit_seg = tuple(t for t in citation_stem_tokens if not is_chao_tone_token(t))
+        best_score = -1
+        for i, (s, e) in enumerate(spans):
+            seg = tuple(t for t in tokens[s - 1 : e] if not is_chao_tone_token(t))
+            if seg == cit_seg:
+                root_idx = i
+                break
+            shared = sum(1 for a, b in zip(seg, cit_seg) if a == b)
+            if shared > best_score:
+                best_score = shared
+                root_idx = i
+
+    slices: list[dict[str, Any]] = []
+    for i, (s, e) in enumerate(spans):
+        if i == root_idx:
+            role = "root"
+        else:
+            left_tok = tokens[s - 2] if s >= 2 else None
+            right_tok = tokens[e] if e < len(tokens) else None
+            if left_tok == "+" or right_tok == "+":
+                role = "compound_stem"
+            elif i < root_idx:
+                role = "prefix"
+            else:
+                role = "suffix"
+        slices.append({"start": s, "end": e, "role": role, "etymon": etymon_id if role == "root" else ""})
+    return slices
+
+
+def _compact_paradigm_wordform(wf: Mapping[str, Any]) -> dict[str, Any]:
+    """Serialize a ``WordForm`` JSON dict from ``truth/paradigms.json`` without bulky slot features."""
+    slots = wf.get("slots") or []
+    boundaries = wf.get("boundaries") or []
+    tones = wf.get("tones") or []
+    syllables = wf.get("syllables") or []
+    morphs = {m["morph_id"]: m for m in (wf.get("morphs") or [])}
+
+    slot_pos = {s["slot_id"]: i for i, s in enumerate(slots)}
+    slot_morph = {s["slot_id"]: s["morph_id"] for s in slots}
+    tone_by_id = {t["tone_id"]: t for t in tones}
+    boundary_after = {int(b["after_slot_index"]): str(b["symbol"]) for b in boundaries}
+
+    tones_after_slot: dict[int, list[tuple[str, str]]] = defaultdict(list)
+    emitted_tones: set[str] = set()
+
+    for syl in syllables:
+        tid = syl.get("tone_id")
+        if not tid or tid in emitted_tones:
+            continue
+        tone = tone_by_id.get(tid)
+        if not tone or not tone.get("surface_chao"):
+            continue
+        nuc_id = tone.get("docked_nucleus_slot_id") or (syl.get("nucleus_slot_ids") or [None])[0]
+        if nuc_id not in slot_pos:
+            continue
+        owner_morph = slot_morph[nuc_id]
+        nuc_pos = slot_pos[nuc_id]
+        all_sids = (
+            list(syl.get("onset_slot_ids") or [])
+            + list(syl.get("medial_slot_ids") or [])
+            + list(syl.get("nucleus_slot_ids") or [])
+            + list(syl.get("coda_slot_ids") or [])
+        )
+        same_morph_indices = [slot_pos[sid] for sid in all_sids if sid in slot_pos and slot_morph[sid] == owner_morph]
+        bounded = [
+            p
+            for p in same_morph_indices
+            if p >= nuc_pos
+            and all(k not in boundary_after and slots[k + 1]["morph_id"] == owner_morph for k in range(nuc_pos, p))
+        ]
+        emit_idx = max(bounded) if bounded else (max(same_morph_indices) if same_morph_indices else nuc_pos)
+        tones_after_slot[emit_idx].append((str(tone["surface_chao"]), owner_morph))
+        emitted_tones.add(tid)
+
+    for tone in tones:
+        tid = tone["tone_id"]
+        if tid in emitted_tones or not tone.get("surface_chao"):
+            continue
+        nuc_id = tone.get("docked_nucleus_slot_id")
+        if nuc_id and nuc_id in slot_pos:
+            tones_after_slot[slot_pos[nuc_id]].append((str(tone["surface_chao"]), slot_morph[nuc_id]))
+
+    tokens: list[str] = []
+    owners: list[str | None] = []
+    for idx, slot in enumerate(slots):
+        tokens.append(str(slot["symbol"]))
+        owners.append(str(slot["morph_id"]))
+        for chao, owner in tones_after_slot.get(idx, ()):
+            tokens.append(chao)
+            owners.append(owner)
+        if idx in boundary_after:
+            tokens.append(boundary_after[idx])
+            owners.append(None)
+
+    slices: list[dict[str, Any]] = []
+    cur_m: str | None = None
+    cur_start = 0
+    for one_idx, owner in enumerate(owners, start=1):
+        if owner is None:
+            if cur_m is not None:
+                m_meta = morphs.get(cur_m, {})
+                slices.append(
+                    {
+                        "start": cur_start,
+                        "end": one_idx - 1,
+                        "role": str(m_meta.get("role", "root")),
+                        "etymon": str(m_meta.get("etymon_id", "")),
+                    }
+                )
+                cur_m = None
+            continue
+        if cur_m is None:
+            cur_m = owner
+            cur_start = one_idx
+        elif owner != cur_m:
+            m_meta = morphs.get(cur_m, {})
+            slices.append(
+                {
+                    "start": cur_start,
+                    "end": one_idx - 1,
+                    "role": str(m_meta.get("role", "root")),
+                    "etymon": str(m_meta.get("etymon_id", "")),
+                }
+            )
+            cur_m = owner
+            cur_start = one_idx
+    if cur_m is not None:
+        m_meta = morphs.get(cur_m, {})
+        slices.append(
+            {
+                "start": cur_start,
+                "end": len(owners),
+                "role": str(m_meta.get("role", "root")),
+                "etymon": str(m_meta.get("etymon_id", "")),
+            }
+        )
+
+    surface = "".join(tok for tok in tokens if not is_boundary_token(tok))
+    return {
+        "form_id": str(wf.get("form_id", "")),
+        "form": surface,
+        "tokens": tokens,
+        "slices": slices,
+        "is_loan": bool(wf.get("is_loan", False)),
+        "has_noise": bool(wf.get("has_noise", False)),
+    }
+
+
+def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
+    """Read one exported SynthPhylo bundle directory into a compact JSON-serializable view payload."""
+    root = Path(bundle_dir).expanduser().resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"SynthPhylo bundle directory not found: {root}")
+
+    manifest = _load_json_if_exists(root / "generation_manifest.json")
+    if manifest is None:
+        raise FileNotFoundError(f"Missing generation_manifest.json in {root}")
+
+    family_id = str(manifest["family_id"])
+    cldf_dir = root / "cldf"
+    truth_dir = root / "truth"
+
+    # Load sidecars
+    proto_lexicons = _load_json_if_exists(truth_dir / "proto_lexicons.json") or {}
+    branch_rules_file = _load_json_if_exists(truth_dir / "branch_rules.json") or {}
+    events_file = _load_json_if_exists(truth_dir / "events.json") or {}
+    traces_file = _load_json_if_exists(truth_dir / "derivation_traces.json") or {}
+    paradigms_file = _load_json_if_exists(truth_dir / "paradigms.json") or {}
+    phoneme_classes_file = _load_json_if_exists(root / "phoneme_classes.json") or {}
+    oracle_file = _load_json_if_exists(root / "identifiability_oracle.json") or {}
+
+    # Load CLDF CSVs
+    languages_rows = _read_csv_if_exists(cldf_dir / "languages.csv")
+    parameters_rows = _read_csv_if_exists(cldf_dir / "parameters.csv")
+    forms_rows = _read_csv_if_exists(cldf_dir / "forms.csv")
+    cognates_rows = _read_csv_if_exists(cldf_dir / "cognates.csv")
+    trees_rows = _read_csv_if_exists(cldf_dir / "trees.csv")
+    cldf_paradigms_rows = _read_csv_if_exists(cldf_dir / "paradigms.csv")
+
+    # Resolve Newick string
+    newick_path = root / "tree.nwk"
+    if newick_path.is_file():
+        newick_str = newick_path.read_text(encoding="utf-8").strip()
+    elif proto_lexicons.get("newick"):
+        newick_str = str(proto_lexicons["newick"]).strip()
+    elif trees_rows and trees_rows[0].get("Newick"):
+        newick_str = str(trees_rows[0]["Newick"]).strip()
+    else:
+        raise FileNotFoundError(f"No tree.nwk or Newick string found in {root}")
+
+    tree = parse_newick_tree(newick_str)
+    node_by_id = {n["id"]: n for n in tree["nodes"]}
+    branch_by_id = {b["id"]: b for b in tree["branches"]}
+
+    # Enrich tree nodes with geography, inventories, tone realizations
+    geo_by_node: dict[str, dict[str, Any]] = {}
+    max_geo_dist = 0.0
+    island_jump_count = 0
+    for g in proto_lexicons.get("node_geographies") or []:
+        nid = str(g["node_id"])
+        x = float(g.get("x", 0.0))
+        y = float(g.get("y", 0.0))
+        dist = math.hypot(x, y)
+        if dist > max_geo_dist:
+            max_geo_dist = dist
+        ij = bool(g.get("island_jump", False))
+        if ij:
+            island_jump_count += 1
+        geo_by_node[nid] = {
+            "x": round(x, 4),
+            "y": round(y, 4),
+            "isolation": _round_opt(g.get("isolation_score"), 4) or 0.0,
+            "rate_mult": _round_opt(g.get("branch_rate_multiplier"), 4) or 1.0,
+            "island_jump": ij,
+        }
+
+    inventories: dict[str, list[str]] = {
+        str(k): [str(tok) for tok in v]
+        for k, v in (proto_lexicons.get("node_inventories") or {}).items()
+    }
+    tone_realizations: dict[str, dict[str, str]] = {
+        str(k): {str(tk): str(tv) for tk, tv in v.items()}
+        for k, v in (proto_lexicons.get("node_tone_realizations") or {}).items()
+        if v
+    }
+
+    for node in tree["nodes"]:
+        nid = node["id"]
+        geo = geo_by_node.get(nid)
+        if geo:
+            node["geo"] = geo
+        node["inventory"] = inventories.get(nid, [])
+        node["tones"] = tone_realizations.get(nid, {})
+
+    # Phoneme classes
+    phoneme_classes = [
+        {
+            "class_id": str(c["class_id"]),
+            "members": [str(m) for m in (c.get("members") or [])],
+            "features": [str(f) for f in (c.get("features") or [])],
+            "description": c.get("description"),
+        }
+        for c in (phoneme_classes_file.get("classes") or [])
+    ]
+
+    # Branch rules
+    rules_by_branch: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    rule_dsl_by_id: dict[str, str] = {}
+    all_rules_raw = branch_rules_file.get("rules") or []
+    for r in all_rules_raw:
+        bid = str(r["branch_id"])
+        rid = str(r["rule_id"])
+        dsl = str(r["dsl_projection"])
+        rule_dsl_by_id[rid] = dsl
+        rules_by_branch[bid].append(
+            {
+                "rule_id": rid,
+                "step_order": int(r["step_order"]),
+                "time_ky": _round_opt(r.get("time_from_root_ky"), 4) or 0.0,
+                "family": str(r["rule_family"]),
+                "dsl": dsl,
+                "target": dict(r.get("target_predicate") or {}),
+                "delta": dict(r.get("feature_delta") or {}),
+                "left": dict(r.get("left_context_predicate") or {}),
+                "right": dict(r.get("right_context_predicate") or {}),
+                "pos": str(r.get("syllable_position", "any")),
+                "classes": [str(c) for c in (r.get("referenced_class_ids") or [])],
+                "affected": int(r.get("affected_form_count", 0)),
+                "merger": bool(r.get("caused_merger", False)),
+                "split": bool(r.get("caused_split", False)),
+                "tonogenesis": bool(r.get("caused_tonogenesis", False)),
+            }
+        )
+    for bid in rules_by_branch:
+        rules_by_branch[bid].sort(key=lambda item: (item["step_order"], item["time_ky"], item["rule_id"]))
+
+    # Concepts list
+    concept_order: list[str] = []
+    concept_meta: dict[str, dict[str, Any]] = {}
+    for row in parameters_rows:
+        cid = str(row["ID"])
+        cname = str(row.get("Name") or cid)
+        concept_order.append(cid)
+        concept_meta[cid] = {
+            "id": cid,
+            "name": cname,
+            "debug_gloss": cname if cname != cid else None,
+            "has_loan": False,
+            "has_sem_shift": False,
+            "has_compound": False,
+            "has_noise": False,
+            "has_paradigm": False,
+            "root_etymon_id": None,
+            "root_blind_cog_id": None,
+        }
+    known_concepts = set(concept_order)
+
+    # Blind <-> Truth maps
+    blind_to_raw_cog: dict[str, str] = {
+        str(k): str(v) for k, v in (proto_lexicons.get("blind_cognateset_map") or {}).items()
+    }
+    raw_to_blind_cog: dict[str, str] = {v: k for k, v in blind_to_raw_cog.items()}
+    blind_to_raw_form: dict[str, str] = {
+        str(k): str(v) for k, v in (proto_lexicons.get("blind_form_id_map") or {}).items()
+    }
+
+    # Events + loans + per-form event badges
+    events_compact: list[dict[str, Any]] = []
+    event_time_by_id: dict[str, tuple[float, int, str | None]] = {}
+    loans_list: list[dict[str, Any]] = []
+    branch_event_counts: dict[str, int] = defaultdict(int)
+    branch_loan_counts: dict[str, int] = defaultdict(int)
+    form_badges_by_truth_id: dict[str, set[str]] = defaultdict(set)
+    node_concept_badges: dict[tuple[str, str], set[str]] = defaultdict(set)
+    paradigm_node_concept_badges: dict[tuple[str, str], set[str]] = defaultdict(set)
+
+    for ev in events_file.get("events") or []:
+        eid = str(ev["event_id"])
+        bid = str(ev["branch_id"])
+        kind = str(ev["event_kind"])
+        time_ky = _round_opt(ev.get("time_from_root_ky"), 4) or 0.0
+        step_order = int(ev.get("step_order", 0))
+        rid = ev.get("rule_id")
+        donor = ev.get("donor_node_id")
+        details = dict(ev.get("details") or {})
+        raw_concepts = [str(c) for c in (ev.get("affected_concept_ids") or [])]
+        core_concepts = [c for c in raw_concepts if c in known_concepts]
+        raw_forms = [str(f) for f in (ev.get("affected_form_ids") or [])]
+
+        event_time_by_id[eid] = (time_ky, step_order, str(rid) if rid else None)
+        branch_event_counts[bid] += 1
+
+        # Determine recipient node from branch_id
+        recipient = bid.split("->", 1)[1] if "->" in bid else bid
+
+        # Keep core events + all phonological/tonal/borrowing/morphology branch events
+        keep_event = bool(core_concepts) or kind in (
+            "sound_change",
+            "tonogenesis",
+            "tone_drift",
+            "borrowing",
+            "morphology",
+        )
+        if keep_event:
+            events_compact.append(
+                {
+                    "event_id": eid,
+                    "branch_id": bid,
+                    "step_order": step_order,
+                    "time_ky": time_ky,
+                    "kind": kind,
+                    "rule_id": str(rid) if rid else None,
+                    "donor_node_id": str(donor) if donor else None,
+                    "concepts": core_concepts[:12],
+                    "num_concepts": len(core_concepts),
+                    "details": details,
+                }
+            )
+
+        if kind == "borrowing" and core_concepts:
+            branch_loan_counts[bid] += 1
+            loans_list.append(
+                {
+                    "event_id": eid,
+                    "branch_id": bid,
+                    "recipient_node_id": recipient,
+                    "donor_node_id": str(donor) if donor else None,
+                    "time_ky": time_ky,
+                    "concepts": core_concepts,
+                    "details": details,
+                }
+            )
+            for cid in core_concepts:
+                concept_meta[cid]["has_loan"] = True
+                node_concept_badges[(recipient, cid)].add("LOAN")
+            for fid in raw_forms:
+                form_badges_by_truth_id[fid].add("LOAN")
+
+        elif kind == "semantic_shift" and core_concepts:
+            subtype = str(details.get("mechanism") or details.get("shift_type") or "")
+            for cid in core_concepts:
+                concept_meta[cid]["has_sem_shift"] = True
+                node_concept_badges[(recipient, cid)].add("SEM_SHIFT")
+                if "compound" in subtype.lower():
+                    concept_meta[cid]["has_compound"] = True
+                    node_concept_badges[(recipient, cid)].add("COMPOUND")
+            for fid in raw_forms:
+                form_badges_by_truth_id[fid].add("SEM_SHIFT")
+
+        elif kind == "noise" and core_concepts:
+            for cid in core_concepts:
+                concept_meta[cid]["has_noise"] = True
+                node_concept_badges[(recipient, cid)].add("NOISE")
+            for fid in raw_forms:
+                form_badges_by_truth_id[fid].add("NOISE")
+
+        elif kind == "morphology":
+            op = str(details.get("operation") or details.get("kind") or "").lower()
+            for cid in core_concepts:
+                if "analog" in op or "level" in op:
+                    paradigm_node_concept_badges[(recipient, cid)].add("ANALOGY")
+                    node_concept_badges[(recipient, cid)].add("ANALOGY")
+                elif "citation" in op:
+                    paradigm_node_concept_badges[(recipient, cid)].add("CITATION_SHIFT")
+                    node_concept_badges[(recipient, cid)].add("CITATION_SHIFT")
+                elif "compound" in op or "fusion" in op:
+                    concept_meta[cid]["has_compound"] = True
+                    node_concept_badges[(recipient, cid)].add("COMPOUND")
+
+    # Enrich branches with rule/event/loan counts & geography rate
+    for branch in tree["branches"]:
+        bid = branch["id"]
+        child_geo = geo_by_node.get(branch["child_id"], {})
+        branch["rule_count"] = len(rules_by_branch.get(bid, ()))
+        branch["event_count"] = branch_event_counts.get(bid, 0)
+        branch["loan_count"] = branch_loan_counts.get(bid, 0)
+        branch["rate_mult"] = child_geo.get("rate_mult", 1.0)
+        branch["island_jump"] = bool(child_geo.get("island_jump", False))
+
+    # Extract paradigms (compacted) & capture exact leaf morpheme-slice roles for citation forms
+    morphology_profile = str(paradigms_file.get("morphology_profile") or "unknown")
+    paradigms_by_concept: dict[str, dict[str, Any]] = {}
+    leaf_truth_slice_roles: dict[tuple[str, str], dict[tuple[int, int], str]] = {}
+
+    for p in paradigms_file.get("paradigms") or []:
+        cid = str(p["concept_id"])
+        if cid not in known_concepts:
+            continue
+        vid = str(p["variety_id"])
+        cit_cell = str(p["citation_cell_id"])
+        pos_val = str(p.get("pos", "noun"))
+        stem_ety = str(p.get("stem_etymon_id", ""))
+        concept_meta[cid]["has_paradigm"] = True
+
+        entry = paradigms_by_concept.setdefault(
+            cid,
+            {
+                "pos": pos_val,
+                "stem_etymon_id": stem_ety,
+                "stem_blind_cog_id": raw_to_blind_cog.get(stem_ety, stem_ety),
+                "cells_order": [],
+                "by_node": {},
+            },
+        )
+        cells_map: dict[str, dict[str, Any]] = {}
+        for cell in p.get("cells") or []:
+            cell_id = str(cell["cell_id"])
+            if cell_id not in entry["cells_order"]:
+                entry["cells_order"].append(cell_id)
+            wf_compact = _compact_paradigm_wordform(cell["form"])
+            cells_map[cell_id] = {
+                "form": wf_compact["form"],
+                "tokens": wf_compact["tokens"],
+                "slices": wf_compact["slices"],
+                "is_citation": bool(cell.get("is_citation", cell_id == cit_cell)),
+                "features": [str(f) for f in (cell.get("features") or [])],
+            }
+            if cell_id == cit_cell:
+                leaf_truth_slice_roles[(vid, cid)] = {
+                    (s["start"], s["end"]): s["role"] for s in wf_compact["slices"]
+                }
+
+        entry["by_node"][vid] = {
+            "citation_cell_id": cit_cell,
+            "cells": cells_map,
+            "badges": sorted(paradigm_node_concept_badges.get((vid, cid), set())),
+        }
+
+    # Blind-bundle fallback: populate paradigms_by_concept from cldf/paradigms.csv when truth/paradigms.json is absent
+    if not paradigms_by_concept and cldf_paradigms_rows:
+        grouped_cldf_par: dict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
+        for row in cldf_paradigms_rows:
+            cid = str(row.get("Parameter_ID") or "")
+            vid = str(row.get("Language_ID") or "")
+            if cid not in known_concepts or not vid:
+                continue
+            grouped_cldf_par[(cid, vid)].append(row)
+
+        for (cid, vid), rows in grouped_cldf_par.items():
+            concept_meta[cid]["has_paradigm"] = True
+            cit_row = next(
+                (r for r in rows if str(r.get("Is_Citation", "false")).strip().lower() == "true"),
+                rows[0],
+            )
+            cit_cell = str(cit_row.get("Cell_ID") or "")
+            cit_tokens = tuple(tok for tok in str(cit_row.get("Segments", "")).split() if tok and not is_boundary_token(tok))
+            ety_col = str(cit_row.get("Etymon_ID") or "")
+            raw_ety = blind_to_raw_cog.get(ety_col, ety_col)
+            blind_cog = raw_to_blind_cog.get(raw_ety, ety_col)
+
+            entry = paradigms_by_concept.setdefault(
+                cid,
+                {
+                    "pos": "unknown",
+                    "stem_etymon_id": raw_ety,
+                    "stem_blind_cog_id": blind_cog,
+                    "cells_order": [],
+                    "by_node": {},
+                },
+            )
+            cells_map = {}
+            for row in rows:
+                cell_id = str(row.get("Cell_ID") or "")
+                if not cell_id:
+                    continue
+                if cell_id not in entry["cells_order"]:
+                    entry["cells_order"].append(cell_id)
+                tokens = [tok for tok in str(row.get("Segments", "")).split() if tok]
+                surface = str(row.get("Form") or "".join(t for t in tokens if not is_boundary_token(t)))
+                is_cit = str(row.get("Is_Citation", "false")).strip().lower() == "true" or cell_id == cit_cell
+                row_ety_col = str(row.get("Etymon_ID") or ety_col)
+                row_raw_ety = blind_to_raw_cog.get(row_ety_col, row_ety_col)
+                cell_slices = _slices_from_blind_paradigm_tokens(
+                    tokens,
+                    row_raw_ety,
+                    citation_stem_tokens=cit_tokens if not is_cit else None,
+                )
+                cells_map[cell_id] = {
+                    "form": surface,
+                    "tokens": tokens,
+                    "slices": cell_slices,
+                    "is_citation": is_cit,
+                    "features": [],
+                }
+            entry["by_node"][vid] = {
+                "citation_cell_id": cit_cell,
+                "cells": cells_map,
+                "badges": sorted(paradigm_node_concept_badges.get((vid, cid), set())),
+            }
+
+    # Index tie_alternatives from proto_forms.validity_by_view
+    tie_alts_by_key: dict[tuple[str, str, str, str], list[str]] = {}
+
+    # Forms per concept × node (internal proto-forms + CLDF leaf forms)
+    forms_by_concept: dict[str, dict[str, list[dict[str, Any]]]] = {
+        cid: defaultdict(list) for cid in concept_order
+    }
+
+    root_id = tree["root_id"]
+    for pf in proto_lexicons.get("proto_forms") or []:
+        cid = str(pf["concept_id"])
+        if cid not in known_concepts:
+            continue
+        nid = str(pf["node_id"])
+        fid = str(pf["form_id"])
+        tokens = [str(t) for t in (pf.get("tokens") or [])]
+        etymon = str(pf["etymon_id"])
+        blind_cog = raw_to_blind_cog.get(etymon, etymon)
+        slices = [
+            {
+                "start": int(sl["start_index"]),
+                "end": int(sl["end_index"]),
+                "role": str(sl.get("role", "root")),
+                "etymon": str(sl["etymon_id"]),
+                "blind_cog": raw_to_blind_cog.get(str(sl["etymon_id"]), str(sl["etymon_id"])),
+                "doubt": False,
+            }
+            for sl in (pf.get("morpheme_slices") or [])
+        ]
+        if nid == root_id and concept_meta[cid]["root_etymon_id"] is None:
+            concept_meta[cid]["root_etymon_id"] = etymon
+            concept_meta[cid]["root_blind_cog_id"] = blind_cog
+
+        badges = sorted(form_badges_by_truth_id.get(fid, set()) | node_concept_badges.get((nid, cid), set()))
+        if any(sl["role"] == "compound_stem" for sl in slices) or "+" in tokens:
+            concept_meta[cid]["has_compound"] = True
+            if "COMPOUND" not in badges:
+                badges.append("COMPOUND")
+
+        forms_by_concept[cid][nid].append(
+            {
+                "form_id": fid,
+                "truth_form_id": fid,
+                "node_id": nid,
+                "is_leaf": False,
+                "form": "".join(tok for tok in tokens if not is_boundary_token(tok)),
+                "tokens": tokens,
+                "slices": slices,
+                "etymon_id": etymon,
+                "blind_cog_id": blind_cog,
+                "badges": sorted(set(badges)),
+            }
+        )
+
+        for vr in pf.get("validity_by_view") or []:
+            reg = str(vr["regime"])
+            vw = str(vr["view"])
+            alts = [" ".join(str(tok) for tok in alt) for alt in (vr.get("tie_alternatives") or [])]
+            if alts:
+                tie_alts_by_key[(nid, cid, reg, vw)] = alts
+
+    # Index CLDF cognates by Form_ID
+    cognates_by_form: dict[str, list[dict[str, str]]] = defaultdict(list)
+    for row in cognates_rows:
+        cognates_by_form[str(row["Form_ID"])].append(row)
+
+    # Extract CLDF leaf forms
+    total_leaf_forms = 0
+    loan_leaf_forms = 0
+    for row in forms_rows:
+        cid = str(row["Parameter_ID"])
+        if cid not in known_concepts:
+            continue
+        nid = str(row["Language_ID"])
+        blind_fid = str(row["ID"])
+        truth_fid = blind_to_raw_form.get(blind_fid, blind_fid)
+        tokens = [tok for tok in str(row.get("Segments", "")).split() if tok]
+        surface = str(row.get("Form") or "".join(t for t in tokens if not is_boundary_token(t)))
+
+        cog_rows = cognates_by_form.get(blind_fid, [])
+        slices: list[dict[str, Any]] = []
+        for crow in cog_rows:
+            start, end = _parse_segment_slice(crow.get("Segment_Slice", ""), len(tokens))
+            bcog = str(crow.get("Cognateset_ID", ""))
+            raw_ety = blind_to_raw_cog.get(bcog, bcog)
+            doubt = str(crow.get("Doubt", "false")).strip().lower() == "true"
+            slices.append(
+                {
+                    "start": start,
+                    "end": end,
+                    "role": "root",
+                    "etymon": raw_ety,
+                    "blind_cog": bcog,
+                    "doubt": doubt,
+                }
+            )
+        slices.sort(key=lambda s: (s["start"], s["end"]))
+        _infer_leaf_slice_roles(
+            tokens,
+            slices,
+            truth_slice_roles=leaf_truth_slice_roles.get((nid, cid)),
+        )
+
+        primary_ety = next((s["etymon"] for s in slices if s["role"] == "root"), slices[0]["etymon"] if slices else "")
+        primary_bcog = next(
+            (s["blind_cog"] for s in slices if s["role"] == "root"),
+            slices[0]["blind_cog"] if slices else "",
+        )
+
+        badges = set(form_badges_by_truth_id.get(truth_fid, set()))
+        badges |= node_concept_badges.get((nid, cid), set())
+        if str(row.get("Loan", "false")).strip().lower() == "true" or "LOAN" in primary_ety:
+            badges.add("LOAN")
+        if any(sl["role"] == "compound_stem" for sl in slices) or "+" in tokens:
+            badges.add("COMPOUND")
+            concept_meta[cid]["has_compound"] = True
+
+        total_leaf_forms += 1
+        if "LOAN" in badges:
+            loan_leaf_forms += 1
+            concept_meta[cid]["has_loan"] = True
+
+        forms_by_concept[cid][nid].append(
+            {
+                "form_id": blind_fid,
+                "truth_form_id": truth_fid,
+                "node_id": nid,
+                "is_leaf": True,
+                "form": surface,
+                "tokens": tokens,
+                "slices": slices,
+                "etymon_id": primary_ety,
+                "blind_cog_id": primary_bcog,
+                "badges": sorted(badges),
+            }
+        )
+
+    # Derivation steps per concept (compacted across slots within same event/form/tag)
+    # Build lookup from form_id -> concept_id using all known citation forms + regex
+    form_to_concept: dict[str, str] = {}
+    citation_form_ids: set[str] = set()
+    for cid, by_node in forms_by_concept.items():
+        for flist in by_node.values():
+            for f in flist:
+                form_to_concept[f["form_id"]] = cid
+                form_to_concept[f["truth_form_id"]] = cid
+                citation_form_ids.add(f["form_id"])
+                citation_form_ids.add(f["truth_form_id"])
+
+    _ALWAYS_KEEP_TAGS = frozenset(
+        {"ANALOGY", "CITATION_SHIFT", "LOAN", "SEM_SHIFT", "NOISE", "COMPOUND", "FUSION", "AFFIX", "REDUP"}
+    )
+
+    event_time_sorted = sorted(
+        event_time_by_id.items(),
+        key=lambda kv: (-len(kv[0]), kv[0]),
+    )
+    grouped_steps: dict[tuple[str, str, str, str, str, str], dict[str, Any]] = {}
+    for edge in traces_file.get("edges") or []:
+        tag = str(edge["tag"])
+        if tag == "COPY":
+            continue
+        src_fid = str(edge["source_form_id"])
+        dst_fid = str(edge["target_form_id"])
+        if tag not in _ALWAYS_KEEP_TAGS and src_fid not in citation_form_ids and dst_fid not in citation_form_ids:
+            continue
+        cid = (
+            form_to_concept.get(dst_fid)
+            or form_to_concept.get(src_fid)
+            or _extract_concept_id_from_form_id(dst_fid, known_concepts)
+            or _extract_concept_id_from_form_id(src_fid, known_concepts)
+        )
+        if cid is None:
+            continue
+
+        bid = str(edge["branch_id"])
+        eid = str(edge["event_id"])
+        note = edge.get("note")
+
+        # Update paradigm/concept badges from exact derivation tags too
+        recipient = bid.split("->", 1)[1] if "->" in bid else bid
+        if tag in ("ANALOGY", "CITATION_SHIFT"):
+            if cid in paradigms_by_concept and recipient in paradigms_by_concept[cid]["by_node"]:
+                cur_b = set(paradigms_by_concept[cid]["by_node"][recipient]["badges"])
+                cur_b.add(tag)
+                paradigms_by_concept[cid]["by_node"][recipient]["badges"] = sorted(cur_b)
+        if tag in ("LOAN", "NOISE", "SEM_SHIFT", "COMPOUND", "FUSION", "ANALOGY", "CITATION_SHIFT"):
+            for f in forms_by_concept[cid].get(recipient, ()):
+                if f["truth_form_id"] == dst_fid or f["form_id"] == dst_fid:
+                    if tag not in f["badges"]:
+                        f["badges"] = sorted(set(f["badges"]) | {tag})
+
+        # Look up time/step_order from event_id (note: golden fixture appends _<form_id> to event_id)
+        ev_info = event_time_by_id.get(eid)
+        if ev_info is None:
+            # Match longest candidate event_id on an underscore boundary to avoid EVT_1/EVT_10 collisions
+            for cand_eid, info in event_time_sorted:
+                if eid.startswith(cand_eid + "_"):
+                    ev_info = info
+                    break
+        time_ky, step_order, rule_id = ev_info if ev_info else (0.0, 0, None)
+        if time_ky == 0.0 and bid in branch_by_id:
+            time_ky = round(0.5 * (branch_by_id[bid]["t_start_ky"] + branch_by_id[bid]["t_end_ky"]), 4)
+
+        gkey = (cid, bid, eid, tag, src_fid, dst_fid)
+        existing = grouped_steps.get(gkey)
+        if existing is None:
+            grouped_steps[gkey] = {
+                "concept_id": cid,
+                "branch_id": bid,
+                "event_id": eid,
+                "time_ky": time_ky,
+                "step_order": step_order,
+                "tag": tag,
+                "src_form": src_fid,
+                "dst_form": dst_fid,
+                "notes": [str(note)] if note else [],
+                "n_slots": max(1, len(edge.get("source_slot_ids") or []), len(edge.get("target_slot_ids") or [])),
+                "rule_dsl": rule_dsl_by_id.get(rule_id) if rule_id else None,
+            }
+        else:
+            existing["n_slots"] += max(
+                1, len(edge.get("source_slot_ids") or []), len(edge.get("target_slot_ids") or [])
+            )
+            if note and str(note) not in existing["notes"] and len(existing["notes"]) < 4:
+                existing["notes"].append(str(note))
+
+    derivation_steps_by_concept: dict[str, list[dict[str, Any]]] = {cid: [] for cid in concept_order}
+    for rec in grouped_steps.values():
+        cid = rec.pop("concept_id")
+        notes = rec.pop("notes")
+        rec["note"] = "; ".join(notes) if notes else None
+        derivation_steps_by_concept[cid].append(rec)
+
+    for cid in derivation_steps_by_concept:
+        derivation_steps_by_concept[cid].sort(
+            key=lambda s: (s["time_ky"], s["step_order"], s["branch_id"], s["tag"], s["dst_form"])
+        )
+
+    # Identifiability Oracle (compacted)
+    oracle_regimes: list[str] = []
+    oracle_views: list[str] = []
+    oracle_summaries: list[dict[str, Any]] = []
+    for s in oracle_file.get("summaries") or []:
+        reg = str(s["regime"])
+        vw = str(s["view"])
+        if reg not in oracle_regimes:
+            oracle_regimes.append(reg)
+        if vw not in oracle_views:
+            oracle_views.append(vw)
+        oracle_summaries.append(
+            {
+                "regime": reg,
+                "view": vw,
+                "subset": str(s["subset"]),
+                "n": int(s["num_evaluated"]),
+                "l0": _round_opt(s.get("level_0_etymon_identifiable_rate"), 4),
+                "l1_ex": _round_opt(s.get("level_i_exact_identifiable_rate"), 4),
+                "l1_rel": _round_opt(s.get("level_i_up_to_relabel_rate"), 4),
+                "l1_tub": _round_opt(s.get("level_i_consistent_tie_upper_bound"), 4),
+                "l1_bte": _round_opt(s.get("level_i_bayes_tie_expectation"), 4),
+                "l2_s_ex": _round_opt(s.get("level_ii_sankoff_exact_rate"), 4),
+                "l2_s_ned": _round_opt(s.get("level_ii_sankoff_mean_ned"), 4),
+                "l2_l_ex": _round_opt(s.get("level_ii_loo_ctmc_exact_rate"), 4),
+                "l2_l_ned": _round_opt(s.get("level_ii_loo_ctmc_mean_ned"), 4),
+                "hoen": _round_opt(s.get("level_ii_hoenigswald_mean"), 4),
+                "nat": _round_opt(s.get("level_ii_directional_naturalness_mean"), 4),
+                "bcubed": _round_opt(s.get("level_ii_bcubed_f1"), 4),
+                "p_gain": _round_opt(s.get("paradigm_gain_exact_rate"), 4),
+                "fmc": {str(k): int(v) for k, v in (s.get("failure_mode_counts") or {}).items() if int(v) > 0},
+                "cal_p": _round_opt(s.get("binomial_tie_calibration_pvalue"), 4),
+            }
+        )
+
+    oracle_records: dict[str, dict[str, Any]] = {}
+    validated_count = 0
+    underdetermined_count = 0
+    primary_rv_counted = 0
+
+    for rec in oracle_file.get("records") or []:
+        nid = str(rec["node_id"])
+        cid = str(rec["concept_id"])
+        if cid not in known_concepts:
+            continue
+        l0 = rec.get("level_0") or {}
+        l1_map = {(str(x["regime"]), str(x["view"])): x for x in (rec.get("level_i_by_view") or [])}
+        l2_map = {(str(x["regime"]), str(x["view"])): x for x in (rec.get("level_ii_by_view") or [])}
+
+        by_rv: dict[str, dict[str, Any]] = {}
+        for rv_key in sorted(set(l1_map) | set(l2_map)):
+            reg, vw = rv_key
+            l1 = l1_map.get(rv_key)
+            l2 = l2_map.get(rv_key)
+            cell: dict[str, Any] = {}
+            if l1 is not None:
+                val = str(l1["recommended_validity"])
+                cell["v"] = val
+                cell["fs"] = int(l1["exact_fiber_size"])
+                cell["tub"] = _round_opt(l1.get("consistent_tie_upper_bound"), 4)
+                cell["bte"] = _round_opt(l1.get("bayes_tie_expectation"), 4)
+                cell["fm"] = [str(m) for m in (l1.get("dominant_failure_modes") or [])]
+                if l1.get("validity_note"):
+                    cell["note"] = str(l1["validity_note"])
+                ta = tie_alts_by_key.get((nid, cid, reg, vw))
+                if ta:
+                    cell["ta"] = ta
+                slots_compact = []
+                for sr in l1.get("slot_results") or []:
+                    cands = [str(c) for c in (sr.get("fiber_candidates") or [])][:_MAX_SLOT_CANDIDATES_DISPLAY]
+                    slots_compact.append(
+                        [
+                            int(sr["slot_index"]),
+                            str(sr["true_token"]),
+                            int(sr["fiber_size"]),
+                            str(sr["failure_mode"]),
+                            cands,
+                        ]
+                    )
+                cell["slots"] = slots_compact
+
+                if reg == "blind_observed__with_outgroups" and vw == "raw_tokens":
+                    primary_rv_counted += 1
+                    if val == "validated_target":
+                        validated_count += 1
+                    elif val == "underdetermined":
+                        underdetermined_count += 1
+
+            if l2 is not None:
+                cell["s_ex"] = bool(l2["sankoff_exact_match"])
+                cell["s_ned"] = _round_opt(l2.get("sankoff_ned"), 4)
+                cell["s_tok"] = " ".join(str(t) for t in (l2.get("sankoff_predicted_tokens") or []))
+                cell["l_ex"] = bool(l2["loo_ctmc_exact_match"])
+                cell["l_ned"] = _round_opt(l2.get("loo_ctmc_ned"), 4)
+                cell["l_post"] = _round_opt(l2.get("loo_ctmc_posterior_of_truth"), 4)
+                cell["l_tok"] = " ".join(str(t) for t in (l2.get("loo_ctmc_map_tokens") or []))
+                cell["hoen"] = _round_opt(l2.get("hoenigswald_split_free_score"), 4)
+                cell["nat"] = _round_opt(l2.get("directional_naturalness_score"), 4)
+                cell["bcubed"] = _round_opt(l2.get("bcubed_f1"), 4)
+
+            by_rv[f"{reg}|{vw}"] = cell
+
+        pcomp_raw = rec.get("paradigm_comparison")
+        pcomp = None
+        if pcomp_raw is not None:
+            pcomp = {
+                "cit_fs": int(pcomp_raw["citation_only_fiber_size"]),
+                "par_fs": int(pcomp_raw["with_paradigms_fiber_size"]),
+                "cit_post": _round_opt(pcomp_raw.get("citation_only_loo_ctmc_posterior"), 4),
+                "par_post": _round_opt(pcomp_raw.get("with_paradigms_loo_ctmc_posterior"), 4),
+                "resolves": bool(pcomp_raw["paradigm_resolves_ambiguity"]),
+            }
+
+        oracle_records[f"{nid}|{cid}"] = {
+            "node_id": nid,
+            "concept_id": cid,
+            "l0": {
+                "id": bool(l0.get("etymon_identifiable", False)),
+                "comp": int(l0.get("num_competing_etymons", 0)),
+                "tie_p": _round_opt(l0.get("etymon_tie_probability"), 4),
+                "hom": bool(l0.get("parallel_semantic_shift_homoplasy", False)),
+                "full": bool(l0.get("fully_cognate_across_children", False)),
+                "frac": _round_opt(l0.get("cognate_leaf_fraction"), 4),
+            },
+            "pcomp": pcomp,
+            "rv": by_rv,
+        }
+
+    # Check if any node or form has tone tokens; count distinct tonal nodes with blind-bundle fallback
+    tonal_nodes_from_forms: set[str] = set()
+    for by_node in forms_by_concept.values():
+        for nid, flist in by_node.items():
+            if nid in tonal_nodes_from_forms:
+                continue
+            if any(is_chao_tone_token(tok) for f in flist for tok in f["tokens"]):
+                tonal_nodes_from_forms.add(nid)
+    has_chao_tokens = bool(tone_realizations) or bool(tonal_nodes_from_forms)
+    tonal_node_count = len(tone_realizations) if tone_realizations else len(tonal_nodes_from_forms)
+
+    internal_nodes = [n["id"] for n in tree["nodes"] if not n["is_leaf"]]
+    leaf_nodes = [n["id"] for n in tree["nodes"] if n["is_leaf"]]
+
+    geo_radius = round(max(10.0, max_geo_dist * 1.12), 2) if geo_by_node else 10.0
+    loan_fraction = round(loan_leaf_forms / total_leaf_forms, 4) if total_leaf_forms > 0 else 0.0
+    validated_rate = round(validated_count / primary_rv_counted, 4) if primary_rv_counted > 0 else None
+    underdetermined_rate = (
+        round(underdetermined_count / primary_rv_counted, 4) if primary_rv_counted > 0 else None
+    )
+
+    return {
+        "schema_version": INSPECTOR_SCHEMA_VERSION,
+        "family_id": family_id,
+        "preset": str(manifest.get("preset", "unknown")),
+        "seed": int(manifest.get("seed", 0)),
+        "blind_mode": bool(manifest.get("blind_mode", True)),
+        "created_utc": str(manifest.get("created_utc", "")),
+        "generator_version": str(manifest.get("generator_version", "")),
+        "dataset_sha256": manifest.get("dataset_sha256"),
+        "summary": {
+            "num_leaves": len(leaf_nodes) or len(languages_rows),
+            "num_internal_nodes": len(internal_nodes),
+            "num_concepts": len(concept_order),
+            "num_forms": total_leaf_forms,
+            "root_depth_ky": round(float(tree["root_depth_ky"]), 3),
+            "morphology_profile": morphology_profile,
+            "loan_count": loan_leaf_forms,
+            "loan_fraction": loan_fraction,
+            "is_tonal": has_chao_tokens,
+            "tonal_node_count": tonal_node_count,
+            "num_rules": len(all_rules_raw),
+            "num_events": len(events_compact),
+            "island_jump_count": island_jump_count,
+            "validated_target_rate": validated_rate,
+            "underdetermined_rate": underdetermined_rate,
+            "has_paradigms": bool(paradigms_by_concept) or bool(cldf_paradigms_rows),
+        },
+        "tree": tree,
+        "geography_domain": {"radius": geo_radius},
+        "phoneme_classes": phoneme_classes,
+        "branch_rules": dict(rules_by_branch),
+        "events": events_compact,
+        "loans": loans_list,
+        "concepts": [concept_meta[cid] for cid in concept_order],
+        "forms": {cid: dict(by_node) for cid, by_node in forms_by_concept.items()},
+        "derivation_steps": derivation_steps_by_concept,
+        "paradigms": {
+            "profile": morphology_profile,
+            "concepts": [cid for cid in concept_order if cid in paradigms_by_concept],
+            "by_concept": paradigms_by_concept,
+        },
+        "oracle": {
+            "regimes": oracle_regimes,
+            "views": oracle_views,
+            "summaries": oracle_summaries,
+            "records": oracle_records,
+            "internal_nodes": internal_nodes,
+        },
+    }
+
+
+def extract_multi_family_payload(bundle_dirs: Sequence[Path | str]) -> dict[str, Any]:
+    """Extract and combine one or more SynthPhylo bundle directories into a multi-family payload."""
+    if not bundle_dirs:
+        raise ValueError("At least one bundle directory is required")
+    families: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for raw_dir in bundle_dirs:
+        fam = extract_family_view_payload(raw_dir)
+        fid = fam["family_id"]
+        if fid in seen_ids:
+            suffix = 2
+            while f"{fid}_{suffix}" in seen_ids:
+                suffix += 1
+            fam["family_id"] = f"{fid}_{suffix}"
+            fid = fam["family_id"]
+        seen_ids.add(fid)
+        families.append(fam)
+    return {
+        "schema_version": INSPECTOR_SCHEMA_VERSION,
+        "families": families,
+    }
+
+
+__all__ = [
+    "INSPECTOR_SCHEMA_VERSION",
+    "extract_family_view_payload",
+    "extract_multi_family_payload",
+    "parse_newick_tree",
+]

@@ -13,6 +13,9 @@ Subcommands
   NFC/BIPA/slice hygiene, SHA-256 integrity, Pydantic sidecars, anti-leakage).
 - ``synthphylo export-schemas``: Export deterministic JSON Schema files for all
   versioned SynthPhylo Pydantic models.
+- ``synthphylo inspect``: Build a self-contained interactive HTML explorer (and
+  optional JSON payload) for inspecting one or more SynthPhylo bundles
+  language-family by language-family.
 """
 
 from __future__ import annotations
@@ -342,6 +345,52 @@ def _cmd_export_schemas(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    from conlang_cognate_generation.viz import (
+        extract_multi_family_payload,
+        render_family_inspector_html,
+    )
+
+    payload = extract_multi_family_payload(args.bundle_dirs)
+    html_str = render_family_inspector_html(
+        payload,
+        title=args.title,
+        antigravity_ui=bool(args.antigravity_ui),
+    )
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(html_str, encoding="utf-8")
+
+    exported_json: str | None = None
+    if args.export_json is not None:
+        json_path = Path(args.export_json)
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        exported_json = str(json_path)
+
+    family_ids = [f["family_id"] for f in payload["families"]]
+    summary = {
+        "command": "inspect",
+        "families": family_ids,
+        "num_families": len(family_ids),
+        "output_html": str(out_path),
+        "html_bytes": out_path.stat().st_size,
+        "export_json": exported_json,
+        "antigravity_ui": bool(args.antigravity_ui),
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    else:
+        print(
+            f"Wrote interactive inspector ({len(family_ids)} families: {', '.join(family_ids)}) "
+            f"-> {out_path} ({out_path.stat().st_size:,} bytes)"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the top-level argument parser for `synthphylo`."""
     parser = argparse.ArgumentParser(
@@ -522,6 +571,40 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sch.add_argument("--json", action="store_true", default=False, help="Emit JSON path map.")
     p_sch.set_defaults(func=_cmd_export_schemas)
+
+    # 6. inspect
+    p_insp = subparsers.add_parser(
+        "inspect",
+        help="Build a self-contained interactive HTML explorer for one or more SynthPhylo bundles.",
+    )
+    p_insp.add_argument(
+        "bundle_dirs",
+        nargs="+",
+        help="One or more exported <family_id> bundle directories to include in the explorer.",
+    )
+    p_insp.add_argument(
+        "--output",
+        required=True,
+        help="Output HTML file path for the interactive language family inspector.",
+    )
+    p_insp.add_argument(
+        "--export-json",
+        default=None,
+        help="Optional path to also write the extracted multi-family JSON payload.",
+    )
+    p_insp.add_argument(
+        "--antigravity-ui",
+        action="store_true",
+        default=False,
+        help="Render strictly for Antigravity UI side-pane (zero standalone theme fallback injection).",
+    )
+    p_insp.add_argument(
+        "--title",
+        default="SynthPhylo Language Family Inspector",
+        help="Document title for the HTML inspector.",
+    )
+    p_insp.add_argument("--json", action="store_true", default=False, help="Emit JSON summary.")
+    p_insp.set_defaults(func=_cmd_inspect)
 
     return parser
 

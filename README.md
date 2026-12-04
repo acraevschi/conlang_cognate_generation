@@ -128,6 +128,20 @@ synthphylo build-priors --rebuild --raw-cache-dir .cache/raw_priors
 synthphylo export-schemas --output-dir ./schemas
 ```
 
+### 6. Interactive Language-Family Inspector (`synthphylo inspect`)
+
+Build a self-contained interactive HTML explorer (zero `matplotlib`/`PIL` dependencies) to inspect one or more exported SynthPhylo bundles family-by-family — including time-calibrated cladograms synchronized with 2D Ornstein–Uhlenbeck habitat maps, branch sound-change cascades, morpheme-slice derivation traces, inflectional paradigm matrices, and the 3-level Identifiability Oracle:
+
+```bash
+synthphylo inspect \
+  ./out/SYNTH_GOLDEN_001 ./out/SYNTH_DEMO_001 \
+  --output ./out/family_inspector.html \
+  --export-json ./out/family_inspector.json \
+  --title "SynthPhylo Family Explorer"
+```
+
+Pass `--antigravity-ui` when generating an HTML artifact for Antigravity's native themed side pane. You can also load any `--export-json` file directly inside the HTML explorer via the **Load JSON** button.
+
 ---
 
 ## Python API Quickstart
