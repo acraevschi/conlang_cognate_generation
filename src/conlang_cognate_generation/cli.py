@@ -1,0 +1,562 @@
+"""Command-line interface (`synthphylo`) for `conlang_cognate_generation`.
+
+Subcommands
+-----------
+- ``synthphylo generate``: Run a full root-to-tip synthetic family simulation and
+  export a validated CLDF + sidecar + optional WorkbenchPayload bundle.
+- ``synthphylo golden-fixture``: Export the curated 18-concept deterministic Golden
+  Fixture (``SYNTH_GOLDEN_001``) exercising all 9 diachronic & oracle edge cases.
+- ``synthphylo build-priors``: Verify bundled empirical priors (SHA-256 digests and
+  zero holdout leaks; default ``--verify-only``) or rebuild from local raw caches
+  when ``--rebuild`` is passed.
+- ``synthphylo validate-bundle``: Run full programmatic validation (``pycldf``,
+  NFC/BIPA/slice hygiene, SHA-256 integrity, Pydantic sidecars, anti-leakage).
+- ``synthphylo export-schemas``: Export deterministic JSON Schema files for all
+  versioned SynthPhylo Pydantic models.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Sequence
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any
+
+from pydantic import ValidationError
+import yaml
+
+from conlang_cognate_generation import __version__
+from conlang_cognate_generation.export.validator import validate_bundle
+from conlang_cognate_generation.priors.loader import PRIOR_TABLE_FILENAMES, load_bundled_priors
+from conlang_cognate_generation.schemas import (
+    LoanCognacyMode,
+    NoiseConfig,
+    NoiseLevel,
+    PresetName,
+    SimulationConfig,
+    export_json_schemas,
+)
+
+_REQUIRED_HOLDOUT_DATASETS: tuple[str, ...] = (
+    "walworthpolynesian",
+    "hillburmish",
+    "iecor",
+    "meloniromance",
+    "saenkoromance",
+)
+
+
+def _load_config_file(path: Path) -> SimulationConfig:
+    """Load a ``SimulationConfig`` from a JSON or YAML file."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Configuration file not found: {path}")
+    text = path.read_text(encoding="utf-8")
+    suffix = path.suffix.lower()
+    if suffix == ".json":
+        raw = json.loads(text)
+    elif suffix in (".yaml", ".yml"):
+        raw = yaml.safe_load(text)
+    else:
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError:
+            raw = yaml.safe_load(text)
+    if not isinstance(raw, dict):
+        raise ValueError(f"Configuration file {path} must decode to a JSON/YAML object")
+    return SimulationConfig.model_validate_json(json.dumps(raw))
+
+
+def _apply_generate_overrides(
+    base: SimulationConfig,
+    args: argparse.Namespace,
+) -> SimulationConfig:
+    """Apply explicit CLI flags cleanly onto a base ``SimulationConfig`` with full re-validation."""
+    data = base.model_dump(mode="python")
+    changed = False
+
+    if args.family_id is not None:
+        data["family_id"] = args.family_id
+        changed = True
+    if args.seed is not None:
+        data["seed"] = int(args.seed)
+        changed = True
+    if args.num_leaves is not None:
+        data["tree"] = {**data["tree"], "num_leaves": int(args.num_leaves)}
+        changed = True
+    if args.num_concepts is not None or args.debug_glosses:
+        lex_data = dict(data["lexicon"])
+        if args.num_concepts is not None:
+            lex_data["num_core_concepts"] = int(args.num_concepts)
+        if args.debug_glosses:
+            lex_data["debug_glosses"] = True
+        data["lexicon"] = lex_data
+        changed = True
+    if args.export_paradigms is not None:
+        data["morphology"] = {**data["morphology"], "export_paradigms": bool(args.export_paradigms)}
+        changed = True
+    if args.emit_workbench_payload is not None:
+        data["emit_workbench_payload"] = bool(args.emit_workbench_payload)
+        changed = True
+    if args.loan_cognacy_mode is not None:
+        data["borrowing"] = {
+            **data["borrowing"],
+            "loan_cognacy_mode": LoanCognacyMode(args.loan_cognacy_mode),
+        }
+        changed = True
+    if args.noise_level is not None:
+        data["noise"] = NoiseConfig.for_level(NoiseLevel(args.noise_level)).model_dump(mode="python")
+        changed = True
+
+    return SimulationConfig.model_validate(data) if changed else base
+
+
+def _cmd_generate(args: argparse.Namespace) -> int:
+    from conlang_cognate_generation.engine import export_simulation_bundle, simulate_family
+
+    if args.config is not None:
+        if args.preset is not None:
+            raise ValueError(
+                "Cannot combine --config and --preset; specify only one "
+                "(or set 'preset' inside the config file)."
+            )
+        base_config = _load_config_file(Path(args.config))
+    else:
+        preset_name = args.preset or PresetName.STANDARD.value
+        base_config = SimulationConfig.from_preset(preset_name)
+
+    config = _apply_generate_overrides(base_config, args)
+    bundle = simulate_family(config)
+    result = export_simulation_bundle(
+        bundle,
+        args.output_dir,
+        emit_workbench_payload=config.emit_workbench_payload,
+        export_paradigms=config.morphology.export_paradigms,
+        expose_loans_in_cldf=bool(args.expose_loans_in_cldf),
+        debug_glosses=config.lexicon.debug_glosses,
+        export_schemas=True,
+        include_config_snapshot=bool(args.include_config_snapshot),
+    )
+
+    summary = {
+        "command": "generate",
+        "family_id": config.family_id,
+        "preset": config.preset.value,
+        "seed": config.seed,
+        "bundle_root": str(result.bundle_root),
+        "num_languages": result.cldf_result.num_languages,
+        "num_concepts": result.cldf_result.num_concepts,
+        "num_forms": result.cldf_result.num_forms,
+        "num_cognate_rows": result.cldf_result.num_cognate_rows,
+        "has_paradigms_table": result.cldf_result.has_paradigms_table,
+        "has_workbench_payload": result.workbench_result is not None,
+        "dataset_sha256": result.cldf_result.dataset_sha256,
+        "valid": result.validation_report.ok,
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    else:
+        print(
+            f"Generated {config.family_id} (preset={config.preset.value}, seed={config.seed}) "
+            f"-> {result.bundle_root} "
+            f"[{result.cldf_result.num_languages} leaves, {result.cldf_result.num_concepts} concepts, "
+            f"{result.cldf_result.num_forms} forms, sha256={result.cldf_result.dataset_sha256[:12]}]"
+        )
+    return 0
+
+
+def _cmd_golden_fixture(args: argparse.Namespace) -> int:
+    from conlang_cognate_generation.golden import write_golden_fixture
+
+    result = write_golden_fixture(
+        args.output_dir,
+        family_id=args.family_id,
+        emit_workbench_payload=bool(args.emit_workbench_payload),
+        export_paradigms=bool(args.export_paradigms),
+    )
+    summary = {
+        "command": "golden-fixture",
+        "family_id": args.family_id,
+        "bundle_root": str(result.bundle_root),
+        "num_languages": result.cldf_result.num_languages,
+        "num_concepts": result.cldf_result.num_concepts,
+        "num_forms": result.cldf_result.num_forms,
+        "num_cognate_rows": result.cldf_result.num_cognate_rows,
+        "has_paradigms_table": result.cldf_result.has_paradigms_table,
+        "has_workbench_payload": result.workbench_result is not None,
+        "dataset_sha256": result.cldf_result.dataset_sha256,
+        "valid": result.validation_report.ok,
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    else:
+        print(
+            f"Exported golden fixture {args.family_id} -> {result.bundle_root} "
+            f"[{result.cldf_result.num_languages} leaves, {result.cldf_result.num_concepts} concepts, "
+            f"{result.cldf_result.num_forms} forms, sha256={result.cldf_result.dataset_sha256[:12]}]"
+        )
+    return 0
+
+
+def _verify_priors_holdouts(priors: Any) -> list[str]:
+    """Check that bundled priors record all holdouts and contain zero holdout leaks."""
+    issues: list[str] = []
+    manifest_holdouts = set(priors.manifest.held_out_datasets)
+    missing_holdouts = sorted(set(_REQUIRED_HOLDOUT_DATASETS) - manifest_holdouts)
+    if missing_holdouts:
+        issues.append(f"Missing required held_out_datasets in manifest: {missing_holdouts}")
+
+    # Check diachronica macro-families for holdout clade leakage.
+    forbidden_macro = {"indo-european", "romance", "polynesian", "burmish", "lolo-burmese"}
+    for macro in priors.diachronica.dirichlet_rule_family.macro_families_used:
+        if macro.strip().lower() in forbidden_macro:
+            issues.append(f"Holdout clade leaked into diachronica macro_families_used: {macro!r}")
+
+    # Check manifest files completeness.
+    for fname in PRIOR_TABLE_FILENAMES:
+        if fname not in priors.manifest.prior_table_sha256:
+            issues.append(f"priors_manifest.json missing SHA-256 entry for {fname!r}")
+    return issues
+
+
+def _cmd_build_priors(args: argparse.Namespace) -> int:
+    if not args.rebuild:
+        load_bundled_priors.cache_clear()
+        priors = load_bundled_priors(verify_sha256=True)
+        holdout_issues = _verify_priors_holdouts(priors)
+        payload = {
+            "command": "build-priors",
+            "mode": "verify-only",
+            "status": "verified" if not holdout_issues else "failed",
+            "priors_license": priors.manifest.priors_license,
+            "bundle_sha256": priors.manifest.bundle_sha256,
+            "total_bundle_bytes": priors.manifest.total_bundle_bytes,
+            "held_out_datasets": list(priors.manifest.held_out_datasets),
+            "held_out_diachronica_clades": list(priors.manifest.held_out_diachronica_clades),
+            "holdout_leaks": len(holdout_issues),
+            "holdout_issues": holdout_issues,
+            "prior_table_sha256": dict(priors.manifest.prior_table_sha256),
+        }
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0 if not holdout_issues else 1
+
+    # Rebuild mode: require compiler script and raw/extracted source caches.
+    repo_root = Path(__file__).resolve().parents[2]
+    compile_script = repo_root / "scripts" / "priors" / "compile_all_priors.py"
+    if not compile_script.is_file():
+        print(
+            f"synthphylo: error: cannot rebuild priors because compiler script was not found at "
+            f"{compile_script}. Run with --verify-only to verify the pre-compiled bundled prior tables.",
+            file=sys.stderr,
+        )
+        return 2
+
+    raw_cache_path = Path(args.raw_cache_dir)
+    if not raw_cache_path.is_absolute():
+        raw_cache_path = repo_root / raw_cache_path
+    default_raw = repo_root / ".cache" / "raw_sources"
+    default_extracted = repo_root / ".cache" / "extracted_sources"
+    default_extractions = repo_root / ".cache" / "diachronica_extractions"
+
+    if args.raw_cache_dir != ".cache/raw_priors":
+        has_cache = raw_cache_path.is_dir()
+    else:
+        has_cache = raw_cache_path.is_dir() or (
+            default_raw.is_dir() and default_extracted.is_dir() and default_extractions.is_dir()
+        )
+    if not has_cache:
+        print(
+            f"synthphylo: error: raw/extracted prior source caches not found (checked {raw_cache_path} "
+            f"and {default_raw}). Populate raw caches first (see scripts/priors/fetch_raw_sources.py) "
+            "or run `synthphylo build-priors --verify-only` to verify bundled priors.",
+            file=sys.stderr,
+        )
+        return 2
+
+    env = dict(os.environ)
+    env["SYNTHPHYLO_RAW_CACHE_DIR"] = str(raw_cache_path)
+    cmd = [sys.executable, str(compile_script)]
+    proc = subprocess.run(cmd, cwd=str(repo_root), env=env, check=False)
+    if proc.returncode != 0:
+        return int(proc.returncode)
+
+    load_bundled_priors.cache_clear()
+    priors = load_bundled_priors(verify_sha256=True)
+    print(
+        json.dumps(
+            {
+                "command": "build-priors",
+                "mode": "rebuild",
+                "status": "rebuilt_and_verified",
+                "bundle_sha256": priors.manifest.bundle_sha256,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+def _cmd_validate_bundle(args: argparse.Namespace) -> int:
+    report = validate_bundle(
+        args.bundle_dir,
+        strict_dir_name=bool(args.strict_dir_name),
+    )
+    passed = report.ok and (not args.strict_warnings or len(report.warnings) == 0)
+
+    if args.json:
+        print(json.dumps(report.model_dump(mode="json"), indent=2, sort_keys=True))
+    else:
+        status = "VALID" if passed else "INVALID"
+        print(
+            f"[{status}] {report.bundle_dir} "
+            f"(family_id={report.family_id}, languages={report.num_languages}, "
+            f"concepts={report.num_concepts}, forms={report.num_forms}, "
+            f"cognates={report.num_cognate_rows}, errors={len(report.errors)}, "
+            f"warnings={len(report.warnings)})"
+        )
+        for err in report.errors:
+            print(f"  ERROR: {err}", file=sys.stderr)
+        for warn in report.warnings:
+            print(f"  WARNING: {warn}", file=sys.stderr)
+
+    return 0 if passed else 1
+
+
+def _cmd_export_schemas(args: argparse.Namespace) -> int:
+    written = export_json_schemas(args.output_dir)
+    if args.json:
+        print(
+            json.dumps(
+                {name: str(path) for name, path in sorted(written.items())},
+                indent=2,
+                sort_keys=True,
+            )
+        )
+    else:
+        for name, path in sorted(written.items()):
+            print(f"{name}: {path}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Create the top-level argument parser for `synthphylo`."""
+    parser = argparse.ArgumentParser(
+        prog="synthphylo",
+        description=(
+            "Standalone de-contaminated root-to-tip synthetic phylogenetic "
+            "data generator for historical linguistics."
+        ),
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", metavar="<subcommand>")
+
+    # 1. generate
+    p_gen = subparsers.add_parser(
+        "generate",
+        help="Simulate a synthetic language family and export a validated CLDF + sidecar bundle.",
+    )
+    p_gen.add_argument(
+        "--output-dir",
+        required=True,
+        help="Parent output directory; bundle is written to <output-dir>/<family_id>.",
+    )
+    p_gen.add_argument("--family-id", default=None, help="Override opaque family_id / dataset_id.")
+    p_gen.add_argument("--seed", type=int, default=None, help="Override master integer PRNG seed.")
+    p_gen.add_argument(
+        "--preset",
+        choices=[p.value for p in PresetName],
+        default=None,
+        help="Built-in typological preset (defaults to 'standard' when --config is omitted).",
+    )
+    p_gen.add_argument(
+        "--config",
+        default=None,
+        help="Path to a JSON or YAML SimulationConfig file (CLI flags override file fields).",
+    )
+    p_gen.add_argument("--num-leaves", type=int, default=None, help="Override leaf language count.")
+    p_gen.add_argument("--num-concepts", type=int, default=None, help="Override core concept count.")
+    p_gen.add_argument(
+        "--export-paradigms",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable exporting observed leaf paradigms into cldf/paradigms.csv.",
+    )
+    p_gen.add_argument(
+        "--emit-workbench-payload",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Emit zero-dependency workbench/<family_id>.payload.json alongside CLDF.",
+    )
+    p_gen.add_argument(
+        "--loan-cognacy-mode",
+        choices=[m.value for m in LoanCognacyMode],
+        default=None,
+        help="Override loan cognacy assignment policy.",
+    )
+    p_gen.add_argument(
+        "--noise-level",
+        choices=[n.value for n in NoiseLevel],
+        default=None,
+        help="Override leaf/diffusion micro-noise preset.",
+    )
+    p_gen.add_argument(
+        "--debug-glosses",
+        action="store_true",
+        default=False,
+        help="Emit human-readable debug glosses in ParameterTable.Name (off in blind mode).",
+    )
+    p_gen.add_argument(
+        "--expose-loans-in-cldf",
+        action="store_true",
+        default=False,
+        help="Populate FormTable.Loan with ground-truth borrowing flags (False in blind mode).",
+    )
+    p_gen.add_argument(
+        "--include-config-snapshot",
+        action="store_true",
+        default=False,
+        help="Embed full SimulationConfig in generation_manifest.json (off in blind mode).",
+    )
+    p_gen.add_argument("--json", action="store_true", default=False, help="Emit JSON summary.")
+    p_gen.set_defaults(func=_cmd_generate)
+
+    # 2. golden-fixture
+    p_gold = subparsers.add_parser(
+        "golden-fixture",
+        help="Export the curated 18-concept deterministic Golden Fixture (SYNTH_GOLDEN_001).",
+    )
+    p_gold.add_argument(
+        "--output-dir",
+        required=True,
+        help="Parent output directory; golden bundle is written to <output-dir>/<family_id>.",
+    )
+    p_gold.add_argument(
+        "--family-id",
+        default="SYNTH_GOLDEN_001",
+        help="Family/dataset identifier (default: SYNTH_GOLDEN_001).",
+    )
+    p_gold.add_argument(
+        "--emit-workbench-payload",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Emit workbench/<family_id>.payload.json (default: enabled).",
+    )
+    p_gold.add_argument(
+        "--export-paradigms",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Export cldf/paradigms.csv (default: enabled).",
+    )
+    p_gold.add_argument("--json", action="store_true", default=False, help="Emit JSON summary.")
+    p_gold.set_defaults(func=_cmd_golden_fixture)
+
+    # 3. build-priors
+    p_priors = subparsers.add_parser(
+        "build-priors",
+        help="Verify bundled empirical priors (default) or rebuild from local raw source caches.",
+    )
+    priors_mode = p_priors.add_mutually_exclusive_group()
+    priors_mode.add_argument(
+        "--verify-only",
+        action="store_true",
+        default=False,
+        help="Verify bundled prior SHA-256 digests and holdout isolation without rebuilding.",
+    )
+    priors_mode.add_argument(
+        "--rebuild",
+        action="store_true",
+        default=False,
+        help="Recompile bundled priors from local raw/extracted caches via scripts/priors/compile_all_priors.py.",
+    )
+    p_priors.add_argument(
+        "--raw-cache-dir",
+        default=".cache/raw_priors",
+        help="Path to raw prior cache directory (checked and forwarded via SYNTHPHYLO_RAW_CACHE_DIR with --rebuild).",
+    )
+    p_priors.set_defaults(func=_cmd_build_priors)
+
+    # 4. validate-bundle
+    p_val = subparsers.add_parser(
+        "validate-bundle",
+        help="Programmatically validate an exported SynthPhylo dataset bundle.",
+    )
+    p_val.add_argument("bundle_dir", help="Path to the exported <family_id> bundle directory.")
+    p_val.add_argument(
+        "--strict-warnings",
+        action="store_true",
+        default=False,
+        help="Treat validation warnings as failures (non-zero exit code).",
+    )
+    p_val.add_argument(
+        "--strict-dir-name",
+        action="store_true",
+        default=False,
+        help="Require bundle directory basename to equal manifest.family_id.",
+    )
+    p_val.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Print structured JSON BundleValidationReport.",
+    )
+    p_val.set_defaults(func=_cmd_validate_bundle)
+
+    # 5. export-schemas
+    p_sch = subparsers.add_parser(
+        "export-schemas",
+        help="Export deterministic JSON Schema files for all versioned SynthPhylo models.",
+    )
+    p_sch.add_argument(
+        "--output-dir",
+        required=True,
+        help="Directory where *.schema.json files will be written.",
+    )
+    p_sch.add_argument("--json", action="store_true", default=False, help="Emit JSON path map.")
+    p_sch.set_defaults(func=_cmd_export_schemas)
+
+    return parser
+
+
+def _format_validation_error(exc: ValidationError) -> str:
+    """Format a Pydantic ``ValidationError`` into a concise, actionable CLI message."""
+    parts: list[str] = []
+    for err in exc.errors()[:4]:
+        loc = ".".join(str(x) for x in err.get("loc", ()))
+        msg = str(err.get("msg", "validation failed"))
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    extra = len(exc.errors()) - len(parts)
+    suffix = f" (+{extra} more)" if extra > 0 else ""
+    return "; ".join(parts) + suffix
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint returning an integer exit code."""
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.command is None:
+        parser.print_help()
+        return 0
+    try:
+        return int(args.func(args))
+    except ValidationError as exc:
+        print(f"synthphylo: error: invalid configuration: {_format_validation_error(exc)}", file=sys.stderr)
+        return 2
+    except (ValueError, yaml.YAMLError, json.JSONDecodeError) as exc:
+        print(f"synthphylo: error: {exc}", file=sys.stderr)
+        return 2
+    except (FileNotFoundError, OSError) as exc:
+        print(f"synthphylo: error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
