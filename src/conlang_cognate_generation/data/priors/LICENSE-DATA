@@ -1,0 +1,94 @@
+DATA LICENSE AND ATTRIBUTION NOTICE (CC BY-NC-SA 4.0)
+=====================================================
+
+Dual Licensing Structure
+------------------------
+- Source code in this repository is licensed under the Apache License 2.0
+  (see the top-level `LICENSE` file).
+- Pre-compiled empirical prior tables stored in `data/priors/*.json` are
+  licensed under the Creative Commons Attribution-NonCommercial-ShareAlike
+  4.0 International License (CC BY-NC-SA 4.0):
+  https://creativecommons.org/licenses/by-nc-sa/4.0/
+
+Because the compiled prior tables synthesize statistical distributions derived
+from *Index Diachronica* (upstream CC BY-NC-SA 3.0, upgraded to CC BY-NC-SA 4.0
+under the CC BY-NC-SA 3.0 later-version compatibility clause) together with
+CC BY / CC BY-SA typological and lexical databases, all compiled prior artifacts
+in this directory are distributed under CC BY-NC-SA 4.0 for research and
+non-commercial use. SHA-256 checksums of all compiled prior tables used in a
+run are recorded in each bundle's `generation_manifest.json`.
+
+Holdout Policy (Anti-Contamination)
+-----------------------------------
+To prevent train/test leakage into downstream historical reconstruction
+benchmarks, both the 5 benchmark datasets AND all languages descending from the
+corresponding Glottolog clades (`Indo-European`, `Romance`, `Polynesian`,
+`Burmish`, `Lolo-Burmese`, `Loloish`) are strictly excluded across all 5 prior
+tables (Index Diachronica, BDPROTO, PHOIBLE 2.0, Lexibank, WOLD, CLICS³, and
+`tono_db`):
+  - `walworthpolynesian` (Polynesian)
+  - `hillburmish` (Burmish / Lolo-Burmese / Loloish)
+  - `iecor`, `meloniromance`, `saenkoromance` (Indo-European / Romance)
+
+Source Attributions
+-------------------
+1. Index Diachronica
+   - Original compilation by Pogostick Man; LaTeX/CSV structured edition by
+     chridd (`index-diachronica.tex` and `diachronica-data-1.csv`).
+   - Upstream License: CC BY-NC-SA 3.0 (derivative compilation distributed under
+     CC BY-NC-SA 4.0 via later-version clause).
+   - Role: Exposure-normalized diachronic sound-change transitions, conditioning
+     environments, cascade ordering, and per-family Dirichlet dispersion priors.
+
+2. BDPROTO (Ancient and Reconstructed Phonological Inventories)
+   - Marsico, E., Flavier, S., Verkerk, A., & Moran, S.
+   - License: CC BY-SA 4.0.
+   - Role: Proto-language root inventory sizes and structural series priors.
+
+3. PHOIBLE 2.0 (Phonetics Information Base and Lexicon)
+   - Moran, S., & McCloy, D. (eds.).
+   - License: CC BY-SA 3.0.
+   - Role: Synchronic phoneme inventory dispersion and functional-load
+     homeostasis bounds.
+
+4. CLTS (Cross-Linguistic Transcription Systems)
+   - List, J.-M., Anderson, C., Tresoldi, T., Rzymski, C., Greenhill, S., &
+     Forkel, R.
+   - License: CC BY 4.0.
+   - Role: BIPA phoneme and Chao tone transcriptional normalization standards.
+
+5. Lexibank (CLLD Cross-Linguistic Wordlists, non-holdout subset)
+   - List, J.-M., Forkel, R., Greenhill, S. J., Rzymski, C., Englisch, J., &
+     Gray, R. D.
+   - License: CC BY 4.0 (per-dataset attributions preserved in source metadata).
+   - Role: Phonotactic CV templates, word/morpheme length distributions,
+     synonymy rates, and branch-depth calibration.
+
+6. WOLD (World Loanword Database, Glottolog-filtered non-holdout subset)
+   - Haspelmath, M., & Tadmor, U. (eds.).
+   - License: CC BY 4.0.
+   - Role: Concept-level borrowability and lexical age profiles recomputed
+     strictly from the 32 non-holdout WOLD languages.
+
+7. Concepticon
+   - List, J.-M., Tjuka, A., Blum, F., Kučerová, A., Barrientos Ugarte, C.,
+     Rzymski, C., Greenhill, S. J., & Forkel, R.
+   - License: CC BY 4.0.
+   - Role: Concepticon concept identifiers linking non-holdout WOLD, Lexibank
+     cognacy turnover, and filtered CLICS³ semantic clusters.
+
+8. CLICS³ (Database of Cross-Linguistic Colexifications, Glottolog-filtered non-holdout subset)
+   - Rzymski, C., Tresoldi, T., Greenhill, S. J., Wu, M.-S., Schweikhard, N. E.,
+     Koptjevskaja-Tamm, M., Gast, V., Bodt, T. A., Hantgan, A., Kaiping, G. A.,
+     Chang, S., Lai, Y., Morozova, N., Arjava, H., Hübler, N., Koile, E.,
+     Pepper, S., Proos, M., Van Epps, B., Blanco, I., Hundt, C., Monakhov, S.,
+     Pianykh, K., Ramesh, S., Gray, R. D., Forkel, R., & List, J.-M.
+   - License: CC BY 4.0.
+   - Role: Colexification-guided semantic-shift affinity weights in the latent
+     replacement pool (strictly filtered to exclude holdout clades).
+
+9. tono_db (Cross-Linguistic Tonogenesis Database)
+   - Author / Repository: bambooforest (`https://github.com/bambooforest/tono_db`).
+   - License: CC BY 4.0.
+   - Role: Empirical tonogenesis and registrogenesis trigger-to-contour priors
+     (strictly filtered to exclude holdout clades).

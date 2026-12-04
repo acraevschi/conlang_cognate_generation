@@ -1,0 +1,1743 @@
+#!/usr/bin/env python3
+"""Step 2C: Programmatic Verification & Empirical Compilation of All Priors.
+
+Performs 5 verification checks and compiles compact, de-contaminated empirical
+prior tables into ``src/conlang_cognate_generation/data/priors/*.json`` plus
+``.cache/diachronica_extractions/audit_summary.json``.
+
+Usage:
+    conda run -n llm_reconstruction python -m scripts.priors.compile_all_priors
+    # or:
+    conda run -n llm_reconstruction python scripts/priors/compile_all_priors.py
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import math
+import re
+import sys
+import unicodedata
+import zipfile
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any
+
+import networkx as nx
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_ROOT = REPO_ROOT / "src"
+if str(SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(SRC_ROOT))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from conlang_cognate_generation.phonology.features import (  # noqa: E402
+    BIPA_INVENTORY,
+    CHAO_DIGITS,
+    canonicalize_bipa_token,
+    is_chao_tone_token,
+    is_known_bipa_segment,
+    is_valid_bipa_token,
+)
+from conlang_cognate_generation.schemas.common import PartOfSpeech, RuleFamily  # noqa: E402
+from shard_schema import ShardExtractionOutput  # noqa: E402
+
+CACHE_DIR = REPO_ROOT / ".cache"
+RAW_DIR = CACHE_DIR / "raw_sources"
+EXTRACTED_DIR = CACHE_DIR / "extracted_sources"
+SHARDS_DIR = CACHE_DIR / "diachronica_shards"
+EXTRACTIONS_DIR = CACHE_DIR / "diachronica_extractions"
+PRIORS_OUT_DIR = SRC_ROOT / "conlang_cognate_generation" / "data" / "priors"
+
+HELD_OUT_DATASETS: tuple[str, ...] = (
+    "walworthpolynesian",
+    "hillburmish",
+    "iecor",
+    "meloniromance",
+    "saenkoromance",
+)
+
+HELD_OUT_DIACHRONICA_CLADES: tuple[str, ...] = (
+    "Indo-European",
+    "Romance",
+    "Polynesian",
+    "Burmish",
+    "Lolo-Burmese",
+    "META_APPENDIX",
+)
+
+# Deterministic section-path holdout regex (never matches Malayo-Polynesian as Polynesian,
+# and never matches Salishan "Nasal-to-Vowel Shifts" as META_APPENDIX "Vowel Shifts").
+_HOLDOUT_PATH_RE = re.compile(
+    r"\b("
+    r"indo-european|romance|(?<!malayo-)polynesian|burmish|lolo-burmese|loloish|"
+    r"luangiua|hawai['’]?ian|samoan|tongan|maori|tahitian|marquesan|rarotongan|niuean|"
+    r"rapa nui|latin|french|italian|spanish|portuguese|catalan|romanian|greek|"
+    r"english|germanic|slavic|celtic|anatolian|armenian|tocharian|sanskrit|avestan"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_HOLDOUT_TOP_HEADINGS = frozenset(
+    {
+        "indo-european",
+        "meta_appendix",
+        "vowel shifts",
+        "most-wanted sound changes",
+    }
+)
+
+# Non-contrastive phonetic diacritics stripped only as a fallback when the raw form
+# is not directly in the 737-segment compositional BIPA closure.
+_FALLBACK_STRIP_DIACRITICS = frozenset(
+    {
+        "\u031f",  # plus sign below (advanced)
+        "\u0320",  # minus sign below (retracted)
+        "\u033a",  # inverted bridge below (apical)
+        "\u033b",  # square below (laminal)
+        "\u031d",  # up tack below (raised)
+        "\u031e",  # down tack below (lowered)
+        "\u0318",  # left tack below (ATR)
+        "\u0319",  # right tack below (RTR)
+        "\u0308",  # diaeresis (centralized)
+        "\u0306",  # breve (extra-short)
+        "\u0301",  # acute (high tone/stress)
+        "\u0300",  # grave (low tone)
+        "\u0304",  # macron
+        "\u030c",  # caron
+        "\u0302",  # circumflex
+        "\u032f",  # inverted breve below (non-syllabic)
+        "\u0329",  # vertical line below (syllabic)
+        "\u032a",  # bridge below (dental — kept when in BIPA_INVENTORY e.g. t̪/d̪)
+        "\u031a",  # left angle above (no audible release)
+        "\u0348",  # double vertical line below (fortis)
+        "\u0349",  # left angle below (lenis)
+        "\u031c",  # left half ring below
+        "\u0339",  # right half ring below
+        "\u033c",  # seagull below
+        "\u030b",  # double acute
+        "\u030f",  # double grave
+        "\u032c",  # caron below
+        "\u0323",  # dot below
+        "\u0334",  # tilde overlay (velarized/pharyngealized)
+    }
+)
+
+_BASIC_GLYPH_SUBS: tuple[tuple[str, str], ...] = (
+    ("ɡ", "g"),
+    ("ı", "i"),
+    ("ȷ", "j"),
+    ("ʦ", "ts"),
+    ("ʣ", "dz"),
+    ("ʧ", "tʃ"),
+    ("ʤ", "dʒ"),
+    ("ʨ", "tɕ"),
+    ("ʥ", "dʑ"),
+    ("ʈʂ", "tʂ"),
+    ("ɖʐ", "dʐ"),
+    ("tˡ", "tɬ"),
+    ("dˡ", "dɮ"),
+    ("ȵ", "ɲ"),
+    ("ȶ", "c"),
+    ("ȴ", "ʎ"),
+    ("ɫ", "lˠ"),
+    ("ʍ", "w\u0325"),
+    ("cç", "c"),
+    ("ɟʝ", "ɟ"),
+    ("’", "ʼ"),
+    ("'", "ʼ"),
+    (":", "ː"),
+    ("ɿ", "ɨ"),
+    ("ʅ", "ɨ"),
+    ("ᴀ", "a"),
+    ("ᴇ", "ɛ"),
+    ("ä", "a"),
+    ("ñ", "ɲ"),
+    ("z̥", "s"),
+    ("dʱ", "d\u0324"),
+    ("bʱ", "b\u0324"),
+    ("gʱ", "g\u0324"),
+    ("ɡʱ", "g\u0324"),
+    ("gʷʱ", "g\u0324ʷ"),
+    ("ɡʷʱ", "g\u0324ʷ"),
+)
+
+_PRENASAL_CLUSTERS: dict[str, str] = {
+    "mb": "ᵐb",
+    "mp": "ᵐp",
+    "nd": "ⁿd",
+    "nt": "ⁿt",
+    "ndz": "ⁿdz",
+    "ndʒ": "ⁿdʒ",
+    "nts": "ⁿts",
+    "ntʃ": "ⁿtʃ",
+    "ŋg": "ᵑg",
+    "ŋk": "ᵑk",
+    "ŋmgb": "ŋm",
+}
+
+_NULL_TOKENS = frozenset({"∅", "Ø"})
+_CREAKY_SONORANTS = frozenset({"m", "n", "ɲ", "ŋ", "l", "r", "w", "j"})
+_ASCII_TO_CHAO = {"1": "¹", "2": "²", "3": "³", "4": "⁴", "5": "⁵"}
+
+
+def _nfc(text: str) -> str:
+    return unicodedata.normalize("NFC", text)
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _write_compact_json(path: Path, payload: Any) -> int:
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+    path.write_text(text, encoding="utf-8")
+    return len(text.encode("utf-8"))
+
+
+def _write_pretty_json(path: Path, payload: Any) -> int:
+    text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    path.write_text(text, encoding="utf-8")
+    return len(text.encode("utf-8"))
+
+
+def map_to_canonical_bipa(raw: str) -> str | None:
+    """Map a raw IPA/Diachronica/PHOIBLE/Lexibank glyph onto the 737-token BIPA closure."""
+    if not raw:
+        return None
+    s = _nfc(raw.strip())
+    if not s or s in _NULL_TOKENS or s in {"-", "+", "_", "#", "<?>", "?", "∼", "*"}:
+        return None
+    if "|" in s:
+        s = s.split("|", 1)[0].strip()
+    # Skip cover classes / multi-char prose / subscripted algebraic placeholders (h2, s1, Vː)
+    if re.search(r"[0-9A-Z]", s) or any(ch in s for ch in (" ", "[", "]", "(", ")", "{", "}", "/", ">", "<")):
+        return None
+    s = s.lstrip("*ˈˌ").rstrip("*")
+    if s.startswith("ʼ"):
+        # Leading apostrophe/ejective-like preglottalization on sonorants -> creaky
+        rest = s[1:]
+        if rest in _CREAKY_SONORANTS:
+            s = rest + "\u0330"
+        elif rest in {"b", "d", "g", "ɡ"}:
+            s = {"b": "ɓ", "d": "ɗ", "g": "ɠ", "ɡ": "ɠ"}[rest]
+        else:
+            s = rest
+    if not s:
+        return None
+
+    # Remove combining minus/plus below early so t̠ʃ -> tʃ and n̠d̠ʒ -> ndʒ
+    s = _nfc("".join(ch for ch in unicodedata.normalize("NFD", s) if ch not in {"\u0320", "\u031f"}))
+    for old, new in _BASIC_GLYPH_SUBS:
+        s = s.replace(old, new)
+
+    if s.startswith("ⁿ") and len(s) > 1:
+        rest = s[1:]
+        pref = "ᵐ" if rest.startswith(("p", "b", "pf", "bv")) else "ᵑ" if rest.startswith(("k", "g", "q", "ɢ")) else "ⁿ"
+        s = pref + rest
+    elif s in _PRENASAL_CLUSTERS:
+        s = _PRENASAL_CLUSTERS[s]
+    elif s in {"ˀb", "bʼ"}:
+        s = "ɓ"
+    elif s in {"ˀd", "dʼ"}:
+        s = "ɗ"
+    elif s in {"ˀg", "gʼ"}:
+        s = "ɠ"
+
+    if s.endswith("ˀ") and len(s) >= 2:
+        base_ch = s[:-1]
+        s = (base_ch + "\u0330") if base_ch in _CREAKY_SONORANTS else (base_ch + "ʼ")
+
+    try:
+        cand = canonicalize_bipa_token(s)
+        if cand in BIPA_INVENTORY and is_valid_bipa_token(cand):
+            return cand
+    except (TypeError, ValueError):
+        pass
+
+    nfd = unicodedata.normalize("NFD", s)
+    cleaned = _nfc("".join(ch for ch in nfd if ch not in _FALLBACK_STRIP_DIACRITICS and ch != "˞"))
+    try:
+        cand2 = canonicalize_bipa_token(cleaned)
+        if cand2 in BIPA_INVENTORY and is_valid_bipa_token(cand2):
+            return cand2
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _expand_inventory_table_token(raw_tok: str) -> list[str]:
+    """Expand parenthesized/braced/comma/slash inventory-table tokens to canonical BIPA."""
+    s = _nfc(raw_tok.strip())
+    if not s:
+        return []
+    s = s.replace("(?)", "").replace("?", "").strip()
+    # Unwrap outer (...) or {...} when matched at both ends (while preserving (x)y!)
+    if len(s) >= 2 and ((s[0] == "(" and s[-1] == ")" and s.count("(") == 1 and s.count(")") == 1) or (s[0] == "{" and s[-1] == "}")):
+        s = s[1:-1].strip()
+    # Split comma or slash alternatives
+    parts = [p.strip() for p in re.split(r"[,/]", s) if p.strip()]
+    expanded_raw: list[str] = []
+    for part in parts:
+        # Handle optional prefix e.g. "(n)dz" -> ["dz", "ndz"]
+        m = re.match(r"^\(([^()]+)\)(.+)$", part)
+        if m:
+            opt, base = m.group(1), m.group(2)
+            expanded_raw.append(base)
+            expanded_raw.append(opt + base)
+        else:
+            # Strip any stray unmatched parens/braces left by table extraction
+            cleaned = part.strip("(){}")
+            if cleaned:
+                expanded_raw.append(cleaned)
+    out: list[str] = []
+    for cand in expanded_raw:
+        bipa = map_to_canonical_bipa(cand)
+        if bipa is not None and bipa not in out:
+            out.append(bipa)
+    return out
+
+
+def _expand_bipa_pairs(raw_from: str, raw_to: str) -> list[tuple[str | None, str | None, float]]:
+    """Expand pipe-separated alternations (e.g. 'k|kʷ' -> 'g|gʷ') into weighted BIPA pairs."""
+    f_parts = [p.strip() for p in raw_from.split("|")] if "|" in raw_from else [raw_from.strip()]
+    t_parts = [p.strip() for p in raw_to.split("|")] if "|" in raw_to else [raw_to.strip()]
+
+    def _map_or_null(tok: str) -> tuple[bool, str | None]:
+        if tok in _NULL_TOKENS:
+            return True, None
+        m = map_to_canonical_bipa(tok)
+        return (m is not None), m
+
+    pairs: list[tuple[str | None, str | None]] = []
+    if len(f_parts) == len(t_parts):
+        for fp, tp in zip(f_parts, t_parts, strict=True):
+            f_ok, fm = _map_or_null(fp)
+            t_ok, tm = _map_or_null(tp)
+            if f_ok and t_ok and not (fm is None and tm is None):
+                pairs.append((fm, tm))
+    else:
+        for fp in f_parts:
+            f_ok, fm = _map_or_null(fp)
+            if not f_ok:
+                continue
+            for tp in t_parts:
+                t_ok, tm = _map_or_null(tp)
+                if t_ok and not (fm is None and tm is None):
+                    pairs.append((fm, tm))
+    if not pairs:
+        return []
+    w = 1.0 / len(pairs)
+    return [(fm, tm, w) for fm, tm in pairs]
+
+
+def _normalize_chao_token(raw: str) -> str | None:
+    """Convert ASCII/superscript tone numerals into canonical 1-3 digit superscript Chao tokens."""
+    s = raw.strip().replace("?", "").replace("ʔ", "")
+    if not s:
+        return None
+    if is_chao_tone_token(s):
+        return s
+    if all(ch in _ASCII_TO_CHAO for ch in s) and 1 <= len(s) <= 3:
+        cand = "".join(_ASCII_TO_CHAO[ch] for ch in s)
+        if is_chao_tone_token(cand):
+            return cand
+    return None
+
+
+def _is_holdout_cascade(cascade: Any) -> bool:
+    """Deterministic section-path + flag holdout filter (100% IE/Romance/Polynesian/Burmish/Appendix)."""
+    if cascade.is_benchmark_holdout_clade:
+        return True
+    if cascade.macro_family.lower() in _HOLDOUT_TOP_HEADINGS:
+        return True
+    if cascade.subfamily_path and cascade.subfamily_path[0].strip().lower() in _HOLDOUT_TOP_HEADINGS:
+        return True
+    blob = " / ".join([cascade.macro_family, cascade.ancestor_stage, cascade.daughter_stage, *cascade.subfamily_path])
+    return bool(_HOLDOUT_PATH_RE.search(blob))
+
+
+def _digamma(x: float) -> float:
+    """Pure-Python digamma function psi(x) accurate to <1e-12 for x > 0."""
+    res = 0.0
+    while x < 8.0:
+        res -= 1.0 / x
+        x += 1.0
+    inv = 1.0 / x
+    inv2 = inv * inv
+    return res + math.log(x) - 0.5 * inv - inv2 * (1.0 / 12.0 - inv2 * (1.0 / 120.0 - inv2 / 252.0))
+
+
+def _fit_dirichlet_multinomial_minka(count_matrix: np.ndarray, max_iter: int = 1000, tol: float = 1e-10) -> tuple[np.ndarray, int]:
+    """Fit Dirichlet-Multinomial concentration vector alpha_0 via Minka's fixed-point MLE."""
+    n_fam, n_cat = count_matrix.shape
+    row_sums = count_matrix.sum(axis=1)
+    valid_rows = row_sums > 0
+    mat = count_matrix[valid_rows]
+    r_sums = row_sums[valid_rows]
+    probs = mat / r_sums[:, None]
+    mean_p = np.maximum(probs.mean(axis=0), 1e-4)
+    var_p = probs.var(axis=0)
+    s_ests = [
+        mean_p[k] * (1.0 - mean_p[k]) / max(float(var_p[k]), 1e-6) - 1.0
+        for k in range(n_cat)
+        if var_p[k] > 0
+    ]
+    s_init = max(1.0, float(np.median(s_ests)) if s_ests else 5.0)
+    alpha = np.maximum(mean_p * s_init, 1e-3)
+
+    iters_used = 0
+    for it in range(1, max_iter + 1):
+        iters_used = it
+        s_sum = float(alpha.sum())
+        denom = sum(_digamma(float(r_sums[m]) + s_sum) - _digamma(s_sum) for m in range(mat.shape[0]))
+        if denom <= 0.0:
+            break
+        new_alpha = np.zeros_like(alpha)
+        for k in range(n_cat):
+            ak = float(alpha[k])
+            num = sum(_digamma(float(mat[m, k]) + ak) - _digamma(ak) for m in range(mat.shape[0]))
+            new_alpha[k] = max(1e-6, ak * num / denom)
+        if float(np.max(np.abs(new_alpha - alpha))) < tol:
+            alpha = new_alpha
+            break
+        alpha = new_alpha
+    return alpha, iters_used
+
+
+def _classify_conditioning_template(raw_contexts: list[str], side_conditions: list[str], cond_kind: str) -> str:
+    """Map raw atomic contexts + prose_side_conditions onto canonical conditioning templates."""
+    ctx_blob = " ".join(c.strip() for c in raw_contexts if c.strip())
+    sc_set = set(side_conditions)
+    if cond_kind == "unconditioned" and not ctx_blob and not sc_set:
+        return "unconditioned"
+    if "intervocalic" in sc_set or "V_V" in ctx_blob:
+        return "V_V"
+    if "word_final" in sc_set or "_#" in ctx_blob:
+        return "_#"
+    if "word_initial" in sc_set or "#_" in ctx_blob:
+        return "#_"
+    if "front_vowel_env" in sc_set or re.search(r"_E|_i|_e|_j", ctx_blob):
+        return "_[+front]"
+    if "back_vowel_env" in sc_set or re.search(r"_B|_u|_o|_w", ctx_blob):
+        return "_[+back]"
+    if "nasal_env" in sc_set or re.search(r"_N|N_|_m|_n|_ŋ", ctx_blob):
+        return "_N"
+    if "unstressed" in sc_set:
+        return "unstressed"
+    if "stressed" in sc_set:
+        return "stressed"
+    if "tonal_trigger" in sc_set:
+        return "tonal_trigger"
+    if "syllable_coda" in sc_set or "closed_syllable" in sc_set or "_$" in ctx_blob or "_%" in ctx_blob:
+        return "coda"
+    if "syllable_onset" in sc_set or "$_" in ctx_blob or "%_" in ctx_blob:
+        return "onset"
+    if "long_vowel" in sc_set:
+        return "long_vowel"
+    if "short_vowel" in sc_set:
+        return "short_vowel"
+    if "_V" in ctx_blob or "open_syllable" in sc_set:
+        return "_V"
+    if "V_" in ctx_blob:
+        return "V_"
+    if "_C" in ctx_blob:
+        return "_C"
+    if "C_" in ctx_blob:
+        return "C_"
+    if not ctx_blob and not sc_set:
+        return "unconditioned"
+    return "other_segmental"
+
+
+def _normalize_counter(counts: dict[str, float], *, digits: int = 6) -> dict[str, float]:
+    total = float(sum(counts.values()))
+    if total <= 0.0:
+        return {}
+    return {k: round(float(v) / total, digits) for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))}
+
+
+# ---------------------------------------------------------------------------
+# Checks 1–3: Verification & De-contamination
+# ---------------------------------------------------------------------------
+
+def verify_and_load_diachronica() -> dict[str, Any]:
+    """Run Checks 1–3 on all 41 Step B shards, preparsed_rules.json, and diachronica-data-1.csv."""
+    csv_path = RAW_DIR / "diachronica" / "diachronica-data-1.csv"
+    with csv_path.open(encoding="utf-8", newline="") as f:
+        csv_rows = list(csv.DictReader(f))
+    if len(csv_rows) != 13244:
+        raise AssertionError(f"Expected 13,244 CSV rows, found {len(csv_rows)}")
+
+    preparsed = json.loads((SHARDS_DIR / "preparsed_rules.json").read_text(encoding="utf-8"))
+    pre_rules_list = preparsed["rules"]
+    pre_by_id: dict[str, dict[str, Any]] = {r["rule_id"]: r for r in pre_rules_list}
+    if len(pre_by_id) != 9201:
+        raise AssertionError(f"Expected 9,201 unique rule_ids in preparsed_rules.json, got {len(pre_by_id)}")
+
+    shard_files = sorted(EXTRACTIONS_DIR.glob("shard_*_out.json"))
+    if len(shard_files) != 41:
+        raise AssertionError(f"Expected 41 shard extraction files, found {len(shard_files)}")
+
+    all_cascades: dict[str, Any] = {}
+    all_rules: list[Any] = []
+    for sf in shard_files:
+        shard_obj = ShardExtractionOutput.model_validate_json(sf.read_text(encoding="utf-8"))
+        for c in shard_obj.cascades:
+            if c.cascade_id in all_cascades:
+                raise AssertionError(f"Duplicate cascade_id across shards: {c.cascade_id}")
+            all_cascades[c.cascade_id] = c
+        all_rules.extend(shard_obj.rule_annotations)
+
+    # Check 1: Bijection & 13,244-Row Coverage
+    extracted_ids = [r.rule_id for r in all_rules]
+    if len(extracted_ids) != len(set(extracted_ids)):
+        raise AssertionError("Duplicate rule_ids across shard_XX_out.json files")
+    if set(extracted_ids) != set(pre_by_id.keys()):
+        missing = sorted(set(pre_by_id.keys()) - set(extracted_ids))[:10]
+        extra = sorted(set(extracted_ids) - set(pre_by_id.keys()))[:10]
+        raise AssertionError(f"Bijection mismatch: missing={missing}, extra={extra}")
+
+    seen_csv_indices: set[int] = set()
+    nfc_mismatches = 0
+    for rid in extracted_ids:
+        for atomic in pre_by_id[rid]["atomic_rows"]:
+            idx = atomic["csv_row_index"]
+            seen_csv_indices.add(idx)
+            csv_row = csv_rows[idx]
+            # Check 2: Zero-LLM-Glyph NFC Parity
+            for a_key, c_key in (("from", "From"), ("to", "To"), ("context", "Context")):
+                if _nfc(atomic[a_key]) != _nfc(csv_row[c_key]):
+                    nfc_mismatches += 1
+                    raise AssertionError(
+                        f"NFC parity mismatch at csv_row_index={idx}, rule_id={rid}, field={a_key}: "
+                        f"{atomic[a_key]!r} != {csv_row[c_key]!r}"
+                    )
+
+    if seen_csv_indices != set(range(len(csv_rows))):
+        raise AssertionError(
+            f"Surjective CSV coverage failed: covered {len(seen_csv_indices)} / {len(csv_rows)}"
+        )
+
+    # Check 3: Holdout Enforcement
+    holdout_cascade_ids = {cid for cid, c in all_cascades.items() if _is_holdout_cascade(c)}
+    kept_cascade_ids = set(all_cascades.keys()) - holdout_cascade_ids
+    kept_rules = [r for r in all_rules if r.cascade_id in kept_cascade_ids]
+
+    # Assert zero holdout leaks in kept cascades
+    for cid in kept_cascade_ids:
+        c = all_cascades[cid]
+        blob = " / ".join([c.macro_family, c.ancestor_stage, c.daughter_stage, *c.subfamily_path])
+        if c.is_benchmark_holdout_clade or _HOLDOUT_PATH_RE.search(blob) or c.macro_family in {"Indo-European", "META_APPENDIX"}:
+            raise AssertionError(f"Holdout leakage detected in kept cascade {cid}: {blob}")
+
+    return {
+        "csv_rows": csv_rows,
+        "pre_by_id": pre_by_id,
+        "all_cascades": all_cascades,
+        "all_rules": all_rules,
+        "holdout_cascade_ids": holdout_cascade_ids,
+        "kept_cascade_ids": kept_cascade_ids,
+        "kept_rules": kept_rules,
+        "checks": {
+            "check_1_bijection_41_shards_9201_rules_13244_rows": True,
+            "check_2_zero_llm_glyph_nfc_parity_mismatches": nfc_mismatches,
+            "check_3_programmatic_holdout_enforcement": True,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Check 4: Empirical Compilation of the 5 Prior Tables
+# ---------------------------------------------------------------------------
+
+def compile_diachronica_priors(verif: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Compile diachronica_priors.json and diagnostics for audit_summary.json."""
+    tbl_data = json.loads((SHARDS_DIR / "inventory_tables.json").read_text(encoding="utf-8"))
+    tables = {t["table_id"]: t for t in tbl_data["tables"]}
+
+    pre_by_id = verif["pre_by_id"]
+    all_cascades = verif["all_cascades"]
+    kept_cascade_ids = verif["kept_cascade_ids"]
+    kept_rules = verif["kept_rules"]
+
+    kept_cascades = {cid: all_cascades[cid] for cid in kept_cascade_ids}
+    rules_by_cascade: dict[str, list[Any]] = defaultdict(list)
+    for r in kept_rules:
+        rules_by_cascade[r.cascade_id].append(r)
+    for cid in rules_by_cascade:
+        rules_by_cascade[cid].sort(key=lambda r: r.step_order)
+
+    # 1. Macro-family rule-family count matrix & Minka Dirichlet MLE
+    fams = [rf.value for rf in RuleFamily]
+    fam_idx = {rf: idx for idx, rf in enumerate(fams)}
+    macro_names = sorted({c.macro_family for c in kept_cascades.values()})
+    counts_mat = np.zeros((len(macro_names), len(fams)), dtype=float)
+    macro_idx = {m: i for i, m in enumerate(macro_names)}
+    overall_fam_counts: Counter[str] = Counter()
+
+    for r in kept_rules:
+        m = kept_cascades[r.cascade_id].macro_family
+        rf_val = r.rule_family.value
+        counts_mat[macro_idx[m], fam_idx[rf_val]] += 1.0
+        overall_fam_counts[rf_val] += 1
+
+    alpha_vec, minika_iters = _fit_dirichlet_multinomial_minka(counts_mat)
+    alpha_sum = float(alpha_vec.sum())
+    alpha_dict = {fams[k]: round(float(alpha_vec[k]), 5) for k in range(len(fams))}
+    alpha_mean_probs = {fams[k]: round(float(alpha_vec[k] / alpha_sum), 6) for k in range(len(fams))}
+
+    # 2. Cascade step-ordering transition matrix P(family_b | family_a)
+    init_counts: Counter[str] = Counter()
+    step_trans: dict[str, Counter[str]] = {rf: Counter() for rf in fams}
+    for cid, crules in rules_by_cascade.items():
+        if not crules:
+            continue
+        init_counts[crules[0].rule_family.value] += 1
+        for prev_r, next_r in zip(crules[:-1], crules[1:]):
+            step_trans[prev_r.rule_family.value][next_r.rule_family.value] += 1
+
+    smooth_eps = 0.5
+    initial_family_probs = _normalize_counter({rf: init_counts[rf] + smooth_eps for rf in fams})
+    cascade_step_matrix: dict[str, dict[str, float]] = {}
+    for rf_a in fams:
+        row_total = sum(step_trans[rf_a][rf_b] + smooth_eps for rf_b in fams)
+        cascade_step_matrix[rf_a] = {
+            rf_b: round((step_trans[rf_a][rf_b] + smooth_eps) / row_total, 6) for rf_b in fams
+        }
+
+    # 3. Conditioning distributions
+    cond_kind_counts: Counter[str] = Counter()
+    cond_kind_by_fam: dict[str, Counter[str]] = {rf: Counter() for rf in fams}
+    side_cond_counts: Counter[str] = Counter()
+    tmpl_counts: Counter[str] = Counter()
+    tmpl_by_fam: dict[str, Counter[str]] = {rf: Counter() for rf in fams}
+
+    for r in kept_rules:
+        rf_val = r.rule_family.value
+        cond_kind_counts[r.conditioning_kind] += 1
+        cond_kind_by_fam[rf_val][r.conditioning_kind] += 1
+        for sc in r.prose_side_conditions:
+            side_cond_counts[sc] += 1
+        raw_ctxs = [a["context"] for a in pre_by_id[r.rule_id]["atomic_rows"]]
+        tmpl = _classify_conditioning_template(raw_ctxs, r.prose_side_conditions, r.conditioning_kind)
+        tmpl_counts[tmpl] += 1
+        tmpl_by_fam[rf_val][tmpl] += 1
+
+    # 4. Exposure-normalized canonical BIPA segment transitions + deletions/epentheses
+    exposed_cascades: Counter[str] = Counter()
+    changed_bound_cascades: Counter[str] = Counter()
+    changed_in_bound_inv: Counter[str] = Counter()
+
+    trans_counts: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    del_counts: Counter[str] = Counter()
+    epenth_counts: Counter[str] = Counter()
+    all_from_counts: Counter[str] = Counter()
+
+    bound_cascade_count = 0
+    for cid, casc in kept_cascades.items():
+        bound_inv: set[str] = set()
+        has_bound = bool(casc.bound_inventory_table_ids)
+        if has_bound:
+            bound_cascade_count += 1
+            for tid in casc.bound_inventory_table_ids:
+                for tok in tables[tid].get("phoneme_tokens", []):
+                    for bipa in _expand_inventory_table_token(tok):
+                        bound_inv.add(bipa)
+            for seg in bound_inv:
+                exposed_cascades[seg] += 1
+
+        changed_here: set[str] = set()
+        for r in rules_by_cascade.get(cid, ()):
+            for atomic in pre_by_id[r.rule_id]["atomic_rows"]:
+                for fm, tm, w in _expand_bipa_pairs(atomic["from"], atomic["to"]):
+                    if fm is not None and tm is not None:
+                        if fm != tm:
+                            changed_here.add(fm)
+                            trans_counts[fm][tm] += w
+                            all_from_counts[fm] += w
+                    elif fm is not None and tm is None:
+                        changed_here.add(fm)
+                        del_counts[fm] += w
+                        all_from_counts[fm] += w
+                    elif fm is None and tm is not None:
+                        epenth_counts[tm] += w
+
+        if has_bound:
+            for seg in changed_here:
+                changed_bound_cascades[seg] += 1
+                if seg in bound_inv:
+                    changed_in_bound_inv[seg] += 1
+
+    # Build exposure diagnostics strictly binding changed_cascades to bound_inv (changed <= exposed)
+    all_seen_segs = sorted(set(exposed_cascades) | set(changed_in_bound_inv) | set(all_from_counts))
+    segment_exposure: dict[str, dict[str, Any]] = {}
+    anomalies: list[dict[str, Any]] = []
+    for seg in all_seen_segs:
+        exp_c = int(exposed_cascades[seg])
+        chg_inv = int(changed_in_bound_inv[seg])
+        if chg_inv > exp_c:
+            raise AssertionError(
+                f"Exposure invariant violated for {seg!r}: changed_in_bound_inv={chg_inv} > exposed_cascades={exp_c}"
+            )
+        is_anom = chg_inv > exp_c
+        if is_anom:
+            anomalies.append(
+                {"segment": seg, "changed_cascades": chg_inv, "exposed_cascades": exp_c}
+            )
+        # Empirical Bayes Beta(1, 5) smoothed per-cascade mutability when exposed; prior fallback 0.167
+        smoothed_mut = (chg_inv + 1.0) / (exp_c + 6.0) if exp_c > 0 else 1.0 / 6.0
+        segment_exposure[seg] = {
+            "exposed_cascades": exp_c,
+            "changed_cascades": chg_inv,
+            "changed_in_bound_inv": chg_inv,
+            "exposure_ratio": round(chg_inv / exp_c, 5) if exp_c > 0 else None,
+            "anomaly_changed_gt_exposed": is_anom,
+            "smoothed_mutability": round(smoothed_mut, 5),
+        }
+
+    anomalies.sort(key=lambda x: (-(x["changed_cascades"] - x["exposed_cascades"]), x["segment"]))
+
+    # Smooth & exposure-normalize segment transitions
+    # Use a pseudo-exposure denominator combining bound exposure + global empirical scale
+    segment_transitions: dict[str, dict[str, dict[str, Any]]] = {}
+    flat_top_transitions: list[tuple[str, str, float, float]] = []
+    for fm in sorted(trans_counts):
+        targets = trans_counts[fm]
+        row_sum = float(sum(targets.values()))
+        n_tgt = len(targets)
+        # Laplace-smoothed conditional distribution P(to | from, change)
+        smooth_denom = row_sum + 0.25 * n_tgt
+        exp_c = exposed_cascades[fm]
+        # Effective exposure scales raw counts by bound exposure when available, otherwise empirical fallback
+        eff_exposure = float(exp_c + 4.0) if exp_c > 0 else float(max(12.0, row_sum * 2.0))
+        seg_mut = segment_exposure[fm]["smoothed_mutability"]
+        tgt_dict: dict[str, dict[str, Any]] = {}
+        for tm, cnt in sorted(targets.items(), key=lambda kv: (-kv[1], kv[0])):
+            cond_prob = (cnt + 0.25) / smooth_denom
+            exp_norm_weight = seg_mut * cond_prob * (1.0 + math.log1p(cnt) / (1.0 + math.log1p(eff_exposure)))
+            tgt_dict[tm] = {
+                "raw_count": round(float(cnt), 4),
+                "smoothed_prob": round(cond_prob, 6),
+                "exposure_normalized_weight": round(exp_norm_weight, 6),
+            }
+            flat_top_transitions.append((fm, tm, float(cnt), exp_norm_weight))
+        segment_transitions[fm] = tgt_dict
+
+    flat_top_transitions.sort(key=lambda x: (-x[2], -x[3], x[0], x[1]))
+
+    diachronica_payload = {
+        "schema_version": "diachronica-priors-v1",
+        "source": "Index Diachronica (non-holdout cascades & rules)",
+        "counts": {
+            "total_cascades_all": len(all_cascades),
+            "holdout_cascades_excluded": len(verif["holdout_cascade_ids"]),
+            "non_holdout_cascades": len(kept_cascades),
+            "total_rules_all": len(verif["all_rules"]),
+            "holdout_rules_excluded": len(verif["all_rules"]) - len(kept_rules),
+            "non_holdout_rules": len(kept_rules),
+            "macro_families_count": len(macro_names),
+            "bound_inventory_cascades": bound_cascade_count,
+            "unique_canonical_transitions": sum(len(v) for v in segment_transitions.values()),
+            "exposure_anomaly_count": len(anomalies),
+        },
+        "dirichlet_rule_family": {
+            "fit_method": "minka_fixed_point_mle",
+            "macro_families_used": macro_names,
+            "alpha_0": alpha_dict,
+            "alpha_sum": round(alpha_sum, 5),
+            "mean_probs": alpha_mean_probs,
+            "empirical_rule_family_counts": {rf: int(overall_fam_counts[rf]) for rf in fams},
+            "empirical_rule_family_probs": _normalize_counter({rf: float(overall_fam_counts[rf]) for rf in fams}),
+        },
+        "cascade_step_transition_matrix": {
+            "initial_family_probs": initial_family_probs,
+            "transitions": cascade_step_matrix,
+        },
+        "conditioning_kind_probs": _normalize_counter(dict(cond_kind_counts)),
+        "conditioning_kind_by_family": {
+            rf: _normalize_counter(dict(cond_kind_by_fam[rf])) for rf in fams
+        },
+        "prose_side_condition_probs": _normalize_counter(dict(side_cond_counts)),
+        "conditioning_template_probs": _normalize_counter(dict(tmpl_counts)),
+        "conditioning_template_by_family": {
+            rf: _normalize_counter(dict(tmpl_by_fam[rf])) for rf in fams
+        },
+        "segment_exposure": segment_exposure,
+        "exposure_anomalies": anomalies,
+        "segment_transitions": segment_transitions,
+        "deletion_segments": {
+            seg: {"raw_count": round(float(cnt), 4), "prob": round(float(cnt) / sum(del_counts.values()), 6)}
+            for seg, cnt in del_counts.most_common()
+        },
+        "epenthesis_segments": {
+            seg: {"raw_count": round(float(cnt), 4), "prob": round(float(cnt) / sum(epenth_counts.values()), 6)}
+            for seg, cnt in epenth_counts.most_common()
+        },
+    }
+
+    diagnostics = {
+        "minka_iterations": minika_iters,
+        "top_30_bipa_transitions": [
+            {
+                "from_bipa": fm,
+                "to_bipa": tm,
+                "raw_count": round(cnt, 4),
+                "exposure_normalized_weight": round(wt, 6),
+                "exposed_cascades": segment_exposure[fm]["exposed_cascades"],
+                "changed_cascades": segment_exposure[fm]["changed_cascades"],
+            }
+            for fm, tm, cnt, wt in flat_top_transitions[:30]
+        ],
+    }
+    return diachronica_payload, diagnostics
+
+
+_GLOTTOLOG_HOLDOUT_NODES = frozenset(
+    {
+        "indo-european",
+        "romance",
+        "polynesian",
+        "burmish",
+        "lolo-burmese",
+        "loloish",
+    }
+)
+_CLADE_KEYWORD_HOLDOUT_RE = re.compile(
+    r"\b(indo-european|indoeuropean|romance|(?<!malayo-)polynesian|burmish|lolo-burmese|loloish)\b",
+    re.IGNORECASE,
+)
+
+
+def _load_glottolog_tree() -> dict[str, tuple[str, str]]:
+    """Load Glottolog languoid parent map {id: (parent_id, name)} from raw cache."""
+    tree: dict[str, tuple[str, str]] = {}
+    path = RAW_DIR / "tono_db" / "languoid.csv"
+    with path.open(encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            tree[row["id"].strip()] = (row["parent_id"].strip(), row["name"].strip())
+    return tree
+
+
+def _is_glottolog_holdout(gcode: str, tree: dict[str, tuple[str, str]]) -> bool:
+    """Return True if Glottocode descends from IE, Romance, Polynesian, Burmish, or Lolo-Burmese."""
+    cur = gcode.strip()
+    seen: set[str] = set()
+    while cur and cur in tree and cur not in seen:
+        seen.add(cur)
+        parent, name = tree[cur]
+        if name.lower() in _GLOTTOLOG_HOLDOUT_NODES:
+            return True
+        cur = parent
+    return False
+
+
+def _is_holdout_language(
+    gcode: str,
+    tree: dict[str, tuple[str, str]],
+    *labels: str,
+) -> bool:
+    """Combined Glottolog-tree + clade-keyword holdout check for PHOIBLE/BDPROTO/tono_db."""
+    if gcode and _is_glottolog_holdout(gcode, tree):
+        return True
+    blob = " ".join(x for x in labels if x)
+    return bool(_CLADE_KEYWORD_HOLDOUT_RE.search(blob))
+
+
+def _quantiles(vals: list[float] | list[int]) -> dict[str, float]:
+    if not vals:
+        return {"n": 0}
+    arr = np.asarray(vals, dtype=float)
+    return {
+        "n": int(arr.size),
+        "mean": round(float(np.mean(arr)), 4),
+        "sd": round(float(np.std(arr)), 4),
+        "min": round(float(np.min(arr)), 4),
+        "p10": round(float(np.percentile(arr, 10)), 4),
+        "p25": round(float(np.percentile(arr, 25)), 4),
+        "p50": round(float(np.percentile(arr, 50)), 4),
+        "p75": round(float(np.percentile(arr, 75)), 4),
+        "p90": round(float(np.percentile(arr, 90)), 4),
+        "max": round(float(np.max(arr)), 4),
+    }
+
+
+def _classify_inventory_series(seg: str, p_row: dict[str, str] | None) -> set[str]:
+    """Classify a PHOIBLE/BDPROTO segment into consonant/vowel/tone and typological series."""
+    tags: set[str] = set()
+    if p_row:
+        sc = p_row.get("SegmentClass", "")
+        tags.add(f"class:{sc}")
+        if sc == "consonant":
+            if p_row.get("continuant") == "-" and p_row.get("sonorant") == "-" and p_row.get("periodicGlottalSource") == "+":
+                tags.add("voiced_stop")
+            if p_row.get("continuant") == "-" and p_row.get("sonorant") == "-" and p_row.get("spreadGlottis") == "+":
+                tags.add("aspirated_stop")
+            if p_row.get("raisedLarynxEjective") == "+":
+                tags.add("ejective")
+            if p_row.get("loweredLarynxImplosive") == "+":
+                tags.add("implosive")
+            if p_row.get("click") == "+":
+                tags.add("click")
+            if p_row.get("dorsal") == "+" and p_row.get("high") == "-" and p_row.get("back") == "+":
+                tags.add("uvular")
+            if p_row.get("labial") == "+" and p_row.get("dorsal") == "+":
+                tags.add("labiovelar")
+            if p_row.get("coronal") == "+" and p_row.get("anterior") == "-" and p_row.get("distributed") == "-":
+                tags.add("retroflex")
+            if p_row.get("coronal") == "+" and p_row.get("distributed") == "+" and p_row.get("high") == "+":
+                tags.add("palatal")
+            if p_row.get("lateral") == "+":
+                tags.add("lateral")
+            if p_row.get("nasal") == "+":
+                tags.add("nasal_c")
+        elif sc == "vowel":
+            if p_row.get("nasal") == "+":
+                tags.add("nasal_vowel")
+            if p_row.get("long") == "+":
+                tags.add("long_vowel")
+            if p_row.get("front") == "+" and p_row.get("round") == "+":
+                tags.add("front_rounded_vowel")
+        return tags
+
+    bipa = map_to_canonical_bipa(seg)
+    if bipa is not None and BIPA_INVENTORY[bipa]["syllabic"] == "+":
+        tags.add("class:vowel")
+        if BIPA_INVENTORY[bipa]["nasal"] == "+":
+            tags.add("nasal_vowel")
+        if BIPA_INVENTORY[bipa]["long"] == "+":
+            tags.add("long_vowel")
+        if BIPA_INVENTORY[bipa]["back"] == "-" and BIPA_INVENTORY[bipa]["round"] == "+":
+            tags.add("front_rounded_vowel")
+    elif any(c in seg for c in "aeiouyøɛœɔɑɒʌɤɯɨʉɪʊəɐɜɞæ"):
+        tags.add("class:vowel")
+    else:
+        tags.add("class:consonant")
+        if "ʰ" in seg:
+            tags.add("aspirated_stop")
+        if "ʼ" in seg or "'" in seg:
+            tags.add("ejective")
+        if any(c in seg for c in ("ɓ", "ɗ", "ʄ", "ɠ", "ʛ")):
+            tags.add("implosive")
+        if any(c in seg for c in ("ʘ", "ǀ", "ǃ", "ǂ", "ǁ")):
+            tags.add("click")
+        if any(c in seg for c in ("q", "ɢ", "χ", "ʁ", "ɴ")):
+            tags.add("uvular")
+    return tags
+
+
+def _map_inventory_anchors(items: list[dict[str, Any]], *, want_vowel: bool) -> dict[str, dict[str, Any]]:
+    """Map raw BDPROTO/PHOIBLE segment anchors cleanly onto canonical BIPA segments."""
+    merged: dict[str, dict[str, Any]] = {}
+    for item in items:
+        bipa = map_to_canonical_bipa(item["segment"])
+        if bipa is None:
+            continue
+        is_v = BIPA_INVENTORY[bipa]["syllabic"] == "+"
+        if is_v != want_vowel:
+            continue
+        cnt = int(item["inventory_count"])
+        rate = float(item["rate"])
+        if bipa not in merged:
+            merged[bipa] = {"inventory_count": cnt, "rate": round(min(1.0, rate), 4)}
+        else:
+            merged[bipa]["inventory_count"] = max(merged[bipa]["inventory_count"], cnt)
+            merged[bipa]["rate"] = round(min(1.0, max(merged[bipa]["rate"], rate)), 4)
+    return dict(sorted(merged.items(), key=lambda kv: (-kv[1]["rate"], kv[0])))
+
+
+def compile_inventory_priors(glottolog_tree: dict[str, tuple[str, str]]) -> dict[str, Any]:
+    """Compile inventory_priors.json directly from BDPROTO + PHOIBLE 2.0 with Glottolog holdout filtering."""
+    phoible_params: dict[str, dict[str, str]] = {}
+    phoible_feats_by_seg: dict[str, dict[str, str]] = {}
+    with (RAW_DIR / "phoible" / "parameters.csv").open(encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            pid = row["ID"].strip()
+            seg = _nfc(row["Name"].strip())
+            phoible_params[pid] = row
+            if seg not in phoible_feats_by_seg:
+                phoible_feats_by_seg[seg] = row
+
+    # 1. BDPROTO (filtered via Glottolog tree + keywords, InventoryType == 'all')
+    bd_invs: dict[str, dict[str, Any]] = {}
+    with (RAW_DIR / "bdproto" / "bdproto.csv").open(encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            bid = row["BdprotoID"].strip()
+            phon = _nfc(row.get("Phoneme", "").strip())
+            if not bid or not phon or phon == "NA":
+                continue
+            if bid not in bd_invs:
+                lname = row.get("LanguageName", "").strip()
+                lfam = row.get("LanguageFamily", "").strip()
+                lroot = row.get("LanguageFamilyRoot", "").strip()
+                gc = row.get("Glottocode", "").strip()
+                bd_invs[bid] = {
+                    "inventory_type": row.get("InventoryType", "").strip().lower(),
+                    "in_holdout_clade": _is_holdout_language(gc, glottolog_tree, lname, lroot, lfam),
+                    "phonemes": [],
+                }
+            bd_invs[bid]["phonemes"].append(phon)
+
+    bd_kept = [
+        r for r in bd_invs.values()
+        if not r["in_holdout_clade"] and r["inventory_type"] == "all"
+    ]
+    bd_tot, bd_cs, bd_vs, bd_ts = [], [], [], []
+    bd_series: Counter[str] = Counter()
+    bd_c_freq: Counter[str] = Counter()
+    bd_v_freq: Counter[str] = Counter()
+    for rec in bd_kept:
+        segs = list(dict.fromkeys(rec["phonemes"]))
+        c_cnt = v_cnt = t_cnt = 0
+        inv_tags: set[str] = set()
+        for seg in segs:
+            tags = _classify_inventory_series(seg, phoible_feats_by_seg.get(seg))
+            inv_tags.update(tags)
+            if "class:tone" in tags:
+                t_cnt += 1
+            elif "class:vowel" in tags:
+                v_cnt += 1
+                bd_v_freq[seg] += 1
+            else:
+                c_cnt += 1
+                bd_c_freq[seg] += 1
+        bd_tot.append(c_cnt + v_cnt + t_cnt)
+        bd_cs.append(c_cnt)
+        bd_vs.append(v_cnt)
+        bd_ts.append(t_cnt)
+        for tag in inv_tags:
+            if not tag.startswith("class:"):
+                bd_series[tag] += 1
+
+    n_bd = max(len(bd_kept), 1)
+    bd_summary = {
+        "inventory_count": len(bd_kept),
+        "total_size": _quantiles(bd_tot),
+        "consonant_count": _quantiles(bd_cs),
+        "vowel_count": _quantiles(bd_vs),
+        "tone_count": _quantiles(bd_ts),
+        "series_prevalence": {
+            k: {"count": v, "rate": round(v / n_bd, 4)} for k, v in bd_series.most_common()
+        },
+        "top_consonants": [
+            {"segment": k, "inventory_count": v, "rate": round(v / n_bd, 4)}
+            for k, v in bd_c_freq.most_common(150)
+        ],
+        "top_vowels": [
+            {"segment": k, "inventory_count": v, "rate": round(v / n_bd, 4)}
+            for k, v in bd_v_freq.most_common(80)
+        ],
+    }
+
+    # 2. PHOIBLE 2.0 (filtered via Glottolog tree + keywords)
+    ph_langs: dict[str, dict[str, str]] = {}
+    with (RAW_DIR / "phoible" / "languages.csv").open(encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            ph_langs[row["ID"].strip()] = row
+    ph_invs_meta: dict[str, dict[str, str]] = {}
+    with (RAW_DIR / "phoible" / "inventories.csv").open(encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            ph_invs_meta[row["ID"].strip()] = row
+    ph_inv_segs: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    ph_inv_lang: dict[str, str] = {}
+    with (RAW_DIR / "phoible" / "values.csv").open(encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            iid = row["Inventory_ID"].strip()
+            ph_inv_lang[iid] = row["Language_ID"].strip()
+            ph_inv_segs[iid].append((_nfc(row["Value"].strip()), row["Parameter_ID"].strip()))
+
+    ph_all_ids = sorted(ph_inv_segs.keys(), key=lambda x: int(x) if x.isdigit() else 0)
+    ph_kept_ids: list[str] = []
+    for iid in ph_all_ids:
+        lang = ph_langs.get(ph_inv_lang[iid], {})
+        if not _is_holdout_language(
+            lang.get("Glottocode", ""),
+            glottolog_tree,
+            lang.get("Name", ""),
+            lang.get("Family_Name", ""),
+        ):
+            ph_kept_ids.append(iid)
+
+    ph_tot, ph_cs, ph_vs, ph_ts, ph_cv = [], [], [], [], []
+    ph_series: Counter[str] = Counter()
+    ph_c_freq: Counter[str] = Counter()
+    ph_v_freq: Counter[str] = Counter()
+    for iid in ph_kept_ids:
+        meta = ph_invs_meta.get(iid, {})
+        c_cnt = int(meta["count_consonants"]) if meta.get("count_consonants", "").isdigit() else 0
+        v_cnt = int(meta["count_vowels"]) if meta.get("count_vowels", "").isdigit() else 0
+        t_cnt = int(meta["count_tones"]) if meta.get("count_tones", "").isdigit() else 0
+        tot_cnt = int(meta["count_phonemes"]) if meta.get("count_phonemes", "").isdigit() else (c_cnt + v_cnt + t_cnt)
+        ph_tot.append(tot_cnt)
+        ph_cs.append(c_cnt)
+        ph_vs.append(v_cnt)
+        ph_ts.append(t_cnt)
+        if v_cnt > 0:
+            ph_cv.append(c_cnt / v_cnt)
+        inv_tags: set[str] = set()
+        seen_c: set[str] = set()
+        seen_v: set[str] = set()
+        for seg, pid in ph_inv_segs[iid]:
+            tags = _classify_inventory_series(seg, phoible_params.get(pid))
+            inv_tags.update(tags)
+            if "class:consonant" in tags and seg not in seen_c:
+                seen_c.add(seg)
+                ph_c_freq[seg] += 1
+            elif "class:vowel" in tags and seg not in seen_v:
+                seen_v.add(seg)
+                ph_v_freq[seg] += 1
+        for tag in inv_tags:
+            if not tag.startswith("class:"):
+                ph_series[tag] += 1
+
+    n_ph = max(len(ph_kept_ids), 1)
+    ph_summary = {
+        "inventory_count": len(ph_kept_ids),
+        "total_size": _quantiles(ph_tot),
+        "consonant_count": _quantiles(ph_cs),
+        "vowel_count": _quantiles(ph_vs),
+        "tone_count": _quantiles(ph_ts),
+        "cv_ratio": _quantiles(ph_cv),
+        "series_prevalence": {
+            k: {"count": v, "rate": round(v / n_ph, 4)} for k, v in ph_series.most_common()
+        },
+        "top_consonants": [
+            {"segment": k, "inventory_count": v, "rate": round(v / n_ph, 4)}
+            for k, v in ph_c_freq.most_common(150)
+        ],
+        "top_vowels": [
+            {"segment": k, "inventory_count": v, "rate": round(v / n_ph, 4)}
+            for k, v in ph_v_freq.most_common(80)
+        ],
+    }
+
+    bd_c = _map_inventory_anchors(bd_summary["top_consonants"], want_vowel=False)
+    bd_v = _map_inventory_anchors(bd_summary["top_vowels"], want_vowel=True)
+    ph_c = _map_inventory_anchors(ph_summary["top_consonants"], want_vowel=False)
+    ph_v = _map_inventory_anchors(ph_summary["top_vowels"], want_vowel=True)
+
+    # Blended root-inventory anchor rates (60% BDPROTO proto-inventories, 40% PHOIBLE dispersion)
+    blended_c = {
+        seg: round(0.6 * bd_c.get(seg, {}).get("rate", 0.0) + 0.4 * ph_c.get(seg, {}).get("rate", 0.0), 5)
+        for seg in sorted(set(bd_c) | set(ph_c))
+    }
+    blended_v = {
+        seg: round(0.6 * bd_v.get(seg, {}).get("rate", 0.0) + 0.4 * ph_v.get(seg, {}).get("rate", 0.0), 5)
+        for seg in sorted(set(bd_v) | set(ph_v))
+    }
+
+    return {
+        "schema_version": "inventory-priors-v1",
+        "sources": [
+            f"BDPROTO non-holdout proto-inventories (n={bd_summary['inventory_count']})",
+            f"PHOIBLE 2.0 non-holdout inventories (n={ph_summary['inventory_count']})",
+        ],
+        "bdproto": {
+            "inventory_count": bd_summary["inventory_count"],
+            "total_size": bd_summary["total_size"],
+            "consonant_count": bd_summary["consonant_count"],
+            "vowel_count": bd_summary["vowel_count"],
+            "tone_count": bd_summary["tone_count"],
+            "series_prevalence": bd_summary["series_prevalence"],
+            "core_consonant_anchors": bd_c,
+            "core_vowel_anchors": bd_v,
+        },
+        "phoible": {
+            "inventory_count": ph_summary["inventory_count"],
+            "total_size": ph_summary["total_size"],
+            "consonant_count": ph_summary["consonant_count"],
+            "vowel_count": ph_summary["vowel_count"],
+            "tone_count": ph_summary["tone_count"],
+            "cv_ratio": ph_summary["cv_ratio"],
+            "series_prevalence": ph_summary["series_prevalence"],
+            "core_consonant_anchors": ph_c,
+            "core_vowel_anchors": ph_v,
+        },
+        "blended_anchor_weights": {
+            "consonants": dict(sorted(blended_c.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "vowels": dict(sorted(blended_v.items(), key=lambda kv: (-kv[1], kv[0]))),
+        },
+    }
+
+
+def _map_positional_bipa(items: list[dict[str, Any]]) -> dict[str, float]:
+    counts: Counter[str] = Counter()
+    for item in items:
+        bipa = map_to_canonical_bipa(item["segment"])
+        if bipa is not None:
+            counts[bipa] += int(item["count"])
+    return _normalize_counter(dict(counts))
+
+
+def _derive_omnc_weights(morpheme_skeletons: list[dict[str, Any]]) -> dict[str, float]:
+    """Derive syllable Onset / Medial / Nucleus / Coda structural weights from morpheme CV skeletons."""
+    # Parse each morpheme skeleton into syllable chunks around V nuclei
+    syll_total = 0.0
+    onset_present = 0.0
+    complex_onset = 0.0
+    medial_present = 0.0
+    coda_present = 0.0
+    complex_coda = 0.0
+    open_syll = 0.0
+    vowel_only_syll = 0.0
+
+    for item in morpheme_skeletons:
+        skel = item["skeleton"]
+        w = float(item["prob"])
+        # Maximal-onset syllabification across CV skeletons (keeps initial CCV intact)
+        sylls = re.split(
+            r"(?<=V)(?=CV)|(?<=VC)(?=CV)|(?<=VCC)(?=CV)|(?<=VCCC)(?=CV)",
+            skel,
+        )
+        for s in sylls:
+            m = re.match(r"^(C*)(V+)(C*)$", s)
+            if not m:
+                continue
+            ons, nuc, cod = m.groups()
+            syll_total += w
+            if len(ons) >= 1:
+                onset_present += w
+            if len(ons) >= 2:
+                complex_onset += w
+                medial_present += w
+            if len(cod) >= 1:
+                coda_present += w
+            else:
+                open_syll += w
+            if len(cod) >= 2:
+                complex_coda += w
+            if len(ons) == 0 and len(cod) == 0:
+                vowel_only_syll += w
+
+    if syll_total <= 0.0:
+        return {}
+    return {
+        "onset_rate": round(onset_present / syll_total, 5),
+        "complex_onset_rate": round(complex_onset / syll_total, 5),
+        "medial_glide_slot_rate": round(medial_present / syll_total, 5),
+        "nucleus_rate": 1.0,
+        "coda_rate": round(coda_present / syll_total, 5),
+        "complex_coda_rate": round(complex_coda / syll_total, 5),
+        "open_syllable_rate": round(open_syll / syll_total, 5),
+        "bare_vowel_syllable_rate": round(vowel_only_syll / syll_total, 5),
+    }
+
+
+def _renormalize_template_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Renormalize retained CV template probabilities so they sum strictly to 1.0."""
+    if not entries:
+        return []
+    weights = [float(x.get("count", x.get("prob", 0.0))) for x in entries]
+    total = sum(weights)
+    if total <= 0.0:
+        return []
+    out = [
+        {"skeleton": str(x["skeleton"]), "prob": round(w / total, 6)}
+        for x, w in zip(entries, weights, strict=True)
+    ]
+    drift = round(1.0 - sum(item["prob"] for item in out), 6)
+    if abs(drift) > 0.0:
+        out[0]["prob"] = round(out[0]["prob"] + drift, 6)
+    return out
+
+
+def compile_phonotactic_priors() -> dict[str, Any]:
+    """Compile phonotactic_priors.json from Glottolog-filtered non-holdout Lexibank datasets."""
+    raw = json.loads((EXTRACTED_DIR / "lexibank_phonotactics.json").read_text(encoding="utf-8"))
+    st = raw["stats"]
+    pos = raw["positional_bipa_frequencies"]
+    syn = raw["synonymy_and_cognate_rates"]
+
+    tone_counts: Counter[str] = Counter()
+    for item in pos["top_tones"]:
+        chao = _normalize_chao_token(item["segment"])
+        if chao is not None:
+            tone_counts[chao] += int(item["count"])
+
+    word_cv_hist = {
+        k: float(v)
+        for k, v in raw["word_cv_length_dist"]["histogram"].items()
+        if int(k) >= 1 and float(v) > 0.0
+    }
+    word_cv_templates = _renormalize_template_entries(raw["top_word_cv_skeletons"])
+    morpheme_cv_templates = _renormalize_template_entries(raw["top_morpheme_cv_skeletons"])
+
+    return {
+        "schema_version": "phonotactic-priors-v1",
+        "source": (
+            f"Lexibank Glottolog-filtered non-holdout ({st['datasets_with_segments']} segmented datasets, "
+            f"{st['clean_segmented_forms']} clean forms; "
+            f"{st.get('filtered_holdout_clade_forms', 0)} holdout-clade forms excluded)"
+        ),
+        "dataset_count": st["datasets_with_segments"],
+        "clean_segmented_forms": st["clean_segmented_forms"],
+        "tone_form_rate": raw["tone_form_rate"],
+        "polymorphemic_form_rate": raw["polymorphemic_form_rate"],
+        "synonymy_rate": syn["synonymy_rate"],
+        "split_cognate_rate": syn["split_cognate_rate"],
+        "cross_concept_cognate_rate": syn["cross_concept_cognate_rate"],
+        "forms_per_cell_probs": _normalize_counter(
+            {k: float(v) for k, v in syn["forms_per_cell_histogram"].items()}
+        ),
+        "word_segment_length": {
+            "summary": raw["word_segment_length_dist"]["summary"],
+            "probs": _normalize_counter({k: float(v) for k, v in raw["word_segment_length_dist"]["histogram"].items()}),
+        },
+        "word_cv_length": {
+            "summary": raw["word_cv_length_dist"]["summary"],
+            "probs": _normalize_counter(word_cv_hist),
+        },
+        "morpheme_count": {
+            "summary": raw["morpheme_count_dist"]["summary"],
+            "probs": _normalize_counter({k: float(v) for k, v in raw["morpheme_count_dist"]["histogram"].items()}),
+        },
+        "morpheme_cv_length": {
+            "summary": raw["morpheme_cv_length_dist"]["summary"],
+            "probs": _normalize_counter({k: float(v) for k, v in raw["morpheme_cv_length_dist"]["histogram"].items()}),
+        },
+        "word_cv_templates": word_cv_templates,
+        "morpheme_cv_templates": morpheme_cv_templates,
+        "syllable_slot_weights": _derive_omnc_weights(morpheme_cv_templates),
+        "positional_bipa_weights": {
+            "consonants": _map_positional_bipa(pos["top_consonants"]),
+            "vowels": _map_positional_bipa(pos["top_vowels"]),
+            "initial": _map_positional_bipa(pos["top_initial"]),
+            "medial": _map_positional_bipa(pos["top_medial"]),
+            "final": _map_positional_bipa(pos["top_final"]),
+            "tones": _normalize_counter(dict(tone_counts)),
+        },
+    }
+
+
+def _map_pos_enum(raw_pos: str) -> str:
+    low = raw_pos.strip().lower()
+    if low == "verb":
+        return PartOfSpeech.VERB.value
+    if low == "adjective":
+        return PartOfSpeech.ADJECTIVE.value
+    if "function" in low or "closed" in low:
+        return PartOfSpeech.FUNCTION.value
+    return PartOfSpeech.NOUN.value
+
+
+def compile_concept_priors() -> dict[str, Any]:
+    """Compile concept_priors.json strictly from non-holdout WOLD, Lexibank cognacy turnover, and filtered CLICS3."""
+    raw = json.loads((EXTRACTED_DIR / "concept_and_colex_priors.json").read_text(encoding="utf-8"))
+    clics = raw["clics3_summary"]
+
+    # Map concepticon_id -> semantic_cluster_id from Glottolog-filtered CLICS3 modularity clusters
+    concepticon_to_cluster: dict[str, int] = {}
+    compact_clusters: list[dict[str, Any]] = []
+    for cl in clics["clusters"]:
+        cid_num = int(cl["cluster_id"])
+        for cid in cl["concepticon_ids"]:
+            if cid and cid not in concepticon_to_cluster:
+                concepticon_to_cluster[cid] = cid_num
+        compact_clusters.append(
+            {
+                "cluster_id": cid_num,
+                "size": int(cl["size"]),
+                "dominant_category": cl["dominant_category"],
+                "sample_glosses": cl["sample_glosses"][:6],
+            }
+        )
+
+    cluster_adjacency: dict[str, dict[str, float]] = clics["cluster_adjacency"]
+
+    # Compute POS-level non-holdout WOLD means for fallback on concepts unattested in the 32 kept languages
+    pos_b_vals: dict[str, list[float]] = defaultdict(list)
+    pos_a_vals: dict[str, list[float]] = defaultdict(list)
+    all_b_vals: list[float] = []
+    all_a_vals: list[float] = []
+    for c in raw["concepts"]:
+        pos_enum = _map_pos_enum(c.get("pos_class", "Noun"))
+        if c.get("wold_borrowed_score") is not None:
+            val_b = float(c["wold_borrowed_score"])
+            pos_b_vals[pos_enum].append(val_b)
+            all_b_vals.append(val_b)
+        if c.get("wold_age_score") is not None:
+            val_a = float(c["wold_age_score"])
+            pos_a_vals[pos_enum].append(val_a)
+            all_a_vals.append(val_a)
+
+    global_b_mean = float(np.mean(all_b_vals)) if all_b_vals else 0.25
+    global_a_mean = float(np.mean(all_a_vals)) if all_a_vals else 0.80
+    pos_default_b = {
+        pos_k: (float(np.mean(vals)) if vals else global_b_mean)
+        for pos_k, vals in pos_b_vals.items()
+    }
+    pos_default_a = {
+        pos_k: (float(np.mean(vals)) if vals else global_a_mean)
+        for pos_k, vals in pos_a_vals.items()
+    }
+
+    # Compute stability_gamma (relative lexical replacement hazard multiplier, mean == 1.0)
+    # strictly from non-holdout WOLD age/borrowability and non-holdout Lexibank cognacy turnover
+    # (zero IE-only Pagel-2007 or unfiltered worldwide aggregate tables).
+    raw_gammas: list[float] = []
+    temp_concepts: list[dict[str, Any]] = []
+    for c in raw["concepts"]:
+        pos_enum = _map_pos_enum(c.get("pos_class", "Noun"))
+        raw_borrow = c.get("wold_borrowed_score")
+        wold_borrow = float(raw_borrow) if raw_borrow is not None else pos_default_b.get(pos_enum, global_b_mean)
+        raw_age = c.get("wold_age_score")
+        wold_age = float(raw_age) if raw_age is not None else pos_default_a.get(pos_enum, global_a_mean)
+        lex_turnover = c.get("lexibank_relative_turnover")
+
+        # Relative hazard factors centered near 1.0 (higher = faster replacement; lower = ultra-stable core)
+        age_factor = max(0.18, (1.06 - wold_age) / 0.28)
+        factors: list[float] = [age_factor]
+        if lex_turnover is not None:
+            factors.append(max(0.15, float(lex_turnover)))
+        gamma_raw = float(np.mean(factors))
+        raw_gammas.append(gamma_raw)
+
+        cid_str = str(c.get("concepticon_id") or "")
+        sem_cluster = concepticon_to_cluster.get(cid_str, -1)
+        temp_concepts.append(
+            {
+                "wold_id": c["wold_id"],
+                "concepticon_id": cid_str,
+                "gloss": c["gloss"],
+                "pos_class": pos_enum,
+                "core_list": bool(c.get("core_list", False)),
+                "stability_gamma": gamma_raw,
+                "borrowability_b": round(min(1.0, max(0.0, wold_borrow)), 5),
+                "semantic_cluster_id": sem_cluster,
+            }
+        )
+
+    mean_gamma = float(np.mean(raw_gammas)) if raw_gammas else 1.0
+    for item in temp_concepts:
+        item["stability_gamma"] = round(item["stability_gamma"] / mean_gamma, 5)
+
+    # Compute POS class distributions directly from the final 1,814 temp_concepts
+    pos_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for item in temp_concepts:
+        pos_groups[item["pos_class"]].append(item)
+    total_concepts = max(len(temp_concepts), 1)
+    pos_class_distributions: dict[str, dict[str, float | int]] = {}
+    for pos_key in sorted(pos_groups):
+        grp = pos_groups[pos_key]
+        pos_class_distributions[pos_key] = {
+            "count": len(grp),
+            "proportion": round(len(grp) / total_concepts, 6),
+            "borrowability_mean": round(float(np.mean([x["borrowability_b"] for x in grp])), 4),
+            "stability_gamma_mean": round(float(np.mean([x["stability_gamma"] for x in grp])), 4),
+        }
+
+    return {
+        "schema_version": "concept-priors-v1",
+        "sources": [
+            (
+                f"WOLD Glottolog-filtered non-holdout "
+                f"({raw['wold_non_holdout_languages']} languages, {raw['wold_concept_count']} concepts)"
+            ),
+            (
+                f"Lexibank Glottolog-filtered non-holdout cognacy turnover "
+                f"({raw['lexibank_turnover_mapped_count']} mapped)"
+            ),
+            (
+                f"CLICS3 Glottolog-filtered non-holdout "
+                f"({clics['nodes']} nodes, {clics['edges']} edges, {clics['cluster_count']} clusters)"
+            ),
+        ],
+        "wold_concept_count": raw["wold_concept_count"],
+        "pos_class_distributions": pos_class_distributions,
+        "category_pair_family_weights": clics["category_pair_family_weights"],
+        "clics3_clusters": compact_clusters,
+        "cluster_adjacency": cluster_adjacency,
+        "concepts": temp_concepts,
+    }
+
+
+def compile_tonogenesis_priors(glottolog_tree: dict[str, tuple[str, str]]) -> dict[str, Any]:
+    """Compile tonogenesis_priors.json directly from tono_db with Glottolog holdout filtering."""
+    idx_by_id: dict[str, dict[str, str]] = {}
+    with (RAW_DIR / "tono_db" / "Tonogenesis_Index.csv").open(encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            idx_by_id[row["ID"].strip()] = row
+
+    all_events = 0
+    kept_events: list[dict[str, str]] = []
+    with (RAW_DIR / "tono_db" / "Tonogenesis_Database.csv").open(encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            clean = {k.strip(): (v.strip() if v else "") for k, v in row.items() if k}
+            if not clean.get("ID") and not clean.get("Type"):
+                continue
+            all_events += 1
+            meta = idx_by_id.get(clean.get("ID", ""), {})
+            gc = meta.get("Glottocode", "")
+            fam = meta.get("Family", "")
+            lvar = clean.get("LanguageVariety", "") or meta.get("LanguageVariety", "")
+            if not _is_holdout_language(gc, glottolog_tree, lvar, fam):
+                kept_events.append(clean)
+
+    by_type: Counter[str] = Counter()
+    by_ordering: Counter[str] = Counter()
+    effect_on_pitch: Counter[str] = Counter()
+    height_counts: Counter[str] = Counter()
+    contour_counts: Counter[str] = Counter()
+    phonation_counts: Counter[str] = Counter()
+    chao_counts: Counter[str] = Counter()
+    onset_triggers: Counter[tuple[str, str, str, str, str]] = Counter()
+    coda_triggers: Counter[tuple[str, str, str, str, str]] = Counter()
+
+    for e in kept_events:
+        etype = e.get("Type") or "unknown"
+        by_type[etype] += 1
+        if e.get("Ordering"):
+            by_ordering[e["Ordering"].lower()] += 1
+        height = e.get("Height") or "unspecified"
+        contour = e.get("Contour") or "unspecified"
+        phon = e.get("Phonation") or "none"
+        eff = e.get("EffectOnPitch") or "unspecified"
+        effect_on_pitch[eff] += 1
+        height_counts[height] += 1
+        contour_counts[contour] += 1
+        phonation_counts[phon] += 1
+        if e.get("ChaoNumerals"):
+            norm = _normalize_chao_token(e["ChaoNumerals"])
+            if norm is not None:
+                chao_counts[norm] += 1
+        if etype == "onset":
+            onset_triggers[
+                (
+                    e.get("OnsetManner") or "any",
+                    e.get("OnsetVoicing") or "any",
+                    e.get("OnsetAspiration") or "any",
+                    height,
+                    f"{contour}|{eff}|{phon}",
+                )
+            ] += 1
+        elif etype == "coda":
+            coda_triggers[
+                (
+                    e.get("CodaManner") or "any",
+                    e.get("CodaGlottal") or "any",
+                    e.get("CodaPhonation") or "any",
+                    height,
+                    f"{contour}|{eff}|{phon}",
+                )
+            ] += 1
+
+    def _normalize_triggers(
+        counts: Counter[tuple[str, str, str, str, str]],
+        key_fields: tuple[str, ...],
+    ) -> list[dict[str, Any]]:
+        total = float(sum(counts.values())) or 1.0
+        out: list[dict[str, Any]] = []
+        for (k0, k1, k2, h, cep), cnt in counts.most_common():
+            parts = cep.split("|")
+            entry: dict[str, Any] = {
+                key_fields[0]: k0,
+                key_fields[1]: k1,
+                key_fields[2]: k2,
+                "tone_height": h,
+                "contour": parts[0] if len(parts) > 0 else "unspecified",
+                "effect_on_pitch": parts[1] if len(parts) > 1 else "unspecified",
+                "phonation": parts[2] if len(parts) > 2 else "none",
+                "count": int(cnt),
+                "prob": round(float(cnt) / total, 6),
+            }
+            out.append(entry)
+        return out
+
+    holdout_excluded = all_events - len(kept_events)
+    return {
+        "schema_version": "tonogenesis-priors-v1",
+        "source": f"tono_db non-holdout (n={len(kept_events)} events; {holdout_excluded} holdout excluded)",
+        "event_count": len(kept_events),
+        "holdout_clade_events_excluded": holdout_excluded,
+        "trigger_type_probs": _normalize_counter(dict(by_type)),
+        "ordering_probs": _normalize_counter(dict(by_ordering)),
+        "effect_on_pitch_probs": _normalize_counter(dict(effect_on_pitch)),
+        "height_probs": _normalize_counter(dict(height_counts)),
+        "contour_probs": _normalize_counter(dict(contour_counts)),
+        "phonation_probs": _normalize_counter(dict(phonation_counts)),
+        "chao_tone_probs": _normalize_counter(dict(chao_counts)),
+        "onset_trigger_to_register": _normalize_triggers(
+            onset_triggers,
+            ("onset_manner", "onset_voicing", "onset_aspiration"),
+        ),
+        "coda_trigger_to_register": _normalize_triggers(
+            coda_triggers,
+            ("coda_manner", "coda_glottal", "coda_phonation"),
+        ),
+    }
+
+
+def _build_stratified_sample(verif: dict[str, Any], target_n: int = 50) -> list[dict[str, Any]]:
+    """Build a deterministic 50-item stratified sample across all 8 RuleFamilies."""
+    pre_by_id = verif["pre_by_id"]
+    all_cascades = verif["all_cascades"]
+    holdout_ids = verif["holdout_cascade_ids"]
+    by_fam: dict[str, list[Any]] = defaultdict(list)
+    for r in verif["all_rules"]:
+        by_fam[r.rule_family.value].append(r)
+
+    for rf in by_fam:
+        by_fam[rf].sort(key=lambda r: r.rule_id)
+
+    fams = [rf.value for rf in RuleFamily]
+    # Allocate counts proportionally with floor >= 3 per family so rare families are represented
+    selected: list[Any] = []
+    remaining_slots = target_n
+    quotas: dict[str, int] = {}
+    for rf in fams:
+        q = min(len(by_fam[rf]), 4)
+        quotas[rf] = q
+        remaining_slots -= q
+
+    while remaining_slots > 0:
+        for rf in sorted(fams, key=lambda k: -len(by_fam[k])):
+            if remaining_slots <= 0:
+                break
+            if quotas[rf] < len(by_fam[rf]):
+                quotas[rf] += 1
+                remaining_slots -= 1
+
+    for rf in fams:
+        pool = by_fam[rf]
+        q = quotas[rf]
+        step = max(1, len(pool) // max(1, q))
+        picks = [pool[(i * step) % len(pool)] for i in range(q)]
+        selected.extend(picks)
+
+    sample: list[dict[str, Any]] = []
+    for r in selected[:target_n]:
+        pr = pre_by_id[r.rule_id]
+        casc = all_cascades[r.cascade_id]
+        sample.append(
+            {
+                "rule_id": r.rule_id,
+                "shard_id": pr["shard_id"],
+                "cascade_id": r.cascade_id,
+                "macro_family": casc.macro_family,
+                "is_holdout": r.cascade_id in holdout_ids,
+                "tex_line": pr["tex_line"],
+                "tex_raw": pr["tex_raw"],
+                "text_converted": pr["text"],
+                "atomic_rows": pr["atomic_rows"],
+                "extracted_annotation": {
+                    "step_order": r.step_order,
+                    "rule_family": r.rule_family.value,
+                    "conditioning_kind": r.conditioning_kind,
+                    "prose_side_conditions": r.prose_side_conditions,
+                    "has_algebraic_placeholder": r.has_algebraic_placeholder,
+                    "bound_inventory_table_ids": casc.bound_inventory_table_ids,
+                },
+            }
+        )
+    return sample
+
+
+def compile_all() -> dict[str, Any]:
+    """Run all 5 checks and write all bundled prior JSONs + audit_summary.json."""
+    PRIORS_OUT_DIR.mkdir(parents=True, exist_ok=True)
+    EXTRACTIONS_DIR.mkdir(parents=True, exist_ok=True)
+
+    glottolog_tree = _load_glottolog_tree()
+    verif = verify_and_load_diachronica()
+    diachronica_data, diach_diag = compile_diachronica_priors(verif)
+    inventory_data = compile_inventory_priors(glottolog_tree)
+    phonotactic_data = compile_phonotactic_priors()
+    concept_data = compile_concept_priors()
+    tonogenesis_data = compile_tonogenesis_priors(glottolog_tree)
+
+    tables: list[tuple[str, dict[str, Any]]] = [
+        ("diachronica_priors.json", diachronica_data),
+        ("inventory_priors.json", inventory_data),
+        ("phonotactic_priors.json", phonotactic_data),
+        ("concept_priors.json", concept_data),
+        ("tonogenesis_priors.json", tonogenesis_data),
+    ]
+
+    file_records: dict[str, dict[str, Any]] = {}
+    prior_table_sha256: dict[str, str] = {}
+    total_bytes = 0
+    for fname, payload in tables:
+        out_path = PRIORS_OUT_DIR / fname
+        nbytes = _write_compact_json(out_path, payload)
+        digest = _sha256_bytes(out_path.read_bytes())
+        file_records[fname] = {"sha256": digest, "bytes": nbytes}
+        prior_table_sha256[fname] = digest
+        total_bytes += nbytes
+
+    bundle_hash_input = "|".join(f"{k}:{prior_table_sha256[k]}" for k in sorted(prior_table_sha256))
+    bundle_sha256 = _sha256_bytes(bundle_hash_input.encode("utf-8"))
+
+    manifest_payload = {
+        "schema_version": "priors-manifest-v1",
+        "priors_license": "CC-BY-NC-SA-4.0",
+        "held_out_datasets": list(HELD_OUT_DATASETS),
+        "held_out_diachronica_clades": list(HELD_OUT_DIACHRONICA_CLADES),
+        "sources": {
+            "diachronica": diachronica_data["source"],
+            "inventory": inventory_data["sources"],
+            "phonotactics": phonotactic_data["source"],
+            "concepts": concept_data["sources"],
+            "tonogenesis": tonogenesis_data["source"],
+        },
+        "total_bundle_bytes": total_bytes,
+        "bundle_sha256": bundle_sha256,
+        "prior_table_sha256": prior_table_sha256,
+        "files": file_records,
+    }
+    manifest_path = PRIORS_OUT_DIR / "priors_manifest.json"
+    manifest_bytes = _write_pretty_json(manifest_path, manifest_payload)
+    total_bytes_with_manifest = total_bytes + manifest_bytes
+
+    stratified_sample = _build_stratified_sample(verif, target_n=50)
+    audit_summary = {
+        "schema_version": "step2c-audit-summary-v1",
+        "checks": {
+            **verif["checks"],
+            "check_4_empirical_compilation_complete": True,
+            "check_5_audit_summary_emitted": True,
+        },
+        "diachronica_counts": diachronica_data["counts"],
+        "dirichlet_alpha_0": diachronica_data["dirichlet_rule_family"],
+        "minka_iterations": diach_diag["minka_iterations"],
+        "exposure_diagnostics": {
+            "segments_with_exposure_records": len(diachronica_data["segment_exposure"]),
+            "segments_with_positive_bound_exposure": sum(
+                1 for v in diachronica_data["segment_exposure"].values() if v["exposed_cascades"] > 0
+            ),
+            "anomaly_changed_gt_exposed_count": len(diachronica_data["exposure_anomalies"]),
+            "anomalies": diachronica_data["exposure_anomalies"],
+        },
+        "top_30_canonical_bipa_transitions": diach_diag["top_30_bipa_transitions"],
+        "bundled_prior_files": {
+            **file_records,
+            "priors_manifest.json": {
+                "sha256": _sha256_bytes(manifest_path.read_bytes()),
+                "bytes": manifest_bytes,
+            },
+        },
+        "total_bundled_bytes": total_bytes_with_manifest,
+        "total_bundled_mb": round(total_bytes_with_manifest / (1024.0 * 1024.0), 4),
+        "stratified_50_item_sample": stratified_sample,
+    }
+    audit_path = EXTRACTIONS_DIR / "audit_summary.json"
+    _write_pretty_json(audit_path, audit_summary)
+    return audit_summary
+
+
+if __name__ == "__main__":
+    summary = compile_all()
+    print(
+        json.dumps(
+            {
+                "checks": summary["checks"],
+                "diachronica_counts": summary["diachronica_counts"],
+                "total_bundled_mb": summary["total_bundled_mb"],
+                "sample_len": len(summary["stratified_50_item_sample"]),
+            },
+            indent=2,
+        )
+    )
