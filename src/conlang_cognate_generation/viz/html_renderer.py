@@ -131,17 +131,25 @@ _APP_SCRIPT_JS = r"""
     families: [],
     familyIdx: 0,
     tab: 'phylo',
+    presentationMode: false,
+    // Tab 1
     selectedNodeId: null,
     selectedBranchId: null,
     showLoanArcs: true,
     timeKy: 0,
     playing: false,
     playTimer: null,
+    mapExpanded: false,
+    geoViewMode: 'fit',
+    geoZoom: 1.0,
+    geoPanX: 0.0,
+    geoPanY: 0.0,
     // Tab 2
     conceptSearch: '',
     conceptFilter: 'all',
     selectedConceptId: null,
     showGroundTruth: false,
+    showTechIds: false,
     traceTargetNodeId: null,
     // Tab 3
     paradigmConceptId: null,
@@ -183,6 +191,239 @@ _APP_SCRIPT_JS = r"""
     return state.families[state.familyIdx] || null;
   }
 
+  // -------------------------------------------------------------------------
+  // Historical-Linguistics Humanization Helpers
+  // -------------------------------------------------------------------------
+  function titleFromCode(code) {
+    return String(code || '')
+      .replace(/__/g, ' · ')
+      .replace(/_/g, ' ')
+      .replace(/\b\w/g, ch => ch.toUpperCase());
+  }
+
+  function humanPreset(preset) {
+    const map = {
+      open: 'Open Dynamic Typology',
+      standard: 'Standard Agglutinative',
+      tonal_sinosphere: 'Tonal (Sinosphere-like)',
+      fusional_paradigmatic: 'Fusional Paradigms',
+      high_contact_sprachbund: 'Sprachbund (High Contact)',
+      sprachbund: 'Sprachbund (High Contact)',
+      icelandic_isolate: 'Isolated Clades',
+      isolate: 'Isolated Clades',
+      golden_fixture: 'Golden Reference Fixture'
+    };
+    const key = String(preset || '').toLowerCase();
+    return map[key] || titleFromCode(preset || 'unknown');
+  }
+
+  function humanMorphology(profile) {
+    const map = {
+      agglutinative: 'Agglutinative',
+      isolating: 'Isolating',
+      fusional: 'Fusional',
+      unknown: 'Unspecified'
+    };
+    const key = String(profile || '').toLowerCase();
+    return map[key] || titleFromCode(profile || 'unspecified');
+  }
+
+  function humanToneMetaLabel(key, val) {
+    const k = String(key || '').toLowerCase();
+    const v = String(val || '').toLowerCase();
+    const maps = {
+      tone_regime: {
+        atonal: 'Non-tonal',
+        simple: 'Simple tone',
+        complex: 'Complex contour tone'
+      },
+      tone_domain: {
+        word_culminative: 'Word-culminative',
+        word_melody: 'Word melody',
+        syllable_privative: 'Syllable-privative',
+        omnisyllabic_contour: 'Omnisyllabic contour'
+      },
+      affix_tone_policy: {
+        toneless: 'Toneless affixes',
+        stem_spread: 'Stem-spread tone',
+        default_low: 'Default low affix',
+        polar: 'Polar affix tone'
+      },
+      sandhi_regime: {
+        none: 'No sandhi',
+        meeussen: "Meeussen's OCP",
+        contour_dissimilation: 'Contour dissimilation',
+        contour_sandhi: 'Contour sandhi'
+      }
+    };
+    const sub = maps[k] || {};
+    return sub[v] || titleFromCode(val);
+  }
+
+  function humanCellHeader(cellId) {
+    const map = {
+      citation: 'CITATION',
+      nom_sg: 'NOM.SG',
+      acc_sg: 'ACC.SG',
+      gen_sg: 'GEN.SG',
+      loc_sg: 'LOC.SG',
+      dat_sg: 'DAT.SG',
+      ins_sg: 'INS.SG',
+      abl_sg: 'ABL.SG',
+      voc_sg: 'VOC.SG',
+      obl_sg: 'OBL.SG',
+      erg_sg: 'ERG.SG',
+      abs_sg: 'ABS.SG',
+      nom_pl: 'NOM.PL',
+      acc_pl: 'ACC.PL',
+      gen_pl: 'GEN.PL',
+      loc_pl: 'LOC.PL',
+      dat_pl: 'DAT.PL',
+      obl_pl: 'OBL.PL',
+      prs_1sg: '1SG.PRS',
+      prs_2sg: '2SG.PRS',
+      prs_3sg: '3SG.PRS',
+      prs_1pl: '1PL.PRS',
+      prs_2pl: '2PL.PRS',
+      prs_3pl: '3PL.PRS',
+      pst_1sg: '1SG.PST',
+      pst_2sg: '2SG.PST',
+      pst_3sg: '3SG.PST',
+      pst_1pl: '1PL.PST',
+      pst_2pl: '2PL.PST',
+      pst_3pl: '3PL.PST',
+      fut_3sg: '3SG.FUT',
+      imp_2sg: '2SG.IMP',
+      inf: 'INF',
+      ptcp: 'PTCP'
+    };
+    const key = String(cellId || '').toLowerCase();
+    return map[key] || String(cellId || '').replace(/_/g, '.').toUpperCase();
+  }
+
+  function humanTag(tag) {
+    const map = {
+      SUB: 'Sound Change',
+      SOUND_CHANGE: 'Sound Change',
+      INS: 'Epenthesis',
+      DEL: 'Deletion',
+      COAL: 'Coalescence',
+      SPLIT: 'Phonological Split',
+      META: 'Metathesis',
+      TRANSPHON: 'Tonogenesis',
+      TONOGENESIS: 'Tonogenesis',
+      TONE_DRIFT: 'Tonal Drift',
+      TONE_LOSS: 'Tone Loss',
+      COMP_LEN: 'Compensatory Lengthening',
+      REDOCK: 'Tone Re-docking',
+      FUSION: 'Boundary Fusion',
+      AFFIX: 'Affixation',
+      COMPOUND: 'Compounding',
+      REDUP: 'Reduplication',
+      ANALOGY: 'Analogical Leveling',
+      CITATION_SHIFT: 'Citation Shift',
+      SEM_SHIFT: 'Semantic Shift',
+      LOAN: 'Borrowing',
+      NOISE: 'Transcription Noise',
+      ALLOMORPHY: 'Stem Allomorphy'
+    };
+    const key = String(tag || '').toUpperCase();
+    return map[key] || titleFromCode(tag);
+  }
+
+  function humanEventKind(kind) {
+    const map = {
+      borrowing: 'Lexical Borrowing',
+      tonogenesis: 'Tonogenesis',
+      tone_drift: 'Tonal Drift',
+      tone_loss: 'Tone Loss',
+      morphology: 'Morphological Innovation',
+      semantic_shift: 'Semantic Shift',
+      noise: 'Transcription Noise',
+      sound_change: 'Sound Change'
+    };
+    const key = String(kind || '').toLowerCase();
+    return map[key] || titleFromCode(kind);
+  }
+
+  function humanRuleFamily(rf) {
+    const map = {
+      lenition: 'Lenition',
+      fortition: 'Fortition',
+      palatalization: 'Palatalization',
+      assimilation: 'Assimilation',
+      vowel_shift: 'Vowel Shift',
+      deletion_epenthesis: 'Deletion / Epenthesis',
+      merger_split: 'Merger / Split',
+      prosody_tonogenesis: 'Prosody & Tonogenesis'
+    };
+    const key = String(rf || '').toLowerCase();
+    return map[key] || titleFromCode(rf);
+  }
+
+  function humanOracleRegime(r) {
+    const map = {
+      blind_observed__with_outgroups: 'Daughter forms + outgroups (blind)',
+      blind_observed__subtree_only: 'Subtree daughter forms only (blind)',
+      oracle_cognacy: 'Oracle cognate sets (upper bound)'
+    };
+    return map[r] || titleFromCode(r);
+  }
+
+  function humanOracleView(v) {
+    const map = {
+      raw_tokens: 'Full segments + tones + boundaries',
+      segmental_only: 'Segments only (tones stripped)',
+      boundary_stripped_relabel: 'Boundary-stripped (up to relabeling)'
+    };
+    return map[v] || titleFromCode(v);
+  }
+
+  function humanOracleSubset(s) {
+    const map = {
+      all_concepts: 'All concepts',
+      fully_cognate_at_node: 'Fully cognate across clade',
+      inherited_non_loan: 'Inherited (excluding loans)',
+      non_loan_concepts: 'Non-loan concepts',
+      paradigm_concepts: 'Inflected paradigm concepts'
+    };
+    return map[s] || titleFromCode(s);
+  }
+
+  function humanFailureMode(mode) {
+    const map = {
+      identifiable: 'Uniquely identifiable',
+      identifiable_up_to_relabel: 'Identifiable up to relabeling',
+      pan_clade_merger: 'Pan-clade phonological merger',
+      pan_clade_deletion: 'Pan-clade segment deletion',
+      secondary_split_trigger_lost: 'Split conditioning context lost',
+      complementary_grouping_ambiguity: 'Complementary distribution ambiguity',
+      lexical_etymon_tie: 'Competing cognate sets (lexical tie)',
+      parallel_semantic_shift_homoplasy: 'Parallel semantic shift (homoplasy)',
+      cryptic_loan_masking: 'Masked by cryptic borrowing',
+      noise_corruption: 'Transcription / noise corruption',
+      unattested_cognate: 'Unattested cognate in clade'
+    };
+    const key = String(mode || '').toLowerCase();
+    return map[key] || titleFromCode(mode);
+  }
+
+  function humanValidityLabel(v) {
+    const map = {
+      validated_target: 'Uniquely Reconstructible',
+      provisional_proxy: 'Up to Relabeling',
+      underdetermined: 'Ambiguous (Tied)'
+    };
+    return map[v] || titleFromCode(v || 'unknown');
+  }
+
+  function isolationLevel(val) {
+    const n = Number(val || 0);
+    if (n < 0.35) return 'low';
+    if (n < 0.65) return 'moderate';
+    return 'high';
+  }
+
   function stopPlayback() {
     state.playing = false;
     if (state.playTimer) {
@@ -191,8 +432,15 @@ _APP_SCRIPT_JS = r"""
     }
   }
 
+  function resetGeoCamera() {
+    state.geoZoom = 1.0;
+    state.geoPanX = 0.0;
+    state.geoPanY = 0.0;
+  }
+
   function initFamilyDefaults(fam) {
     stopPlayback();
+    resetGeoCamera();
     if (!fam) return;
     const nodes = fam.tree.nodes || [];
     const branches = fam.tree.branches || [];
@@ -201,7 +449,6 @@ _APP_SCRIPT_JS = r"""
     state.timeKy = Number(fam.tree.root_depth_ky || 0);
 
     const concepts = fam.concepts || [];
-    // Prefer an interesting default concept (e.g. CONCEPT_009 or first with loan/compound/paradigm)
     const preferred =
       concepts.find(c => c.id === 'CONCEPT_009') ||
       concepts.find(c => c.has_loan || c.has_compound) ||
@@ -234,7 +481,6 @@ _APP_SCRIPT_JS = r"""
 
     const recKeys = Object.keys((fam.oracle && fam.oracle.records) || {});
     state.oracleSelectedKey = recKeys.length ? recKeys[0] : null;
-    // Prefer an underdetermined cell if available so users see tie alternatives right away
     const rvKey = state.oracleRegime + '|' + state.oracleView;
     const underKey = recKeys.find(k => {
       const r = fam.oracle.records[k];
@@ -278,6 +524,18 @@ _APP_SCRIPT_JS = r"""
     }
   }
 
+  function roleHumanName(role) {
+    switch (role) {
+      case 'root': return 'Root morpheme';
+      case 'prefix': return 'Prefix';
+      case 'suffix': return 'Suffix';
+      case 'compound_stem': return 'Compound stem';
+      case 'reduplicant': return 'Reduplicant';
+      case 'infix': return 'Infix';
+      default: return 'Morpheme';
+    }
+  }
+
   function badgeColorClass(badge) {
     switch (badge) {
       case 'LOAN': return 'border-[var(--chart-4)] text-[var(--chart-4)]';
@@ -285,39 +543,108 @@ _APP_SCRIPT_JS = r"""
       case 'COMPOUND':
       case 'FUSION': return 'border-[var(--chart-2)] text-[var(--chart-2)]';
       case 'ANALOGY':
-      case 'CITATION_SHIFT': return 'border-[var(--chart-3)] text-[var(--chart-3)]';
+      case 'CITATION_SHIFT':
+      case 'AFFIX': return 'border-[var(--chart-3)] text-[var(--chart-3)]';
+      case 'TONOGENESIS':
+      case 'TRANSPHON':
+      case 'TONE_DRIFT':
+      case 'TONE_LOSS':
+      case 'REDOCK': return 'border-[var(--chart-4)] text-[var(--chart-4)]';
       case 'NOISE': return 'border-[var(--error)] text-[var(--error)]';
+      case 'ALLOMORPHY': return 'border-[var(--chart-5)] text-[var(--chart-5)]';
       default: return 'border-[var(--border)] text-[var(--muted-foreground)]';
     }
   }
 
+  // Unified color-coded morpheme chips with integrated Chao tone superscripts
   function renderMorphTokens(tokens, slices) {
-    const roleByIdx = {};
-    (slices || []).forEach(sl => {
-      for (let i = sl.start; i <= sl.end; i++) roleByIdx[i] = sl.role || 'root';
-    });
-    return (tokens || []).map((tok, idx) => {
-      const oneIdx = idx + 1;
-      if (tok === '+' || tok === '-') {
-        return '<span class="inline-block px-1 mx-0.5 text-xs font-mono font-bold text-[var(--muted-foreground)]">' + esc(tok) + '</span>';
+    const toks = tokens || [];
+    if (!toks.length) return '';
+
+    const orderedSlices = (slices || []).slice().sort((a, b) => a.start - b.start);
+    const items = [];
+
+    if (!orderedSlices.length) {
+      // Fallback: group contiguous non-boundary tokens into chips
+      let buf = [];
+      toks.forEach(tok => {
+        if (tok === '+' || tok === '-') {
+          if (buf.length) {
+            items.push({ kind: 'slice', role: 'root', toks: buf, sl: null });
+            buf = [];
+          }
+          items.push({ kind: 'boundary', sym: tok });
+        } else {
+          buf.push(tok);
+        }
+      });
+      if (buf.length) items.push({ kind: 'slice', role: 'root', toks: buf, sl: null });
+    } else {
+      let cursor = 1; // 1-based token index
+      orderedSlices.forEach(sl => {
+        while (cursor < sl.start && cursor <= toks.length) {
+          const tok = toks[cursor - 1];
+          if (tok === '+' || tok === '-') {
+            items.push({ kind: 'boundary', sym: tok });
+          } else {
+            items.push({ kind: 'slice', role: 'root', toks: [tok], sl: null });
+          }
+          cursor++;
+        }
+        const sliceToks = toks.slice(Math.max(0, sl.start - 1), Math.min(toks.length, sl.end));
+        if (sliceToks.length) {
+          items.push({ kind: 'slice', role: sl.role || 'root', toks: sliceToks, sl: sl });
+        }
+        cursor = Math.max(cursor, sl.end + 1);
+      });
+      while (cursor <= toks.length) {
+        const tok = toks[cursor - 1];
+        if (tok === '+' || tok === '-') {
+          items.push({ kind: 'boundary', sym: tok });
+        } else {
+          items.push({ kind: 'slice', role: 'root', toks: [tok], sl: null });
+        }
+        cursor++;
       }
-      const role = roleByIdx[oneIdx] || 'root';
+    }
+
+    const htmlParts = items.map(it => {
+      if (it.kind === 'boundary') {
+        const displaySym = it.sym === '-' ? '–' : '+';
+        const tip = it.sym === '-' ? 'Affix boundary' : 'Compound boundary';
+        return '<span title="' + esc(tip) + '" class="mx-0.5 font-mono font-bold text-xs text-[var(--muted-foreground)] select-none">' + esc(displaySym) + '</span>';
+      }
+      const role = it.role || 'root';
       const col = roleColorVar(role);
-      const toneStyle = isChaoTone(tok)
-        ? 'font-semibold underline decoration-dotted'
-        : 'font-medium';
+      const sl = it.sl;
+      const cogHint = sl ? (state.showGroundTruth ? (sl.etymon || '') : (sl.blind_cog || '')) : '';
+      const tipParts = [roleHumanName(role)];
+      if (cogHint) tipParts.push(cogHint);
+      if (sl && sl.doubt) tipParts.push('uncertain cognacy');
+
+      const innerHtml = it.toks.map(tok => {
+        if (isChaoTone(tok)) {
+          return '<span class="text-[0.95em] font-semibold opacity-95 ml-[0.5px]">' + esc(tok) + '</span>';
+        }
+        return esc(tok);
+      }).join('');
+
       return (
-        '<span title="' + esc(role + ' (#' + oneIdx + ')') + '" ' +
-        'class="inline-block px-1.5 py-0.5 mr-0.5 mb-0.5 rounded text-xs font-mono border ' + toneStyle + '" ' +
-        'style="border-color:' + col + ';color:' + col + ';">' + esc(tok) + '</span>'
+        '<span title="' + esc(tipParts.join(' · ')) + '" ' +
+        'class="inline-flex items-baseline px-2 py-0.5 rounded-md text-xs font-mono font-semibold border whitespace-nowrap" ' +
+        'style="color:' + col + ';border-color:color-mix(in srgb, ' + col + ' 45%, transparent);background:color-mix(in srgb, ' + col + ' 10%, transparent);">' +
+        innerHtml +
+        '</span>'
       );
-    }).join('');
+    });
+
+    return '<span class="inline-flex flex-wrap items-center gap-y-1">' + htmlParts.join('') + '</span>';
   }
 
   function renderBadges(badges) {
     if (!badges || !badges.length) return '';
     return badges.map(b =>
-      '<span class="inline-block px-1.5 py-0.5 rounded text-xs font-mono border ' + badgeColorClass(b) + '">' + esc(b) + '</span>'
+      '<span title="' + esc(b) + '" class="inline-block px-1.5 py-0.5 rounded text-xs font-medium border ' + badgeColorClass(b) + '">' + esc(humanTag(b)) + '</span>'
     ).join(' ');
   }
 
@@ -352,34 +679,38 @@ _APP_SCRIPT_JS = r"""
       return (
         '<button type="button" data-fam-idx="' + idx + '" ' +
         'class="shrink-0 px-3 py-1.5 rounded-md border text-xs font-medium transition-colors ' + cls + '">' +
-        '<span>' + esc(f.family_id) + '</span>' +
-        '<span class="ml-1.5 opacity-80 font-mono">(' + esc(f.preset) + ')</span>' +
+        '<span class="font-mono">' + esc(f.family_id) + '</span>' +
+        '<span class="ml-1.5 opacity-85">' + esc(humanPreset(f.preset)) + '</span>' +
         '</button>'
       );
     }).join('');
 
+    const tonalVal = s.is_tonal
+      ? ('Tonal (' + String(s.tonal_node_count || 0) + ' nodes)')
+      : 'Non-tonal';
+
     const kpis = [
-      { label: 'Leaves', value: s.num_leaves },
-      { label: 'Concepts', value: s.num_concepts },
-      { label: 'Root Depth', value: fmtNum(s.root_depth_ky, 2) + ' ky' },
-      { label: 'Morphology', value: s.morphology_profile || '—' },
-      { label: 'Loans', value: pct(s.loan_fraction) + ' (' + (s.loan_count || 0) + ')' },
-      { label: 'Tonal', value: s.is_tonal ? ('Yes (' + (s.tonal_node_count || 0) + ' nodes)') : 'No' },
-      { label: 'Validated Target', value: pct(s.validated_target_rate) }
+      { label: 'Daughter Languages', value: String(s.num_leaves ?? '—'), tip: 'Number of extant leaf languages in this simulated family.' },
+      { label: 'Concepts', value: String(s.num_concepts ?? '—'), tip: 'Core vocabulary concepts tracked across the phylogeny.' },
+      { label: 'Time Depth', value: fmtNum(s.root_depth_ky, 2) + ' ky', tip: 'Total phylogenetic root-to-tip depth in thousands of years (ky).' },
+      { label: 'Morphology', value: humanMorphology(s.morphology_profile), tip: 'Dominant morphological typology (isolating, agglutinative, or fusional).' },
+      { label: 'Borrowings', value: pct(s.loan_fraction) + ' (' + String(s.loan_count || 0) + ')', tip: 'Share and count of leaf forms introduced via horizontal language contact.' },
+      { label: 'Tonal System', value: tonalVal, tip: 'Whether lexical tone is present at the root or emerged via tonogenesis.' },
+      { label: 'Reconstructible Proto-Forms', value: pct(s.validated_target_rate), tip: 'Share of ancestral (node × concept) proto-forms uniquely identifiable from daughter languages alone.' }
     ];
 
     const kpiHtml = kpis.map(k => (
-      '<div class="bg-[var(--card)] border border-[var(--card-border)] rounded-md px-3 py-2 min-w-0">' +
+      '<div title="' + esc(k.tip) + '" class="bg-[var(--card)] border border-[var(--card-border)] rounded-md px-3 py-2 min-w-0">' +
       '<div class="text-xs text-[var(--muted-foreground)] truncate">' + esc(k.label) + '</div>' +
       '<div class="text-sm font-semibold font-mono tabular-nums text-[var(--foreground)] truncate mt-0.5">' + esc(k.value) + '</div>' +
       '</div>'
     )).join('');
 
     const tabs = [
-      { id: 'phylo', label: '1. Phylogeny & 2D Geography' },
+      { id: 'phylo', label: '1. Phylogeny & Spatial Dispersal' },
       { id: 'concept', label: '2. Concept & Derivation Trace' },
       { id: 'paradigm', label: '3. Inflectional Paradigms' },
-      { id: 'oracle', label: '4. Identifiability Oracle' }
+      { id: 'oracle', label: '4. Reconstructibility Oracle' }
     ];
 
     const tabHtml = tabs.map(t => {
@@ -393,20 +724,39 @@ _APP_SCRIPT_JS = r"""
       );
     }).join('');
 
+    const subtitleCore =
+      esc(fam.family_id) + ' · ' + esc(humanMorphology(s.morphology_profile)) +
+      ' · ' + esc(s.num_leaves) + ' daughter languages · ' + esc(s.num_rules) + ' sound laws';
+    const seedPill = !state.presentationMode
+      ? ' <span class="ml-1 px-1.5 py-0.5 rounded bg-[var(--secondary)] text-[var(--muted-foreground)] font-mono text-[11px]" title="Simulation random seed and total logged events">seed ' + esc(fam.seed) + ' · ' + esc(s.num_events) + ' events</span>'
+      : '';
+
+    const presBtnCls = state.presentationMode
+      ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]'
+      : 'bg-[var(--card)] text-[var(--foreground)] border-[var(--border)] hover:bg-[var(--accent)]';
+
     el.innerHTML =
-      '<div class="flex flex-wrap items-center justify-between gap-2 pb-2">' +
+      '<div class="flex flex-wrap items-center justify-between gap-2 pb-1.5">' +
       '  <div class="min-w-0">' +
-      '    <h1 class="text-base font-semibold text-[var(--foreground)] truncate">' + esc(document.title) + '</h1>' +
-      '    <p class="text-xs text-[var(--muted-foreground)] font-mono">family=' + esc(fam.family_id) +
-      ' · seed=' + esc(fam.seed) + ' · rules=' + esc(s.num_rules) + ' · events=' + esc(s.num_events) + '</p>' +
+      '    <h1 class="text-base font-semibold text-[var(--foreground)] truncate" title="De-contaminated forward-simulated language family with known ground-truth history.">' + esc(document.title) + '</h1>' +
+      '    <p class="text-xs text-[var(--muted-foreground)]">' + subtitleCore + seedPill + '</p>' +
       '  </div>' +
-      '  <label class="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--foreground)] cursor-pointer">' +
-      '    <span>Load JSON</span>' +
-      '    <input id="sp-file-input" type="file" accept=".json,application/json" class="hidden" />' +
-      '  </label>' +
+      '  <div class="flex items-center gap-2 shrink-0">' +
+      '    <button id="sp-presentation-btn" type="button" title="Toggle compact projector/demo layout and hide technical IDs" class="px-3 py-1.5 rounded-md border text-xs font-medium transition-colors ' + presBtnCls + '">' +
+      (state.presentationMode ? 'Exit Presentation' : 'Presentation View') +
+      '    </button>' +
+      '    <label class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--foreground)] cursor-pointer">' +
+      '      <span>Load JSON</span>' +
+      '      <input id="sp-file-input" type="file" accept=".json,application/json" class="hidden" />' +
+      '    </label>' +
+      '  </div>' +
       '</div>' +
-      '<div class="flex items-center gap-2 overflow-x-auto whitespace-nowrap pb-2">' + switcherButtons + '</div>' +
-      '<div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 pb-2">' + kpiHtml + '</div>' +
+      (state.families.length > 1
+        ? '<div class="flex items-center gap-2 overflow-x-auto whitespace-nowrap pb-1.5">' + switcherButtons + '</div>'
+        : '') +
+      (!state.presentationMode
+        ? '<div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 pb-2">' + kpiHtml + '</div>'
+        : '') +
       '<div class="flex items-center gap-1 overflow-x-auto whitespace-nowrap border-b border-[var(--border)]">' + tabHtml + '</div>';
 
     el.querySelectorAll('[data-fam-idx]').forEach(btn => {
@@ -427,6 +777,15 @@ _APP_SCRIPT_JS = r"""
         renderAll();
       });
     });
+
+    const presBtn = document.getElementById('sp-presentation-btn');
+    if (presBtn) {
+      presBtn.addEventListener('click', () => {
+        state.presentationMode = !state.presentationMode;
+        if (state.presentationMode) state.showTechIds = false;
+        renderAll();
+      });
+    }
 
     const fileInput = document.getElementById('sp-file-input');
     if (fileInput) {
@@ -464,7 +823,7 @@ _APP_SCRIPT_JS = r"""
   }
 
   // -------------------------------------------------------------------------
-  // TAB 1: Phylogeny × 2D Geography & Chronological Cascades
+  // TAB 1: Phylogeny × Spatial Dispersal & Chronological Sound Laws
   // -------------------------------------------------------------------------
   function buildCladogramSvg(fam) {
     const nodes = fam.tree.nodes || [];
@@ -473,14 +832,14 @@ _APP_SCRIPT_JS = r"""
     const nLeaves = Math.max(2, leaves.length);
     const maxT = Math.max(0.1, Number(fam.tree.root_depth_ky || 1));
 
-    const W = 580;
-    const rowH = Math.max(26, Math.min(38, Math.floor(340 / nLeaves)));
+    const W = 680;
+    const rowH = Math.max(30, Math.min(40, Math.floor(420 / nLeaves)));
     const rootNode = nodes.find(n => n.is_root) || nodes.find(n => n.id === fam.tree.root_id);
     const rootNodeLabel = rootNode ? String(rootNode.id || '') : '';
     const padL = Math.min(180, Math.max(44, Math.ceil(rootNodeLabel.length * 7.5 + 18)));
-    const padR = 72, padT = 24, padB = 34;
+    const padR = 88, padT = 28, padB = 38;
     const plotW = W - padL - padR;
-    const plotH = Math.max(120, (nLeaves - 1) * rowH);
+    const plotH = Math.max(150, (nLeaves - 1) * rowH);
     const H = padT + plotH + padB;
 
     const xOf = t => padL + (t / maxT) * plotW;
@@ -498,20 +857,96 @@ _APP_SCRIPT_JS = r"""
     const cChart1 = cssVar('--chart-1', '#1d4ed8');
     const cCard = cssVar('--card', '#fff');
 
-    let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" class="w-full h-auto min-w-[580px] select-none" role="img" aria-label="Time-calibrated cladogram">';
+    const haloStyle = 'paint-order:stroke;stroke:' + cCard + ';stroke-width:3.5px;stroke-linejoin:round;';
+
+    let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" class="w-full h-auto min-w-[540px] select-none" role="img" aria-label="Time-calibrated cladogram">';
+    svg += '<defs>' +
+      '<marker id="sp-clado-loan-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">' +
+      '<path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="' + cLoan + '" /></marker>' +
+      '</defs>';
 
     // Time grid & axis ticks
     const nTicks = 5;
     for (let i = 0; i <= nTicks; i++) {
       const tVal = (maxT * i) / nTicks;
       const x = xOf(tVal).toFixed(1);
-      svg += '<line x1="' + x + '" y1="' + (padT - 6) + '" x2="' + x + '" y2="' + (padT + plotH + 6) + '" stroke="' + cBorder + '" stroke-width="1" stroke-dasharray="3 3" opacity="0.6" />';
-      svg += '<text x="' + x + '" y="' + (H - 10) + '" text-anchor="middle" font-size="12" fill="' + cMuted + '">' + tVal.toFixed(1) + ' ky</text>';
+      svg += '<line x1="' + x + '" y1="' + (padT - 8) + '" x2="' + x + '" y2="' + (padT + plotH + 8) + '" stroke="' + cBorder + '" stroke-width="1" stroke-dasharray="3 3" opacity="0.55" />';
+      svg += '<text x="' + x + '" y="' + (H - 12) + '" text-anchor="middle" font-size="11.5" fill="' + cMuted + '">' + tVal.toFixed(1) + ' ky</text>';
     }
 
     // Active time scrubber line
     const scrubX = xOf(Math.min(maxT, Math.max(0, state.timeKy))).toFixed(1);
-    svg += '<line x1="' + scrubX + '" y1="' + (padT - 10) + '" x2="' + scrubX + '" y2="' + (padT + plotH + 8) + '" stroke="' + cPrimary + '" stroke-width="1.5" stroke-dasharray="4 2" opacity="0.85" />';
+    svg += '<line x1="' + scrubX + '" y1="' + (padT - 12) + '" x2="' + scrubX + '" y2="' + (padT + plotH + 10) + '" stroke="' + cPrimary + '" stroke-width="1.6" stroke-dasharray="4 2" opacity="0.85" />';
+
+    // Precompute geometry for collision-free branch rule & internal node label placement
+    const hlines = [];
+    const vlines = [];
+    const nodeDots = [];
+    const placedBoxes = [];
+
+    nodes.forEach(n => {
+      const cx = xOf(n.t_end_ky);
+      const cy = yOf(n.y_order);
+      const selected = state.selectedNodeId === n.id;
+      const r = selected ? 6.5 : (n.is_leaf ? 4.8 : 5.0);
+      nodeDots.push({ id: n.id, cx, cy, r });
+      if (n.is_leaf) {
+        const toneMark = (n.tones && Object.keys(n.tones).length) ? ' ♪' : '';
+        const w = Math.max(20, String(n.id + toneMark).length * 7.2);
+        placedBoxes.push({ x1: cx + 9, y1: cy - 7, x2: cx + 9 + w, y2: cy + 6 });
+      } else if (n.is_root) {
+        const w = Math.max(20, String(n.id).length * 7.2);
+        placedBoxes.push({ x1: cx - 9 - w, y1: cy - 7, x2: cx - 9, y2: cy + 6 });
+      }
+    });
+
+    branches.forEach(b => {
+      const p = nodeById[b.parent_id];
+      const c = nodeById[b.child_id];
+      if (!p || !c) return;
+      const x1 = xOf(b.t_start_ky);
+      const y1 = yOf(p.y_order);
+      const x2 = xOf(b.t_end_ky);
+      const y2 = yOf(c.y_order);
+      hlines.push({ bid: b.id, x1, x2, y: y2 });
+      vlines.push({ bid: b.id, x: x1, y1: Math.min(y1, y2), y2: Math.max(y1, y2) });
+    });
+
+    function makeCladoBox(x, yBase, w, anchor) {
+      const x1 = anchor === 'end' ? (x - w) : (anchor === 'middle' ? (x - w * 0.5) : x);
+      return { x1, y1: yBase - 10, x2: x1 + w, y2: yBase + 2 };
+    }
+
+    function scoreCladoBox(box, skipNodeId) {
+      let score = 0;
+      if (box.x1 < 4 || box.x2 > W - 4 || box.y1 < 8 || box.y2 > H - 20) score += 50;
+      for (let i = 0; i < placedBoxes.length; i++) {
+        const pb = placedBoxes[i];
+        if (box.x1 - 2 < pb.x2 && box.x2 + 2 > pb.x1 && box.y1 - 2 < pb.y2 && box.y2 + 2 > pb.y1) {
+          score += 100;
+        }
+      }
+      for (let i = 0; i < hlines.length; i++) {
+        const hl = hlines[i];
+        if (box.x1 < hl.x2 + 1 && box.x2 > hl.x1 - 1 && box.y1 < hl.y + 2 && box.y2 > hl.y - 2) {
+          score += 40;
+        }
+      }
+      for (let i = 0; i < vlines.length; i++) {
+        const vl = vlines[i];
+        if (box.x1 < vl.x + 2 && box.x2 > vl.x - 2 && box.y1 < vl.y2 + 1 && box.y2 > vl.y1 - 1) {
+          score += 40;
+        }
+      }
+      for (let i = 0; i < nodeDots.length; i++) {
+        const dot = nodeDots[i];
+        if (dot.id === skipNodeId) continue;
+        if (box.x1 < dot.cx + dot.r + 2 && box.x2 > dot.cx - dot.r - 2 && box.y1 < dot.cy + dot.r + 2 && box.y2 > dot.cy - dot.r - 2) {
+          score += 60;
+        }
+      }
+      return score;
+    }
 
     // Branches (rectangular elbows)
     branches.forEach(b => {
@@ -525,24 +960,61 @@ _APP_SCRIPT_JS = r"""
       const rate = Number(b.rate_mult || 1.0);
       const sw = Math.max(1.5, Math.min(5.0, 1.4 + rate * 1.4));
       const selected = state.selectedBranchId === b.id;
-      const stroke = selected ? cPrimary : (b.island_jump ? cWarn : cChart1);
+      const isJump = Boolean(b.island_jump);
+      const isIslandClade = Boolean(c.is_island || isJump);
+      const stroke = selected ? cPrimary : (isIslandClade ? cWarn : cChart1);
       const d = 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1) + ' L ' + x1.toFixed(1) + ' ' + y2.toFixed(1) + ' L ' + x2.toFixed(1) + ' ' + y2.toFixed(1);
 
-      svg += '<path d="' + d + '" fill="none" stroke="' + stroke + '" stroke-width="' + (selected ? sw + 1.5 : sw).toFixed(1) + '" opacity="' + (selected ? '1' : '0.82') + '" />';
-      // Wide invisible hit target for easy clicking
-      svg += '<path data-branch-id="' + esc(b.id) + '" d="' + d + '" fill="none" stroke="transparent" stroke-width="12" class="cursor-pointer">' +
-        '<title>' + esc(b.id + ' | rules=' + b.rule_count + ' | r_e=' + fmtNum(rate, 2) + (b.island_jump ? ' | ISLAND JUMP' : '')) + '</title></path>';
+      svg += '<path d="' + d + '" fill="none" stroke="' + stroke + '" stroke-width="' + (selected ? sw + 1.5 : sw).toFixed(1) + '"' +
+        (isJump && !selected ? ' stroke-dasharray="6 2.5"' : '') +
+        ' opacity="' + (selected ? '1' : '0.84') + '" />';
 
-      if (b.rule_count > 0 && (x2 - x1) > 34) {
-        const mx = ((x1 + x2) / 2).toFixed(1);
-        const my = (y2 - 5).toFixed(1);
-        svg += '<text x="' + mx + '" y="' + my + '" text-anchor="middle" font-size="12" fill="' + (selected ? cPrimary : cMuted) + '" class="pointer-events-none">' + esc(b.rule_count) + 'R</text>';
+      // Wide invisible hit target for easy clicking
+      svg += '<path data-branch-id="' + esc(b.id) + '" d="' + d + '" fill="none" stroke="transparent" stroke-width="13" class="cursor-pointer">' +
+        '<title>' + esc(b.parent_id + ' → ' + b.child_id + ' | ' + b.rule_count + ' sound laws | sound-change rate rₑ=' + fmtNum(rate, 2) + (isJump ? ' | Island jump dispersal' : (isIslandClade ? ' | Island clade' : ''))) + '</title></path>';
+
+      const spanW = x2 - x1;
+      if (b.rule_count > 0 && spanW >= 32) {
+        const mxNum = (x1 + x2) / 2;
+        const ruleLbl = spanW >= 90
+          ? (esc(b.rule_count) + (Number(b.rule_count) === 1 ? ' rule' : ' rules'))
+          : (esc(b.rule_count) + 'R');
+        const rawRuleTxt = spanW >= 90
+          ? (String(b.rule_count) + (Number(b.rule_count) === 1 ? ' rule' : ' rules'))
+          : (String(b.rule_count) + 'R');
+        const ruleW = Math.max(16, rawRuleTxt.length * 6.8);
+        const pLblW = Math.max(20, String(p.id || '').length * 7.0);
+        const isCloseLowerChild =
+          !p.is_root &&
+          y2 > y1 &&
+          (y2 - y1) < 24 &&
+          (spanW < 110 || (mxNum - ruleW * 0.5) < (x1 + pLblW + 14));
+
+        const yAbove = y2 - 6;
+        const yBelow = y2 + 13;
+        const boxAbove = makeCladoBox(mxNum, yAbove, ruleW, 'middle');
+        const boxBelow = makeCladoBox(mxNum, yBelow, ruleW, 'middle');
+        const scoreAbove = scoreCladoBox(boxAbove, null);
+        const scoreBelow = scoreCladoBox(boxBelow, null);
+
+        let chosenY = yAbove;
+        let chosenBox = boxAbove;
+        if (isCloseLowerChild) {
+          if (scoreBelow <= scoreAbove) {
+            chosenY = yBelow;
+            chosenBox = boxBelow;
+          }
+        } else if (scoreBelow < scoreAbove) {
+          chosenY = yBelow;
+          chosenBox = boxBelow;
+        }
+        placedBoxes.push(chosenBox);
+        svg += '<text x="' + mxNum.toFixed(1) + '" y="' + chosenY.toFixed(1) + '" text-anchor="middle" font-size="11.5" fill="' + (selected ? cPrimary : cMuted) + '" style="' + haloStyle + '" class="pointer-events-none">' + ruleLbl + '</text>';
       }
     });
 
-    // Optional contemporaneous loan arcs
+    // Optional contemporaneous loan arcs with directional arrowheads
     if (state.showLoanArcs && fam.loans && fam.loans.length) {
-      // Find branch active for donor at loan.time_ky
       fam.loans.forEach(ln => {
         const recNode = nodeById[ln.recipient_node_id];
         const donNode = ln.donor_node_id ? nodeById[ln.donor_node_id] : null;
@@ -550,38 +1022,231 @@ _APP_SCRIPT_JS = r"""
         const lx = xOf(Math.min(maxT, Math.max(0, ln.time_ky)));
         const yRec = yOf(recNode.y_order);
         const yDon = yOf(donNode.y_order);
-        const ctrlX = lx + (yDon < yRec ? 18 : -18);
+        const ctrlX = lx + (yDon < yRec ? 22 : -22);
         const midY = (yRec + yDon) / 2;
-        const pathD = 'M ' + lx.toFixed(1) + ' ' + yDon.toFixed(1) + ' Q ' + ctrlX.toFixed(1) + ' ' + midY.toFixed(1) + ' ' + lx.toFixed(1) + ' ' + yRec.toFixed(1);
-        svg += '<path d="' + pathD + '" fill="none" stroke="' + cLoan + '" stroke-width="1.6" stroke-dasharray="4 3" opacity="0.85">' +
-          '<title>' + esc('Loan ' + ln.donor_node_id + ' -> ' + ln.recipient_node_id + ' @ ' + fmtNum(ln.time_ky, 2) + ' ky (' + (ln.concepts || []).join(', ') + ')') + '</title></path>';
-        svg += '<circle cx="' + lx.toFixed(1) + '" cy="' + yRec.toFixed(1) + '" r="3.5" fill="' + cLoan + '" />';
+        const connected =
+          state.selectedNodeId === ln.recipient_node_id ||
+          state.selectedNodeId === ln.donor_node_id ||
+          state.selectedBranchId === ln.branch_id;
+        // Stop arrow slightly short of the recipient branch line so arrowhead is crisp
+        const dySign = yRec >= yDon ? 1 : -1;
+        const endY = yRec - dySign * 4;
+        const pathD = 'M ' + lx.toFixed(1) + ' ' + yDon.toFixed(1) + ' Q ' + ctrlX.toFixed(1) + ' ' + midY.toFixed(1) + ' ' + lx.toFixed(1) + ' ' + endY.toFixed(1);
+        svg += '<path d="' + pathD + '" fill="none" stroke="' + cLoan + '" stroke-width="' + (connected ? '2.4' : '1.5') + '" stroke-dasharray="4 3" opacity="' + (connected ? '1' : '0.55') + '" marker-end="url(#sp-clado-loan-arrow)">' +
+          '<title>' + esc('Borrowing: ' + ln.donor_node_id + ' → ' + ln.recipient_node_id + ' @ ' + fmtNum(ln.time_ky, 2) + ' ky (' + (ln.concepts || []).join(', ') + ')') + '</title></path>';
       });
     }
 
-    // Nodes
+    // Nodes with collision-free internal labels (polytomy gap-aware + short-branch fallback)
     nodes.forEach(n => {
       const cx = xOf(n.t_end_ky);
       const cy = yOf(n.y_order);
       const selected = state.selectedNodeId === n.id;
-      const isJump = n.geo && n.geo.island_jump;
-      const r = selected ? 6.5 : (n.is_leaf ? 4.5 : 5);
-      const fill = selected ? cPrimary : (isJump ? cWarn : (n.is_leaf ? cChart1 : cCard));
-      const stroke = selected ? cFg : (isJump ? cWarn : cChart1);
+      const isJump = Boolean(n.geo && n.geo.island_jump);
+      const isIsland = Boolean(n.is_island || isJump);
+      const r = selected ? 6.5 : (n.is_leaf ? 4.8 : 5.0);
+      const fill = selected ? cPrimary : (isIsland ? (n.is_leaf || isJump ? cWarn : cCard) : (n.is_leaf ? cChart1 : cCard));
+      const stroke = selected ? cFg : (isIsland ? cWarn : cChart1);
 
       svg += '<circle data-node-id="' + esc(n.id) + '" cx="' + cx.toFixed(1) + '" cy="' + cy.toFixed(1) + '" r="' + r + '" fill="' + fill + '" stroke="' + stroke + '" stroke-width="2" class="cursor-pointer">' +
-        '<title>' + esc(n.id + ' (t=' + fmtNum(n.t_end_ky, 2) + ' ky, |Σ|=' + (n.inventory || []).length + ')') + '</title></circle>';
+        '<title>' + esc(n.id + ' (t=' + fmtNum(n.t_end_ky, 2) + ' ky, ' + (n.inventory || []).length + ' phonemes' + (isIsland ? ', island clade' : '') + ')') + '</title></circle>';
 
       if (n.is_leaf) {
         const toneMark = (n.tones && Object.keys(n.tones).length) ? ' ♪' : '';
-        svg += '<text data-node-id="' + esc(n.id) + '" x="' + (cx + 9).toFixed(1) + '" y="' + (cy + 4).toFixed(1) + '" text-anchor="start" font-size="12" font-weight="' + (selected ? '700' : '500') + '" fill="' + (selected ? cPrimary : cFg) + '" class="cursor-pointer">' + esc(n.id + toneMark) + '</text>';
+        svg += '<text data-node-id="' + esc(n.id) + '" x="' + (cx + 9).toFixed(1) + '" y="' + (cy + 4).toFixed(1) + '" text-anchor="start" font-size="12" font-weight="' + (selected ? '700' : '500') + '" fill="' + (selected ? cPrimary : cFg) + '" style="' + haloStyle + '" class="cursor-pointer">' + esc(n.id + toneMark) + '</text>';
+      } else if (n.is_root) {
+        svg += '<text data-node-id="' + esc(n.id) + '" x="' + (cx - 9).toFixed(1) + '" y="' + (cy + 4).toFixed(1) + '" text-anchor="end" font-size="12" font-weight="' + (selected ? '700' : '600') + '" fill="' + (selected ? cPrimary : cMuted) + '" style="' + haloStyle + '" class="cursor-pointer">' + esc(n.id) + '</text>';
       } else {
-        svg += '<text data-node-id="' + esc(n.id) + '" x="' + (cx - 8).toFixed(1) + '" y="' + (cy - 7).toFixed(1) + '" text-anchor="end" font-size="12" font-weight="' + (selected ? '700' : '500') + '" fill="' + (selected ? cPrimary : cMuted) + '" class="cursor-pointer">' + esc(n.id) + '</text>';
+        const nodeLblW = Math.max(20, String(n.id || '').length * 7.0);
+        const childNodes = (n.children || []).map(cid => nodeById[cid]).filter(Boolean);
+        const childYs = childNodes.map(cn => yOf(cn.y_order));
+        const hasMiddleBranch = childYs.some(y => Math.abs(y - cy) < 12);
+        const aboveGaps = childYs.filter(y => y < cy - 0.5).map(y => cy - y);
+        const belowGaps = childYs.filter(y => y > cy + 0.5).map(y => y - cy);
+        const gapAbove = aboveGaps.length ? Math.min(...aboveGaps) : Infinity;
+        const gapBelow = belowGaps.length ? Math.min(...belowGaps) : Infinity;
+        const crowdedRightChild = childNodes.some(cn => {
+          const dcx = xOf(cn.t_end_ky) - cx;
+          const dcy = Math.abs(yOf(cn.y_order) - cy);
+          return dcx >= 0 && dcx < (nodeLblW + 16) && dcy < 22;
+        });
+
+        let cands;
+        if (hasMiddleBranch) {
+          const prefY = gapBelow >= gapAbove ? (cy + 14) : (cy - 8);
+          const altY = gapBelow >= gapAbove ? (cy - 8) : (cy + 14);
+          cands = [
+            { x: cx + 8, y: prefY, anchor: 'start' },
+            { x: cx + 8, y: altY, anchor: 'start' },
+            { x: cx - 8, y: cy - 8, anchor: 'end' },
+            { x: cx - 8, y: cy + 14, anchor: 'end' }
+          ];
+        } else if (crowdedRightChild) {
+          cands = [
+            { x: cx - 8, y: cy - 8, anchor: 'end' },
+            { x: cx - 8, y: cy + 14, anchor: 'end' },
+            { x: cx + 8, y: cy + 3, anchor: 'start' },
+            { x: cx + 8, y: cy - 8, anchor: 'start' },
+            { x: cx + 8, y: cy + 14, anchor: 'start' }
+          ];
+        } else {
+          cands = [
+            { x: cx + 8, y: cy + 3, anchor: 'start' },
+            { x: cx - 8, y: cy - 8, anchor: 'end' },
+            { x: cx - 8, y: cy + 14, anchor: 'end' },
+            { x: cx + 8, y: cy - 8, anchor: 'start' },
+            { x: cx + 8, y: cy + 14, anchor: 'start' }
+          ];
+        }
+
+        let best = cands[0];
+        let bestBox = makeCladoBox(best.x, best.y, nodeLblW, best.anchor);
+        let bestScore = scoreCladoBox(bestBox, n.id);
+        for (let ci = 1; ci < cands.length && bestScore > 0; ci++) {
+          const cand = cands[ci];
+          const box = makeCladoBox(cand.x, cand.y, nodeLblW, cand.anchor);
+          const sc = scoreCladoBox(box, n.id);
+          if (sc < bestScore) {
+            best = cand;
+            bestBox = box;
+            bestScore = sc;
+          }
+        }
+        placedBoxes.push(bestBox);
+        svg += '<text data-node-id="' + esc(n.id) + '" x="' + best.x.toFixed(1) + '" y="' + best.y.toFixed(1) + '" text-anchor="' + best.anchor + '" font-size="11.5" font-weight="' + (selected ? '700' : '500') + '" fill="' + (selected ? cPrimary : cMuted) + '" style="' + haloStyle + '" class="cursor-pointer">' + esc(n.id) + '</text>';
       }
     });
 
     svg += '</svg>';
     return svg;
+  }
+
+  // Deterministic 2D label collision repulsion (~50 iterations, <1 ms)
+  function relaxGeoLabels(items, bounds) {
+    const n = items.length;
+    if (!n) return [];
+
+    let avgX = 0, avgY = 0;
+    items.forEach(it => { avgX += it.ax; avgY += it.ay; });
+    avgX /= n;
+    avgY /= n;
+
+    const boxes = items.map((it, idx) => {
+      const charW = it.isHomeland ? 6.6 : 7.4;
+      const w = Math.max(24, String(it.label || '').length * charW + 10);
+      const h = it.isHomeland ? 14 : 16;
+      let dx = it.ax - avgX;
+      let dy = it.ay - avgY;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 1e-3) {
+        const angle = (idx / Math.max(1, n)) * Math.PI * 2 + 0.35;
+        dx = Math.cos(angle);
+        dy = Math.sin(angle);
+      } else {
+        dx /= dist;
+        dy /= dist;
+      }
+      return {
+        idx,
+        ax: it.ax,
+        ay: it.ay,
+        dotR: it.dotR || 6,
+        x: it.ax + dx * 16,
+        y: it.ay + dy * 16,
+        w,
+        h,
+        label: it.label,
+        selected: it.selected,
+        isHomeland: Boolean(it.isHomeland)
+      };
+    });
+
+    const pad = 4;
+    function clampBox(box) {
+      box.x = Math.max(bounds.minX + box.w * 0.5, Math.min(bounds.maxX - box.w * 0.5, box.x));
+      box.y = Math.max(bounds.minY + box.h * 0.5, Math.min(bounds.maxY - box.h * 0.5, box.y));
+    }
+    function repelPairs(factor) {
+      for (let i = 0; i < n; i++) {
+        for (let j = i + 1; j < n; j++) {
+          const a = boxes[i], b = boxes[j];
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const minX = (a.w + b.w) * 0.5 + pad;
+          const minY = (a.h + b.h) * 0.5 + pad;
+          const ox = minX - Math.abs(dx);
+          const oy = minY - Math.abs(dy);
+          if (ox > 0 && oy > 0) {
+            if (ox < oy) {
+              const push = ox * factor * (dx >= 0 ? 1 : -1);
+              a.x -= push;
+              b.x += push;
+            } else {
+              const push = oy * factor * (dy >= 0 ? 1 : -1);
+              a.y -= push;
+              b.y += push;
+            }
+          }
+        }
+      }
+    }
+    function repelDots(factor) {
+      for (let i = 0; i < n; i++) {
+        const box = boxes[i];
+        for (let j = 0; j < n; j++) {
+          const dot = items[j];
+          const clearR = (dot.dotR || 6) + 7;
+          const nearX = Math.max(box.x - box.w * 0.5, Math.min(dot.ax, box.x + box.w * 0.5));
+          const nearY = Math.max(box.y - box.h * 0.5, Math.min(dot.ay, box.y + box.h * 0.5));
+          let dx = box.x - dot.ax;
+          let dy = box.y - dot.ay;
+          const distEdge = Math.hypot(nearX - dot.ax, nearY - dot.ay);
+          if (distEdge < clearR) {
+            const dCenter = Math.hypot(dx, dy);
+            if (dCenter < 1e-3) {
+              const ang = (i * 1.618 + j * 0.7) * Math.PI;
+              dx = Math.cos(ang);
+              dy = Math.sin(ang);
+            } else {
+              dx /= dCenter;
+              dy /= dCenter;
+            }
+            const push = (clearR - distEdge) * factor;
+            box.x += dx * push;
+            box.y += dy * push;
+          }
+        }
+      }
+    }
+
+    for (let iter = 0; iter < 50; iter++) {
+      // 1. Pairwise AABB repulsion between label boxes
+      repelPairs(0.52);
+      // 2. Soft repulsion between every label box and every lineage dot
+      repelDots(0.45);
+      // 3. Gentle spring pull toward ideal distance 14 px from anchor + clamp to bounds
+      for (let i = 0; i < n; i++) {
+        const box = boxes[i];
+        const dx = box.x - box.ax;
+        const dy = box.y - box.ay;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 14) {
+          const pull = (dist - 14) * 0.08;
+          box.x -= (dx / dist) * pull;
+          box.y -= (dy / dist) * pull;
+        }
+        clampBox(box);
+      }
+    }
+
+    // 3 repulsion-only cleanup passes (no spring pull) to eliminate residual overlaps
+    for (let clean = 0; clean < 3; clean++) {
+      repelDots(0.55);
+      repelPairs(0.55);
+      for (let i = 0; i < n; i++) clampBox(boxes[i]);
+    }
+
+    return boxes;
   }
 
   function buildGeoMapSvg(fam) {
@@ -592,12 +1257,42 @@ _APP_SCRIPT_JS = r"""
 
     const radius = Number((fam.geography_domain && fam.geography_domain.radius) || 10.0);
     const tNow = Number(state.timeKy || 0);
-    const W = 340, H = 310;
-    const cx0 = W / 2, cy0 = H / 2 - 4;
-    const scale = (Math.min(W, H) * 0.41) / radius;
+    const W = state.mapExpanded ? 960 : 640;
+    const H = state.mapExpanded ? 540 : 520;
+    const pad = 16;
+    const plotW = W - pad * 2;
+    const plotH = H - pad * 2 - 22;
+    const cx0 = W / 2;
+    const cy0 = pad + plotH / 2;
 
-    const sx = x => cx0 + x * scale;
-    const sy = y => cy0 - y * scale;
+    // Bounding box over ALL tree nodes + (0,0) homeland so camera stays steady during scrubbing/Play
+    let minX = 0, maxX = 0, minY = 0, maxY = 0;
+    nodes.forEach(n => {
+      if (!n.geo) return;
+      if (n.geo.x < minX) minX = n.geo.x;
+      if (n.geo.x > maxX) maxX = n.geo.x;
+      if (n.geo.y < minY) minY = n.geo.y;
+      if (n.geo.y > maxY) maxY = n.geo.y;
+    });
+
+    let worldCx = 0, worldCy = 0, baseScale = 1;
+    if (state.geoViewMode === 'world') {
+      worldCx = 0;
+      worldCy = 0;
+      baseScale = (Math.min(plotW, plotH) * 0.45) / radius;
+    } else {
+      const rawSpanX = Math.max(2.5, maxX - minX);
+      const rawSpanY = Math.max(2.5, maxY - minY);
+      const padSpanX = rawSpanX * 1.36;
+      const padSpanY = rawSpanY * 1.36;
+      worldCx = (minX + maxX) * 0.5;
+      worldCy = (minY + maxY) * 0.5;
+      baseScale = Math.min(plotW / padSpanX, plotH / padSpanY);
+    }
+
+    const scale = baseScale * Math.max(0.4, Math.min(6.0, state.geoZoom));
+    const sx = x => cx0 + (x - worldCx) * scale + state.geoPanX;
+    const sy = y => cy0 - (y - worldCy) * scale + state.geoPanY;
 
     const cFg = cssVar('--foreground', '#111');
     const cMuted = cssVar('--muted-foreground', '#666');
@@ -606,6 +1301,15 @@ _APP_SCRIPT_JS = r"""
     const cWarn = cssVar('--warning', '#b45309');
     const cLoan = cssVar('--chart-4', '#7e22ce');
     const cChart2 = cssVar('--chart-2', '#0f766e');
+    const cCard = cssVar('--card', '#fff');
+    const haloStyle = 'paint-order:stroke;stroke:' + cCard + ';stroke-width:3.5px;stroke-linejoin:round;';
+
+    // Selected lineage ancestor branches for full root-to-node trail highlighting
+    const selPathNodes = state.selectedNodeId ? getAncestorPath(fam, state.selectedNodeId) : [];
+    const selPathBranches = new Set();
+    for (let i = 1; i < selPathNodes.length; i++) {
+      selPathBranches.add(selPathNodes[i - 1].id + '->' + selPathNodes[i].id);
+    }
 
     // Compute active lineages at tNow
     const activeLineages = [];
@@ -614,7 +1318,7 @@ _APP_SCRIPT_JS = r"""
       if (rNode && rNode.geo) {
         activeLineages.push({
           id: rNode.id, branchId: null, x: rNode.geo.x, y: rNode.geo.y,
-          isolation: rNode.geo.isolation, jump: false
+          isolation: rNode.geo.isolation, jump: false, isIsland: Boolean(rNode.is_island)
         });
       }
     } else {
@@ -629,21 +1333,42 @@ _APP_SCRIPT_JS = r"""
           const x = p.geo.x + frac * (c.geo.x - p.geo.x);
           const y = p.geo.y + frac * (c.geo.y - p.geo.y);
           const iso = p.geo.isolation + frac * (c.geo.isolation - p.geo.isolation);
+          const isIsland = Boolean(c.is_island || b.island_jump || (c.geo && c.geo.island_jump));
           activeLineages.push({
-            id: c.id, branchId: b.id, x, y, isolation: iso, jump: Boolean(b.island_jump)
+            id: c.id, branchId: b.id, x, y, isolation: iso,
+            jump: Boolean(b.island_jump), isIsland
           });
         }
       });
     }
 
-    let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" class="w-full h-auto max-w-[360px] mx-auto select-none" role="img" aria-label="2D Ornstein-Uhlenbeck habitat map">';
+    let svg = '<svg id="sp-geo-svg" viewBox="0 0 ' + W + ' ' + H + '" class="w-full h-auto select-none cursor-grab" role="img" aria-label="Spatial dispersal and geographic isolation map">';
+    svg += '<defs>' +
+      '<clipPath id="sp-geo-clip"><rect x="' + pad + '" y="' + pad + '" width="' + plotW + '" height="' + plotH + '" rx="6" /></clipPath>' +
+      '<marker id="sp-geo-loan-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">' +
+      '<path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="' + cLoan + '" /></marker>' +
+      '<marker id="sp-geo-jump-arrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">' +
+      '<path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="' + cWarn + '" /></marker>' +
+      '</defs>';
 
-    // Bounded disk + inner mainland core ring
-    svg += '<circle cx="' + cx0 + '" cy="' + cy0 + '" r="' + (radius * scale).toFixed(1) + '" fill="none" stroke="' + cBorder + '" stroke-width="1.5" />';
-    svg += '<circle cx="' + cx0 + '" cy="' + cy0 + '" r="' + (radius * 0.62 * scale).toFixed(1) + '" fill="none" stroke="' + cBorder + '" stroke-width="1" stroke-dasharray="4 4" opacity="0.7" />';
-    svg += '<line x1="' + (cx0 - radius * scale).toFixed(1) + '" y1="' + cy0 + '" x2="' + (cx0 + radius * scale).toFixed(1) + '" y2="' + cy0 + '" stroke="' + cBorder + '" stroke-width="1" opacity="0.35" />';
-    svg += '<line x1="' + cx0 + '" y1="' + (cy0 - radius * scale).toFixed(1) + '" x2="' + cx0 + '" y2="' + (cy0 + radius * scale).toFixed(1) + '" stroke="' + cBorder + '" stroke-width="1" opacity="0.35" />';
-    svg += '<text x="' + (cx0 + radius * scale - 4).toFixed(1) + '" y="' + (cy0 - radius * scale + 14).toFixed(1) + '" text-anchor="end" font-size="12" fill="' + cMuted + '">R=' + radius.toFixed(0) + '</text>';
+    // Subtle framed canvas
+    svg += '<rect x="' + pad + '" y="' + pad + '" width="' + plotW + '" height="' + plotH + '" rx="6" fill="var(--content)" stroke="' + cBorder + '" stroke-width="1" />';
+
+    svg += '<g clip-path="url(#sp-geo-clip)">';
+
+    // Habitat boundary rings & crosshairs anchored at (0,0) homeland
+    const ox = sx(0), oy = sy(0);
+    const rOuterPx = radius * scale;
+    const rMainPx = radius * 0.62 * scale;
+    svg += '<circle cx="' + ox.toFixed(1) + '" cy="' + oy.toFixed(1) + '" r="' + rOuterPx.toFixed(1) + '" fill="none" stroke="' + cBorder + '" stroke-width="1.5" opacity="0.85" />';
+    svg += '<circle cx="' + ox.toFixed(1) + '" cy="' + oy.toFixed(1) + '" r="' + rMainPx.toFixed(1) + '" fill="none" stroke="' + cBorder + '" stroke-width="1.1" stroke-dasharray="5 4" opacity="0.7" />';
+    svg += '<line x1="' + (ox - rOuterPx).toFixed(1) + '" y1="' + oy.toFixed(1) + '" x2="' + (ox + rOuterPx).toFixed(1) + '" y2="' + oy.toFixed(1) + '" stroke="' + cBorder + '" stroke-width="1" opacity="0.3" />';
+    svg += '<line x1="' + ox.toFixed(1) + '" y1="' + (oy - rOuterPx).toFixed(1) + '" x2="' + ox.toFixed(1) + '" y2="' + (oy + rOuterPx).toFixed(1) + '" stroke="' + cBorder + '" stroke-width="1" opacity="0.3" />';
+
+    // Scale labels inside viewport
+    if (ox + rMainPx > pad + 20 && ox + rMainPx < W - pad - 10 && oy > pad + 18 && oy < pad + plotH - 10) {
+      svg += '<text x="' + (ox + rMainPx - 4).toFixed(1) + '" y="' + (oy - 5).toFixed(1) + '" text-anchor="end" font-size="10.5" fill="' + cMuted + '" opacity="0.75">Mainland R=' + (radius * 0.62).toFixed(1) + '</text>';
+    }
 
     // Migration trails up to tNow
     branches.forEach(b => {
@@ -654,33 +1379,126 @@ _APP_SCRIPT_JS = r"""
       const frac = b.duration_ky > 0 ? Math.max(0, Math.min(1, (tNow - b.t_start_ky) / b.duration_ky)) : 1;
       const ex = p.geo.x + frac * (c.geo.x - p.geo.x);
       const ey = p.geo.y + frac * (c.geo.y - p.geo.y);
-      const col = b.island_jump ? cWarn : cBorder;
-      svg += '<line x1="' + sx(p.geo.x).toFixed(1) + '" y1="' + sy(p.geo.y).toFixed(1) + '" x2="' + sx(ex).toFixed(1) + '" y2="' + sy(ey).toFixed(1) + '" stroke="' + col + '" stroke-width="' + (b.island_jump ? '1.8' : '1.1') + '"' + (b.island_jump ? ' stroke-dasharray="3 2"' : '') + ' opacity="0.75" />';
+      const x1 = sx(p.geo.x), y1 = sy(p.geo.y);
+      const x2 = sx(ex), y2 = sy(ey);
+      const onSelPath = selPathBranches.has(b.id) || state.selectedBranchId === b.id;
+      const isJump = Boolean(b.island_jump);
+      const col = onSelPath ? cPrimary : (isJump ? cWarn : (c.is_island ? cWarn : cChart2));
+      const sw = onSelPath ? 2.6 : (isJump ? 2.2 : 1.5);
+      const op = onSelPath ? 0.95 : (isJump ? 0.85 : 0.45);
+
+      if (isJump) {
+        const mx = (x1 + x2) * 0.5;
+        const my = (y1 + y2) * 0.5;
+        svg += '<line x1="' + x1.toFixed(1) + '" y1="' + y1.toFixed(1) + '" x2="' + mx.toFixed(1) + '" y2="' + my.toFixed(1) + '" stroke="' + col + '" stroke-width="' + sw + '" stroke-dasharray="5 3" opacity="' + op + '" marker-end="url(#sp-geo-jump-arrow)" />';
+        svg += '<line x1="' + mx.toFixed(1) + '" y1="' + my.toFixed(1) + '" x2="' + x2.toFixed(1) + '" y2="' + y2.toFixed(1) + '" stroke="' + col + '" stroke-width="' + sw + '" stroke-dasharray="5 3" opacity="' + op + '" />';
+      } else {
+        svg += '<line x1="' + x1.toFixed(1) + '" y1="' + y1.toFixed(1) + '" x2="' + x2.toFixed(1) + '" y2="' + y2.toFixed(1) + '" stroke="' + col + '" stroke-width="' + sw + '" opacity="' + op + '" />';
+      }
     });
 
-    // Contemporaneous loan arrows near tNow
+    // Proto-Root homeland star marker at (0,0) (its label participates in relaxGeoLabels below)
+    const rootIdLabel = fam.tree.root_id || 'N00';
+    svg += '<text x="' + ox.toFixed(1) + '" y="' + (oy + 5).toFixed(1) + '" text-anchor="middle" font-size="14" fill="' + cPrimary + '" style="' + haloStyle + '" class="pointer-events-none">★</text>';
+
+    // Directional purple borrowing arrows up to tNow (recent bright, earlier subtly faded)
     const activeById = {};
     activeLineages.forEach(a => { activeById[a.id] = a; });
     (fam.loans || []).forEach(ln => {
-      if (Math.abs(ln.time_ky - tNow) > 0.35) return;
+      if (ln.time_ky > tNow + 0.05) return;
+      const recent = Math.abs(ln.time_ky - tNow) <= 0.35;
       const rec = activeById[ln.recipient_node_id] || (nodeById[ln.recipient_node_id] && nodeById[ln.recipient_node_id].geo);
       const don = ln.donor_node_id ? (activeById[ln.donor_node_id] || (nodeById[ln.donor_node_id] && nodeById[ln.donor_node_id].geo)) : null;
       if (!rec || !don) return;
-      svg += '<line x1="' + sx(don.x).toFixed(1) + '" y1="' + sy(don.y).toFixed(1) + '" x2="' + sx(rec.x).toFixed(1) + '" y2="' + sy(rec.y).toFixed(1) + '" stroke="' + cLoan + '" stroke-width="2.2" stroke-dasharray="4 2" />';
+      const x1 = sx(don.x), y1 = sy(don.y);
+      const x2 = sx(rec.x), y2 = sy(rec.y);
+      const dx = x2 - x1, dy = y2 - y1;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 4) return;
+      // Shorten endpoint slightly to stop at dot perimeter & curve subtly
+      const trim = Math.min(9, dist * 0.25);
+      const tx = x2 - (dx / dist) * trim;
+      const ty = y2 - (dy / dist) * trim;
+      const nx = -dy / dist, ny = dx / dist;
+      const curve = Math.min(26, dist * 0.18);
+      const cx = (x1 + tx) * 0.5 + nx * curve;
+      const cy = (y1 + ty) * 0.5 + ny * curve;
+      svg += '<path d="M ' + x1.toFixed(1) + ' ' + y1.toFixed(1) + ' Q ' + cx.toFixed(1) + ' ' + cy.toFixed(1) + ' ' + tx.toFixed(1) + ' ' + ty.toFixed(1) + '" ' +
+        'fill="none" stroke="' + cLoan + '" stroke-width="' + (recent ? '2.2' : '1.4') + '" stroke-dasharray="4 3" opacity="' + (recent ? '0.95' : '0.32') + '" marker-end="url(#sp-geo-loan-arrow)">' +
+        '<title>' + esc('Borrowing: ' + ln.donor_node_id + ' → ' + ln.recipient_node_id + ' @ ' + fmtNum(ln.time_ky, 2) + ' ky (' + (ln.concepts || []).join(', ') + ')') + '</title></path>';
     });
 
-    // Active lineage dots
+    // Active lineage isolation halos & markers
+    const labelInputs = [];
     activeLineages.forEach(a => {
       const px = sx(a.x);
       const py = sy(a.y);
       const selected = state.selectedNodeId === a.id || (a.branchId && state.selectedBranchId === a.branchId);
-      const col = selected ? cPrimary : (a.jump ? cWarn : cChart2);
-      svg += '<circle data-geo-node="' + esc(a.id) + '" data-geo-branch="' + esc(a.branchId || '') + '" cx="' + px.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="' + (selected ? '7' : '5.2') + '" fill="' + col + '" stroke="' + cFg + '" stroke-width="' + (selected ? '2' : '1') + '" class="cursor-pointer">' +
-        '<title>' + esc(a.id + ' | s_i=' + fmtNum(a.isolation, 2) + (a.jump ? ' | Island jump' : '')) + '</title></circle>';
-      svg += '<text x="' + (px + 7).toFixed(1) + '" y="' + (py + 4).toFixed(1) + '" font-size="12" fill="' + (selected ? cPrimary : cFg) + '" font-weight="' + (selected ? '700' : '400') + '" class="pointer-events-none">' + esc(a.id) + '</text>';
+      const dotR = selected ? 7.4 : (a.isIsland ? 6.0 : 5.5);
+      const col = selected ? cPrimary : (a.isIsland ? cWarn : cChart2);
+
+      // Concentric isolation halo ring when isolation >= 0.45
+      if (Number(a.isolation || 0) >= 0.45) {
+        const haloR = dotR + 3 + Math.min(1, Number(a.isolation)) * 7;
+        svg += '<circle cx="' + px.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="' + haloR.toFixed(1) + '" fill="' + col + '" fill-opacity="0.14" stroke="' + col + '" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="2 2" class="pointer-events-none" />';
+      }
+
+      const isoDesc = fmtNum(a.isolation, 2) + ' (' + isolationLevel(a.isolation) + (a.isolation >= 0.65 ? ', low contact' : '') + ')';
+      const tipText = a.id + ' | Isolation: ' + isoDesc + (a.jump ? ' | Island jump' : (a.isIsland ? ' | Island clade' : ' | Mainland'));
+
+      if (a.isIsland) {
+        // Distinct rotated diamond for island clade lineages (colorblind-safe encoding!)
+        const d = dotR + 1.4;
+        const pts = px.toFixed(1) + ',' + (py - d).toFixed(1) + ' ' +
+          (px + d).toFixed(1) + ',' + py.toFixed(1) + ' ' +
+          px.toFixed(1) + ',' + (py + d).toFixed(1) + ' ' +
+          (px - d).toFixed(1) + ',' + py.toFixed(1);
+        svg += '<polygon data-geo-node="' + esc(a.id) + '" data-geo-branch="' + esc(a.branchId || '') + '" points="' + pts + '" fill="' + col + '" stroke="' + cFg + '" stroke-width="' + (selected ? '2' : '1.2') + '" class="cursor-pointer">' +
+          '<title>' + esc(tipText) + '</title></polygon>';
+      } else {
+        svg += '<circle data-geo-node="' + esc(a.id) + '" data-geo-branch="' + esc(a.branchId || '') + '" cx="' + px.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="' + dotR + '" fill="' + col + '" stroke="' + cFg + '" stroke-width="' + (selected ? '2' : '1.1') + '" class="cursor-pointer">' +
+          '<title>' + esc(tipText) + '</title></circle>';
+      }
+
+      labelInputs.push({ ax: px, ay: py, dotR, label: a.id, selected });
     });
 
-    svg += '<text x="' + cx0 + '" y="' + (H - 6) + '" text-anchor="middle" font-size="12" fill="' + cMuted + '">t = ' + tNow.toFixed(2) + ' ky · ' + activeLineages.length + ' active lineages</text>';
+    // Include homeland label in 2D collision relaxation when visible so lineage labels never overlap it
+    if (tNow > 1e-6 && ox >= pad - 12 && ox <= pad + plotW + 12 && oy >= pad - 12 && oy <= pad + plotH + 12) {
+      labelInputs.push({ ax: ox, ay: oy, dotR: 8, label: rootIdLabel + ' homeland', selected: false, isHomeland: true });
+    }
+
+    // Deterministic 2D label collision repulsion + leader lines + text halos
+    const placedLabels = relaxGeoLabels(labelInputs, {
+      minX: pad + 6,
+      maxX: pad + plotW - 6,
+      minY: pad + 6,
+      maxY: pad + plotH - 6
+    });
+    placedLabels.forEach(lb => {
+      const dist = Math.hypot(lb.x - lb.ax, lb.y - lb.ay);
+      if (dist > (lb.isHomeland ? 16 : 14)) {
+        const ux = (lb.x - lb.ax) / dist;
+        const uy = (lb.y - lb.ay) / dist;
+        const lx1 = lb.ax + ux * (lb.dotR + 1.5);
+        const ly1 = lb.ay + uy * (lb.dotR + 1.5);
+        const lx2 = lb.x - ux * (Math.min(lb.w * 0.42, 10));
+        const ly2 = lb.y - uy * 6;
+        svg += '<line x1="' + lx1.toFixed(1) + '" y1="' + ly1.toFixed(1) + '" x2="' + lx2.toFixed(1) + '" y2="' + ly2.toFixed(1) + '" stroke="' + cMuted + '" stroke-width="1" opacity="' + (lb.isHomeland ? '0.35' : '0.45') + '" class="pointer-events-none" />';
+      }
+      if (lb.isHomeland) {
+        svg += '<text x="' + lb.x.toFixed(1) + '" y="' + (lb.y + 3.5).toFixed(1) + '" text-anchor="middle" font-size="10.5" font-weight="600" fill="' + cMuted + '" style="' + haloStyle + '" class="pointer-events-none">' + esc(lb.label) + '</text>';
+      } else {
+        svg += '<text x="' + lb.x.toFixed(1) + '" y="' + (lb.y + 4).toFixed(1) + '" text-anchor="middle" font-size="12" fill="' + (lb.selected ? cPrimary : cFg) + '" font-weight="' + (lb.selected ? '700' : '500') + '" style="' + haloStyle + '" class="pointer-events-none">' + esc(lb.label) + '</text>';
+      }
+    });
+
+    svg += '</g>';
+
+    // Bottom status bar inside SVG
+    const modeLabel = state.geoViewMode === 'world' ? ('Full World (R=' + Math.round(radius) + ')') : 'Fit Clade';
+    const zoomLabel = Math.abs(state.geoZoom - 1.0) > 0.02 ? (' · ' + Math.round(state.geoZoom * 100) + '%') : '';
+    svg += '<text x="' + cx0.toFixed(1) + '" y="' + (H - 7) + '" text-anchor="middle" font-size="11.5" fill="' + cMuted + '">t = ' + tNow.toFixed(2) + ' ky · ' + activeLineages.length + ' active lineages · ' + esc(modeLabel + zoomLabel) + '</text>';
     svg += '</svg>';
     return { svg, activeLineages };
   }
@@ -699,20 +1517,18 @@ _APP_SCRIPT_JS = r"""
     const geoRes = buildGeoMapSvg(fam);
     const maxT = Number(fam.tree.root_depth_ky || 1);
 
-    // Build Phoneme Class lookup map
     const classMap = {};
     (fam.phoneme_classes || []).forEach(c => { classMap[c.class_id] = c.members || []; });
 
-    // Branch cascade rules
     const bRules = selBranch ? ((fam.branch_rules && fam.branch_rules[selBranch.id]) || []) : [];
     const bEvents = selBranch ? (fam.events || []).filter(e => e.branch_id === selBranch.id) : [];
 
     const rulesHtml = bRules.length
       ? bRules.map(r => {
           const flags = [];
-          if (r.merger) flags.push('<span class="px-1.5 py-0.5 rounded text-xs border border-[var(--error)] text-[var(--error)]">MERGER</span>');
-          if (r.split) flags.push('<span class="px-1.5 py-0.5 rounded text-xs border border-[var(--chart-2)] text-[var(--chart-2)]">SPLIT</span>');
-          if (r.tonogenesis) flags.push('<span class="px-1.5 py-0.5 rounded text-xs border border-[var(--chart-4)] text-[var(--chart-4)]">TONOGENESIS</span>');
+          if (r.merger) flags.push('<span class="px-1.5 py-0.5 rounded text-xs border border-[var(--error)] text-[var(--error)]">Merger</span>');
+          if (r.split) flags.push('<span class="px-1.5 py-0.5 rounded text-xs border border-[var(--chart-2)] text-[var(--chart-2)]">Split</span>');
+          if (r.tonogenesis) flags.push('<span class="px-1.5 py-0.5 rounded text-xs border border-[var(--chart-4)] text-[var(--chart-4)]">Tonogenesis</span>');
           const deltaStr = Object.entries(r.delta || {}).map(([k, v]) => v + k).join(', ');
           const classHints = (r.classes || []).map(cid => {
             const mem = (classMap[cid] || []).slice(0, 10).join(' ');
@@ -722,24 +1538,33 @@ _APP_SCRIPT_JS = r"""
             '<div class="p-2.5 rounded border border-[var(--card-border)] bg-[var(--content)] space-y-1">' +
             '  <div class="flex flex-wrap items-center justify-between gap-2">' +
             '    <span class="font-mono text-xs font-semibold text-[var(--foreground)]">#' + esc(r.step_order) + ' · ' + esc(r.dsl) + '</span>' +
-            '    <span class="text-xs font-mono text-[var(--muted-foreground)]">t=' + fmtNum(r.time_ky, 2) + ' ky · ' + esc(r.family) + ' · ' + esc(r.affected) + ' forms</span>' +
+            '    <span class="text-xs font-mono text-[var(--muted-foreground)]">t=' + fmtNum(r.time_ky, 2) + ' ky · ' + esc(humanRuleFamily(r.family)) + ' · ' + esc(r.affected) + ' forms</span>' +
             '  </div>' +
             (deltaStr || flags.length ? '<div class="flex flex-wrap items-center gap-1.5 text-xs">' + (deltaStr ? '<span class="font-mono text-[var(--code-foreground)]">Δ[' + esc(deltaStr) + ']</span>' : '') + flags.join(' ') + '</div>' : '') +
             (classHints ? '<div class="flex flex-wrap gap-2">' + classHints + '</div>' : '') +
             '</div>'
           );
         }).join('')
-      : '<p class="text-xs text-[var(--muted-foreground)]">No sound-change rules on this branch.</p>';
+      : '<p class="text-xs text-[var(--muted-foreground)]">No regular sound laws on this branch.</p>';
 
     const nonRuleEvents = bEvents.filter(e => e.kind !== 'sound_change');
+    const targetNodeForJump = selBranch ? selBranch.child_id : (selNode ? selNode.id : '');
     const eventsHtml = nonRuleEvents.length
-      ? nonRuleEvents.map(e => (
-          '<div class="flex flex-wrap items-center justify-between gap-2 py-1.5 border-b border-[var(--card-border)] last:border-0 text-xs">' +
-          '  <span class="font-mono font-medium text-[var(--foreground)]">' + esc(e.kind) +
-          (e.donor_node_id ? ' (donor ' + esc(e.donor_node_id) + ')' : '') + '</span>' +
-          '  <span class="font-mono text-[var(--muted-foreground)]">t=' + fmtNum(e.time_ky, 2) + ' ky · ' + esc((e.concepts || []).slice(0, 4).join(', ')) + (Number(e.num_concepts) > 4 ? ' +' + esc(Number(e.num_concepts) - 4) : '') + '</span>' +
-          '</div>'
-        )).join('')
+      ? nonRuleEvents.map(e => {
+          const cBtns = (e.concepts || []).slice(0, 5).map(cid => (
+            '<button type="button" data-jump-concept="' + esc(cid) + '" data-jump-node="' + esc(targetNodeForJump) + '" ' +
+            'title="Open ' + esc(cid) + ' in Tab 2 Derivation Trace" ' +
+            'class="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] hover:text-[var(--primary)] font-mono text-[11px] transition-colors">' + esc(cid) + '</button>'
+          )).join(' ');
+          const extraCnt = Number(e.num_concepts) > 5 ? '<span class="text-[11px] font-mono text-[var(--muted-foreground)]">+' + esc(Number(e.num_concepts) - 5) + '</span>' : '';
+          return (
+            '<div class="flex flex-wrap items-center justify-between gap-2 py-1.5 border-b border-[var(--card-border)] last:border-0 text-xs">' +
+            '  <span class="font-medium text-[var(--foreground)]">' + esc(humanEventKind(e.kind)) +
+            (e.donor_node_id ? ' <span class="font-mono text-[var(--muted-foreground)]">(from ' + esc(e.donor_node_id) + ')</span>' : '') + '</span>' +
+            '  <div class="flex flex-wrap items-center gap-1.5"><span class="font-mono text-[var(--muted-foreground)]">t=' + fmtNum(e.time_ky, 2) + ' ky</span>' + cBtns + extraCnt + '</div>' +
+            '</div>'
+          );
+        }).join('')
       : '<p class="text-xs text-[var(--muted-foreground)]">No non-phonological events on this branch.</p>';
 
     const invHtml = (selNode && selNode.inventory && selNode.inventory.length)
@@ -749,64 +1574,220 @@ _APP_SCRIPT_JS = r"""
     const tonesEntries = (selNode && selNode.tones) ? Object.entries(selNode.tones) : [];
     const tonesHtml = tonesEntries.length
       ? tonesEntries.map(([k, v]) => '<span class="inline-block px-2 py-0.5 rounded text-xs font-mono border border-[var(--chart-4)] text-[var(--chart-4)]">' + esc(k + ' → ' + v) + '</span>').join(' ')
-      : '<span class="text-xs text-[var(--muted-foreground)]">Atonal at this node</span>';
+      : '<span class="text-xs text-[var(--muted-foreground)]">Non-tonal (atonal)</span>';
+
+    const rawToneMetaEntries = (selNode && selNode.tone_meta) ? Object.entries(selNode.tone_meta) : [];
+    const toneMetaEntries = tonesEntries.length
+      ? rawToneMetaEntries
+      : rawToneMetaEntries.filter(([, mv]) => {
+          const low = String(mv || '').trim().toLowerCase();
+          return low !== '' && low !== 'atonal' && low !== 'none';
+        });
+    const toneMetaHtml = toneMetaEntries.length
+      ? '<div class="flex flex-wrap gap-1.5 pt-1">' + toneMetaEntries.map(([mk, mv]) =>
+          '<span title="' + esc(mk + '=' + mv) + '" class="px-2 py-0.5 rounded text-xs border border-[var(--border)] bg-[var(--content)] text-[var(--muted-foreground)]">' + esc(humanToneMetaLabel(mk, mv)) + '</span>'
+        ).join('') + '</div>'
+      : '';
 
     const geoSummary = (selNode && selNode.geo)
-      ? 'x=' + fmtNum(selNode.geo.x, 2) + ', y=' + fmtNum(selNode.geo.y, 2) + ' · isolation s=' + fmtNum(selNode.geo.isolation, 2) + ' · clock r_e=' + fmtNum(selNode.geo.rate_mult, 2) + (selNode.geo.island_jump ? ' · ISLAND JUMP' : '')
+      ? 'Coordinates (' + fmtNum(selNode.geo.x, 2) + ', ' + fmtNum(selNode.geo.y, 2) + ') · Isolation: ' + fmtNum(selNode.geo.isolation, 2) + ' (' + isolationLevel(selNode.geo.isolation) + ') · Sound-change rate (rₑ): ' + fmtNum(selNode.geo.rate_mult, 2) + (selNode.geo.island_jump ? ' · Island jump' : (selNode.is_island ? ' · Island clade' : ''))
       : 'No geography data';
+
+    const cladoSpan = state.mapExpanded ? 'lg:col-span-12' : 'lg:col-span-6';
+    const mapSpan = state.mapExpanded ? 'lg:col-span-12' : 'lg:col-span-6';
+
+    const fitCls = state.geoViewMode === 'fit'
+      ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]'
+      : 'bg-[var(--content)] text-[var(--muted-foreground)] border-[var(--border)] hover:bg-[var(--accent)]';
+    const worldCls = state.geoViewMode === 'world'
+      ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]'
+      : 'bg-[var(--content)] text-[var(--muted-foreground)] border-[var(--border)] hover:bg-[var(--accent)]';
+
+    const cladoCardHtml =
+      '    <div class="' + cladoSpan + ' bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0 flex flex-col justify-between">' +
+      '      <div>' +
+      '        <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">' +
+      '          <h2 class="text-sm font-semibold text-[var(--foreground)]">Time-Calibrated Cladogram</h2>' +
+      '          <label class="inline-flex items-center gap-1.5 text-xs text-[var(--muted-foreground)] cursor-pointer">' +
+      '            <input id="sp-toggle-loans" type="checkbox" class="accent-[var(--primary)]"' + (state.showLoanArcs ? ' checked' : '') + ' />' +
+      '            <span>Borrowing arcs (' + esc((fam.loans || []).length) + ')</span>' +
+      '          </label>' +
+      '        </div>' +
+      '        <div id="sp-clado-wrap" class="overflow-x-auto pt-2">' + cladoSvg + '</div>' +
+      '      </div>' +
+      '      <div class="pt-2 mt-2 border-t border-[var(--card-border)] flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--muted-foreground)]">' +
+      '        <span class="inline-flex items-center gap-1"><span class="inline-block w-3 h-0.5" style="background:var(--chart-1)"></span>Mainland branch</span>' +
+      '        <span class="inline-flex items-center gap-1"><span class="inline-block w-3 h-0.5" style="background:var(--warning)"></span>Island dispersal</span>' +
+      '        <span>Thickness = Sound-change rate (rₑ)</span>' +
+      '        <span class="inline-flex items-center gap-1"><span style="color:var(--chart-4)">┄▸</span>Borrowing (donor → recipient)</span>' +
+      '        <span>♪ Tonal</span>' +
+      '        <span>N rules = Sound laws</span>' +
+      '      </div>' +
+      '    </div>';
+
+    const geoDomainR = Math.round(Number((fam.geography_domain && fam.geography_domain.radius) || 10));
+    const worldBtnLabel = geoDomainR === 10 ? 'Full World (R=10)' : ('Full World (R=' + geoDomainR + ')');
+
+    const mapCardHtml =
+      '    <div class="' + mapSpan + ' bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0 flex flex-col justify-between">' +
+      '      <div>' +
+      '        <div class="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-[var(--card-border)]">' +
+      '          <div class="min-w-0">' +
+      '            <h2 class="text-sm font-semibold text-[var(--foreground)]">Spatial Dispersal &amp; Geographic Isolation</h2>' +
+      '            <p class="text-xs text-[var(--muted-foreground)]">Simulated 2D migration from the Proto-Root homeland (★); dashed amber arcs show long-range island jumps.</p>' +
+      '          </div>' +
+      '          <div class="flex flex-wrap items-center gap-1.5 shrink-0">' +
+      '            <div class="inline-flex rounded overflow-hidden border border-[var(--border)]">' +
+      '              <button id="sp-geo-mode-fit" type="button" class="px-2 py-1 text-xs font-medium ' + fitCls + '">Fit Clade</button>' +
+      '              <button id="sp-geo-mode-world" type="button" class="px-2 py-1 text-xs font-medium ' + worldCls + '">' + esc(worldBtnLabel) + '</button>' +
+      '            </div>' +
+      '            <div class="inline-flex items-center gap-0.5">' +
+      '              <button id="sp-geo-zoom-in" type="button" title="Zoom in" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-mono text-[var(--foreground)]">+</button>' +
+      '              <button id="sp-geo-zoom-out" type="button" title="Zoom out" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-mono text-[var(--foreground)]">−</button>' +
+      '              <button id="sp-geo-zoom-reset" type="button" title="Reset zoom and pan" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs text-[var(--foreground)]">Reset</button>' +
+      '            </div>' +
+      '            <button id="sp-map-expand-btn" type="button" class="px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--foreground)]">' + (state.mapExpanded ? 'Split' : 'Expand Map') + '</button>' +
+      '            <button id="sp-play-btn" type="button" class="px-2.5 py-1 rounded border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-medium">' + (state.playing ? 'Pause' : 'Play') + '</button>' +
+      '          </div>' +
+      '        </div>' +
+      '        <div id="sp-geo-wrap" class="pt-2">' + geoRes.svg + '</div>' +
+      '      </div>' +
+      '      <div class="pt-2 border-t border-[var(--card-border)] space-y-2">' +
+      '        <div class="space-y-1">' +
+      '          <div class="flex items-center justify-between text-xs text-[var(--muted-foreground)]">' +
+      '            <span>Time Scrubber (scroll to zoom · drag to pan)</span>' +
+      '            <span id="sp-time-readout" class="font-mono tabular-nums text-[var(--foreground)]">t = ' + state.timeKy.toFixed(2) + ' / ' + maxT.toFixed(2) + ' ky</span>' +
+      '          </div>' +
+      '          <input id="sp-time-slider" type="range" min="0" max="' + maxT.toFixed(3) + '" step="' + Math.max(0.02, maxT / 100).toFixed(3) + '" value="' + state.timeKy.toFixed(3) + '" class="w-full accent-[var(--primary)]" />' +
+      '        </div>' +
+      '        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--muted-foreground)]">' +
+      '          <span><span style="color:var(--primary)">★</span> Proto-Root homeland</span>' +
+      '          <span><span style="color:var(--chart-2)">●</span> Mainland lineage</span>' +
+      '          <span><span style="color:var(--warning)">◆</span> Island lineage</span>' +
+      '          <span>◌ Halo = Isolation score</span>' +
+      '          <span><span style="color:var(--warning)">┄▸</span> Island jump</span>' +
+      '          <span><span style="color:var(--chart-4)">┄▸</span> Borrowing</span>' +
+      '        </div>' +
+      '      </div>' +
+      '    </div>';
+
+    const topGridHtml = state.mapExpanded ? (mapCardHtml + cladoCardHtml) : (cladoCardHtml + mapCardHtml);
 
     return (
       '<div class="space-y-3">' +
       '  <div class="grid grid-cols-1 lg:grid-cols-12 gap-3">' +
-      '    <div class="lg:col-span-7 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0">' +
-      '      <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">' +
-      '        <h2 class="text-sm font-semibold text-[var(--foreground)]">Time-Calibrated Cladogram</h2>' +
-      '        <label class="inline-flex items-center gap-1.5 text-xs text-[var(--muted-foreground)] cursor-pointer">' +
-      '          <input id="sp-toggle-loans" type="checkbox" class="accent-[var(--primary)]"' + (state.showLoanArcs ? ' checked' : '') + ' />' +
-      '          <span>Loan arcs (' + (fam.loans || []).length + ')</span>' +
-      '        </label>' +
-      '      </div>' +
-      '      <div id="sp-clado-wrap" class="overflow-x-auto pt-2">' + cladoSvg + '</div>' +
-      '      <p class="text-xs text-[var(--muted-foreground)] pt-1">Click any node or branch to inspect its phoneme inventory, tones, and chronological sound-rule cascade. Stroke width encodes clock rate r_e.</p>' +
-      '    </div>' +
-      '    <div class="lg:col-span-5 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0 flex flex-col justify-between">' +
-      '      <div>' +
-      '        <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">' +
-      '          <h2 class="text-sm font-semibold text-[var(--foreground)]">2D OU Habitat & Isolation</h2>' +
-      '          <button id="sp-play-btn" type="button" class="px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--foreground)]">' + (state.playing ? 'Pause' : 'Play') + '</button>' +
-      '        </div>' +
-      '        <div id="sp-geo-wrap" class="pt-2">' + geoRes.svg + '</div>' +
-      '      </div>' +
-      '      <div class="pt-2 border-t border-[var(--card-border)] space-y-1.5">' +
-      '        <div class="flex items-center justify-between text-xs text-[var(--muted-foreground)]">' +
-      '          <span>Time Scrubber</span>' +
-      '          <span id="sp-time-readout" class="font-mono tabular-nums text-[var(--foreground)]">t = ' + state.timeKy.toFixed(2) + ' / ' + maxT.toFixed(2) + ' ky</span>' +
-      '        </div>' +
-      '        <input id="sp-time-slider" type="range" min="0" max="' + maxT.toFixed(3) + '" step="' + Math.max(0.02, maxT / 100).toFixed(3) + '" value="' + state.timeKy.toFixed(3) + '" class="w-full accent-[var(--primary)]" />' +
-      '      </div>' +
-      '    </div>' +
+      topGridHtml +
       '  </div>' +
       '  <div class="grid grid-cols-1 lg:grid-cols-12 gap-3">' +
       '    <div class="lg:col-span-5 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-2.5 min-w-0">' +
       '      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--card-border)] pb-2">' +
-      '        <h3 class="text-sm font-semibold text-[var(--foreground)]">Node: ' + esc(selNode ? selNode.id : '—') + '</h3>' +
-      '        <span class="text-xs font-mono text-[var(--muted-foreground)]">' + (selNode && selNode.is_leaf ? 'Leaf' : 'Internal') + ' · t=' + fmtNum(selNode && selNode.t_end_ky, 2) + ' ky</span>' +
+      '        <h3 class="text-sm font-semibold text-[var(--foreground)]">Lineage: ' + esc(selNode ? selNode.id : '—') + '</h3>' +
+      '        <span class="text-xs font-mono text-[var(--muted-foreground)]">' + (selNode && selNode.is_leaf ? 'Daughter Language' : (selNode && selNode.is_root ? 'Proto-Root' : 'Proto-Node')) + ' · t=' + fmtNum(selNode && selNode.t_end_ky, 2) + ' ky</span>' +
       '      </div>' +
-      '      <div class="text-xs font-mono text-[var(--muted-foreground)]">' + esc(geoSummary) + '</div>' +
-      '      <div><div class="text-xs font-medium text-[var(--muted-foreground)] mb-1">Phoneme Inventory (' + ((selNode && selNode.inventory) ? selNode.inventory.length : 0) + ')</div><div class="flex flex-wrap gap-1">' + invHtml + '</div></div>' +
-      '      <div><div class="text-xs font-medium text-[var(--muted-foreground)] mb-1">Tonal Map</div><div class="flex flex-wrap gap-1">' + tonesHtml + '</div></div>' +
+      '      <div class="text-xs text-[var(--muted-foreground)]">' + esc(geoSummary) + '</div>' +
+      '      <div><div class="text-xs font-medium text-[var(--muted-foreground)] mb-1">Phoneme Inventory (' + esc((selNode && selNode.inventory) ? selNode.inventory.length : 0) + ')</div><div class="flex flex-wrap gap-1">' + invHtml + '</div></div>' +
+      '      <div><div class="text-xs font-medium text-[var(--muted-foreground)] mb-1">Tonal System</div><div class="flex flex-wrap gap-1">' + tonesHtml + '</div>' + toneMetaHtml + '</div>' +
       '    </div>' +
       '    <div class="lg:col-span-7 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-2.5 min-w-0">' +
       '      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--card-border)] pb-2">' +
-      '        <h3 class="text-sm font-semibold text-[var(--foreground)]">Branch Cascade: ' + esc(selBranch ? selBranch.id : 'Root (no incoming branch)') + '</h3>' +
-      '        <span class="text-xs font-mono text-[var(--muted-foreground)]">' + bRules.length + ' rules · ' + nonRuleEvents.length + ' other events</span>' +
+      '        <h3 class="text-sm font-semibold text-[var(--foreground)]">Ordered Sound Changes on Branch: ' + esc(selBranch ? (selBranch.parent_id + ' → ' + selBranch.child_id) : 'Proto-Root (no incoming branch)') + '</h3>' +
+      '        <span class="text-xs font-mono text-[var(--muted-foreground)]">' + esc(bRules.length) + ' sound laws · ' + esc(nonRuleEvents.length) + ' other events</span>' +
       '      </div>' +
       '      <div class="space-y-1.5">' + rulesHtml + '</div>' +
-      '      <div class="pt-2 border-t border-[var(--card-border)]"><div class="text-xs font-medium text-[var(--muted-foreground)] mb-1">Branch Events (Contact, Morphology, Shifts, Noise)</div>' + eventsHtml + '</div>' +
+      '      <div class="pt-2 border-t border-[var(--card-border)]"><div class="text-xs font-medium text-[var(--muted-foreground)] mb-1">Branch Events (Contact, Morphology, Shifts — click a concept to trace)</div>' + eventsHtml + '</div>' +
       '    </div>' +
       '  </div>' +
       '</div>'
     );
+  }
+
+  function wireGeoPanZoom(fam) {
+    const geoWrap = document.getElementById('sp-geo-wrap');
+    if (!geoWrap || geoWrap.dataset.panWired === '1') return;
+    geoWrap.dataset.panWired = '1';
+
+    geoWrap.addEventListener('wheel', ev => {
+      ev.preventDefault();
+      const factor = ev.deltaY < 0 ? 1.18 : (1 / 1.18);
+      state.geoZoom = Math.max(0.4, Math.min(6.0, state.geoZoom * factor));
+      updateGeoSvgOnly(curFam() || fam);
+    }, { passive: false });
+
+    let dragging = false;
+    let moved = false;
+    let startX = 0, startY = 0, origPanX = 0, origPanY = 0;
+
+    geoWrap.addEventListener('pointerdown', ev => {
+      if (ev.button !== undefined && ev.button !== 0) return;
+      if (ev.target && ev.target.closest && ev.target.closest('[data-geo-node]')) return;
+      dragging = true;
+      moved = false;
+      startX = ev.clientX;
+      startY = ev.clientY;
+      origPanX = state.geoPanX;
+      origPanY = state.geoPanY;
+      if (geoWrap.setPointerCapture) {
+        try { geoWrap.setPointerCapture(ev.pointerId); } catch (_) {}
+      }
+      geoWrap.classList.add('cursor-grabbing');
+      const curSvg = document.getElementById('sp-geo-svg');
+      if (curSvg) curSvg.classList.add('cursor-grabbing');
+    });
+
+    geoWrap.addEventListener('pointermove', ev => {
+      if (!dragging) return;
+      const svgEl = document.getElementById('sp-geo-svg');
+      const rect = (svgEl || geoWrap).getBoundingClientRect();
+      const vbW = state.mapExpanded ? 960 : 640;
+      const scaleX = rect.width > 0 ? (vbW / rect.width) : 1;
+      const dx = (ev.clientX - startX) * scaleX;
+      const dy = (ev.clientY - startY) * scaleX;
+      if (Math.hypot(dx, dy) > 3) moved = true;
+      state.geoPanX = origPanX + dx;
+      state.geoPanY = origPanY + dy;
+      updateGeoSvgOnly(curFam() || fam);
+      const newSvg = document.getElementById('sp-geo-svg');
+      if (newSvg) newSvg.classList.add('cursor-grabbing');
+    });
+
+    const endDrag = ev => {
+      if (!dragging) return;
+      dragging = false;
+      if (ev && ev.pointerId !== undefined && geoWrap.releasePointerCapture) {
+        try { geoWrap.releasePointerCapture(ev.pointerId); } catch (_) {}
+      }
+      geoWrap.classList.remove('cursor-grabbing');
+      const curSvg = document.getElementById('sp-geo-svg');
+      if (curSvg) curSvg.classList.remove('cursor-grabbing');
+      if (moved) {
+        updateGeoSvgOnly(curFam() || fam);
+      }
+    };
+    geoWrap.addEventListener('pointerup', endDrag);
+    geoWrap.addEventListener('pointercancel', endDrag);
+  }
+
+  function updateGeoSvgOnly(fam) {
+    const geoWrap = document.getElementById('sp-geo-wrap');
+    if (geoWrap) {
+      geoWrap.innerHTML = buildGeoMapSvg(fam).svg;
+      wireGeoClickAndPan(fam);
+    }
+  }
+
+  function wireGeoClickAndPan(fam) {
+    const geoWrap = document.getElementById('sp-geo-wrap');
+    if (!geoWrap) return;
+    geoWrap.querySelectorAll('[data-geo-node]').forEach(el => {
+      el.addEventListener('click', () => {
+        const nid = el.getAttribute('data-geo-node');
+        const bid = el.getAttribute('data-geo-branch');
+        state.selectedNodeId = nid;
+        state.selectedBranchId = bid || null;
+        renderContent();
+      });
+    });
+    wireGeoPanZoom(fam);
   }
 
   function wirePhyloSvgHandlers(fam) {
@@ -837,18 +1818,7 @@ _APP_SCRIPT_JS = r"""
       });
     }
 
-    const geoWrap = document.getElementById('sp-geo-wrap');
-    if (geoWrap) {
-      geoWrap.querySelectorAll('[data-geo-node]').forEach(el => {
-        el.addEventListener('click', () => {
-          const nid = el.getAttribute('data-geo-node');
-          const bid = el.getAttribute('data-geo-branch');
-          state.selectedNodeId = nid;
-          state.selectedBranchId = bid || null;
-          renderContent();
-        });
-      });
-    }
+    wireGeoClickAndPan(fam);
   }
 
   function updatePhyloTimeVisuals(fam, syncSlider) {
@@ -880,6 +1850,68 @@ _APP_SCRIPT_JS = r"""
         updatePhyloTimeVisuals(fam, false);
       });
     }
+
+    const modeFit = document.getElementById('sp-geo-mode-fit');
+    if (modeFit) {
+      modeFit.addEventListener('click', () => {
+        state.geoViewMode = 'fit';
+        resetGeoCamera();
+        renderContent();
+      });
+    }
+    const modeWorld = document.getElementById('sp-geo-mode-world');
+    if (modeWorld) {
+      modeWorld.addEventListener('click', () => {
+        state.geoViewMode = 'world';
+        resetGeoCamera();
+        renderContent();
+      });
+    }
+    const zIn = document.getElementById('sp-geo-zoom-in');
+    if (zIn) {
+      zIn.addEventListener('click', () => {
+        state.geoZoom = Math.min(6.0, state.geoZoom * 1.3);
+        updateGeoSvgOnly(fam);
+      });
+    }
+    const zOut = document.getElementById('sp-geo-zoom-out');
+    if (zOut) {
+      zOut.addEventListener('click', () => {
+        state.geoZoom = Math.max(0.4, state.geoZoom / 1.3);
+        updateGeoSvgOnly(fam);
+      });
+    }
+    const zReset = document.getElementById('sp-geo-zoom-reset');
+    if (zReset) {
+      zReset.addEventListener('click', () => {
+        resetGeoCamera();
+        updateGeoSvgOnly(fam);
+      });
+    }
+    const expandBtn = document.getElementById('sp-map-expand-btn');
+    if (expandBtn) {
+      expandBtn.addEventListener('click', () => {
+        state.mapExpanded = !state.mapExpanded;
+        renderContent();
+      });
+    }
+
+    // Cross-tab continuity: jump from Branch Events concept button straight into Tab 2
+    container.querySelectorAll('[data-jump-concept]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        stopPlayback();
+        const cid = btn.getAttribute('data-jump-concept');
+        const nid = btn.getAttribute('data-jump-node');
+        if (cid) {
+          state.selectedConceptId = cid;
+          state.conceptFilter = 'all';
+          state.conceptSearch = '';
+        }
+        if (nid) state.traceTargetNodeId = nid;
+        state.tab = 'concept';
+        renderAll();
+      });
+    });
 
     const slider = document.getElementById('sp-time-slider');
     if (slider) {
@@ -919,6 +1951,7 @@ _APP_SCRIPT_JS = r"""
   // -------------------------------------------------------------------------
   function renderConceptTab(fam) {
     const concepts = fam.concepts || [];
+    const hasAnyGloss = concepts.some(c => Boolean(c.debug_gloss));
     const q = state.conceptSearch.trim().toLowerCase();
     const filtered = concepts.filter(c => {
       if (state.conceptFilter === 'loan' && !c.has_loan) return false;
@@ -943,10 +1976,22 @@ _APP_SCRIPT_JS = r"""
     const formsByNode = (cid && fam.forms && fam.forms[cid]) || {};
     const nodes = fam.tree.nodes || [];
 
+    // Compute ancestor path first so Forms Across Tree highlights the whole root-to-target lineage!
+    const tracePath = state.traceTargetNodeId ? getAncestorPath(fam, state.traceTargetNodeId) : [];
+    const ancestorIds = new Set(tracePath.map(n => n.id));
+    const pathBranches = new Set();
+    for (let i = 1; i < tracePath.length; i++) {
+      pathBranches.add(tracePath[i - 1].id + '->' + tracePath[i].id);
+    }
+
+    const totalParadigmCells = (cid && fam.paradigms && fam.paradigms.by_concept && fam.paradigms.by_concept[cid] && fam.paradigms.by_concept[cid].cells_order)
+      ? fam.paradigms.by_concept[cid].cells_order.length
+      : 0;
+
     const filterButtons = [
       { id: 'all', label: 'All (' + concepts.length + ')' },
-      { id: 'loan', label: 'Loans' },
-      { id: 'sem_shift', label: 'Sem. Shift' },
+      { id: 'loan', label: 'Borrowings' },
+      { id: 'sem_shift', label: 'Semantic Shift' },
       { id: 'compound', label: 'Compound' },
       { id: 'paradigm', label: 'Paradigm' },
       { id: 'noise', label: 'Noise' }
@@ -973,30 +2018,31 @@ _APP_SCRIPT_JS = r"""
         }).join('')
       : '<option value="" disabled selected>No concepts match current filter</option>';
 
-    // Table of forms at every internal node and leaf
+    // Table of forms at every internal node and leaf with ancestor-path left accent bar
     const rowsHtml = nodes.map(n => {
       const flist = formsByNode[n.id] || [];
       const isTraceTarget = n.id === state.traceTargetNodeId;
+      const onAncestorPath = ancestorIds.has(n.id);
       const indentPx = (Number(n.depth) || 0) * 14;
-      const rowBg = isTraceTarget ? 'bg-[var(--accent)]' : '';
+      const rowCls = (isTraceTarget ? 'bg-[var(--accent)] ' : '') + (onAncestorPath ? 'border-l-2 border-l-[var(--primary)]' : '');
       if (!flist.length) {
-        return '<tr class="border-b border-[var(--card-border)] ' + rowBg + '">' +
+        return '<tr class="border-b border-[var(--card-border)] ' + rowCls + '">' +
           '<td class="py-1.5 px-2 text-xs font-mono" style="padding-left:' + (8 + indentPx) + 'px">' + esc(n.id) + '</td>' +
           '<td colspan="4" class="py-1.5 px-2 text-xs text-[var(--muted-foreground)]">—</td></tr>';
       }
       return flist.map((f, fIdx) => {
         const cogLabel = state.showGroundTruth ? (f.etymon_id || '—') : (f.blind_cog_id || '—');
         return (
-          '<tr data-trace-node="' + esc(n.id) + '" class="border-b border-[var(--card-border)] hover:bg-[var(--accent)] cursor-pointer ' + rowBg + '">' +
+          '<tr data-trace-node="' + esc(n.id) + '" class="border-b border-[var(--card-border)] hover:bg-[var(--accent)] cursor-pointer ' + rowCls + '">' +
           '  <td class="py-1.5 px-2 text-xs font-mono whitespace-nowrap" style="padding-left:' + (8 + indentPx) + 'px">' +
-          '    <span class="' + (n.is_leaf ? 'font-semibold text-[var(--foreground)]' : 'text-[var(--muted-foreground)]') + '">' +
+          '    <span class="' + (n.is_leaf ? 'font-semibold text-[var(--foreground)]' : (onAncestorPath ? 'font-medium text-[var(--primary)]' : 'text-[var(--muted-foreground)]')) + '">' +
           (n.is_leaf ? '└ ' : '▸ ') + esc(n.id) + (fIdx > 0 ? ' (syn)' : '') + '</span>' +
           '  </td>' +
           '  <td class="py-1.5 px-2 text-xs font-mono tabular-nums text-[var(--muted-foreground)] whitespace-nowrap">' + fmtNum(n.t_end_ky, 2) + ' ky</td>' +
           '  <td class="py-1.5 px-2 text-xs font-mono font-semibold text-[var(--foreground)] whitespace-nowrap">' + (n.is_leaf ? '' : '*') + esc(f.form) + '</td>' +
           '  <td class="py-1.5 px-2">' + renderMorphTokens(f.tokens, f.slices) + '</td>' +
-          '  <td class="py-1.5 px-2 text-xs font-mono whitespace-nowrap">' +
-          '    <span class="text-[var(--muted-foreground)] mr-1">' + esc(cogLabel) + '</span>' +
+          '  <td class="py-1.5 px-2 text-xs whitespace-nowrap">' +
+          '    <span class="font-mono text-[var(--muted-foreground)] mr-1.5">' + esc(cogLabel) + '</span>' +
           renderBadges(f.badges) +
           '  </td>' +
           '</tr>'
@@ -1005,11 +2051,6 @@ _APP_SCRIPT_JS = r"""
     }).join('');
 
     // Step-by-Step Root-to-Leaf Derivation Trace
-    const tracePath = state.traceTargetNodeId ? getAncestorPath(fam, state.traceTargetNodeId) : [];
-    const pathBranches = new Set();
-    for (let i = 1; i < tracePath.length; i++) {
-      pathBranches.add(tracePath[i - 1].id + '->' + tracePath[i].id);
-    }
     const allSteps = (cid && fam.derivation_steps && fam.derivation_steps[cid]) || [];
     const pathStepsByBranch = {};
     allSteps.forEach(st => {
@@ -1021,28 +2062,60 @@ _APP_SCRIPT_JS = r"""
     const traceHtml = tracePath.map((node, idx) => {
       const flist = formsByNode[node.id] || [];
       const f = flist[0];
-      const inBranch = idx > 0 ? (tracePath[idx - 1].id + '->' + node.id) : null;
+      const prevNode = idx > 0 ? tracePath[idx - 1] : null;
+      const inBranch = prevNode ? (prevNode.id + '->' + node.id) : null;
+      const branchLabel = prevNode ? (prevNode.id + ' → ' + node.id) : '';
       const steps = inBranch ? (pathStepsByBranch[inBranch] || []) : [];
 
       const stepsBlock = inBranch
         ? (steps.length
-            ? steps.map(st => (
-                '<div class="ml-4 pl-3 border-l-2 border-[var(--primary)] py-1 text-xs space-y-0.5">' +
-                '  <div class="flex flex-wrap items-center gap-1.5">' +
-                '    <span class="px-1.5 py-0.5 rounded font-mono font-semibold border border-[var(--primary)] text-[var(--primary)]">' + esc(st.tag) + '</span>' +
-                '    <span class="font-mono text-[var(--muted-foreground)]">' + esc(st.branch_id) + ' @ ' + fmtNum(st.time_ky, 2) + ' ky</span>' +
-                (st.rule_dsl ? '<span class="font-mono text-[var(--foreground)]">' + esc(st.rule_dsl) + '</span>' : '') +
-                '  </div>' +
-                (st.note ? '<div class="font-mono text-[var(--code-foreground)]">' + esc(st.note) + '</div>' : '') +
-                '</div>'
-              )).join('')
-            : '<div class="ml-4 pl-3 border-l-2 border-[var(--border)] py-1 text-xs text-[var(--muted-foreground)] font-mono">' + esc(inBranch) + ' · inherited unchanged (COPY)</div>')
+            ? steps.map(st => {
+                const cells = Array.isArray(st.affected_cells) ? st.affected_cells : [];
+                let cellsNote = '';
+                if (cells.length > 1) {
+                  cellsNote = (totalParadigmCells > 1 && cells.length >= totalParadigmCells)
+                    ? ('across all ' + cells.length + ' paradigm cells')
+                    : ('across ' + cells.length + ' paradigm cells');
+                } else if (cells.length === 1 && !st.affects_citation) {
+                  cellsNote = humanCellHeader(cells[0]) + ' cell';
+                }
+                const starBefore = (prevNode && !prevNode.is_leaf) ? '*' : '';
+                const starAfter = (!node.is_leaf) ? '*' : '';
+                const arrowHtml = (st.before_form && st.after_form)
+                  ? '<div class="font-mono text-xs text-[var(--foreground)] font-semibold break-words">' +
+                    esc(starBefore + st.before_form) + ' <span class="text-[var(--primary)] mx-1">→</span> ' + esc(starAfter + st.after_form) +
+                    '</div>'
+                  : '';
+                const summaryText = st.summary || st.note || '';
+                const techHtml = (state.showTechIds && !state.presentationMode)
+                  ? '<div class="mt-1 pt-1 border-t border-[var(--card-border)] text-[11px] font-mono text-[var(--muted-foreground)] break-all space-y-0.5">' +
+                    '<div>event=' + esc(st.event_id) + ' · tag=' + esc(st.tag) + (st.synthesized ? ' · synthesized' : '') + '</div>' +
+                    (st.src_form || st.dst_form ? '<div>' + esc(st.src_form || '—') + ' → ' + esc(st.dst_form || '—') + '</div>' : '') +
+                    (st.raw_note ? '<div>raw: ' + esc(st.raw_note) + '</div>' : '') +
+                    '</div>'
+                  : '';
+
+                return (
+                  '<div class="ml-4 pl-3 border-l-2 border-[var(--primary)] py-1.5 text-xs space-y-1 min-w-0 overflow-hidden">' +
+                  '  <div class="flex flex-wrap items-center gap-1.5">' +
+                  '    <span class="px-1.5 py-0.5 rounded font-semibold border ' + badgeColorClass(st.tag) + '">' + esc(humanTag(st.tag)) + '</span>' +
+                  '    <span class="font-mono text-[var(--muted-foreground)]">@ ' + fmtNum(st.time_ky, 2) + ' ky</span>' +
+                  (cellsNote ? '<span class="px-1.5 py-0.5 rounded bg-[var(--secondary)] text-[var(--muted-foreground)] text-[11px]">' + esc(cellsNote) + '</span>' : '') +
+                  '  </div>' +
+                  (st.rule_dsl ? '<div class="font-mono text-xs text-[var(--code-foreground)] break-words">' + esc(st.rule_dsl) + '</div>' : '') +
+                  arrowHtml +
+                  (summaryText ? '<div class="text-[var(--muted-foreground)] break-words">' + esc(summaryText) + '</div>' : '') +
+                  techHtml +
+                  '</div>'
+                );
+              }).join('')
+            : '<div class="ml-4 pl-3 border-l-2 border-[var(--border)] py-1 text-xs text-[var(--muted-foreground)]">' + esc(branchLabel) + ' · Inherited unchanged</div>')
         : '';
 
       const nodeCard =
-        '<div class="p-2.5 rounded border border-[var(--card-border)] bg-[var(--content)]">' +
+        '<div class="p-2.5 rounded border border-[var(--card-border)] bg-[var(--content)] overflow-hidden min-w-0">' +
         '  <div class="flex flex-wrap items-center justify-between gap-2">' +
-        '    <span class="text-xs font-mono font-semibold text-[var(--foreground)]">' + esc(node.id) + (node.is_root ? ' (Proto-Root)' : (node.is_leaf ? ' (Leaf)' : ' (Proto-Node)')) + '</span>' +
+        '    <span class="text-xs font-mono font-semibold text-[var(--foreground)]">' + esc(node.id) + (node.is_root ? ' (Proto-Root)' : (node.is_leaf ? ' (Daughter)' : ' (Proto-Node)')) + '</span>' +
         '    <span class="text-xs font-mono text-[var(--muted-foreground)]">t = ' + fmtNum(node.t_end_ky, 2) + ' ky</span>' +
         '  </div>' +
         (f
@@ -1057,38 +2130,53 @@ _APP_SCRIPT_JS = r"""
       return stepsBlock + nodeCard;
     }).join('');
 
+    const donatedNoteHtml = (selConcept && Array.isArray(selConcept.donated_to_compounds) && selConcept.donated_to_compounds.length)
+      ? '<div class="pt-2 border-t border-[var(--card-border)] text-xs text-[var(--muted-foreground)]">Note: this stem also contributed to compound forms in <span class="font-mono">' + esc(selConcept.donated_to_compounds.join(', ')) + '</span>.</div>'
+      : '';
+
     const legendItems = [
-      ['ROOT', 'root'], ['PREFIX', 'prefix'], ['SUFFIX', 'suffix'], ['COMPOUND', 'compound_stem'], ['REDUP', 'reduplicant']
+      ['Root', 'root'], ['Prefix', 'prefix'], ['Suffix', 'suffix'], ['Compound Stem', 'compound_stem'], ['Reduplicant', 'reduplicant']
     ].map(([lbl, r]) =>
-      '<span class="inline-flex items-center gap-1 text-xs font-mono"><span class="inline-block w-2.5 h-2.5 rounded-sm" style="background:' + roleColorVar(r) + '"></span>' + lbl + '</span>'
+      '<span class="inline-flex items-center gap-1 text-xs text-[var(--muted-foreground)]"><span class="inline-block w-2.5 h-2.5 rounded-sm" style="background:' + roleColorVar(r) + '"></span>' + esc(lbl) + '</span>'
     ).join(' ');
 
     const bodyHtml = filtered.length
       ? (
           '  <div class="grid grid-cols-1 lg:grid-cols-12 gap-3">' +
           '    <div class="lg:col-span-7 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0">' +
-          '      <h2 class="text-sm font-semibold text-[var(--foreground)] pb-2 border-b border-[var(--card-border)]">Forms Across Tree (' + esc(cid || '—') + ') — click a row to trace</h2>' +
+          '      <h2 class="text-sm font-semibold text-[var(--foreground)] pb-2 border-b border-[var(--card-border)]">Forms Across Tree (' + esc(cid || '—') + ') — click any row to trace</h2>' +
           '      <div class="overflow-x-auto">' +
           '        <table class="w-full text-left border-collapse">' +
           '          <thead><tr class="border-b border-[var(--border)] text-xs text-[var(--muted-foreground)]">' +
-          '            <th class="py-1.5 px-2">Node</th><th class="py-1.5 px-2">Time</th><th class="py-1.5 px-2">Form</th><th class="py-1.5 px-2">Morpheme Slices & Tones</th><th class="py-1.5 px-2">' + (state.showGroundTruth ? 'Etymon' : 'Blind COG') + ' / Events</th>' +
+          '            <th class="py-1.5 px-2">Lineage</th><th class="py-1.5 px-2">Time</th><th class="py-1.5 px-2">Form</th><th class="py-1.5 px-2">Morpheme Structure</th><th class="py-1.5 px-2">' + (state.showGroundTruth ? 'Etymon' : 'Cognate Set') + ' / Events</th>' +
           '          </tr></thead>' +
           '          <tbody>' + rowsHtml + '</tbody>' +
           '        </table>' +
           '      </div>' +
           '    </div>' +
-          '    <div class="lg:col-span-5 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0 space-y-2">' +
+          '    <div class="lg:col-span-5 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0 overflow-hidden space-y-2">' +
           '      <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">' +
           '        <h2 class="text-sm font-semibold text-[var(--foreground)]">Root-to-Leaf Derivation Trace</h2>' +
-          '        <select id="sp-trace-node-select" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] text-xs font-mono text-[var(--foreground)]">' +
-          nodes.map(n => '<option value="' + esc(n.id) + '"' + (n.id === state.traceTargetNodeId ? ' selected' : '') + '>' + esc(n.id + (n.is_leaf ? ' (leaf)' : '')) + '</option>').join('') +
-          '        </select>' +
+          '        <div class="flex flex-wrap items-center gap-2">' +
+          (!state.presentationMode
+            ? '<label class="inline-flex items-center gap-1 text-xs text-[var(--muted-foreground)] cursor-pointer">' +
+              '  <input id="sp-toggle-tech-ids" type="checkbox" class="accent-[var(--primary)]"' + (state.showTechIds ? ' checked' : '') + ' />' +
+              '  <span>Show technical IDs</span>' +
+              '</label>'
+            : '') +
+          '          <select id="sp-trace-node-select" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] text-xs font-mono text-[var(--foreground)]">' +
+          nodes.map(n => '<option value="' + esc(n.id) + '"' + (n.id === state.traceTargetNodeId ? ' selected' : '') + '>' + esc(n.id + (n.is_leaf ? ' (daughter)' : '')) + '</option>').join('') +
+          '          </select>' +
+          '        </div>' +
           '      </div>' +
-          '      <div class="space-y-1.5">' + traceHtml + '</div>' +
+          '      <div class="space-y-1.5 overflow-hidden">' + traceHtml + '</div>' +
+          donatedNoteHtml +
           '    </div>' +
           '  </div>'
         )
       : '  <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-4 text-xs text-[var(--muted-foreground)]">No concepts match current filter. Clear the search query or switch back to "All" to inspect forms and derivations.</div>';
+
+    const revealLabel = hasAnyGloss ? 'Reveal Ground-Truth Etyma & Glosses' : 'Reveal Ground-Truth Etyma';
 
     return (
       '<div class="space-y-3">' +
@@ -1097,16 +2185,16 @@ _APP_SCRIPT_JS = r"""
       '      <div class="flex flex-wrap items-center gap-2 flex-1 min-w-[200px]">' +
       '        <input id="sp-concept-search" type="search" value="' + esc(state.conceptSearch) + '" placeholder="Search concept or etymon..." class="px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] text-xs text-[var(--foreground)] min-w-[160px]" />' +
       '        <select id="sp-concept-select" class="px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] text-xs font-mono text-[var(--foreground)] max-w-full"' + (filtered.length ? '' : ' disabled') + '>' + conceptOptions + '</select>' +
-      '        <button id="sp-mobile-filters-btn" type="button" class="sm:hidden px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] text-xs font-medium text-[var(--foreground)]">' + (state.mobileFiltersOpen ? 'Hide Filters ▴' : 'Filters & Legend ▾') + '</button>' +
+      '        <button id="sp-mobile-filters-btn" type="button" class="sm:hidden px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] text-xs font-medium text-[var(--foreground)]">' + (state.mobileFiltersOpen ? 'Hide Filters ▴' : 'Filters &amp; Legend ▾') + '</button>' +
       '      </div>' +
       '      <label class="' + (state.mobileFiltersOpen ? 'inline-flex' : 'hidden') + ' sm:inline-flex items-center gap-1.5 text-xs text-[var(--foreground)] cursor-pointer">' +
       '        <input id="sp-toggle-truth" type="checkbox" class="accent-[var(--primary)]"' + (state.showGroundTruth ? ' checked' : '') + ' />' +
-      '        <span>Show Ground-Truth ETY_* & Glosses</span>' +
+      '        <span>' + esc(revealLabel) + '</span>' +
       '      </label>' +
       '    </div>' +
       '    <div id="sp-concept-secondary" class="' + (state.mobileFiltersOpen ? 'flex' : 'hidden') + ' sm:flex flex-wrap items-center justify-between gap-2">' +
       '      <div class="flex flex-wrap items-center gap-1.5">' + filterButtons + '</div>' +
-      '      <div class="flex flex-wrap items-center gap-2">' + legendItems + '</div>' +
+      '      <div class="flex flex-wrap items-center gap-2.5">' + legendItems + '</div>' +
       '    </div>' +
       '  </div>' +
       bodyHtml +
@@ -1145,6 +2233,13 @@ _APP_SCRIPT_JS = r"""
         renderContent();
       });
     }
+    const techEl = document.getElementById('sp-toggle-tech-ids');
+    if (techEl) {
+      techEl.addEventListener('change', () => {
+        state.showTechIds = techEl.checked;
+        renderContent();
+      });
+    }
     document.querySelectorAll('[data-cfilter]').forEach(btn => {
       btn.addEventListener('click', () => {
         state.conceptFilter = btn.getAttribute('data-cfilter');
@@ -1173,7 +2268,7 @@ _APP_SCRIPT_JS = r"""
     const par = fam.paradigms || {};
     const pConcepts = par.concepts || [];
     if (!pConcepts.length) {
-      return '<div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-4 text-xs text-[var(--muted-foreground)]">No inflectional paradigms recorded for this family (morphology profile: ' + esc(par.profile || 'unknown') + ').</div>';
+      return '<div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-4 text-xs text-[var(--muted-foreground)]">No inflectional paradigms recorded for this family (morphology profile: ' + esc(humanMorphology(par.profile)) + ').</div>';
     }
     if (!pConcepts.includes(state.paradigmConceptId)) {
       state.paradigmConceptId = pConcepts[0];
@@ -1182,14 +2277,15 @@ _APP_SCRIPT_JS = r"""
     const entry = par.by_concept[cid];
     const cellsOrder = entry.cells_order || [];
     const nodes = fam.tree.nodes || [];
+    const isIsolating = String(par.profile || '').toLowerCase() === 'isolating' || cellsOrder.length <= 1;
 
     const optionsHtml = pConcepts.map(c => {
       const e = par.by_concept[c];
       const hasMorphEv = Object.values(e.by_node || {}).some(v => (v.badges || []).length > 0);
-      return '<option value="' + esc(c) + '"' + (c === cid ? ' selected' : '') + '>' + esc(c + ' (' + e.pos + ', ' + (e.cells_order || []).length + ' cells' + (hasMorphEv ? ', ANALOGY/SHIFT' : '') + ')') + '</option>';
+      return '<option value="' + esc(c) + '"' + (c === cid ? ' selected' : '') + '>' + esc(c + ' (' + e.pos + ', ' + (e.cells_order || []).length + ' cells' + (hasMorphEv ? ', analogical change' : '') + ')') + '</option>';
     }).join('');
 
-    // Detect paradigm oracle comparisons for this concept
+    // Paradigm oracle comparisons for this concept
     const pComps = Object.values((fam.oracle && fam.oracle.records) || {})
       .filter(r => r.concept_id === cid && r.pcomp)
       .map(r => ({ node_id: r.node_id, ...r.pcomp }));
@@ -1197,19 +2293,22 @@ _APP_SCRIPT_JS = r"""
     const pCompHtml = pComps.length
       ? '<div class="grid grid-cols-1 sm:grid-cols-3 gap-2">' + pComps.map(pc => (
           '<div class="p-2.5 rounded border border-[var(--card-border)] bg-[var(--content)] text-xs space-y-1">' +
-          '  <div class="flex items-center justify-between"><span class="font-mono font-semibold text-[var(--foreground)]">' + esc(pc.node_id) + '</span>' +
-          '    <span class="px-1.5 py-0.5 rounded font-mono border ' + (pc.resolves ? 'border-[var(--success)] text-[var(--success)]' : 'border-[var(--border)] text-[var(--muted-foreground)]') + '">' + (pc.resolves ? 'PARADIGM RESOLVES' : 'UNCHANGED') + '</span></div>' +
-          '  <div class="font-mono text-[var(--muted-foreground)]">Fiber: citation=' + esc(pc.cit_fs) + ' → paradigm=' + esc(pc.par_fs) + '</div>' +
-          '  <div class="font-mono text-[var(--muted-foreground)]">LOO-CTMC P(truth): ' + fmtNum(pc.cit_post, 3) + ' → ' + fmtNum(pc.par_post, 3) + '</div>' +
+          '  <div class="flex items-center justify-between gap-2"><span class="font-mono font-semibold text-[var(--foreground)]">' + esc(pc.node_id) + '</span>' +
+          '    <span class="px-1.5 py-0.5 rounded font-medium border ' + (pc.resolves ? 'border-[var(--success)] text-[var(--success)]' : 'border-[var(--border)] text-[var(--muted-foreground)]') + '">' + (pc.resolves ? 'Paradigm Resolves Ambiguity' : 'Unchanged') + '</span></div>' +
+          '  <div class="text-[var(--muted-foreground)]">Tied proto-candidates: <span class="font-mono text-[var(--foreground)]">' + esc(pc.cit_fs) + '</span> (citation only) → <span class="font-mono text-[var(--foreground)]">' + esc(pc.par_fs) + '</span> (with paradigm)</div>' +
+          '  <div class="text-[var(--muted-foreground)]">Baseline P(truth): <span class="font-mono text-[var(--foreground)]">' + fmtNum(pc.cit_post, 3) + ' → ' + fmtNum(pc.par_post, 3) + '</span></div>' +
           '</div>'
         )).join('') + '</div>'
+      : '';
+
+    const isolatingNotice = isIsolating
+      ? '<div class="bg-[var(--accent)] border border-[var(--border)] rounded-lg px-3 py-2 text-xs text-[var(--foreground)]">This family has an isolating morphology profile (invariant citation forms only — no inflectional affixes).</div>'
       : '';
 
     const rowsHtml = nodes.map(n => {
       const nodePar = entry.by_node[n.id];
       if (!nodePar) return '';
       const indentPx = (Number(n.depth) || 0) * 12;
-      // Check stem allomorphy across cells (root tokens differ between citation and oblique)
       const rootForms = new Set();
       cellsOrder.forEach(cellId => {
         const cell = nodePar.cells[cellId];
@@ -1233,7 +2332,7 @@ _APP_SCRIPT_JS = r"""
           (n.is_leaf ? '' : '*') + esc(cell.form) +
           (isCit ? ' <span class="text-[var(--primary)]" title="Citation cell">★</span>' : '') +
           '  </div>' +
-          '  <div class="mt-0.5">' + renderMorphTokens(cell.tokens, cell.slices) + '</div>' +
+          '  <div class="mt-1">' + renderMorphTokens(cell.tokens, cell.slices) + '</div>' +
           '</td>'
         );
       }).join('');
@@ -1251,19 +2350,23 @@ _APP_SCRIPT_JS = r"""
 
     return (
       '<div class="space-y-3">' +
-      '  <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 flex flex-wrap items-center justify-between gap-2">' +
-      '    <div class="flex flex-wrap items-center gap-2">' +
-      '      <span class="text-xs text-[var(--muted-foreground)]">Paradigm Concept</span>' +
-      '      <select id="sp-par-concept" class="px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] text-xs font-mono text-[var(--foreground)]">' + optionsHtml + '</select>' +
+      '  <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-1.5">' +
+      '    <div class="flex flex-wrap items-center justify-between gap-2">' +
+      '      <div class="flex flex-wrap items-center gap-2">' +
+      '        <span class="text-xs font-medium text-[var(--muted-foreground)]">Paradigm Concept</span>' +
+      '        <select id="sp-par-concept" class="px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] text-xs font-mono text-[var(--foreground)]">' + optionsHtml + '</select>' +
+      '      </div>' +
+      '      <div class="text-xs text-[var(--muted-foreground)]">Morphology: <strong class="text-[var(--foreground)]">' + esc(humanMorphology(par.profile)) + '</strong> · ★ = citation cell</div>' +
       '    </div>' +
-      '    <div class="text-xs font-mono text-[var(--muted-foreground)]">Profile: <strong class="text-[var(--foreground)]">' + esc(par.profile) + '</strong> · ★ = citation cell · stem allomorphy = Sturtevant alternation</div>' +
+      '    <p class="text-xs text-[var(--muted-foreground)]">Inflected forms across the phylogeny — showing stem allomorphy (Sturtevant\'s paradox), analogical leveling, and whether oblique forms resolve proto-phoneme ambiguity.</p>' +
       '  </div>' +
+      isolatingNotice +
       pCompHtml +
       '  <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 overflow-x-auto">' +
       '    <table class="w-full text-left border-collapse">' +
       '      <thead><tr class="border-b border-[var(--border)] text-xs text-[var(--muted-foreground)]">' +
-      '        <th class="py-1.5 px-2">Node / Events</th>' +
-      cellsOrder.map(cidCell => '<th class="py-1.5 px-2 font-mono">' + esc(cidCell) + '</th>').join('') +
+      '        <th class="py-1.5 px-2">Lineage / Morphological Events</th>' +
+      cellsOrder.map(cidCell => '<th class="py-1.5 px-2 font-mono" title="' + esc(cidCell) + '">' + esc(humanCellHeader(cidCell)) + '</th>').join('') +
       '      </tr></thead>' +
       '      <tbody>' + rowsHtml + '</tbody>' +
       '    </table>' +
@@ -1283,15 +2386,15 @@ _APP_SCRIPT_JS = r"""
   }
 
   // -------------------------------------------------------------------------
-  // TAB 4: 3-Level Identifiability Oracle
+  // TAB 4: 3-Level Reconstructibility Oracle
   // -------------------------------------------------------------------------
   function buildFailureBarSvg(fmc) {
     const entries = Object.entries(fmc || {}).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
     if (!entries.length) {
-      return '<p class="text-xs text-[var(--muted-foreground)]">No failure modes recorded for this slice.</p>';
+      return '<p class="text-xs text-[var(--muted-foreground)]">No ambiguity or failure modes recorded for this slice.</p>';
     }
     const maxV = Math.max(1, ...entries.map(([, v]) => v));
-    const W = 520, rowH = 26, padL = 225, padR = 46, padT = 8;
+    const W = 580, rowH = 26, padL = 265, padR = 48, padT = 8;
     const H = padT + entries.length * rowH + 8;
     const barW = W - padL - padR;
 
@@ -1301,12 +2404,12 @@ _APP_SCRIPT_JS = r"""
     const cErr = cssVar('--error', '#b91c1c');
     const cWarn = cssVar('--warning', '#b45309');
 
-    let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" class="w-full h-auto min-w-[520px]" role="img" aria-label="Failure mode counts">';
+    let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" class="w-full h-auto min-w-[520px]" role="img" aria-label="Reconstructibility failure mode counts">';
     entries.forEach(([mode, cnt], i) => {
       const y = padT + i * rowH;
       const w = Math.max(4, (cnt / maxV) * barW);
       const col = mode.startsWith('identifiable') ? cSuccess : (mode.includes('tie') || mode.includes('ambiguity') ? cWarn : cErr);
-      svg += '<text x="' + (padL - 8) + '" y="' + (y + 16) + '" text-anchor="end" font-size="12" fill="' + cFg + '">' + esc(mode) + '</text>';
+      svg += '<text x="' + (padL - 10) + '" y="' + (y + 16) + '" text-anchor="end" font-size="12" fill="' + cFg + '"><title>' + esc(mode) + '</title>' + esc(humanFailureMode(mode)) + '</text>';
       svg += '<rect x="' + padL + '" y="' + (y + 4) + '" width="' + w.toFixed(1) + '" height="16" rx="3" fill="' + col + '" opacity="0.85" />';
       svg += '<text x="' + (padL + w + 6).toFixed(1) + '" y="' + (y + 16) + '" text-anchor="start" font-size="12" font-weight="600" fill="' + cMuted + '">' + esc(cnt) + '</text>';
     });
@@ -1342,17 +2445,17 @@ _APP_SCRIPT_JS = r"""
     const rvKey = state.oracleRegime + '|' + state.oracleView;
 
     const metrics = summary ? [
-      { label: 'Evaluated', value: summary.n },
-      { label: 'L0 Etymon ID', value: pct(summary.l0) },
-      { label: 'L1 Exact Fiber=1', value: pct(summary.l1_ex) },
-      { label: 'L1 Tie Bound', value: pct(summary.l1_tub) },
-      { label: 'L2 LOO-CTMC Exact', value: pct(summary.l2_l_ex) + ' (NED ' + fmtNum(summary.l2_l_ned, 2) + ')' },
-      { label: 'L2 Sankoff Exact', value: pct(summary.l2_s_ex) + ' (NED ' + fmtNum(summary.l2_s_ned, 2) + ')' },
-      { label: 'Hoenigswald / Nat.', value: fmtNum(summary.hoen, 2) + ' / ' + fmtNum(summary.nat, 2) }
+      { label: 'Evaluated', value: String(summary.n), tip: 'Number of ancestral (node × concept) targets evaluated in this slice.' },
+      { label: 'Root Cognate ID (L0)', value: pct(summary.l0), tip: 'Level 0: share of ancestral concepts whose true proto-etymon is identifiable.' },
+      { label: 'Uniquely Identifiable (L1)', value: pct(summary.l1_ex), tip: 'Level I: share of proto-forms with a unique phonological inverse (1 candidate).' },
+      { label: 'Tie Upper Bound (L1)', value: pct(summary.l1_tub), tip: 'Level I information-theoretic upper bound on exact accuracy under irreducible ties.' },
+      { label: 'CTMC Baseline (L2)', value: pct(summary.l2_l_ex) + ' (NED ' + fmtNum(summary.l2_l_ned, 2) + ')', tip: 'Level II leave-one-out statistical CTMC reference reconstructor exact match and edit distance.' },
+      { label: 'Parsimony Baseline (L2)', value: pct(summary.l2_s_ex) + ' (NED ' + fmtNum(summary.l2_s_ned, 2) + ')', tip: 'Level II Sankoff maximum-parsimony baseline exact match and normalized edit distance.' },
+      { label: 'Hoenigswald / Naturalness', value: fmtNum(summary.hoen, 2) + ' / ' + fmtNum(summary.nat, 2), tip: 'Regularity (split-free Hoenigswald score) and typological directional naturalness.' }
     ] : [];
 
     const metricsHtml = metrics.map(m => (
-      '<div class="bg-[var(--content)] border border-[var(--card-border)] rounded px-2.5 py-2">' +
+      '<div title="' + esc(m.tip) + '" class="bg-[var(--content)] border border-[var(--card-border)] rounded px-2.5 py-2">' +
       '  <div class="text-xs text-[var(--muted-foreground)]">' + esc(m.label) + '</div>' +
       '  <div class="text-xs font-mono font-semibold text-[var(--foreground)] mt-0.5">' + esc(m.value) + '</div>' +
       '</div>'
@@ -1373,7 +2476,7 @@ _APP_SCRIPT_JS = r"""
         return (
           '<td class="p-1 text-center">' +
           '  <button type="button" data-ora-key="' + esc(key) + '" ' +
-          '    title="' + esc(nid + ' × ' + c.id + ': ' + cell.v + ', fiber=' + cell.fs) + '" ' +
+          '    title="' + esc(nid + ' × ' + c.id + ': ' + humanValidityLabel(cell.v) + ' (' + cell.fs + ' candidate(s))') + '" ' +
           '    class="w-full min-w-[44px] px-1.5 py-1 rounded text-xs font-mono border ' + ring + '" ' +
           '    style="border-color:' + colVar + ';color:' + colVar + ';">' +
           (isVal ? '✓' : (isUnd ? '×' : '~')) + ' F' + esc(cell.fs) +
@@ -1387,7 +2490,7 @@ _APP_SCRIPT_JS = r"""
     // Selected cell deep-dive
     const selRec = records[state.oracleSelectedKey];
     const selCell = selRec && selRec.rv && selRec.rv[rvKey];
-    let detailHtml = '<p class="text-xs text-[var(--muted-foreground)]">Click any cell in the matrix to inspect slot fibers, tie alternatives, and Level II ceilings.</p>';
+    let detailHtml = '<p class="text-xs text-[var(--muted-foreground)]">Click any cell in the matrix to inspect per-position candidates, competing proto-forms, and baseline reconstructions.</p>';
     if (selRec && selCell) {
       const protoForms = (fam.forms && fam.forms[selRec.concept_id] && fam.forms[selRec.concept_id][selRec.node_id]) || [];
       const trueFormStr = protoForms.length ? protoForms[0].tokens.join(' ') : '—';
@@ -1396,54 +2499,55 @@ _APP_SCRIPT_JS = r"""
 
       const altsHtml = (selCell.ta && selCell.ta.length)
         ? selCell.ta.map(a => '<span class="inline-block px-2 py-0.5 rounded text-xs font-mono border border-[var(--error)] text-[var(--error)]">*' + esc(a) + '</span>').join(' ')
-        : '<span class="text-xs text-[var(--muted-foreground)]">None (unique under true cascade)</span>';
+        : '<span class="text-xs text-[var(--muted-foreground)]">None — uniquely determined under the true sound-law cascade.</span>';
 
       const slotsRows = (selCell.slots || []).map(sl => (
         '<tr class="border-b border-[var(--card-border)] text-xs font-mono">' +
         '  <td class="py-1 px-2">#' + esc(sl[0]) + '</td>' +
         '  <td class="py-1 px-2 font-semibold text-[var(--foreground)]">' + esc(sl[1]) + '</td>' +
         '  <td class="py-1 px-2">' + esc(sl[2]) + '</td>' +
-        '  <td class="py-1 px-2 text-[var(--muted-foreground)]">' + esc(sl[3]) + '</td>' +
+        '  <td class="py-1 px-2 font-sans text-[var(--muted-foreground)]" title="' + esc(sl[3]) + '">' + esc(humanFailureMode(sl[3])) + '</td>' +
         '  <td class="py-1 px-2">' + esc((sl[4] || []).join(', ')) + (Number(sl[2]) > (sl[4] || []).length ? ' …' : '') + '</td>' +
         '</tr>'
       )).join('');
 
       const pcompBlock = selRec.pcomp
         ? '<div class="p-2.5 rounded border border-[var(--card-border)] bg-[var(--content)] text-xs space-y-1">' +
-          '  <div class="font-semibold text-[var(--foreground)]">Citation-Only vs. With-Paradigms Comparison</div>' +
-          '  <div class="font-mono text-[var(--muted-foreground)]">Fiber size: citation_only=' + esc(selRec.pcomp.cit_fs) + ' vs. with_paradigms=' + esc(selRec.pcomp.par_fs) + '</div>' +
-          '  <div class="font-mono text-[var(--muted-foreground)]">LOO-CTMC P(truth): citation_only=' + fmtNum(selRec.pcomp.cit_post, 3) + ' vs. with_paradigms=' + fmtNum(selRec.pcomp.par_post, 3) + ' · resolves=' + (selRec.pcomp.resolves ? 'YES' : 'no') + '</div>' +
+          '  <div class="font-semibold text-[var(--foreground)]">Citation-Only vs. Full-Paradigm Reconstructibility</div>' +
+          '  <div class="text-[var(--muted-foreground)]">Tied candidates: <span class="font-mono text-[var(--foreground)]">' + esc(selRec.pcomp.cit_fs) + '</span> (citation only) → <span class="font-mono text-[var(--foreground)]">' + esc(selRec.pcomp.par_fs) + '</span> (with paradigm)</div>' +
+          '  <div class="text-[var(--muted-foreground)]">Baseline P(truth): <span class="font-mono text-[var(--foreground)]">' + fmtNum(selRec.pcomp.cit_post, 3) + ' → ' + fmtNum(selRec.pcomp.par_post, 3) + '</span> · ' + (selRec.pcomp.resolves ? '<span class="text-[var(--success)] font-medium">Paradigm Resolves Ambiguity</span>' : 'Unchanged') + '</div>' +
           '</div>'
         : '';
 
       const l0 = selRec.l0 || {};
+      const validityCodeTitle = esc(String(selCell.v || 'unknown').toUpperCase());
       detailHtml =
         '<div class="space-y-2.5">' +
         '  <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">' +
         '    <div><span class="text-sm font-mono font-bold text-[var(--foreground)]">' + esc(selRec.node_id + ' × ' + selRec.concept_id) + '</span>' +
-        '      <span class="ml-2 text-xs font-mono text-[var(--muted-foreground)]">True: *' + esc(trueFormStr) + '</span></div>' +
-        '    <span class="px-2 py-0.5 rounded text-xs font-mono font-semibold border" style="border-color:' + vCol + ';color:' + vCol + ';">' + esc(String(selCell.v || 'unknown').toUpperCase()) + ' (fiber=' + esc(selCell.fs) + ')</span>' +
+        '      <span class="ml-2 text-xs font-mono text-[var(--muted-foreground)]">True proto-form: *' + esc(trueFormStr) + '</span></div>' +
+        '    <span title="' + validityCodeTitle + '" class="px-2 py-0.5 rounded text-xs font-medium border" style="border-color:' + vCol + ';color:' + vCol + ';">' + esc(humanValidityLabel(selCell.v)) + ' (' + esc(selCell.fs) + ' candidate' + (Number(selCell.fs) === 1 ? '' : 's') + ')</span>' +
         '  </div>' +
         (selCell.note ? '<div class="text-xs text-[var(--muted-foreground)]">' + esc(selCell.note) + '</div>' : '') +
         '  <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">' +
-        '    <div class="p-2 rounded border border-[var(--card-border)] bg-[var(--content)] space-y-0.5 font-mono">' +
-        '      <div class="font-sans font-semibold text-[var(--foreground)]">Level 0 (Onomasiological)</div>' +
-        '      <div>etymon_id=' + (l0.id ? 'YES' : 'NO') + ' · competing=' + esc(l0.comp) + '</div>' +
-        '      <div>cognate_leaves=' + pct(l0.frac) + ' · homoplasy=' + (l0.hom ? 'YES' : 'no') + '</div>' +
+        '    <div class="p-2 rounded border border-[var(--card-border)] bg-[var(--content)] space-y-0.5">' +
+        '      <div class="font-semibold text-[var(--foreground)]">Level 0 — Root Cognate Identifiability</div>' +
+        '      <div class="text-[var(--muted-foreground)]">Etymon identifiable: <span class="font-mono text-[var(--foreground)]">' + (l0.id ? 'Yes' : 'No') + '</span> · Competing roots: <span class="font-mono text-[var(--foreground)]">' + esc(l0.comp) + '</span></div>' +
+        '      <div class="text-[var(--muted-foreground)]">Cognate daughters: <span class="font-mono text-[var(--foreground)]">' + pct(l0.frac) + '</span> · Parallel shift: <span class="font-mono text-[var(--foreground)]">' + (l0.hom ? 'Yes' : 'No') + '</span></div>' +
         '    </div>' +
-        '    <div class="p-2 rounded border border-[var(--card-border)] bg-[var(--content)] space-y-0.5 font-mono">' +
-        '      <div class="font-sans font-semibold text-[var(--foreground)]">Level II Reference Reconstructors</div>' +
-        '      <div>LOO-CTMC: *' + esc(selCell.l_tok || '—') + ' (P=' + fmtNum(selCell.l_post, 3) + ', NED=' + fmtNum(selCell.l_ned, 2) + ')</div>' +
-        '      <div>Sankoff: *' + esc(selCell.s_tok || '—') + ' (NED=' + fmtNum(selCell.s_ned, 2) + ')</div>' +
-        '      <div>Hoenigswald=' + fmtNum(selCell.hoen, 3) + ' · Naturalness=' + fmtNum(selCell.nat, 3) + '</div>' +
+        '    <div class="p-2 rounded border border-[var(--card-border)] bg-[var(--content)] space-y-0.5">' +
+        '      <div class="font-semibold text-[var(--foreground)]">Level II — Automated Baseline Reconstructors</div>' +
+        '      <div class="font-mono text-[var(--muted-foreground)]">CTMC: <span class="text-[var(--foreground)]">*' + esc(selCell.l_tok || '—') + '</span> (P=' + fmtNum(selCell.l_post, 3) + ', NED=' + fmtNum(selCell.l_ned, 2) + ')</div>' +
+        '      <div class="font-mono text-[var(--muted-foreground)]">Parsimony: <span class="text-[var(--foreground)]">*' + esc(selCell.s_tok || '—') + '</span> (NED=' + fmtNum(selCell.s_ned, 2) + ')</div>' +
+        '      <div class="font-mono text-[var(--muted-foreground)]">Hoenigswald=' + fmtNum(selCell.hoen, 3) + ' · Naturalness=' + fmtNum(selCell.nat, 3) + '</div>' +
         '    </div>' +
         '  </div>' +
-        '  <div><div class="text-xs font-medium text-[var(--muted-foreground)] mb-1">Competing Counterfactual Tie Alternatives</div><div class="flex flex-wrap gap-1.5">' + altsHtml + '</div></div>' +
+        '  <div><div class="text-xs font-medium text-[var(--muted-foreground)] mb-1">Competing Proto-Form Candidates</div><div class="flex flex-wrap gap-1.5">' + altsHtml + '</div></div>' +
         pcompBlock +
         '  <div class="overflow-x-auto">' +
         '    <table class="w-full text-left border-collapse">' +
         '      <thead><tr class="border-b border-[var(--border)] text-xs text-[var(--muted-foreground)]">' +
-        '        <th class="py-1 px-2">Slot</th><th class="py-1 px-2">True</th><th class="py-1 px-2">Fiber</th><th class="py-1 px-2">Failure Mode</th><th class="py-1 px-2">Candidates</th>' +
+        '        <th class="py-1 px-2">Pos.</th><th class="py-1 px-2">True</th><th class="py-1 px-2">Tied</th><th class="py-1 px-2">Reason</th><th class="py-1 px-2">Candidate Phonemes</th>' +
         '      </tr></thead>' +
         '      <tbody>' + slotsRows + '</tbody>' +
         '    </table>' +
@@ -1454,29 +2558,37 @@ _APP_SCRIPT_JS = r"""
     return (
       '<div class="space-y-3">' +
       '  <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-2.5">' +
-      '    <div class="flex flex-wrap items-center gap-2">' +
-      '      <label class="text-xs text-[var(--muted-foreground)] flex items-center gap-1.5">Regime' +
-      '        <select id="sp-ora-regime" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] text-xs font-mono text-[var(--foreground)]">' +
-      regimes.map(r => '<option value="' + esc(r) + '"' + (r === state.oracleRegime ? ' selected' : '') + '>' + esc(r) + '</option>').join('') +
+      '    <p class="text-xs text-[var(--muted-foreground)]">Checks whether each proto-form is mathematically recoverable from daughter forms alone — separating genuine reconstruction errors from inherent historical ambiguity.</p>' +
+      '    <div class="flex flex-wrap items-center gap-3">' +
+      '      <label class="text-xs text-[var(--muted-foreground)] flex items-center gap-1.5">Evidence Regime' +
+      '        <select id="sp-ora-regime" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] text-xs text-[var(--foreground)]">' +
+      regimes.map(r => '<option value="' + esc(r) + '"' + (r === state.oracleRegime ? ' selected' : '') + '>' + esc(humanOracleRegime(r)) + '</option>').join('') +
       '        </select></label>' +
-      '      <label class="text-xs text-[var(--muted-foreground)] flex items-center gap-1.5">View' +
-      '        <select id="sp-ora-view" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] text-xs font-mono text-[var(--foreground)]">' +
-      views.map(v => '<option value="' + esc(v) + '"' + (v === state.oracleView ? ' selected' : '') + '>' + esc(v) + '</option>').join('') +
+      '      <label class="text-xs text-[var(--muted-foreground)] flex items-center gap-1.5">Transcription View' +
+      '        <select id="sp-ora-view" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] text-xs text-[var(--foreground)]">' +
+      views.map(v => '<option value="' + esc(v) + '"' + (v === state.oracleView ? ' selected' : '') + '>' + esc(humanOracleView(v)) + '</option>').join('') +
       '        </select></label>' +
-      '      <label class="text-xs text-[var(--muted-foreground)] flex items-center gap-1.5">Subset' +
-      '        <select id="sp-ora-subset" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] text-xs font-mono text-[var(--foreground)]">' +
-      subsets.map(sub => '<option value="' + esc(sub) + '"' + (sub === state.oracleSubset ? ' selected' : '') + '>' + esc(sub) + '</option>').join('') +
+      '      <label class="text-xs text-[var(--muted-foreground)] flex items-center gap-1.5">Concept Subset' +
+      '        <select id="sp-ora-subset" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] text-xs text-[var(--foreground)]">' +
+      subsets.map(sub => '<option value="' + esc(sub) + '"' + (sub === state.oracleSubset ? ' selected' : '') + '>' + esc(humanOracleSubset(sub)) + '</option>').join('') +
       '        </select></label>' +
       '    </div>' +
       '    <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">' + metricsHtml + '</div>' +
       '  </div>' +
       '  <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3">' +
-      '    <h2 class="text-sm font-semibold text-[var(--foreground)] pb-1">Failure-Mode Distribution</h2>' +
+      '    <h2 class="text-sm font-semibold text-[var(--foreground)] pb-1">Sources of Reconstruction Ambiguity</h2>' +
       '    <div class="overflow-x-auto">' + buildFailureBarSvg(summary && summary.fmc) + '</div>' +
       '  </div>' +
       '  <div class="grid grid-cols-1 lg:grid-cols-12 gap-3">' +
-      '    <div class="lg:col-span-6 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0">' +
-      '      <h2 class="text-sm font-semibold text-[var(--foreground)] pb-2 border-b border-[var(--card-border)]">Internal Node × Concept Validity Matrix</h2>' +
+      '    <div class="lg:col-span-6 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0 space-y-2">' +
+      '      <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">' +
+      '        <h2 class="text-sm font-semibold text-[var(--foreground)]">Proto-Node × Concept Reconstructibility Matrix</h2>' +
+      '      </div>' +
+      '      <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--muted-foreground)]">' +
+      '        <span><strong style="color:var(--success)">✓</strong> Unique (1 proto-form)</span>' +
+      '        <span><strong style="color:var(--warning)">~</strong> Identifiable up to relabeling</span>' +
+      '        <span><strong style="color:var(--error)">×</strong> Ambiguous (N tied candidates)</span>' +
+      '      </div>' +
       '      <div class="overflow-x-auto">' +
       '        <table class="w-full text-left border-collapse">' +
       '          <thead><tr class="border-b border-[var(--border)] text-xs text-[var(--muted-foreground)]">' +
@@ -1488,7 +2600,7 @@ _APP_SCRIPT_JS = r"""
       '      </div>' +
       '    </div>' +
       '    <div class="lg:col-span-6 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0">' +
-      '      <h2 class="text-sm font-semibold text-[var(--foreground)] pb-2 border-b border-[var(--card-border)]">Oracle Cell Inspector</h2>' +
+      '      <h2 class="text-sm font-semibold text-[var(--foreground)] pb-2 border-b border-[var(--card-border)]">Proto-Form Reconstructibility Inspector</h2>' +
       '      <div class="pt-2">' + detailHtml + '</div>' +
       '    </div>' +
       '  </div>' +
@@ -1597,7 +2709,7 @@ def render_family_inspector_html(
         f"  {fallback_tag}\n"
         "</head>\n"
         '<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">\n'
-        '  <div class="max-w-7xl mx-auto px-3 sm:px-4 py-3 space-y-3 min-w-0">\n'
+        '  <div class="w-full max-w-[1920px] mx-auto px-4 xl:px-6 py-3 space-y-3 min-w-0">\n'
         '    <header id="sp-header" class="space-y-1"></header>\n'
         '    <main id="sp-content" class="min-w-0">\n'
         '      <div class="p-4 text-xs text-[var(--muted-foreground)]">Loading SynthPhylo Language Family Inspector…</div>\n'

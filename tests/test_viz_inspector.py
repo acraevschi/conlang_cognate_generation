@@ -580,7 +580,7 @@ def test_blind_only_bundle_fallback_paradigms_and_tones(
     assert len(c10["cells_order"]) == 4
     assert "L01" in c10["by_node"]
     assert c10["by_node"]["L01"]["cells"]["nom_sg"]["form"] == "rat⁴⁴"
-    assert c10["by_node"]["L01"]["cells"]["gen_sg"]["form"] == "ra³³da³³"
+    assert c10["by_node"]["L01"]["cells"]["gen_sg"]["form"] == "ra³³da"
     gen_roles = [sl["role"] for sl in c10["by_node"]["L01"]["cells"]["gen_sg"]["slices"]]
     assert gen_roles == ["root", "suffix"]
 
@@ -666,3 +666,695 @@ def test_embedded_payload_script_breakout_escaping_and_xss_guards(golden_bundle_
         "No concepts match current filter",
     ):
         assert expected_guard in html_text, f"Missing expected renderer guard: {expected_guard}"
+
+
+# ---------------------------------------------------------------------------
+# 8. Stage 1B Overhaul Tests (Backend P0 Fixes + 32-Inch Frontend & JSC Safety)
+# ---------------------------------------------------------------------------
+
+
+def test_derivation_trace_target_first_compound_no_foreign_leak(
+    golden_bundle_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """COMPOUND edges where src_cid != dst_cid attach ONLY to dst_cid (never polluting donor src_cid)."""
+    import shutil
+
+    bdir = tmp_path / "compound_leak_test"
+    shutil.copytree(golden_bundle_dir, bdir)
+
+    traces_path = bdir / "truth" / "derivation_traces.json"
+    traces = json.loads(traces_path.read_text(encoding="utf-8"))
+    # Mutated dst form IDs not present in final exported form_to_concept map:
+    # 1) CONCEPT_001 donates stem to CONCEPT_002's compound
+    # 2) CONCEPT_001 donates stem to a latent POOL_0026 compound (non-core concept)
+    traces["edges"].extend(
+        [
+            {
+                "edge_id": "EDGE_CMPD_CORE_L",
+                "branch_id": "N00->N02",
+                "event_id": "EVT_CMPD_TEST_1",
+                "tag": "COMPOUND",
+                "source_form_id": "F_N02_CONCEPT_001_nom_sg",
+                "target_form_id": "F_N02_CONCEPT_002_cmpd3_nom_sg",
+                "source_slot_ids": ["S1"],
+                "target_slot_ids": ["S2"],
+                "note": "compound_left:CONCEPT_001:ETY_ROOT_001",
+            },
+            {
+                "edge_id": "EDGE_CMPD_CORE_R",
+                "branch_id": "N00->N02",
+                "event_id": "EVT_CMPD_TEST_1",
+                "tag": "COMPOUND",
+                "source_form_id": "F_N02_CONCEPT_003_nom_sg",
+                "target_form_id": "F_N02_CONCEPT_002_cmpd3_nom_sg",
+                "source_slot_ids": ["S3"],
+                "target_slot_ids": ["S4"],
+                "note": "compound_right:CONCEPT_003:ETY_ROOT_003",
+            },
+            {
+                "edge_id": "EDGE_CMPD_POOL",
+                "branch_id": "N00->N02",
+                "event_id": "EVT_CMPD_TEST_2",
+                "tag": "COMPOUND",
+                "source_form_id": "F_N02_CONCEPT_001_nom_sg",
+                "target_form_id": "F_N02_POOL_0026_cmpd4_nom_sg",
+                "source_slot_ids": ["S5"],
+                "target_slot_ids": ["S6"],
+                "note": "compound_left:CONCEPT_001:ETY_ROOT_001",
+            },
+        ]
+    )
+    traces_path.write_text(json.dumps(traces, ensure_ascii=False), encoding="utf-8")
+
+    payload = extract_family_view_payload(bdir)
+    c1_cmpd = [s for s in payload["derivation_steps"]["CONCEPT_001"] if s["tag"] == "COMPOUND"]
+    c2_cmpd = [s for s in payload["derivation_steps"]["CONCEPT_002"] if s["tag"] == "COMPOUND"]
+    assert c1_cmpd == [], f"Donor concept CONCEPT_001 should have zero COMPOUND leaks, got {c1_cmpd}"
+    assert len(c2_cmpd) == 1
+    assert "CONCEPT_001" in c2_cmpd[0]["summary"]
+    assert "CONCEPT_003" in c2_cmpd[0]["summary"]
+
+    c1_meta = next(c for c in payload["concepts"] if c["id"] == "CONCEPT_001")
+    assert c1_meta.get("donated_to_compounds") == ["CONCEPT_002"]
+
+
+def test_derivation_trace_mutated_citation_collapse_and_event_synthesis(
+    golden_bundle_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """Verify multi-cell AFFIX collapse, mutated citation SUB/INS retention, and synthesized tonal/tone_loss steps."""
+    import shutil
+
+    bdir = tmp_path / "trace_fixes_test"
+    shutil.copytree(golden_bundle_dir, bdir)
+
+    traces_path = bdir / "truth" / "derivation_traces.json"
+    traces = json.loads(traces_path.read_text(encoding="utf-8"))
+    # 4 paradigm cells sharing one AFFIX event on CONCEPT_010 + mid-branch mutated citation SUB/INS + oblique-only SUB
+    traces["edges"].extend(
+        [
+            {
+                "edge_id": f"EDGE_AFF_{cell}",
+                "branch_id": "N00->N02",
+                "event_id": "EVT_AFF_TEST_01",
+                "tag": "AFFIX",
+                "source_form_id": f"F_N02_CONCEPT_010_{cell}",
+                "target_form_id": f"F_N02_CONCEPT_010_{cell}_aff4",
+                "source_slot_ids": ["S1"],
+                "target_slot_ids": ["S2", "S3"],
+                "note": f"clade_suffix:en:added=S_F_N02_CONCEPT_010_{cell}_aff4_aff_0,S_F_N02_CONCEPT_010_{cell}_aff4_aff_1",
+            }
+            for cell in ("nom_sg", "acc_sg", "gen_sg", "loc_sg")
+        ]
+        + [
+            {
+                "edge_id": "EDGE_MUT_SUB_CIT",
+                "branch_id": "N00->N02",
+                "event_id": "EVT_MUT_SUB_01",
+                "tag": "SUB",
+                "source_form_id": "F_N02_CONCEPT_010_nom_sg_aff4",
+                "target_form_id": "F_N02_CONCEPT_010_nom_sg_aff4",
+                "source_slot_ids": ["S2"],
+                "target_slot_ids": ["S2"],
+                "note": "R_N00_to_N02_0099_push:e>ə",
+            },
+            {
+                "edge_id": "EDGE_MUT_INS_CIT",
+                "branch_id": "N00->N02",
+                "event_id": "EVT_MUT_INS_01",
+                "tag": "INS",
+                "source_form_id": "F_N02_CONCEPT_010_nom_sg_aff4",
+                "target_form_id": "F_N02_CONCEPT_010_nom_sg_aff4",
+                "source_slot_ids": [],
+                "target_slot_ids": ["S_INS"],
+                "note": "Ø > j after a",
+            },
+            {
+                "edge_id": "EDGE_OBL_ONLY_SUB",
+                "branch_id": "N00->N02",
+                "event_id": "EVT_OBL_ONLY_01",
+                "tag": "SUB",
+                "source_form_id": "F_N02_CONCEPT_010_acc_sg_aff4",
+                "target_form_id": "F_N02_CONCEPT_010_acc_sg_aff4",
+                "source_slot_ids": ["S_OBL"],
+                "target_slot_ids": ["S_OBL"],
+                "note": "a > o",
+            },
+        ]
+    )
+    traces_path.write_text(json.dumps(traces, ensure_ascii=False), encoding="utf-8")
+
+    # Inject event-level tonogenesis, tone_drift, and tone_loss lacking trace edges
+    events_path = bdir / "truth" / "events.json"
+    events = json.loads(events_path.read_text(encoding="utf-8"))
+    events["events"].extend(
+        [
+            {
+                "event_id": "EVT_AFF_TEST_01",
+                "branch_id": "N00->N02",
+                "step_order": 2,
+                "time_from_root_ky": 0.4,
+                "event_kind": "morphology",
+                "affected_concept_ids": ["CONCEPT_010"],
+                "affected_form_ids": ["F_N02_CONCEPT_010_nom_sg_aff4"],
+                "details": {"operation": "clade_suffix"},
+            },
+            {
+                "event_id": "EVT_TONO_SYNTH_01",
+                "branch_id": "N00->N02",
+                "step_order": 3,
+                "time_from_root_ky": 0.55,
+                "event_kind": "tonogenesis",
+                "affected_concept_ids": ["CONCEPT_010"],
+                "affected_form_ids": ["F_N02_CONCEPT_010_nom_sg_aff4"],
+                "details": {"mechanism": "onset_registrogenesis"},
+            },
+            {
+                "event_id": "EVT_TDRIFT_SYNTH_01",
+                "branch_id": "N00->N02",
+                "step_order": 4,
+                "time_from_root_ky": 0.7,
+                "event_kind": "tone_drift",
+                "affected_concept_ids": ["CONCEPT_010"],
+                "affected_form_ids": ["F_N02_CONCEPT_010_nom_sg_aff4"],
+                "details": {"mechanism": "contour_simplification"},
+            },
+            {
+                "event_id": "EVT_TLOSS_SYNTH_01",
+                "branch_id": "N00->N02",
+                "step_order": 5,
+                "time_from_root_ky": 0.85,
+                "event_kind": "tone_loss",
+                "affected_concept_ids": ["CONCEPT_010"],
+                "affected_form_ids": ["F_N02_CONCEPT_010_nom_sg_aff4"],
+                "details": {"mechanism": "stress_reanalysis"},
+            },
+        ]
+    )
+    events_path.write_text(json.dumps(events, ensure_ascii=False), encoding="utf-8")
+
+    payload = extract_family_view_payload(bdir)
+    c10_steps = [s for s in payload["derivation_steps"]["CONCEPT_010"] if s["branch_id"] == "N00->N02"]
+
+    # 1) Multi-cell AFFIX collapsed into exactly ONE step with clean human summary (no S_F_ leak)
+    aff_steps = [s for s in c10_steps if s["tag"] == "AFFIX"]
+    assert len(aff_steps) == 1
+    assert aff_steps[0]["affects_citation"] is True
+    assert set(aff_steps[0]["affected_cells"]) == {"nom_sg", "acc_sg", "gen_sg", "loc_sg"}
+    assert aff_steps[0]["affix"] == "-en"
+    assert "Suffixation" in aff_steps[0]["summary"] and "-en" in aff_steps[0]["summary"]
+    assert "S_F_" not in aff_steps[0]["summary"]
+    assert "S_F_" in (aff_steps[0]["raw_note"] or "")
+
+    # 2) Mid-branch mutated citation SUB and INS retained; oblique-only acc_sg SUB excluded
+    eids = {s["event_id"] for s in c10_steps}
+    assert "EVT_MUT_SUB_01" in eids
+    assert "EVT_MUT_INS_01" in eids
+    assert "EVT_OBL_ONLY_01" not in eids
+    mut_sub = next(s for s in c10_steps if s["event_id"] == "EVT_MUT_SUB_01")
+    mut_ins = next(s for s in c10_steps if s["event_id"] == "EVT_MUT_INS_01")
+    assert "e > ə" in mut_sub["summary"]
+    assert "Ø > j / a _" in mut_ins["summary"]
+
+    # 3) Synthesized tonogenesis, tone_drift, and tone_loss steps present in chronological order
+    synth_tags = [s["tag"] for s in c10_steps if s.get("synthesized")]
+    assert synth_tags == ["TONOGENESIS", "TONE_DRIFT", "TONE_LOSS"]
+    tloss = next(s for s in c10_steps if s["tag"] == "TONE_LOSS")
+    assert "Tone loss" in tloss["summary"]
+    assert any(e["kind"] == "tone_loss" for e in payload["events"])
+
+
+def test_is_island_clade_inheritance_and_optional_tone_metadata(
+    golden_bundle_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """Verify is_island propagates to descendants while branch.island_jump stays on the jump branch only."""
+    import shutil
+
+    bdir = tmp_path / "island_and_tone_meta"
+    shutil.copytree(golden_bundle_dir, bdir)
+
+    proto_path = bdir / "truth" / "proto_lexicons.json"
+    proto = json.loads(proto_path.read_text(encoding="utf-8"))
+    for g in proto["node_geographies"]:
+        g["island_jump"] = g["node_id"] == "N01"
+    # Inject optional v0.2 lineage tone metadata
+    proto["node_tone_metadata"] = {
+        "L01": {
+            "tone_regime": "simple",
+            "tone_domain": "word_culminative",
+            "affix_tone_policy": "toneless",
+            "sandhi_regime": "meeussen",
+        },
+        "L02": {
+            "tone_regime": "complex",
+            "tone_domain": "omnisyllabic_contour",
+            "affix_tone_policy": "stem_spread",
+        },
+    }
+    proto_path.write_text(json.dumps(proto, ensure_ascii=False), encoding="utf-8")
+
+    payload = extract_family_view_payload(bdir)
+    nodes = {n["id"]: n for n in payload["tree"]["nodes"]}
+    branches = {b["id"]: b for b in payload["tree"]["branches"]}
+
+    # N01 jumped to an island; descendants L01 and L02 inherit is_island=True
+    assert nodes["N00"]["is_island"] is False
+    assert nodes["N01"]["is_island"] is True
+    assert nodes["L01"]["is_island"] is True
+    assert nodes["L02"]["is_island"] is True
+    assert nodes["N02"]["is_island"] is False
+    assert nodes["L03"]["is_island"] is False
+    assert nodes["L04"]["is_island"] is False
+
+    # branch.island_jump remains strictly True ONLY on the jump branch N00->N01
+    assert branches["N00->N01"]["island_jump"] is True
+    assert branches["N01->L01"]["island_jump"] is False
+    assert branches["N01->L02"]["island_jump"] is False
+
+    # Optional v0.2 tone metadata surfaced cleanly
+    assert nodes["L01"]["tone_meta"] == {
+        "tone_regime": "simple",
+        "tone_domain": "word_culminative",
+        "affix_tone_policy": "toneless",
+        "sandhi_regime": "meeussen",
+    }
+    assert nodes["L02"]["tone_meta"]["tone_domain"] == "omnisyllabic_contour"
+    assert payload["summary"]["tone_meta"]["tone_regime"] in ("simple", "complex")
+
+
+def test_renderer_32inch_ux_controls_nomenclature_and_js_syntax(golden_bundle_dir: Path) -> None:
+    """Verify fluid 1920px layout, map controls, unified morpheme chips, nomenclature, and JSC syntax."""
+    from conlang_cognate_generation.viz.html_renderer import (
+        _APP_SCRIPT_JS,
+        _STANDALONE_THEME_FALLBACK_JS,
+    )
+
+    payload = extract_family_view_payload(golden_bundle_dir)
+    payload["preset"] = "open"
+    html_text = render_family_inspector_html(payload, antigravity_ui=True)
+    _assert_antigravity_token_hygiene(html_text)
+
+    # Fluid 32-inch layout & no 360px map cap
+    assert "max-w-[1920px]" in html_text
+    assert "max-w-[360px]" not in html_text
+    assert "decoration-dotted" not in html_text
+
+    # Required interactive UX & linguistics nomenclature features
+    for marker in (
+        "sp-presentation-btn",
+        "Presentation View",
+        "sp-geo-mode-fit",
+        "Fit Clade",
+        "Full World (R=10)",
+        "sp-map-expand-btn",
+        "Expand Map",
+        "sp-geo-zoom-in",
+        "sp-geo-zoom-out",
+        "sp-geo-zoom-reset",
+        "relaxGeoLabels",
+        "sp-clado-loan-arrow",
+        "sp-geo-loan-arrow",
+        "sp-geo-jump-arrow",
+        "hasMiddleBranch",
+        "sp-toggle-tech-ids",
+        "Show technical IDs",
+        "Open Dynamic Typology",
+        "NOM.SG",
+        "3SG.PRS",
+        "isolating morphology profile",
+        "Tied proto-candidates:",
+        "Competing Proto-Form Candidates",
+        "Unique (1 proto-form)",
+        "Spatial Dispersal &amp; Geographic Isolation",
+        "Ordered Sound Changes on Branch:",
+    ):
+        assert marker in html_text, f"Missing expected Stage 1B UI feature: {marker}"
+
+    # Validate generated JavaScript syntax via macOS JavaScriptCore when available
+    jsc = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+    if jsc.is_file():
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            for name, src in (("app.js", _APP_SCRIPT_JS), ("fallback.js", _STANDALONE_THEME_FALLBACK_JS)):
+                p = Path(td) / name
+                p.write_text(src, encoding="utf-8")
+                res = subprocess.run(
+                    [str(jsc), "-e", f"new Function(read({str(p)!r}));"],
+                    capture_output=True,
+                    text=True,
+                )
+                assert res.returncode == 0, f"JSC syntax check failed for {name}: {res.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# 9. v0.2 Audit Remediation Regressions (B7, B8, S12, S13, M11-M14)
+# ---------------------------------------------------------------------------
+
+
+def test_v02_b8_s12_s13_extractor_previews_tone_badges_and_root_first_leaf_roles(
+    golden_bundle_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """B8/S12/S13: 0 fabricated previews, TONE_DRIFT/TONE_LOSS badge promotion, root-first leaf slice roles."""
+    import shutil
+    from conlang_cognate_generation.viz.bundle_extractor import (
+        _attach_branch_form_previews,
+        _infer_leaf_slice_roles,
+        _parse_single_note,
+    )
+
+    # 1. B8: _attach_branch_form_previews never fabricates intermediates after non-AFFIX or before LOAN/SUB.
+    branch_map = {"N00->L01": {"parent_id": "N00", "child_id": "L01"}}
+    forms_cmpd = {"N00": [{"form": "ka"}], "L01": [{"form": "u-pata"}]}
+    steps_cmpd = [
+        {"branch_id": "N00->L01", "tag": "COMPOUND", "affects_citation": True},
+        {"branch_id": "N00->L01", "tag": "AFFIX", "affix": "u-", "affects_citation": True},
+    ]
+    _attach_branch_form_previews(steps_cmpd, forms_cmpd, branch_map)
+    assert all("before_form" not in st and "after_form" not in st for st in steps_cmpd)
+
+    forms_loan = {"N00": [{"form": "kobi"}], "L01": [{"form": "tama"}]}
+    steps_loan = [
+        {"branch_id": "N00->L01", "tag": "AFFIX", "affix": "-i", "affects_citation": True},
+        {"branch_id": "N00->L01", "tag": "LOAN", "affects_citation": True},
+    ]
+    _attach_branch_form_previews(steps_loan, forms_loan, branch_map)
+    assert all("before_form" not in st and "after_form" not in st for st in steps_loan)
+
+    # Valid leading AFFIX + trailing FUSION preserves exact intermediate preview.
+    forms_ok = {"N00": [{"form": "pata"}], "L01": [{"form": "patani"}]}
+    steps_ok = [
+        {"branch_id": "N00->L01", "tag": "AFFIX", "affix": "-ni", "affects_citation": True},
+        {"branch_id": "N00->L01", "tag": "FUSION", "affects_citation": True},
+    ]
+    _attach_branch_form_previews(steps_ok, forms_ok, branch_map)
+    assert steps_ok[0]["before_form"] == "pata" and steps_ok[0]["after_form"] == "pata-ni"
+    assert steps_ok[1]["before_form"] == "pata-ni" and steps_ok[1]["after_form"] == "patani"
+
+    # 2. S12: Raw trace edges for tone_drift (SUB) & tone_loss (DEL) promote to TONE_DRIFT / TONE_LOSS badges.
+    bdir = tmp_path / "s12_badge_test"
+    shutil.copytree(golden_bundle_dir, bdir)
+    events_path = bdir / "truth" / "events.json"
+    traces_path = bdir / "truth" / "derivation_traces.json"
+    ev_data = json.loads(events_path.read_text(encoding="utf-8"))
+    tr_data = json.loads(traces_path.read_text(encoding="utf-8"))
+
+    ev_data["events"].extend(
+        [
+            {
+                "event_id": "EVT_TDRIFT_EDGE",
+                "branch_id": "N01->L01",
+                "step_order": 5,
+                "time_from_root_ky": 1.6,
+                "event_kind": "tone_drift",
+                "affected_concept_ids": ["CONCEPT_004"],
+                "affected_form_ids": ["F_L01_CONCEPT_004"],
+                "details": {"mechanism": "contour_drift"},
+            },
+            {
+                "event_id": "EVT_TLOSS_EDGE",
+                "branch_id": "N01->L01",
+                "step_order": 6,
+                "time_from_root_ky": 1.9,
+                "event_kind": "tone_loss",
+                "affected_concept_ids": ["CONCEPT_004"],
+                "affected_form_ids": ["F_L01_CONCEPT_004"],
+                "details": {"mechanism": "tonoexodus"},
+            },
+        ]
+    )
+    tr_data["edges"].extend(
+        [
+            {
+                "edge_id": "EDGE_TDRIFT_1",
+                "branch_id": "N01->L01",
+                "event_id": "EVT_TDRIFT_EDGE",
+                "tag": "SUB",
+                "source_form_id": "F_L01_CONCEPT_004",
+                "target_form_id": "F_L01_CONCEPT_004",
+                "source_tone_ids": ["T1"],
+                "target_tone_ids": ["T1"],
+                "note": "tone_drift:B:⁵⁵>⁵³",
+            },
+            {
+                "edge_id": "EDGE_TLOSS_1",
+                "branch_id": "N01->L01",
+                "event_id": "EVT_TLOSS_EDGE",
+                "tag": "DEL",
+                "source_form_id": "F_L01_CONCEPT_004",
+                "target_form_id": "F_L01_CONCEPT_004",
+                "source_tone_ids": ["T1"],
+                "target_tone_ids": [],
+                "note": "tonoexodus: tone H (⁵) lost",
+            },
+        ]
+    )
+    events_path.write_text(json.dumps(ev_data, ensure_ascii=False), encoding="utf-8")
+    traces_path.write_text(json.dumps(tr_data, ensure_ascii=False), encoding="utf-8")
+
+    payload_s12 = extract_family_view_payload(bdir)
+    c4_steps = [s for s in payload_s12["derivation_steps"]["CONCEPT_004"] if s["branch_id"] == "N01->L01"]
+    tdrift_step = next(s for s in c4_steps if s["event_id"] == "EVT_TDRIFT_EDGE")
+    tloss_step = next(s for s in c4_steps if s["event_id"] == "EVT_TLOSS_EDGE")
+    assert tdrift_step["tag"] == "TONE_DRIFT"
+    assert tloss_step["tag"] == "TONE_LOSS"
+    assert not tloss_step["summary"].startswith("tonoexodus:")
+
+    # Clean onset register split formatting (no raw ASCII '->')
+    onset_summary, _, _ = _parse_single_note("onset register split -> B1 (⁵⁵)", "TRANSPHON")
+    assert "->" not in onset_summary
+
+    # 3. S13: Root-first _infer_leaf_slice_roles on `mola-ru` and `sa³³ma³³-ni` -> ['root', 'suffix']
+    mola_slices = [
+        {"start": 1, "end": 4, "etymon": "ETY_ROOT_008"},
+        {"start": 6, "end": 7, "etymon": "ETY_AFF_008"},
+    ]
+    _infer_leaf_slice_roles(["m", "o", "l", "a", "-", "r", "u"], mola_slices)
+    assert [sl["role"] for sl in mola_slices] == ["root", "suffix"]
+
+    sama_slices = [
+        {"start": 1, "end": 6, "etymon": "COG_007"},
+        {"start": 8, "end": 9, "etymon": "COG_099"},
+    ]
+    _infer_leaf_slice_roles(["s", "a", "³³", "m", "a", "³³", "-", "n", "i"], sama_slices)
+    assert [sl["role"] for sl in sama_slices] == ["root", "suffix"]
+
+    # Golden fixture has 0 no-root leaf forms in both full and blind modes
+    golden_payload = extract_family_view_payload(golden_bundle_dir)
+    for cid, by_node in golden_payload["forms"].items():
+        for nid, flist in by_node.items():
+            for frec in flist:
+                roles = [sl["role"] for sl in frec["slices"]]
+                assert "root" in roles, f"Missing root role on {cid}/{nid}: {roles}"
+
+
+def test_v02_b7_s13_geo_pan_wiring_and_zero_cladogram_collisions(golden_bundle_dir: Path) -> None:
+    """B7/S13: Persistent #sp-geo-wrap pan/wheel wiring + 0 cladogram collisions verified in JSC."""
+    from conlang_cognate_generation.viz.html_renderer import _APP_SCRIPT_JS
+
+    payload = extract_family_view_payload(golden_bundle_dir)
+    html_text = render_family_inspector_html(payload, antigravity_ui=True)
+
+    # B7: pan & wheel listeners bound once on persistent #sp-geo-wrap with pointer capture
+    assert "geoWrap.dataset.panWired === '1'" in html_text
+    assert "geoWrap.setPointerCapture(ev.pointerId)" in html_text
+    assert "geoWrap.addEventListener('wheel'" in html_text
+
+    jsc = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+    if not jsc.is_file():
+        return
+
+    import tempfile
+
+    # Run JSC harness testing:
+    # (a) B7: continuous multi-tick pointer drag on #sp-geo-wrap keeps updating geoPanX/geoPanY
+    #     even as innerHTML is replaced on every tick, and wheel calls updateGeoSvgOnly without error.
+    # (b) S13: buildCladogramSvg produces 0 text-text / text-branch / text-dot collisions on
+    #     SYNTH_GOLDEN_001, a crowded short-branch chain, and a 5-way polytomy.
+    harness = r"""
+    const fsSrc = read(APP_JS_PATH);
+    const payloadObj = JSON.parse(read(PAYLOAD_PATH));
+
+    // Extract pure buildCladogramSvg & wireGeoPanZoom helpers via instrumented IIFE mock DOM
+    const listeners = {};
+    const wrapEl = {
+      id: 'sp-geo-wrap',
+      dataset: {},
+      style: {},
+      classList: { add() {}, remove() {}, toggle() {} },
+      innerHTML: '<svg id="sp-geo-svg" viewBox="0 0 640 520"></svg>',
+      captured: null,
+      setPointerCapture(id) { this.captured = id; },
+      releasePointerCapture(id) { if (this.captured === id) this.captured = null; },
+      hasPointerCapture(id) { return this.captured === id; },
+      addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+      querySelectorAll() { return []; },
+      querySelector(sel) {
+        if (sel === '#sp-geo-svg') return {
+          getBoundingClientRect() { return { width: 640, height: 520, left: 0, top: 0 }; },
+          style: {},
+        };
+        return null;
+      },
+      getBoundingClientRect() { return { width: 640, height: 520, left: 0, top: 0 }; },
+    };
+
+    // Instrument the app script to expose state, wireGeoPanZoom, and buildCladogramSvg
+    const exposed = fsSrc.replace(
+      "  boot();",
+      "  globalThis.__SP_TEST__ = { state, wireGeoPanZoom, buildCladogramSvg, updateGeoSvgOnly };"
+    );
+    globalThis.window = globalThis;
+    globalThis.getComputedStyle = function() {
+      return { getPropertyValue() { return '#3b82f6'; } };
+    };
+    globalThis.document = {
+      getElementById(id) {
+        if (id === 'sp-geo-wrap') return wrapEl;
+        return null;
+      },
+      querySelectorAll() { return []; },
+      addEventListener() {},
+      documentElement: { style: { setProperty() {} } },
+    };
+    globalThis.addEventListener = function() {};
+    eval(exposed);
+
+    const api = globalThis.__SP_TEST__;
+    api.state.data = { families: [payloadObj] };
+    api.state.familyIdx = 0;
+    api.state.geoZoom = 2.0;
+    api.state.geoPanX = 0;
+    api.state.geoPanY = 0;
+
+    // B7 test: wire once, pointerdown, 3 pointermove ticks (each rewrites wrapEl.innerHTML), pointerup
+    api.wireGeoPanZoom(payloadObj);
+    if (wrapEl.dataset.panWired !== '1') throw new Error('panWired not set');
+    const downFn = (listeners['pointerdown'] || [])[0];
+    const moveFn = (listeners['pointermove'] || [])[0];
+    const upFn = (listeners['pointerup'] || [])[0];
+    const wheelFn = (listeners['wheel'] || [])[0];
+    if (!downFn || !moveFn || !upFn || !wheelFn) throw new Error('Missing geo pan/wheel listeners');
+
+    downFn({ button: 0, pointerId: 7, clientX: 100, clientY: 100, target: { closest: () => null }, preventDefault() {} });
+    if (wrapEl.captured !== 7) throw new Error('Pointer capture not acquired on #sp-geo-wrap');
+    moveFn({ pointerId: 7, clientX: 130, clientY: 120 });
+    const pan1X = api.state.geoPanX;
+    moveFn({ pointerId: 7, clientX: 170, clientY: 140 });
+    const pan2X = api.state.geoPanX;
+    moveFn({ pointerId: 7, clientX: 210, clientY: 160 });
+    const pan3X = api.state.geoPanX;
+    upFn({ pointerId: 7 });
+    if (!(pan1X !== 0 && pan2X !== pan1X && pan3X !== pan2X)) {
+      throw new Error('B7 drag stalled across innerHTML re-renders: ' + [pan1X, pan2X, pan3X].join(','));
+    }
+    const zBefore = api.state.geoZoom;
+    wheelFn({ deltaY: -100, preventDefault() {} });
+    if (!(api.state.geoZoom > zBefore)) throw new Error('B7 wheel zoom failed');
+
+    // S13 test: parse rendered SVG <text> boxes and verify 0 text-text overlaps on golden + short-branch + 5-way polytomy
+    function checkCladoOverlaps(fam, label) {
+      const svg = api.buildCladogramSvg(fam, fam.tree.root_depth_ky || 3.0);
+      const textRe = /<text\b([^>]*)>([^<]*)<\/text>/g;
+      const boxes = [];
+      let m;
+      while ((m = textRe.exec(svg)) !== null) {
+        const attrs = m[1];
+        const txt = m[2].replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+        const xm = /\bx="([^"]+)"/.exec(attrs);
+        const ym = /\by="([^"]+)"/.exec(attrs);
+        if (!xm || !ym) continue;
+        const x = parseFloat(xm[1]);
+        const y = parseFloat(ym[1]);
+        const fsM = /font-size="([^"]+)"/.exec(attrs);
+        const fs = fsM ? parseFloat(fsM[1]) : 11;
+        const anchorM = /text-anchor="([^"]+)"/.exec(attrs);
+        const anchor = anchorM ? anchorM[1] : 'start';
+        const w = txt.length * fs * 0.56;
+        const h = fs * 1.05;
+        let x1 = x;
+        if (anchor === 'middle') x1 = x - w / 2;
+        else if (anchor === 'end') x1 = x - w;
+        boxes.push({ txt, x1, y1: y - h * 0.85, x2: x1 + w, y2: y + h * 0.15 });
+      }
+      for (let i = 0; i < boxes.length; i++) {
+        for (let j = i + 1; j < boxes.length; j++) {
+          const a = boxes[i], b = boxes[j];
+          const ox = Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1);
+          const oy = Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1);
+          if (ox > 0.5 && oy > 0.5) {
+            throw new Error('Cladogram text overlap in ' + label + ': ' + a.txt + ' vs ' + b.txt);
+          }
+        }
+      }
+    }
+
+    checkCladoOverlaps(payloadObj, 'SYNTH_GOLDEN_001');
+
+    // Synthetic 5-way polytomy
+    const polyFam = {
+      tree: {
+        root_id: 'N00',
+        root_depth_ky: 3.0,
+        nodes: [
+          { id: 'N00', is_root: true, is_leaf: false, t_start_ky: 0, t_end_ky: 0, y_order: 2.0 },
+          { id: 'L01', is_root: false, is_leaf: true, t_start_ky: 0, t_end_ky: 3.0, y_order: 0.0 },
+          { id: 'L02', is_root: false, is_leaf: true, t_start_ky: 0, t_end_ky: 3.0, y_order: 1.0 },
+          { id: 'L03', is_root: false, is_leaf: true, t_start_ky: 0, t_end_ky: 3.0, y_order: 2.0 },
+          { id: 'L04', is_root: false, is_leaf: true, t_start_ky: 0, t_end_ky: 3.0, y_order: 3.0 },
+          { id: 'L05', is_root: false, is_leaf: true, t_start_ky: 0, t_end_ky: 3.0, y_order: 4.0 },
+        ],
+        branches: ['L01','L02','L03','L04','L05'].map((lid) => ({
+          id: 'N00->' + lid, parent_id: 'N00', child_id: lid, t_start_ky: 0, t_end_ky: 3.0, rule_count: 4, is_terminal: true,
+        })),
+      },
+      loans: [],
+    };
+    checkCladoOverlaps(polyFam, '5-way-polytomy');
+
+    // Synthetic short-branch internal chain
+    const shortFam = {
+      tree: {
+        root_id: 'N00',
+        root_depth_ky: 4.0,
+        nodes: [
+          { id: 'N00', is_root: true, is_leaf: false, t_start_ky: 0, t_end_ky: 0, y_order: 1.5 },
+          { id: 'N01', is_root: false, is_leaf: false, t_start_ky: 0, t_end_ky: 0.15, y_order: 0.5 },
+          { id: 'N02', is_root: false, is_leaf: false, t_start_ky: 0.15, t_end_ky: 0.30, y_order: 1.0 },
+          { id: 'L01', is_root: false, is_leaf: true, t_start_ky: 0.15, t_end_ky: 4.0, y_order: 0.0 },
+          { id: 'L02', is_root: false, is_leaf: true, t_start_ky: 0.30, t_end_ky: 4.0, y_order: 1.0 },
+          { id: 'L03', is_root: false, is_leaf: true, t_start_ky: 0.30, t_end_ky: 4.0, y_order: 2.0 },
+          { id: 'L04', is_root: false, is_leaf: true, t_start_ky: 0, t_end_ky: 4.0, y_order: 3.0 },
+        ],
+        branches: [
+          { id: 'N00->N01', parent_id: 'N00', child_id: 'N01', t_start_ky: 0, t_end_ky: 0.15, rule_count: 1, is_terminal: false },
+          { id: 'N01->L01', parent_id: 'N01', child_id: 'L01', t_start_ky: 0.15, t_end_ky: 4.0, rule_count: 3, is_terminal: true },
+          { id: 'N01->N02', parent_id: 'N01', child_id: 'N02', t_start_ky: 0.15, t_end_ky: 0.30, rule_count: 2, is_terminal: false },
+          { id: 'N02->L02', parent_id: 'N02', child_id: 'L02', t_start_ky: 0.30, t_end_ky: 4.0, rule_count: 5, is_terminal: true },
+          { id: 'N02->L03', parent_id: 'N02', child_id: 'L03', t_start_ky: 0.30, t_end_ky: 4.0, rule_count: 6, is_terminal: true },
+          { id: 'N00->L04', parent_id: 'N00', child_id: 'L04', t_start_ky: 0, t_end_ky: 4.0, rule_count: 4, is_terminal: true },
+        ],
+      },
+      loans: [],
+    };
+    checkCladoOverlaps(shortFam, 'short-branch-chain');
+    print('OK_B7_S13');
+    """
+
+    with tempfile.TemporaryDirectory() as td:
+        app_p = Path(td) / "app.js"
+        pay_p = Path(td) / "payload.json"
+        app_p.write_text(_APP_SCRIPT_JS, encoding="utf-8")
+        pay_p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        script = (
+            f"const APP_JS_PATH = {str(app_p)!r};\n"
+            f"const PAYLOAD_PATH = {str(pay_p)!r};\n"
+            + harness
+        )
+        res = subprocess.run([str(jsc), "-e", script], capture_output=True, text=True)
+        assert res.returncode == 0, f"JSC B7/S13 harness failed:\nstdout={res.stdout}\nstderr={res.stderr}"
+        assert "OK_B7_S13" in res.stdout
+

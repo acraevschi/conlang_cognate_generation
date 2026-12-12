@@ -243,46 +243,105 @@ def _parse_segment_slice(slice_str: str, n_tokens: int) -> tuple[int, int]:
     return 1, max(1, n_tokens)
 
 
+def _is_affix_etymon(etymon: str) -> bool:
+    return (
+        "_AFF_" in etymon
+        or "_AFFIX_" in etymon
+        or etymon.startswith("AFF_")
+        or etymon.startswith("AFFIX_")
+    )
+
+
+def _is_redup_etymon(etymon: str) -> bool:
+    return "_REDUP" in etymon or etymon.startswith("REDUP")
+
+
 def _infer_leaf_slice_roles(
     tokens: list[str],
     slices: list[dict[str, Any]],
     *,
     truth_slice_roles: Mapping[tuple[int, int], str] | None = None,
 ) -> None:
-    """Populate `role` on each leaf morpheme slice using paradigm truth or boundary tokens."""
+    """Populate `role` on each leaf morpheme slice using paradigm truth, etymon hints, or boundary tokens."""
     if not slices:
         return
-    for idx, sl in enumerate(slices):
-        start = sl["start"]
-        end = sl["end"]
-        if truth_slice_roles and (start, end) in truth_slice_roles:
-            sl["role"] = truth_slice_roles[(start, end)]
-            continue
-        if len(slices) == 1:
-            sl["role"] = "root"
-            continue
-        left_tok = tokens[start - 2] if start >= 2 and start - 2 < len(tokens) else None
-        right_tok = tokens[end] if end < len(tokens) else None
-        if left_tok == "-":
-            sl["role"] = "suffix"
-        elif right_tok == "-":
-            sl["role"] = "prefix"
-        elif right_tok == "+" or (left_tok == "+" and idx == 0):
-            sl["role"] = "compound_stem"
-        elif left_tok == "+":
-            sl["role"] = "root"
+    if len(slices) == 1:
+        sl = slices[0]
+        if truth_slice_roles and (sl["start"], sl["end"]) in truth_slice_roles:
+            sl["role"] = truth_slice_roles[(sl["start"], sl["end"])]
         else:
-            # Fused compound or multi-morph form without explicit boundary:
-            # match SynthPhylo convention (first slice compound_stem when 2+ stems).
-            etymon = str(sl.get("etymon") or "")
-            if "_AFF_" in etymon or etymon.startswith("AFF_"):
-                sl["role"] = "prefix" if idx == 0 else "suffix"
-            elif "_REDUP" in etymon:
-                sl["role"] = "reduplicant"
-            elif idx == 0 and len(slices) >= 2:
-                sl["role"] = "compound_stem"
+            sl["role"] = "root"
+        return
+
+    truth_assigned: set[int] = set()
+    root_idx: int | None = None
+    for idx, sl in enumerate(slices):
+        key = (sl["start"], sl["end"])
+        if truth_slice_roles and key in truth_slice_roles:
+            sl["role"] = truth_slice_roles[key]
+            truth_assigned.add(idx)
+            if sl["role"] == "root" and root_idx is None:
+                root_idx = idx
+
+    if len(truth_assigned) == len(slices):
+        return
+
+    def _left_tok(sl: Mapping[str, Any]) -> str | None:
+        s = sl["start"]
+        return tokens[s - 2] if s >= 2 and s - 2 < len(tokens) else None
+
+    def _right_tok(sl: Mapping[str, Any]) -> str | None:
+        e = sl["end"]
+        return tokens[e] if e < len(tokens) else None
+
+    def _seg_len(sl: Mapping[str, Any]) -> int:
+        s, e = max(1, sl["start"]), min(len(tokens), sl["end"])
+        return sum(1 for tok in tokens[s - 1 : e] if not is_chao_tone_token(tok) and not is_boundary_token(tok))
+
+    affix_flags = [_is_affix_etymon(str(sl.get("etymon") or "")) for sl in slices]
+    redup_flags = [_is_redup_etymon(str(sl.get("etymon") or "")) for sl in slices]
+
+    if root_idx is None:
+        root_cands = [
+            i for i in range(len(slices))
+            if i not in truth_assigned and not affix_flags[i] and not redup_flags[i]
+        ]
+        if root_cands:
+            has_hyphen = any(_left_tok(sl) == "-" or _right_tok(sl) == "-" for sl in slices)
+            if any(affix_flags) or not has_hyphen:
+                # Truth affix etymons distinguish roots from affixes, or there are no '-' boundaries
+                # (compound/fused stems): SynthPhylo's right-headed convention makes the last stem 'root'.
+                root_idx = root_cands[-1]
             else:
-                sl["role"] = "root"
+                # Blind mode with '-' boundaries and no etymon hints:
+                # prefer a right-hand compound head ('+' on left), otherwise longest segment slice (tie -> earliest).
+                plus_heads = [i for i in root_cands if _left_tok(slices[i]) == "+"]
+                if plus_heads:
+                    root_idx = plus_heads[-1]
+                else:
+                    root_idx = max(root_cands, key=lambda i: (_seg_len(slices[i]), -i))
+        else:
+            root_idx = 0
+
+    for idx, sl in enumerate(slices):
+        if idx in truth_assigned:
+            continue
+        if idx == root_idx:
+            sl["role"] = "root"
+        elif redup_flags[idx]:
+            sl["role"] = "reduplicant"
+        elif affix_flags[idx]:
+            sl["role"] = "prefix" if idx < root_idx else "suffix"
+        else:
+            lt = _left_tok(sl)
+            rt = _right_tok(sl)
+            if lt == "+" or rt == "+":
+                sl["role"] = "compound_stem"
+            elif lt == "-" or rt == "-":
+                sl["role"] = "prefix" if idx < root_idx else "suffix"
+            else:
+                # Fused multi-stem form without explicit boundary tokens
+                sl["role"] = "compound_stem"
 
 
 def _extract_concept_id_from_form_id(form_id: str, known_concepts: set[str]) -> str | None:
@@ -293,6 +352,542 @@ def _extract_concept_id_from_form_id(form_id: str, known_concepts: set[str]) -> 
         if cid in form_id:
             return cid
     return None
+
+
+def _extract_any_concept_token(form_id: str) -> str | None:
+    match = re.search(r"(CONCEPT_\d+|POOL_\d+)", form_id)
+    return match.group(1) if match else None
+
+
+_COMMON_PARADIGM_CELL_IDS: tuple[str, ...] = (
+    "citation",
+    "nom_sg",
+    "acc_sg",
+    "gen_sg",
+    "loc_sg",
+    "dat_sg",
+    "ins_sg",
+    "abl_sg",
+    "voc_sg",
+    "obl_sg",
+    "erg_sg",
+    "abs_sg",
+    "nom_pl",
+    "acc_pl",
+    "gen_pl",
+    "loc_pl",
+    "dat_pl",
+    "ins_pl",
+    "abl_pl",
+    "obl_pl",
+    "erg_pl",
+    "abs_pl",
+    "prs_1sg",
+    "prs_2sg",
+    "prs_3sg",
+    "prs_1pl",
+    "prs_2pl",
+    "prs_3pl",
+    "pst_1sg",
+    "pst_2sg",
+    "pst_3sg",
+    "pst_1pl",
+    "pst_2pl",
+    "pst_3pl",
+    "fut_1sg",
+    "fut_2sg",
+    "fut_3sg",
+    "imp_2sg",
+    "inf",
+    "ptcp",
+    "attr",
+    "pred",
+    "pfv",
+)
+
+_LEIPZIG_CELL_LABELS: dict[str, str] = {
+    "citation": "CITATION",
+    "nom_sg": "NOM.SG",
+    "acc_sg": "ACC.SG",
+    "gen_sg": "GEN.SG",
+    "loc_sg": "LOC.SG",
+    "dat_sg": "DAT.SG",
+    "ins_sg": "INS.SG",
+    "abl_sg": "ABL.SG",
+    "voc_sg": "VOC.SG",
+    "obl_sg": "OBL.SG",
+    "erg_sg": "ERG.SG",
+    "abs_sg": "ABS.SG",
+    "nom_pl": "NOM.PL",
+    "acc_pl": "ACC.PL",
+    "gen_pl": "GEN.PL",
+    "loc_pl": "LOC.PL",
+    "dat_pl": "DAT.PL",
+    "ins_pl": "INS.PL",
+    "abl_pl": "ABL.PL",
+    "obl_pl": "OBL.PL",
+    "erg_pl": "ERG.PL",
+    "abs_pl": "ABS.PL",
+    "prs_1sg": "1SG.PRS",
+    "prs_2sg": "2SG.PRS",
+    "prs_3sg": "3SG.PRS",
+    "prs_1pl": "1PL.PRS",
+    "prs_2pl": "2PL.PRS",
+    "prs_3pl": "3PL.PRS",
+    "pst_1sg": "1SG.PST",
+    "pst_2sg": "2SG.PST",
+    "pst_3sg": "3SG.PST",
+    "pst_1pl": "1PL.PST",
+    "pst_2pl": "2PL.PST",
+    "pst_3pl": "3PL.PST",
+    "fut_1sg": "1SG.FUT",
+    "fut_2sg": "2SG.FUT",
+    "fut_3sg": "3SG.FUT",
+    "imp_2sg": "2SG.IMP",
+    "inf": "INF",
+    "ptcp": "PTCP",
+    "attr": "ATTR",
+    "pred": "PRED",
+    "pfv": "PFV",
+}
+
+
+def _leipzig_cell_label(cell_id: str) -> str:
+    low = (cell_id or "").strip().lower()
+    if low in _LEIPZIG_CELL_LABELS:
+        return _LEIPZIG_CELL_LABELS[low]
+    return low.replace("_", ".").upper() if low else "CELL"
+
+
+def _extract_cell_id_from_form_id(
+    form_id: str,
+    known_cells: Sequence[str] = (),
+) -> str | None:
+    """Identify the paradigm cell ID embedded in a raw or mutated form ID."""
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for c in known_cells:
+        cs = str(c).strip()
+        if cs and cs not in seen:
+            seen.add(cs)
+            candidates.append(cs)
+    for c in _COMMON_PARADIGM_CELL_IDS:
+        if c not in seen:
+            seen.add(c)
+            candidates.append(c)
+    candidates.sort(key=lambda s: (-len(s), s))
+    for cell_id in candidates:
+        if re.search(rf"(?:^|_){re.escape(cell_id)}(?:$|_)", form_id):
+            return cell_id
+    return None
+
+
+def _is_citation_form_id(
+    form_id: str,
+    citation_form_ids: set[str],
+    citation_cell_id: str | None,
+    known_cells: Sequence[str] = (),
+) -> bool:
+    """Return True if ``form_id`` is a citation form (including mid-branch mutated IDs)."""
+    if not form_id:
+        return False
+    if form_id in citation_form_ids:
+        return True
+    cell = _extract_cell_id_from_form_id(form_id, known_cells)
+    if citation_cell_id:
+        if cell is not None:
+            return cell == citation_cell_id
+        if re.search(rf"(?:^|_){re.escape(citation_cell_id)}(?:$|_)", form_id):
+            return True
+        # No cell suffix at all on a form in an isolating/single-cell setup
+        return len(known_cells) <= 1
+    if cell is not None:
+        return cell in ("citation", "nom_sg", "prs_3sg")
+    return True
+
+
+_CLADE_AFFIX_RE = re.compile(r"^clade_(suffix|prefix|infix):([^:]+)(?::added=.*)?$")
+_RULE_NOTE_RE = re.compile(r"^R_[^:]+:(.+)$")
+_LOAN_NOTE_RE = re.compile(r"^loan:(.+)$")
+_POOL_SHIFT_RE = re.compile(r"^pool_shift:([^->]+)->([^:]+)(?::etymon=.*)?$")
+_COMPOUND_SIDE_RE = re.compile(r"^compound_(left|right):([^:]+)(?::.*)?$")
+_LEVELING_RE = re.compile(r"^paradigm_leveling:([^:]+):from_(.+)$")
+_CIT_SHIFT_RE = re.compile(r"^citation_shift:([^->]+)->(.+)$")
+_TONE_DRIFT_RE = re.compile(r"^tone_drift:([^->]+)->([^(]+)\(([^)]+)\)$")
+_TONE_LOSS_RE = re.compile(r"^tone_loss(?::\s*(.*))?$", re.IGNORECASE)
+_TONOEXODUS_RE = re.compile(r"^tonoexodus(?::\s*(.*))?$", re.IGNORECASE)
+_EPENTHESIS_AFTER_RE = re.compile(r"^Ø\s*>\s*(\S+)\s+after\s+(\S+)$")
+_EPENTHESIS_BEFORE_RE = re.compile(r"^Ø\s*>\s*(\S+)\s+before\s+(\S+)$")
+_GOLDSMITH_REDOCK_RE = re.compile(r"^Goldsmith floating tone \S+ redocked (\S+) onto \S+$")
+_COAL_TONE_RE = re.compile(r"^coalesced tone merge .+ -> (\S+)$")
+
+
+def _parse_single_note(raw: str, tag: str) -> tuple[str, str | None, str | None]:
+    """Parse one raw derivation edge note into ``(human_summary, affix_opt, rule_dsl_opt)``."""
+    text = (raw or "").strip()
+    if not text:
+        return "", None, None
+
+    m = _CLADE_AFFIX_RE.match(text)
+    if m:
+        kind, segs = m.group(1), m.group(2)
+        if kind == "suffix":
+            return f"Suffixation: + -{segs} (clade innovation)", f"-{segs}", None
+        if kind == "prefix":
+            return f"Prefixation: {segs}- + (clade innovation)", f"{segs}-", None
+        return f"Infixation: -{segs}- (clade innovation)", f"-{segs}-", None
+
+    m = _RULE_NOTE_RE.match(text)
+    if m:
+        shift = m.group(1).strip().replace(">", " > ")
+        shift = re.sub(r"\s+", " ", shift)
+        return f"Sound change: {shift}", None, shift
+
+    m = _EPENTHESIS_AFTER_RE.match(text)
+    if m:
+        sym, ctx = m.group(1), m.group(2)
+        return f"Epenthesis: Ø > {sym} / {ctx} _", None, f"Ø > {sym} / {ctx} _"
+
+    m = _EPENTHESIS_BEFORE_RE.match(text)
+    if m:
+        sym, ctx = m.group(1), m.group(2)
+        return f"Epenthesis: Ø > {sym} / _ {ctx}", None, f"Ø > {sym} / _ {ctx}"
+
+    m = _LOAN_NOTE_RE.match(text)
+    if m:
+        kv: dict[str, str] = {}
+        for part in m.group(1).split(":"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                kv[k.strip()] = v.strip()
+        donor = kv.get("donor") or "contact lineage"
+        cryptic = kv.get("cryptic", "").lower() == "true"
+        mode = kv.get("mode", "")
+        nativized = kv.get("nativized", "0")
+        qualifiers: list[str] = []
+        if cryptic:
+            qualifiers.append("cryptic")
+        if mode:
+            qualifiers.append(mode)
+        desc = f"Borrowed from {donor}"
+        if qualifiers:
+            desc += f" ({' '.join(qualifiers)} loan)"
+        if nativized.isdigit() and int(nativized) > 0:
+            desc += f", {nativized} nativization rule(s)"
+        return desc, None, None
+
+    if _POOL_SHIFT_RE.match(text):
+        return "Semantic shift (lexical replacement from latent pool)", None, None
+
+    m = _COMPOUND_SIDE_RE.match(text)
+    if m:
+        return f"Compounding (stem from {m.group(2)})", None, None
+
+    if text.startswith("fresh_coinage:"):
+        return "Fresh lexical coinage", None, None
+
+    m = _LEVELING_RE.match(text)
+    if m:
+        cell_lbl = _leipzig_cell_label(m.group(2))
+        return f"Analogical leveling (modeled on {cell_lbl})", None, None
+
+    if text.startswith("compound_leveling_from_simplex:"):
+        return "Analogical leveling from simplex stem", None, None
+
+    m = _CIT_SHIFT_RE.match(text)
+    if m:
+        old_lbl = _leipzig_cell_label(m.group(1))
+        new_lbl = _leipzig_cell_label(m.group(2))
+        return f"Citation form shift: {old_lbl} → {new_lbl}", None, None
+
+    if text.startswith("reduplication:"):
+        mode = text.split(":", 1)[1].replace("_", " ")
+        return f"Reduplication ({mode})", None, None
+
+    if text.startswith("fused_boundaries:"):
+        syms = text.split(":", 1)[1]
+        return f"Morpheme boundary fusion ({syms} boundary lost)", None, None
+
+    m = _TONE_DRIFT_RE.match(text)
+    if m:
+        return f"Tonal drift: {m.group(1)} → {m.group(2)} ({m.group(3)})", None, None
+
+    m = _TONOEXODUS_RE.match(text)
+    if m:
+        detail = (m.group(1) or "").strip()
+        if detail and "S_F_" not in detail and "F_" not in detail:
+            return f"Tone loss (tonoexodus): {detail.replace('_', ' ')}", None, None
+        return "Tone loss (tonoexodus)", None, None
+
+    m = _TONE_LOSS_RE.match(text)
+    if m:
+        detail = (m.group(1) or "").strip()
+        if detail and "S_F_" not in detail and "F_" not in detail:
+            return f"Tone loss ({detail.replace('_', ' ')})", None, None
+        return "Tone loss (tonoexodus)", None, None
+
+    m = _GOLDSMITH_REDOCK_RE.match(text)
+    if m:
+        return f"Floating tone re-docked ({m.group(1)})", None, None
+
+    m = _COAL_TONE_RE.match(text)
+    if m:
+        return f"Tone coalescence → {m.group(1)}", None, None
+
+    if text.startswith("sporadic:"):
+        kind = text.split(":", 1)[1].replace("_", " ")
+        return f"Sporadic sound change ({kind})", None, None
+
+    if text.startswith("leaf_transcription:"):
+        slip = text.split(":", 1)[1].replace(":", " · ").replace("_", " ")
+        return f"Transcription noise ({slip})", None, None
+
+    if text.startswith("lexical_diffusion_skip:"):
+        return "Lexical diffusion exception (form unchanged)", None, None
+
+    if text.startswith("coda ") and "-> tone " in text:
+        body = text[len("coda "):].replace(" -> ", " → ")
+        return "Coda tonogenesis: -" + body, None, None
+    if text.startswith("voiced onset ") and "-> register " in text:
+        body = text[len("voiced onset "):].replace(" -> ", " → ")
+        return "Onset registrogenesis: " + body, None, None
+    if text.startswith("onset register split -> "):
+        body = text[len("onset register split -> "):].replace(" -> ", " → ")
+        return f"Onset register split → {body}", None, None
+    if text.startswith("onset devoicing "):
+        return "Onset devoicing: " + text[len("onset devoicing "):], None, None
+    if text.startswith("tone-box merger "):
+        return "Tonal merger: " + text[len("tone-box merger "):], None, None
+    if text.startswith("contour drift "):
+        return "Contour drift: " + text[len("contour drift "):], None, None
+    if text.startswith("vowel harmony "):
+        return "Vowel harmony" + text[len("vowel harmony"):], None, None
+    if text.startswith("metathesis "):
+        return "Metathesis: " + text[len("metathesis "):], None, None
+    if text.endswith(" > Ø"):
+        return f"Deletion: {text}", None, text
+    if " + " in text and " > " in text:
+        return f"Coalescence: {text}", None, text
+    if " > " in text:
+        prefix = "Phonological split" if tag == "SPLIT" else "Sound change"
+        return f"{prefix}: {text}", None, text
+
+    # Strip any trailing raw SegSlot IDs if an unknown machine string appears
+    cleaned = re.sub(r":added=S_F_[^\s;]+", "", text)
+    return cleaned, None, None
+
+
+def _summarize_derivation_step(
+    tag: str,
+    raw_notes: Sequence[str],
+    rule_dsl: str | None,
+) -> tuple[str, str | None, str | None]:
+    """Summarize one collapsed derivation step into ``(summary, affix_opt, rule_dsl_opt)``."""
+    # Special handling when multiple compound_left / compound_right edges collapsed together
+    if tag == "COMPOUND" and raw_notes:
+        stems: list[str] = []
+        for rn in raw_notes:
+            m = _COMPOUND_SIDE_RE.match(rn.strip())
+            if m and m.group(2) not in stems:
+                stems.append(m.group(2))
+        if stems:
+            return f"Compounding: {' + '.join(stems)}", None, rule_dsl
+
+    summaries: list[str] = []
+    affix_out: str | None = None
+    dsl_out = rule_dsl
+    for rn in raw_notes:
+        s, aff, dsl_hint = _parse_single_note(rn, tag)
+        if s and s not in summaries:
+            summaries.append(s)
+        if aff and not affix_out:
+            affix_out = aff
+        if dsl_hint and not dsl_out:
+            dsl_out = dsl_hint
+
+    if summaries:
+        return "; ".join(summaries[:3]), affix_out, dsl_out
+
+    if dsl_out:
+        return f"Sound change: {dsl_out}", affix_out, dsl_out
+
+    fallback_by_tag = {
+        "SUB": "Sound change",
+        "DEL": "Segment deletion",
+        "INS": "Segment epenthesis",
+        "COAL": "Segment coalescence",
+        "SPLIT": "Phonological split",
+        "META": "Metathesis",
+        "TRANSPHON": "Tonogenesis / transphonologization",
+        "TONOGENESIS": "Tonogenesis",
+        "TONE_DRIFT": "Tonal drift",
+        "TONE_LOSS": "Tone loss (tonoexodus)",
+        "COMP_LEN": "Compensatory lengthening",
+        "REDOCK": "Tone re-docking",
+        "FUSION": "Morpheme boundary fusion",
+        "AFFIX": "Affixation",
+        "COMPOUND": "Compounding",
+        "REDUP": "Reduplication",
+        "ANALOGY": "Analogical leveling",
+        "CITATION_SHIFT": "Citation form shift",
+        "SEM_SHIFT": "Semantic shift",
+        "LOAN": "Lexical borrowing",
+        "NOISE": "Transcription noise",
+        "SOUND_CHANGE": "Sound change",
+    }
+    return fallback_by_tag.get(tag, tag.replace("_", " ").title()), affix_out, dsl_out
+
+
+_TONE_META_KEYS: tuple[str, ...] = (
+    "tone_regime",
+    "tone_domain",
+    "affix_tone_policy",
+    "sandhi_regime",
+)
+
+
+def _extract_node_tone_meta(
+    nid: str,
+    proto_lexicons: Mapping[str, Any],
+    manifest: Mapping[str, Any],
+) -> dict[str, str]:
+    """Extract optional v0.2 lineage tone metadata gracefully (empty dict on older bundles)."""
+    meta: dict[str, str] = {}
+
+    def _merge_dict(src: Any) -> None:
+        if not isinstance(src, Mapping):
+            return
+        for k in _TONE_META_KEYS:
+            if k not in meta and src.get(k) not in (None, ""):
+                meta[k] = str(src[k]).strip().lower()
+
+    # 1. Per-node structured maps in proto_lexicons.json
+    for map_key in ("node_tone_metadata", "node_prosody", "node_tone_profiles"):
+        nmap = proto_lexicons.get(map_key)
+        if isinstance(nmap, Mapping):
+            _merge_dict(nmap.get(nid))
+
+    # 2. Per-node flat maps in proto_lexicons.json (e.g., node_tone_regimes[nid])
+    flat_map_keys = (
+        ("node_tone_regimes", "tone_regime"),
+        ("node_tone_domains", "tone_domain"),
+        ("node_affix_tone_policies", "affix_tone_policy"),
+        ("node_sandhi_regimes", "sandhi_regime"),
+    )
+    for map_key, field_key in flat_map_keys:
+        if field_key in meta:
+            continue
+        nmap = proto_lexicons.get(map_key)
+        if isinstance(nmap, Mapping) and nmap.get(nid) not in (None, ""):
+            meta[field_key] = str(nmap[nid]).strip().lower()
+
+    # 3. Dict-valued node_inventories[nid] if a v0.2 export nests tone metadata there
+    raw_inv = (proto_lexicons.get("node_inventories") or {}).get(nid)
+    if isinstance(raw_inv, Mapping):
+        _merge_dict(raw_inv)
+
+    # 4. Family-level config_snapshot fallback (when blind_mode=False or config present)
+    cfg = manifest.get("config_snapshot")
+    if isinstance(cfg, Mapping):
+        for sub_key in ("prosody", "tone", "phonology"):
+            _merge_dict(cfg.get(sub_key))
+        _merge_dict(cfg)
+
+    return meta
+
+
+def _strip_tones_and_boundaries(text: str) -> str:
+    return re.sub(r"[¹²³⁴⁵+\-\s]", "", text or "")
+
+
+_PREVIEW_TRAILING_TAGS: frozenset[str] = frozenset(
+    {"TONOGENESIS", "TRANSPHON", "TONE_DRIFT", "TONE_LOSS", "FUSION", "REDOCK"}
+)
+
+
+def _attach_branch_form_previews(
+    steps: list[dict[str, Any]],
+    forms_by_node: Mapping[str, Sequence[Mapping[str, Any]]],
+    branch_by_id: Mapping[str, Mapping[str, Any]],
+) -> None:
+    """Attach conservative before/after form hints on branch steps when deterministically valid."""
+    by_branch: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for st in steps:
+        by_branch[st["branch_id"]].append(st)
+
+    for bid, bsteps in by_branch.items():
+        brec = branch_by_id.get(bid)
+        if not brec:
+            continue
+        p_forms = forms_by_node.get(brec["parent_id"]) or []
+        c_forms = forms_by_node.get(brec["child_id"]) or []
+        if not p_forms or not c_forms:
+            continue
+        p_form = str(p_forms[0].get("form") or "")
+        c_form = str(c_forms[0].get("form") or "")
+        if not p_form or not c_form:
+            continue
+
+        # Only attach previews to steps that touch the citation form
+        cit_steps = [s for s in bsteps if s.get("affects_citation", True)]
+        if not cit_steps:
+            continue
+
+        if len(cit_steps) == 1:
+            if p_form != c_form:
+                cit_steps[0]["before_form"] = p_form
+                cit_steps[0]["after_form"] = c_form
+            continue
+
+        # Multi-step deterministic preview strictly limited to leading AFFIX step(s)
+        # followed by at most one tone/boundary-only trailing step whose segments match c_form.
+        affix_end = 0
+        while affix_end < len(cit_steps) and cit_steps[affix_end]["tag"] == "AFFIX":
+            affix_end += 1
+        if affix_end == 0:
+            continue
+        trailing = cit_steps[affix_end:]
+        if len(trailing) > 1:
+            continue
+        if trailing and trailing[0]["tag"] not in _PREVIEW_TRAILING_TAGS:
+            continue
+
+        cur = p_form
+        affix_previews: list[tuple[dict[str, Any], str, str]] = []
+        valid = True
+        for st in cit_steps[:affix_end]:
+            aff = st.get("affix")
+            if not aff or (len(aff) >= 2 and aff.startswith("-") and aff.endswith("-")):
+                valid = False
+                break
+            if aff.startswith("-"):
+                nxt = f"{cur}{aff}"
+            elif aff.endswith("-"):
+                nxt = f"{aff}{cur}"
+            else:
+                nxt = f"{cur}-{aff}"
+            affix_previews.append((st, cur, nxt))
+            cur = nxt
+
+        if not valid:
+            continue
+        if _strip_tones_and_boundaries(cur) != _strip_tones_and_boundaries(c_form):
+            continue
+        if not trailing and cur.replace("-", "").replace("+", "") != c_form:
+            continue
+
+        for st, b_form, a_form in affix_previews:
+            st["before_form"] = b_form
+            st["after_form"] = a_form
+        if trailing:
+            t_st = trailing[0]
+            if t_st["tag"] == "FUSION":
+                if cur != c_form:
+                    t_st["before_form"] = cur
+                    t_st["after_form"] = c_form
+            elif cur.replace("-", "").replace("+", "") != c_form:
+                t_st["before_form"] = cur
+                t_st["after_form"] = c_form
 
 
 def _slices_from_blind_paradigm_tokens(
@@ -538,23 +1133,60 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
             "island_jump": ij,
         }
 
-    inventories: dict[str, list[str]] = {
-        str(k): [str(tok) for tok in v]
-        for k, v in (proto_lexicons.get("node_inventories") or {}).items()
-    }
+    inventories: dict[str, list[str]] = {}
+    for k, v in (proto_lexicons.get("node_inventories") or {}).items():
+        if isinstance(v, Mapping):
+            raw_segs = v.get("phonemes") or v.get("segments") or v.get("inventory") or []
+            inventories[str(k)] = [str(tok) for tok in raw_segs]
+        else:
+            inventories[str(k)] = [str(tok) for tok in (v or ())]
+
     tone_realizations: dict[str, dict[str, str]] = {
         str(k): {str(tk): str(tv) for tk, tv in v.items()}
         for k, v in (proto_lexicons.get("node_tone_realizations") or {}).items()
         if v
     }
 
+    # Propagate island-resident status down the tree while keeping branch["island_jump"]
+    # strictly for the jump branch itself.
+    is_island_cache: dict[str, bool] = {}
+
+    def _compute_is_island(nid: str) -> bool:
+        if nid in is_island_cache:
+            return is_island_cache[nid]
+        nrec = node_by_id.get(nid)
+        if not nrec:
+            is_island_cache[nid] = False
+            return False
+        geo = geo_by_node.get(nid)
+        branch_jump = bool(geo.get("island_jump", False)) if geo else False
+        pid = nrec.get("parent_id")
+        parent_island = _compute_is_island(pid) if pid else False
+        val = bool(branch_jump or parent_island)
+        is_island_cache[nid] = val
+        return val
+
+    family_tone_meta: dict[str, str] = {}
     for node in tree["nodes"]:
         nid = node["id"]
         geo = geo_by_node.get(nid)
         if geo:
             node["geo"] = geo
+        node["is_island"] = _compute_is_island(nid)
         node["inventory"] = inventories.get(nid, [])
         node["tones"] = tone_realizations.get(nid, {})
+        tmeta = _extract_node_tone_meta(nid, proto_lexicons, manifest)
+        if tmeta:
+            node["tone_meta"] = tmeta
+            for mk, mv in tmeta.items():
+                if mk == "tone_regime":
+                    _rank = {"atonal": 0, "simple": 1, "complex": 2}
+                    cur = family_tone_meta.get(mk)
+                    if cur is None or _rank.get(mv, 0) > _rank.get(cur, 0):
+                        family_tone_meta[mk] = mv
+                elif mk not in family_tone_meta or family_tone_meta[mk] in ("none", "atonal", ""):
+                    if mv not in ("none", "atonal", "") or mk not in family_tone_meta:
+                        family_tone_meta[mk] = mv
 
     # Phoneme classes
     phoneme_classes = [
@@ -630,7 +1262,7 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
 
     # Events + loans + per-form event badges
     events_compact: list[dict[str, Any]] = []
-    event_time_by_id: dict[str, tuple[float, int, str | None]] = {}
+    event_time_by_id: dict[str, tuple[float, int, str | None, str]] = {}
     loans_list: list[dict[str, Any]] = []
     branch_event_counts: dict[str, int] = defaultdict(int)
     branch_loan_counts: dict[str, int] = defaultdict(int)
@@ -651,17 +1283,19 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
         core_concepts = [c for c in raw_concepts if c in known_concepts]
         raw_forms = [str(f) for f in (ev.get("affected_form_ids") or [])]
 
-        event_time_by_id[eid] = (time_ky, step_order, str(rid) if rid else None)
+        event_time_by_id[eid] = (time_ky, step_order, str(rid) if rid else None, kind.lower())
         branch_event_counts[bid] += 1
 
         # Determine recipient node from branch_id
         recipient = bid.split("->", 1)[1] if "->" in bid else bid
 
         # Keep core events + all phonological/tonal/borrowing/morphology branch events
-        keep_event = bool(core_concepts) or kind in (
+        kind_lower = kind.lower()
+        keep_event = bool(core_concepts) or kind_lower in (
             "sound_change",
             "tonogenesis",
             "tone_drift",
+            "tone_loss",
             "borrowing",
             "morphology",
         )
@@ -989,50 +1623,128 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
             }
         )
 
-    # Derivation steps per concept (compacted across slots within same event/form/tag)
+    # Track citation cell IDs per (node_id, concept_id) and known cells per concept
+    citation_cell_by_node_concept: dict[tuple[str, str], str] = {}
+    known_cells_by_concept: dict[str, list[str]] = defaultdict(list)
+    for cid, pdata in paradigms_by_concept.items():
+        for cell_id in pdata.get("cells_order") or ():
+            if cell_id not in known_cells_by_concept[cid]:
+                known_cells_by_concept[cid].append(cell_id)
+        for nid, ndata in (pdata.get("by_node") or {}).items():
+            cc = str(ndata.get("citation_cell_id") or "").strip()
+            if cc:
+                citation_cell_by_node_concept[(nid, cid)] = cc
+
+    # Derivation steps per concept (collapsed across slots & paradigm cells within same event/tag)
     # Build lookup from form_id -> concept_id using all known citation forms + regex
     form_to_concept: dict[str, str] = {}
     citation_form_ids: set[str] = set()
+    for pf in proto_lexicons.get("proto_forms") or []:
+        cid = str(pf.get("concept_id") or "")
+        nid = str(pf.get("node_id") or "")
+        cc = str(pf.get("cell_id") or "").strip()
+        if cid in known_concepts and nid and cc:
+            citation_cell_by_node_concept.setdefault((nid, cid), cc)
+            if cc not in known_cells_by_concept[cid]:
+                known_cells_by_concept[cid].append(cc)
+
     for cid, by_node in forms_by_concept.items():
-        for flist in by_node.values():
+        for nid, flist in by_node.items():
             for f in flist:
                 form_to_concept[f["form_id"]] = cid
                 form_to_concept[f["truth_form_id"]] = cid
                 citation_form_ids.add(f["form_id"])
                 citation_form_ids.add(f["truth_form_id"])
+                if (nid, cid) not in citation_cell_by_node_concept:
+                    inferred_cell = _extract_cell_id_from_form_id(
+                        f["truth_form_id"], known_cells_by_concept.get(cid, ())
+                    )
+                    if inferred_cell:
+                        citation_cell_by_node_concept[(nid, cid)] = inferred_cell
 
-    _ALWAYS_KEEP_TAGS = frozenset(
-        {"ANALOGY", "CITATION_SHIFT", "LOAN", "SEM_SHIFT", "NOISE", "COMPOUND", "FUSION", "AFFIX", "REDUP"}
+    default_citation_cell_by_concept: dict[str, str | None] = {}
+    for cid in concept_order:
+        counts: dict[str, int] = defaultdict(int)
+        for (_, c_key), cc in citation_cell_by_node_concept.items():
+            if c_key == cid and cc:
+                counts[cc] += 1
+        if counts:
+            default_citation_cell_by_concept[cid] = max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+        else:
+            default_citation_cell_by_concept[cid] = None
+
+    _MILESTONE_KEEP_TAGS = frozenset(
+        {
+            "ANALOGY",
+            "CITATION_SHIFT",
+            "LOAN",
+            "SEM_SHIFT",
+            "NOISE",
+            "COMPOUND",
+            "TONOGENESIS",
+            "TONE_DRIFT",
+            "TONE_LOSS",
+        }
     )
 
     event_time_sorted = sorted(
         event_time_by_id.items(),
         key=lambda kv: (-len(kv[0]), kv[0]),
     )
-    grouped_steps: dict[tuple[str, str, str, str, str, str], dict[str, Any]] = {}
+    donated_to_compounds: dict[str, set[str]] = defaultdict(set)
+    grouped_steps: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+
     for edge in traces_file.get("edges") or []:
         tag = str(edge["tag"])
         if tag == "COPY":
             continue
         src_fid = str(edge["source_form_id"])
         dst_fid = str(edge["target_form_id"])
-        if tag not in _ALWAYS_KEEP_TAGS and src_fid not in citation_form_ids and dst_fid not in citation_form_ids:
-            continue
-        cid = (
-            form_to_concept.get(dst_fid)
-            or form_to_concept.get(src_fid)
-            or _extract_concept_id_from_form_id(dst_fid, known_concepts)
-            or _extract_concept_id_from_form_id(src_fid, known_concepts)
-        )
-        if cid is None:
+
+        # Target-first concept ownership resolution: NEVER fall back to src_cid before parsing dst_fid!
+        dst_cid = form_to_concept.get(dst_fid) or _extract_concept_id_from_form_id(dst_fid, known_concepts)
+        src_cid = form_to_concept.get(src_fid) or _extract_concept_id_from_form_id(src_fid, known_concepts)
+
+        if tag == "COMPOUND":
+            if dst_cid is not None:
+                if src_cid is not None and dst_cid != src_cid:
+                    # Donor stem contributed to another concept's compound: attach ONLY to dst_cid
+                    donated_to_compounds[src_cid].add(dst_cid)
+                cid = dst_cid
+            else:
+                dst_raw_tok = _extract_any_concept_token(dst_fid)
+                if dst_raw_tok is not None and dst_raw_tok != src_cid:
+                    # Compound targets a non-core / latent-pool concept; do not leak into src_cid
+                    continue
+                cid = src_cid
+        else:
+            cid = dst_cid or src_cid
+
+        if cid is None or cid not in known_concepts:
             continue
 
         bid = str(edge["branch_id"])
         eid = str(edge["event_id"])
         note = edge.get("note")
+        parent_nid = bid.split("->", 1)[0] if "->" in bid else ""
+        recipient = bid.split("->", 1)[1] if "->" in bid else bid
+
+        known_cells = known_cells_by_concept.get(cid, ())
+        cit_cell_dst = citation_cell_by_node_concept.get((recipient, cid)) or default_citation_cell_by_concept.get(cid)
+        cit_cell_src = (
+            citation_cell_by_node_concept.get((parent_nid, cid))
+            or cit_cell_dst
+            or default_citation_cell_by_concept.get(cid)
+        )
+
+        is_cit_dst = _is_citation_form_id(dst_fid, citation_form_ids, cit_cell_dst, known_cells)
+        is_cit_src = _is_citation_form_id(src_fid, citation_form_ids, cit_cell_src, known_cells)
+        edge_affects_citation = bool(is_cit_dst or is_cit_src)
+        cell_dst = _extract_cell_id_from_form_id(dst_fid, known_cells)
+        cell_src = _extract_cell_id_from_form_id(src_fid, known_cells)
+        edge_cell = cell_dst or cell_src
 
         # Update paradigm/concept badges from exact derivation tags too
-        recipient = bid.split("->", 1)[1] if "->" in bid else bid
         if tag in ("ANALOGY", "CITATION_SHIFT"):
             if cid in paradigms_by_concept and recipient in paradigms_by_concept[cid]["by_node"]:
                 cur_b = set(paradigms_by_concept[cid]["by_node"][recipient]["badges"])
@@ -1044,51 +1756,251 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
                     if tag not in f["badges"]:
                         f["badges"] = sorted(set(f["badges"]) | {tag})
 
-        # Look up time/step_order from event_id (note: golden fixture appends _<form_id> to event_id)
+        # Look up time/step_order/event_kind from event_id (note: golden fixture appends _<form_id> to event_id)
         ev_info = event_time_by_id.get(eid)
+        matched_eid = eid
         if ev_info is None:
             # Match longest candidate event_id on an underscore boundary to avoid EVT_1/EVT_10 collisions
             for cand_eid, info in event_time_sorted:
                 if eid.startswith(cand_eid + "_"):
                     ev_info = info
+                    matched_eid = cand_eid
                     break
-        time_ky, step_order, rule_id = ev_info if ev_info else (0.0, 0, None)
+        time_ky, step_order, rule_id, event_kind = ev_info if ev_info else (0.0, 0, None, "")
         if time_ky == 0.0 and bid in branch_by_id:
             time_ky = round(0.5 * (branch_by_id[bid]["t_start_ky"] + branch_by_id[bid]["t_end_ky"]), 4)
 
-        gkey = (cid, bid, eid, tag, src_fid, dst_fid)
+        # Promote v0.2 engine tone_drift (SUB) and tone_loss (DEL) edges to dedicated tonal tags
+        if event_kind == "tone_drift" and tag == "SUB":
+            tag = "TONE_DRIFT"
+        elif event_kind == "tone_loss" and tag == "DEL":
+            tag = "TONE_LOSS"
+
+        # Collapse multi-cell paradigm events sharing (cid, bid, eid, tag) into ONE step
+        gkey = (cid, bid, eid, tag)
+        slot_inc = max(1, len(edge.get("source_slot_ids") or []), len(edge.get("target_slot_ids") or []))
         existing = grouped_steps.get(gkey)
         if existing is None:
             grouped_steps[gkey] = {
                 "concept_id": cid,
                 "branch_id": bid,
                 "event_id": eid,
+                "base_event_id": matched_eid,
                 "time_ky": time_ky,
                 "step_order": step_order,
                 "tag": tag,
                 "src_form": src_fid,
                 "dst_form": dst_fid,
                 "notes": [str(note)] if note else [],
-                "n_slots": max(1, len(edge.get("source_slot_ids") or []), len(edge.get("target_slot_ids") or [])),
+                "n_slots": slot_inc,
                 "rule_dsl": rule_dsl_by_id.get(rule_id) if rule_id else None,
+                "affected_cells": [edge_cell] if edge_cell else [],
+                "affects_citation": edge_affects_citation,
+                "_has_cit_pair": edge_affects_citation,
             }
         else:
-            existing["n_slots"] += max(
-                1, len(edge.get("source_slot_ids") or []), len(edge.get("target_slot_ids") or [])
-            )
-            if note and str(note) not in existing["notes"] and len(existing["notes"]) < 4:
+            existing["n_slots"] += slot_inc
+            if edge_cell and edge_cell not in existing["affected_cells"]:
+                existing["affected_cells"].append(edge_cell)
+            if edge_affects_citation:
+                existing["affects_citation"] = True
+                if not existing["_has_cit_pair"]:
+                    existing["src_form"] = src_fid
+                    existing["dst_form"] = dst_fid
+                    existing["_has_cit_pair"] = True
+            if note and str(note) not in existing["notes"] and len(existing["notes"]) < 6:
                 existing["notes"].append(str(note))
 
+    # Attach quiet donated_to_compounds metadata to donor concepts
+    for src_cid, targets in donated_to_compounds.items():
+        if src_cid in concept_meta and targets:
+            concept_meta[src_cid]["donated_to_compounds"] = sorted(targets)
+
     derivation_steps_by_concept: dict[str, list[dict[str, Any]]] = {cid: [] for cid in concept_order}
+    covered_event_keys: set[tuple[str, str, str]] = set()
     for rec in grouped_steps.values():
         cid = rec.pop("concept_id")
-        notes = rec.pop("notes")
-        rec["note"] = "; ".join(notes) if notes else None
+        raw_notes = rec.pop("notes")
+        base_eid = rec.pop("base_event_id")
+        rec.pop("_has_cit_pair", None)
+        tag = rec["tag"]
+
+        # Keep citation-affecting steps + paradigm/lexical milestone tags
+        if not rec["affects_citation"] and tag not in _MILESTONE_KEEP_TAGS:
+            continue
+
+        raw_note = "; ".join(raw_notes) if raw_notes else None
+        summary_str, affix_val, resolved_dsl = _summarize_derivation_step(tag, raw_notes, rec["rule_dsl"])
+        rec["rule_dsl"] = resolved_dsl
+        rec["summary"] = summary_str
+        rec["raw_note"] = raw_note
+        rec["note"] = summary_str
+        if affix_val:
+            rec["affix"] = affix_val
+
+        # Order affected_cells consistently with paradigm cells_order when available
+        c_order = known_cells_by_concept.get(cid, ())
+        if c_order and rec["affected_cells"]:
+            rank = {c: i for i, c in enumerate(c_order)}
+            rec["affected_cells"].sort(key=lambda c: (rank.get(c, 999), c))
+
         derivation_steps_by_concept[cid].append(rec)
+        covered_event_keys.add((cid, rec["branch_id"], rec["event_id"]))
+        covered_event_keys.add((cid, rec["branch_id"], base_eid))
+
+    # Synthesize missing event-level steps (tonogenesis, tone_drift, tone_loss, sound_change) from events.json
+    _SYNTH_KIND_TO_TAG = {
+        "tonogenesis": "TONOGENESIS",
+        "tone_drift": "TONE_DRIFT",
+        "tone_loss": "TONE_LOSS",
+        "sound_change": "SOUND_CHANGE",
+    }
+    for ev in events_file.get("events") or []:
+        kind_lower = str(ev.get("event_kind") or "").lower()
+        if kind_lower not in _SYNTH_KIND_TO_TAG:
+            continue
+        eid = str(ev["event_id"])
+        bid = str(ev["branch_id"])
+        time_ky = _round_opt(ev.get("time_from_root_ky"), 4) or 0.0
+        if time_ky == 0.0 and bid in branch_by_id:
+            time_ky = round(0.5 * (branch_by_id[bid]["t_start_ky"] + branch_by_id[bid]["t_end_ky"]), 4)
+        step_order = int(ev.get("step_order", 0))
+        rid = str(ev["rule_id"]) if ev.get("rule_id") else None
+        rule_dsl = rule_dsl_by_id.get(rid) if rid else None
+        details = dict(ev.get("details") or {})
+        recipient = bid.split("->", 1)[1] if "->" in bid else bid
+
+        raw_concepts = [str(c) for c in (ev.get("affected_concept_ids") or [])]
+        raw_forms = [str(f) for f in (ev.get("affected_form_ids") or [])]
+
+        forms_by_cid: dict[str, list[str]] = defaultdict(list)
+        for fid in raw_forms:
+            fcid = form_to_concept.get(fid) or _extract_concept_id_from_form_id(fid, known_concepts)
+            if fcid and fcid in known_concepts:
+                forms_by_cid[fcid].append(fid)
+
+        target_cids: list[str] = []
+        seen_cids: set[str] = set()
+        for c in raw_concepts:
+            if c in known_concepts and c not in seen_cids:
+                seen_cids.add(c)
+                target_cids.append(c)
+        for c in forms_by_cid:
+            if c not in seen_cids:
+                seen_cids.add(c)
+                target_cids.append(c)
+
+        synth_tag = _SYNTH_KIND_TO_TAG[kind_lower]
+        tr_map = tone_realizations.get(recipient) or {}
+
+        for cid in target_cids:
+            if (cid, bid, eid) in covered_event_keys:
+                continue
+            cid_forms = forms_by_cid.get(cid, [])
+            known_cells = known_cells_by_concept.get(cid, ())
+            cit_cell = (
+                citation_cell_by_node_concept.get((recipient, cid))
+                or default_citation_cell_by_concept.get(cid)
+            )
+            cit_forms = [
+                fid for fid in cid_forms if _is_citation_form_id(fid, citation_form_ids, cit_cell, known_cells)
+            ]
+
+            # For sound_change, only synthesize if a citation form was affected (or no form IDs were logged)
+            if kind_lower == "sound_change" and cid_forms and not cit_forms:
+                continue
+            # For tonal events, skip if specific forms were logged for cid and none touch citation
+            if kind_lower in ("tonogenesis", "tone_drift", "tone_loss") and cid_forms and not cit_forms:
+                continue
+
+            affected_cells: list[str] = []
+            for fid in cid_forms:
+                ec = _extract_cell_id_from_form_id(fid, known_cells)
+                if ec and ec not in affected_cells:
+                    affected_cells.append(ec)
+            if known_cells and affected_cells:
+                rank = {c: i for i, c in enumerate(known_cells)}
+                affected_cells.sort(key=lambda c: (rank.get(c, 999), c))
+
+            # Build clean linguistic summary
+            if synth_tag == "TONOGENESIS":
+                mech = str(details.get("mechanism") or details.get("trigger") or "").lower()
+                reg_str = (
+                    ", ".join(f"{k} {v}" for k, v in list(tr_map.items())[:4])
+                    if tr_map
+                    else ""
+                )
+                if "onset" in mech or "registr" in mech or (rule_dsl and "VOICED" in rule_dsl.upper()):
+                    lead = "Onset-conditioned registrogenesis"
+                elif "coda" in mech or "laryngeal" in mech:
+                    lead = "Coda-conditioned tonogenesis"
+                else:
+                    lead = "Tonogenesis"
+                summary_str = (
+                    f"{lead} — acquires contrastive tones ({reg_str})"
+                    if reg_str
+                    else f"{lead} — syllables acquire contrastive tones"
+                )
+            elif synth_tag == "TONE_DRIFT":
+                mech = str(details.get("mechanism") or details.get("operation") or "").replace("_", " ").strip()
+                reg_str = (
+                    ", ".join(f"{k} {v}" for k, v in list(tr_map.items())[:4])
+                    if tr_map
+                    else ""
+                )
+                if mech and reg_str:
+                    summary_str = f"Tonal drift ({mech}) — system: {reg_str}"
+                elif mech:
+                    summary_str = f"Tonal drift ({mech})"
+                elif reg_str:
+                    summary_str = f"Tonal drift — contour shift ({reg_str})"
+                else:
+                    summary_str = "Tonal drift / contour shift"
+            elif synth_tag == "TONE_LOSS":
+                mech = str(details.get("mechanism") or details.get("reason") or "").replace("_", " ").strip()
+                summary_str = (
+                    f"Tone loss / tonoexodus ({mech})"
+                    if mech
+                    else "Tone loss (tonoexodus) — contrastive tones neutralize"
+                )
+            else:
+                summary_str = f"Sound change: {rule_dsl}" if rule_dsl else "Sound change"
+
+            primary_fid = (cit_forms[0] if cit_forms else (cid_forms[0] if cid_forms else ""))
+            raw_detail_str = (
+                f"{kind_lower}:" + ",".join(f"{k}={v}" for k, v in details.items() if v is not None)
+                if details
+                else kind_lower
+            )
+            derivation_steps_by_concept[cid].append(
+                {
+                    "branch_id": bid,
+                    "event_id": eid,
+                    "time_ky": time_ky,
+                    "step_order": step_order,
+                    "tag": synth_tag,
+                    "src_form": primary_fid,
+                    "dst_form": primary_fid,
+                    "n_slots": 1,
+                    "rule_dsl": rule_dsl,
+                    "summary": summary_str,
+                    "raw_note": raw_detail_str,
+                    "note": summary_str,
+                    "affected_cells": affected_cells,
+                    "affects_citation": True,
+                    "synthesized": True,
+                }
+            )
+            covered_event_keys.add((cid, bid, eid))
 
     for cid in derivation_steps_by_concept:
         derivation_steps_by_concept[cid].sort(
             key=lambda s: (s["time_ky"], s["step_order"], s["branch_id"], s["tag"], s["dst_form"])
+        )
+        _attach_branch_form_previews(
+            derivation_steps_by_concept[cid],
+            forms_by_concept[cid],
+            branch_by_id,
         )
 
     # Identifiability Oracle (compacted)
@@ -1266,6 +2178,7 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
             "validated_target_rate": validated_rate,
             "underdetermined_rate": underdetermined_rate,
             "has_paradigms": bool(paradigms_by_concept) or bool(cldf_paradigms_rows),
+            **({"tone_meta": family_tone_meta} if family_tone_meta else {}),
         },
         "tree": tree,
         "geography_domain": {"radius": geo_radius},
