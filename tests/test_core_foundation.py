@@ -47,6 +47,7 @@ from conlang_cognate_generation.schemas import (
     ORACLE_SCHEMA_VERSION,
     PHONEME_CLASSES_SCHEMA_VERSION,
     TRUTH_SCHEMA_VERSION,
+    AffixTonePolicy,
     BorrowingConfig,
     BoundarySlot,
     BranchRulesTruthFile,
@@ -58,6 +59,7 @@ from conlang_cognate_generation.schemas import (
     EdgeTag,
     EvaluationRegime,
     EvaluationView,
+    EventKind,
     EventsTruthFile,
     GenerationManifest,
     GeographyRateConfig,
@@ -93,16 +95,20 @@ from conlang_cognate_generation.schemas import (
     ProtoFormTruth,
     ProtoLexiconTruthFile,
     RuleFamily,
+    SandhiRegime,
     SegSlot,
     SimulationConfig,
     SimulationEventTruth,
     TargetValidity,
     ToneAuto,
+    ToneDomain,
+    ToneRegime,
     TreeConfig,
     ViewSliceSummary,
     ViewValidityRecord,
     WordForm,
     export_json_schemas,
+    sample_open_simulation_config,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1012,3 +1018,205 @@ def test_schema_remediation_regressions_b3_b12_s5_s22() -> None:
     # rng.py: branch_generator explicitly rejects None branch_id at runtime
     with pytest.raises(ValueError):
         SeedHierarchy(0).branch_generator("sound_change", None)  # type: ignore[arg-type]
+
+
+def test_v02_open_preset_and_dynamic_config_sampler() -> None:
+    assert PresetName.OPEN == "open"
+    cfg_a = SimulationConfig.from_preset("open", seed=123)
+    cfg_b = sample_open_simulation_config(seed=123)
+    assert cfg_a == cfg_b
+    assert cfg_a.preset is PresetName.OPEN
+    assert cfg_a.prosody_tone.initial_tone_mode == "prior"
+    assert cfg_a.prosody_tone.initial_tonal is False
+    assert cfg_a.phonology.rule_rate_per_ky == pytest.approx(3.5)
+    assert cfg_a.phonology.rule_rate_sigma_log == pytest.approx(0.35)
+    assert cfg_a.phonology.natural_class_rule_probability == pytest.approx(0.45)
+    assert cfg_a.phonology.dirichlet_concentration == pytest.approx(0.5)
+    assert cfg_a.phonology.clade_dirichlet_drift_kappa == pytest.approx(15.0)
+    assert cfg_a.phonology.target_word_length_segments == pytest.approx(5.0)
+    assert cfg_a.geography_rate.piecewise_rate_epoch_ky == pytest.approx(1.25)
+    assert cfg_a.lexicon.prefer_stable_core_for_small_lexicons is True
+    assert cfg_a.borrowing.shared_turnover_coupling == pytest.approx(0.70)
+    assert SimulationConfig.model_validate_json(cfg_a.model_dump_json()) == cfg_a
+
+    # Continuous Layer-1 sampling spans morphology, stress, and geography without hard locks
+    profiles = set()
+    stresses = set()
+    radii = set()
+    for s in range(1, 41):
+        c = sample_open_simulation_config(seed=s)
+        profiles.add(c.morphology.profile)
+        stresses.add(c.prosody_tone.stress_system)
+        radii.add(c.geography_rate.domain_radius)
+    assert profiles == {
+        MorphologyProfile.ISOLATING,
+        MorphologyProfile.AGGLUTINATIVE,
+        MorphologyProfile.FUSIONAL,
+    }
+    assert len(stresses) >= 4
+    assert len(radii) >= 20
+
+
+def test_v02_tone_enums_and_prosody_backward_compatibility(tmp_path: Path) -> None:
+    assert {r.value for r in ToneRegime} == {"atonal", "simple", "complex"}
+    assert {d.value for d in ToneDomain} == {
+        "none",
+        "word_culminative",
+        "word_melody",
+        "syllable_privative",
+        "omnisyllabic_contour",
+    }
+    assert {p.value for p in AffixTonePolicy} == {"toneless", "stem_spread", "default_low", "polar"}
+    assert {s.value for s in SandhiRegime} == {
+        "none",
+        "meeussen_left",
+        "meeussen_right",
+        "right_dominant",
+        "left_dominant",
+    }
+    assert EventKind.TONE_LOSS == "tone_loss"
+
+    # SimulationEventTruth accepts both EventKind.TONE_LOSS and literal "tone_loss"
+    ev_enum = SimulationEventTruth(
+        event_id="EV_TL_1",
+        branch_id="N0->N1",
+        step_order=1,
+        time_from_root_ky=1.2,
+        event_kind=EventKind.TONE_LOSS,
+    )
+    ev_str = SimulationEventTruth(
+        event_id="EV_TL_1",
+        branch_id="N0->N1",
+        step_order=1,
+        time_from_root_ky=1.2,
+        event_kind="tone_loss",
+    )
+    assert ev_enum == ev_str
+    assert SimulationEventTruth.model_validate_json(ev_enum.model_dump_json()) == ev_enum
+
+    # ProtoLexiconTruthFile optional node_tone_regimes / node_tone_domains
+    pf = ProtoLexiconTruthFile(
+        family_id="FAM_TONE",
+        dataset_id="FAM_TONE",
+        root_node_id="N0",
+        newick="(L1:1.0,L2:1.0)N0;",
+        node_tone_regimes={"N0": ToneRegime.SIMPLE, "L1": ToneRegime.ATONAL},
+        node_tone_domains={"N0": ToneDomain.WORD_CULMINATIVE, "L1": ToneDomain.NONE},
+    )
+    assert ProtoLexiconTruthFile.model_validate_json(pf.model_dump_json()) == pf
+
+    # Bare ProsodyToneConfig() stays atonal by default with unified CTMC defaults
+    bare = ProsodyToneConfig()
+    assert bare.initial_tone_mode == "atonal"
+    assert bare.initial_tonal is False
+    assert bare.initial_tone_count == 0
+    assert bare.base_coda_tonogenesis_rate_per_ky == pytest.approx(0.036)
+    assert bare.base_denovo_registrogenesis_rate_per_ky == pytest.approx(0.014)
+    assert bare.base_secondary_split_rate_per_ky == pytest.approx(0.075)
+    assert bare.base_tone_drift_rate_per_ky == pytest.approx(0.20)
+    assert bare.base_tone_merger_rate_per_ky == pytest.approx(0.095)
+    assert bare.base_tonoexodus_rate_per_ky == pytest.approx(0.032)
+    assert bare.base_direct_tone_collapse_rate_per_ky == pytest.approx(0.005)
+    assert bare.enforce_ocp_and_sandhi is True
+    assert bare.enforce_checked_syllable_licensing is True
+    assert bare.enforce_contour_crowding_simplification is True
+    assert bare.keep_reduced_presyllables_toneless is True
+
+    # Legacy initial_tonal=True <-> initial_tone_mode sync + JSON round-trip
+    legacy_simple = ProsodyToneConfig(initial_tonal=True, initial_tone_count=2)
+    assert legacy_simple.initial_tone_mode == "simple"
+    assert legacy_simple.initial_tonal is True
+    assert ProsodyToneConfig.model_validate_json(legacy_simple.model_dump_json()) == legacy_simple
+
+    legacy_complex = ProsodyToneConfig(initial_tonal=True, initial_tone_count=4)
+    assert legacy_complex.initial_tone_mode == "complex"
+    assert legacy_complex.initial_tonal is True
+    assert ProsodyToneConfig.model_validate_json(legacy_complex.model_dump_json()) == legacy_complex
+
+    mode_simple = ProsodyToneConfig(initial_tone_mode="simple")
+    assert mode_simple.initial_tonal is True
+    assert mode_simple.initial_tone_count == 2
+    assert ProsodyToneConfig.model_validate_json(mode_simple.model_dump_json()) == mode_simple
+
+    mode_complex = ProsodyToneConfig(initial_tone_mode="complex")
+    assert mode_complex.initial_tonal is True
+    assert mode_complex.initial_tone_count == 4
+    assert ProsodyToneConfig.model_validate_json(mode_complex.model_dump_json()) == mode_complex
+
+    # Legacy zero & scaled probability mapping without double-scaling on JSON round-trip
+    zero_tone = ProsodyToneConfig(tonogenesis_probability=0.0, registrogenesis_probability=0.0)
+    assert zero_tone.base_coda_tonogenesis_rate_per_ky == 0.0
+    assert zero_tone.base_denovo_registrogenesis_rate_per_ky == 0.0
+    assert zero_tone.base_secondary_split_rate_per_ky == 0.0
+    assert ProsodyToneConfig.model_validate_json(zero_tone.model_dump_json()) == zero_tone
+
+    raised_tone = ProsodyToneConfig(tonogenesis_probability=0.80)
+    assert raised_tone.base_coda_tonogenesis_rate_per_ky == pytest.approx(0.144)
+    assert ProsodyToneConfig.model_validate_json(raised_tone.model_dump_json()) == raised_tone
+
+    explicit_override = ProsodyToneConfig(
+        tonogenesis_probability=0.0, base_coda_tonogenesis_rate_per_ky=0.05
+    )
+    assert explicit_override.base_coda_tonogenesis_rate_per_ky == pytest.approx(0.05)
+
+    # Contradictory explicit combinations raise ValidationError
+    with pytest.raises(ValidationError):
+        ProsodyToneConfig(initial_tone_mode="atonal", initial_tonal=True)
+    with pytest.raises(ValidationError):
+        ProsodyToneConfig(initial_tone_mode="complex", initial_tonal=False)
+
+    # Committed JSON schemas stay synchronized with Pydantic models
+    fresh = export_json_schemas(tmp_path / "fresh_schemas")
+    for name, fresh_path in fresh.items():
+        repo_schema_path = REPO_ROOT / "schemas" / f"{name}.schema.json"
+        assert repo_schema_path.exists()
+        assert json.loads(repo_schema_path.read_text(encoding="utf-8")) == json.loads(
+            fresh_path.read_text(encoding="utf-8")
+        )
+
+
+def test_v02_remediation_b5_s10_m4_prosody_config_validation_and_scaling() -> None:
+    """B5/S10/M4: live-quantile CTMC defaults, decoupled secondary split scaling, cross-field checks."""
+    from conlang_cognate_generation.schemas.config import _PRESET_BUILDERS
+
+    # B5: calibrated live-quantile tonogenesis precondition defaults
+    bare = ProsodyToneConfig()
+    assert bare.min_laryngeal_coda_load == pytest.approx(0.012)
+    assert bare.min_voiced_obstruent_onset_load == pytest.approx(0.03)
+
+    # M4: unreachable _preset_open removed from _PRESET_BUILDERS
+    assert PresetName.OPEN not in _PRESET_BUILDERS
+
+    # S10(a): decoupled base_secondary_split_rate_per_ky scaling on presets & direct overrides
+    iso = SimulationConfig.from_preset(PresetName.ICELANDIC_ISOLATE)
+    assert iso.prosody_tone.base_secondary_split_rate_per_ky == pytest.approx(0.015)
+    assert SimulationConfig.model_validate_json(iso.model_dump_json()) == iso
+
+    fus = SimulationConfig.from_preset(PresetName.FUSIONAL_PARADIGMATIC)
+    assert fus.prosody_tone.base_secondary_split_rate_per_ky == pytest.approx(0.020)
+    assert SimulationConfig.model_validate_json(fus.model_dump_json()) == fus
+
+    scaled = ProsodyToneConfig(
+        registrogenesis_probability=0.03,
+        base_denovo_registrogenesis_rate_per_ky=0.002,
+    )
+    assert scaled.base_secondary_split_rate_per_ky == pytest.approx(0.015)
+    assert ProsodyToneConfig.model_validate_json(scaled.model_dump_json()) == scaled
+
+    # S10(b): strict cross-field validation of (initial_tone_mode, initial_tone_count, initial_tone_domain)
+    invalid_combos = [
+        {"initial_tone_mode": "simple", "initial_tone_count": 8},
+        {"initial_tone_mode": "complex", "initial_tone_count": 2},
+        {"initial_tone_mode": "atonal", "initial_tone_count": 2},
+        {"initial_tone_mode": "prior", "initial_tone_count": 4},
+        {"initial_tone_mode": "atonal", "initial_tone_domain": ToneDomain.WORD_CULMINATIVE},
+        {"initial_tone_mode": "simple", "initial_tone_domain": ToneDomain.NONE},
+        {"initial_tone_mode": "simple", "initial_tone_domain": ToneDomain.OMNISYLLABIC_CONTOUR},
+        {"initial_tone_mode": "complex", "initial_tone_domain": ToneDomain.NONE},
+        {"initial_tone_mode": "complex", "initial_tone_domain": ToneDomain.WORD_CULMINATIVE},
+        {"initial_tone_mode": "complex", "initial_tone_domain": ToneDomain.SYLLABLE_PRIVATIVE},
+    ]
+    for kwargs in invalid_combos:
+        with pytest.raises(ValidationError):
+            ProsodyToneConfig(**kwargs)
+

@@ -50,12 +50,63 @@ class SynthPhyloModel(BaseModel):
 class PresetName(StrEnum):
     """Built-in typological and benchmark simulation presets."""
 
+    OPEN = "open"
     STANDARD = "standard"
     ICELANDIC_ISOLATE = "icelandic_isolate"
     TONAL_SINOSPHERE = "tonal_sinosphere"
     FUSIONAL_PARADIGMATIC = "fusional_paradigmatic"
     HIGH_CONTACT_SPRACHBUND = "high_contact_sprachbund"
     GOLDEN_FIXTURE = "golden_fixture"
+
+
+class ToneRegime(StrEnum):
+    """Three-state lineage tonal complexity regime (WALS 13A aligned)."""
+
+    ATONAL = "atonal"
+    SIMPLE = "simple"
+    COMPLEX = "complex"
+
+
+class ToneDomain(StrEnum):
+    """Prosodic domain governing which syllables carry lexical tone."""
+
+    NONE = "none"
+    WORD_CULMINATIVE = "word_culminative"
+    WORD_MELODY = "word_melody"
+    SYLLABLE_PRIVATIVE = "syllable_privative"
+    OMNISYLLABIC_CONTOUR = "omnisyllabic_contour"
+
+
+class AffixTonePolicy(StrEnum):
+    """Policy governing surface tone assignment on grammatical affixes."""
+
+    TONELESS = "toneless"
+    STEM_SPREAD = "stem_spread"
+    DEFAULT_LOW = "default_low"
+    POLAR = "polar"
+
+
+class SandhiRegime(StrEnum):
+    """Deterministic intra-word OCP and directional contour sandhi regime."""
+
+    NONE = "none"
+    MEEUSSEN_LEFT = "meeussen_left"
+    MEEUSSEN_RIGHT = "meeussen_right"
+    RIGHT_DOMINANT = "right_dominant"
+    LEFT_DOMINANT = "left_dominant"
+
+
+class EventKind(StrEnum):
+    """Chronological simulation event-ledger categories."""
+
+    SOUND_CHANGE = "sound_change"
+    TONOGENESIS = "tonogenesis"
+    TONE_DRIFT = "tone_drift"
+    TONE_LOSS = "tone_loss"
+    MORPHOLOGY = "morphology"
+    SEMANTIC_SHIFT = "semantic_shift"
+    BORROWING = "borrowing"
+    NOISE = "noise"
 
 
 class MorphologyProfile(StrEnum):
@@ -144,8 +195,10 @@ __all__ = [
     "PHONEME_CLASSES_SCHEMA_VERSION",
     "SAFE_IDENTIFIER_RE",
     "TRUTH_SCHEMA_VERSION",
+    "AffixTonePolicy",
     "EvaluationRegime",
     "EvaluationView",
+    "EventKind",
     "GoldEvidenceKind",
     "LoanCognacyMode",
     "MorphologyProfile",
@@ -158,8 +211,11 @@ __all__ = [
     "PosInt",
     "PresetName",
     "RuleFamily",
+    "SandhiRegime",
     "SynthPhyloModel",
     "TargetValidity",
+    "ToneDomain",
+    "ToneRegime",
     "UnitFloat",
     "validate_safe_identifier",
 ]

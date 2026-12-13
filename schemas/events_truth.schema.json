@@ -73,6 +73,7 @@
             "sound_change",
             "tonogenesis",
             "tone_drift",
+            "tone_loss",
             "morphology",
             "semantic_shift",
             "borrowing",

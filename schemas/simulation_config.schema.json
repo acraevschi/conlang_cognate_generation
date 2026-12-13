@@ -1,5 +1,16 @@
 {
   "$defs": {
+    "AffixTonePolicy": {
+      "description": "Policy governing surface tone assignment on grammatical affixes.",
+      "enum": [
+        "toneless",
+        "stem_spread",
+        "default_low",
+        "polar"
+      ],
+      "title": "AffixTonePolicy",
+      "type": "string"
+    },
     "BorrowingConfig": {
       "additionalProperties": false,
       "description": "ContacTrees contemporaneous horizontal borrowing calibrated to WOLD/Bowern/IE.",
@@ -41,6 +52,13 @@
           "default": true,
           "title": "Nativize Segments",
           "type": "boolean"
+        },
+        "shared_turnover_coupling": {
+          "default": 0.7,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Shared Turnover Coupling",
+          "type": "number"
         },
         "spatial_decay_scale": {
           "default": 2.5,
@@ -134,6 +152,12 @@
           "title": "Ou Theta",
           "type": "number"
         },
+        "piecewise_rate_epoch_ky": {
+          "default": 1.25,
+          "exclusiveMinimum": 0.0,
+          "title": "Piecewise Rate Epoch Ky",
+          "type": "number"
+        },
         "sigma_clock": {
           "default": 0.35,
           "minimum": 0.0,
@@ -172,6 +196,11 @@
           "minimum": 10,
           "title": "Num Core Concepts",
           "type": "integer"
+        },
+        "prefer_stable_core_for_small_lexicons": {
+          "default": true,
+          "title": "Prefer Stable Core For Small Lexicons",
+          "type": "boolean"
         },
         "shift_prob_coinage": {
           "default": 0.1,
@@ -393,6 +422,12 @@
           "title": "Chain Shift Probability",
           "type": "number"
         },
+        "clade_dirichlet_drift_kappa": {
+          "default": 15.0,
+          "minimum": 0.0,
+          "title": "Clade Dirichlet Drift Kappa",
+          "type": "number"
+        },
         "consonant_inventory_max": {
           "default": 32,
           "maximum": 100,
@@ -408,7 +443,7 @@
           "type": "integer"
         },
         "dirichlet_concentration": {
-          "default": 1.5,
+          "default": 0.5,
           "exclusiveMinimum": 0.0,
           "title": "Dirichlet Concentration",
           "type": "number"
@@ -437,6 +472,13 @@
           "title": "Homeostasis Min Vowels",
           "type": "integer"
         },
+        "natural_class_rule_probability": {
+          "default": 0.45,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Natural Class Rule Probability",
+          "type": "number"
+        },
         "rule_family_alpha": {
           "anyOf": [
             {
@@ -457,10 +499,22 @@
           "title": "Rule Family Alpha"
         },
         "rule_rate_per_ky": {
-          "default": 3.0,
+          "default": 3.5,
           "maximum": 30.0,
           "minimum": 0.0,
           "title": "Rule Rate Per Ky",
+          "type": "number"
+        },
+        "rule_rate_sigma_log": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Rule Rate Sigma Log",
+          "type": "number"
+        },
+        "target_word_length_segments": {
+          "default": 5.0,
+          "exclusiveMinimum": 0.0,
+          "title": "Target Word Length Segments",
           "type": "number"
         },
         "vowel_inventory_max": {
@@ -491,6 +545,7 @@
     "PresetName": {
       "description": "Built-in typological and benchmark simulation presets.",
       "enum": [
+        "open",
         "standard",
         "icelandic_isolate",
         "tonal_sinosphere",
@@ -503,8 +558,82 @@
     },
     "ProsodyToneConfig": {
       "additionalProperties": false,
-      "description": "Stress, 3-stage tonogenesis/registrogenesis, and autosegmental tone docking.",
+      "description": "Stress, unified CTMC tonogenesis/registrogenesis/tonoexodus, and tonal phonotactics.",
       "properties": {
+        "affix_tone_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AffixTonePolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "areal_tone_coupling_strength": {
+          "default": 1.0,
+          "minimum": 0.0,
+          "title": "Areal Tone Coupling Strength",
+          "type": "number"
+        },
+        "base_coda_tonogenesis_rate_per_ky": {
+          "default": 0.036,
+          "minimum": 0.0,
+          "title": "Base Coda Tonogenesis Rate Per Ky",
+          "type": "number"
+        },
+        "base_denovo_registrogenesis_rate_per_ky": {
+          "default": 0.014,
+          "minimum": 0.0,
+          "title": "Base Denovo Registrogenesis Rate Per Ky",
+          "type": "number"
+        },
+        "base_direct_tone_collapse_rate_per_ky": {
+          "default": 0.005,
+          "minimum": 0.0,
+          "title": "Base Direct Tone Collapse Rate Per Ky",
+          "type": "number"
+        },
+        "base_secondary_split_rate_per_ky": {
+          "default": 0.075,
+          "minimum": 0.0,
+          "title": "Base Secondary Split Rate Per Ky",
+          "type": "number"
+        },
+        "base_tone_drift_rate_per_ky": {
+          "default": 0.2,
+          "minimum": 0.0,
+          "title": "Base Tone Drift Rate Per Ky",
+          "type": "number"
+        },
+        "base_tone_merger_rate_per_ky": {
+          "default": 0.095,
+          "minimum": 0.0,
+          "title": "Base Tone Merger Rate Per Ky",
+          "type": "number"
+        },
+        "base_tonoexodus_rate_per_ky": {
+          "default": 0.032,
+          "minimum": 0.0,
+          "title": "Base Tonoexodus Rate Per Ky",
+          "type": "number"
+        },
+        "enforce_checked_syllable_licensing": {
+          "default": true,
+          "title": "Enforce Checked Syllable Licensing",
+          "type": "boolean"
+        },
+        "enforce_contour_crowding_simplification": {
+          "default": true,
+          "title": "Enforce Contour Crowding Simplification",
+          "type": "boolean"
+        },
+        "enforce_ocp_and_sandhi": {
+          "default": true,
+          "title": "Enforce Ocp And Sandhi",
+          "type": "boolean"
+        },
         "float_dock_direction": {
           "default": "left",
           "enum": [
@@ -520,11 +649,45 @@
           "type": "boolean"
         },
         "initial_tone_count": {
+          "anyOf": [
+            {
+              "maximum": 8,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
           "default": 0,
-          "maximum": 8,
-          "minimum": 0,
-          "title": "Initial Tone Count",
-          "type": "integer"
+          "title": "Initial Tone Count"
+        },
+        "initial_tone_domain": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToneDomain"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "initial_tone_mode": {
+          "default": "atonal",
+          "enum": [
+            "prior",
+            "atonal",
+            "simple",
+            "complex"
+          ],
+          "title": "Initial Tone Mode",
+          "type": "string"
+        },
+        "keep_reduced_presyllables_toneless": {
+          "default": true,
+          "title": "Keep Reduced Presyllables Toneless",
+          "type": "boolean"
         },
         "max_targets_per_tbu": {
           "default": 3,
@@ -533,12 +696,37 @@
           "title": "Max Targets Per Tbu",
           "type": "integer"
         },
+        "min_laryngeal_coda_load": {
+          "default": 0.012,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Min Laryngeal Coda Load",
+          "type": "number"
+        },
+        "min_voiced_obstruent_onset_load": {
+          "default": 0.03,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Min Voiced Obstruent Onset Load",
+          "type": "number"
+        },
         "registrogenesis_probability": {
           "default": 0.15,
           "maximum": 1.0,
           "minimum": 0.0,
           "title": "Registrogenesis Probability",
           "type": "number"
+        },
+        "sandhi_regime": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SandhiRegime"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "stress_system": {
           "default": "penultimate",
@@ -582,6 +770,30 @@
         "prosody_tonogenesis"
       ],
       "title": "RuleFamily",
+      "type": "string"
+    },
+    "SandhiRegime": {
+      "description": "Deterministic intra-word OCP and directional contour sandhi regime.",
+      "enum": [
+        "none",
+        "meeussen_left",
+        "meeussen_right",
+        "right_dominant",
+        "left_dominant"
+      ],
+      "title": "SandhiRegime",
+      "type": "string"
+    },
+    "ToneDomain": {
+      "description": "Prosodic domain governing which syllables carry lexical tone.",
+      "enum": [
+        "none",
+        "word_culminative",
+        "word_melody",
+        "syllable_privative",
+        "omnisyllabic_contour"
+      ],
+      "title": "ToneDomain",
       "type": "string"
     },
     "TreeConfig": {

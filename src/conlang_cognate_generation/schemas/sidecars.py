@@ -29,6 +29,8 @@ from conlang_cognate_generation.schemas.common import (
     RuleFamily,
     SynthPhyloModel,
     TargetValidity,
+    ToneDomain,
+    ToneRegime,
     UnitFloat,
     validate_safe_identifier,
 )
@@ -462,6 +464,7 @@ class SimulationEventTruth(SynthPhyloModel):
         "sound_change",
         "tonogenesis",
         "tone_drift",
+        "tone_loss",
         "morphology",
         "semantic_shift",
         "borrowing",
@@ -488,6 +491,8 @@ class ProtoLexiconTruthFile(SynthPhyloModel):
     node_tone_realizations: dict[NonEmptyStr, dict[NonEmptyStr, NonEmptyStr]] = Field(
         default_factory=dict
     )
+    node_tone_regimes: dict[NonEmptyStr, ToneRegime] = Field(default_factory=dict)
+    node_tone_domains: dict[NonEmptyStr, ToneDomain] = Field(default_factory=dict)
     blind_cognateset_map: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
     blind_form_id_map: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
 

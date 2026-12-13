@@ -220,6 +220,28 @@
       "title": "TargetValidity",
       "type": "string"
     },
+    "ToneDomain": {
+      "description": "Prosodic domain governing which syllables carry lexical tone.",
+      "enum": [
+        "none",
+        "word_culminative",
+        "word_melody",
+        "syllable_privative",
+        "omnisyllabic_contour"
+      ],
+      "title": "ToneDomain",
+      "type": "string"
+    },
+    "ToneRegime": {
+      "description": "Three-state lineage tonal complexity regime (WALS 13A aligned).",
+      "enum": [
+        "atonal",
+        "simple",
+        "complex"
+      ],
+      "title": "ToneRegime",
+      "type": "string"
+    },
     "ViewValidityRecord": {
       "additionalProperties": false,
       "description": "Target validity keyed by ``(regime, view)`` with up to ``K_max`` tie alternatives.",
@@ -330,6 +352,16 @@
       "title": "Node Inventories",
       "type": "object"
     },
+    "node_tone_domains": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ToneDomain"
+      },
+      "propertyNames": {
+        "minLength": 1
+      },
+      "title": "Node Tone Domains",
+      "type": "object"
+    },
     "node_tone_realizations": {
       "additionalProperties": {
         "additionalProperties": {
@@ -345,6 +377,16 @@
         "minLength": 1
       },
       "title": "Node Tone Realizations",
+      "type": "object"
+    },
+    "node_tone_regimes": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ToneRegime"
+      },
+      "propertyNames": {
+        "minLength": 1
+      },
+      "title": "Node Tone Regimes",
       "type": "object"
     },
     "proto_forms": {

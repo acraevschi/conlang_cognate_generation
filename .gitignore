@@ -9,3 +9,5 @@ dist/
 .mypy_cache/
 .ruff_cache/
 .DS_Store
+.ipynb_checkpoints/
+**/.ipynb_checkpoints/
