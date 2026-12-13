@@ -30,10 +30,10 @@
     ],
     "tonogenesis": "tono_db non-holdout (n=232 events; 26 holdout excluded)"
   },
-  "total_bundle_bytes": 597907,
-  "bundle_sha256": "59526c686e4ef227864f042d99385d05210b3cfbd7fa623ab5d4394d4af4778b",
+  "total_bundle_bytes": 708023,
+  "bundle_sha256": "73ff41b1a2e720bf9aadeab30f69a71e5183bdf33c07e4f1aa20fedcaec0def2",
   "prior_table_sha256": {
-    "diachronica_priors.json": "60163a56fb4af2e42d7b3784eaf55828c2f37c71b0c989885d602f6b2604c5b0",
+    "diachronica_priors.json": "61037cbf107df0e272ec9455dacbc4e243a3858e302f3b2071d06d0539289647",
     "inventory_priors.json": "f16eebeec90a2d886a2cd2c33d9c02ce787d114e4e41cd6494fb2a973d0904cc",
     "phonotactic_priors.json": "4a1f8aed3589ce70361e76f745be00607aeeb079fb7f866a3fd03959bf69566f",
     "concept_priors.json": "a300004f29b95287f6fe031462d799d7ead1c9aa2654c06e92bdc0abaadc14f4",
@@ -41,8 +41,8 @@
   },
   "files": {
     "diachronica_priors.json": {
-      "sha256": "60163a56fb4af2e42d7b3784eaf55828c2f37c71b0c989885d602f6b2604c5b0",
-      "bytes": 199067
+      "sha256": "61037cbf107df0e272ec9455dacbc4e243a3858e302f3b2071d06d0539289647",
+      "bytes": 309183
     },
     "inventory_priors.json": {
       "sha256": "f16eebeec90a2d886a2cd2c33d9c02ce787d114e4e41cd6494fb2a973d0904cc",

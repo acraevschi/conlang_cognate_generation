@@ -38,7 +38,10 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 from conlang_cognate_generation.phonology.features import (  # noqa: E402
     BIPA_INVENTORY,
     CHAO_DIGITS,
+    FEATURE_NAMES,
+    STANDARD_NATURAL_CLASSES,
     canonicalize_bipa_token,
+    get_feature_vector,
     is_chao_tone_token,
     is_known_bipa_segment,
     is_valid_bipa_token,
@@ -462,6 +465,711 @@ def _normalize_counter(counts: dict[str, float], *, digits: int = 6) -> dict[str
 
 
 # ---------------------------------------------------------------------------
+# Natural-Class Transition Extraction (Cover Symbols + Parallel-Series Rules)
+# ---------------------------------------------------------------------------
+
+# Ordered from most specific to most general so multi-phoneme sets resolve to
+# the tightest standard natural class (e.g. {p, t, k} -> VOICELESS_STOP, not STOP/CONSONANT).
+_SPECIFICITY_ORDERED_CLASSES: tuple[str, ...] = (
+    "ASPIRATED",
+    "EJECTIVE",
+    "IMPLOSIVE",
+    "CLICK",
+    "VOICELESS_STOP",
+    "VOICED_STOP",
+    "SIBILANT",
+    "AFFRICATE",
+    "FRICATIVE",
+    "STOP",
+    "NASAL",
+    "LIQUID",
+    "GLIDE",
+    "LARYNGEAL",
+    "VOICELESS_OBSTRUENT",
+    "VOICED_OBSTRUENT",
+    "OBSTRUENT",
+    "DORSAL",
+    "CORONAL",
+    "LABIAL",
+    "LONG_VOWEL",
+    "NASAL_VOWEL",
+    "HIGH_VOWEL",
+    "LOW_VOWEL",
+    "MID_VOWEL",
+    "ROUND_VOWEL",
+    "FRONT_VOWEL",
+    "BACK_VOWEL",
+    "CENTRAL_VOWEL",
+    "VOWEL",
+    "SONORANT",
+    "CONSONANT",
+)
+
+# Default Index Diachronica cover-symbol mapping aligned with global_abbreviations.json
+# and STANDARD_NATURAL_CLASSES.
+_GLOBAL_COVER_TO_CLASS: dict[str, str] = {
+    "A": "AFFRICATE",
+    "B": "BACK_VOWEL",
+    "C": "CONSONANT",
+    "D": "VOICED_STOP",
+    "E": "FRONT_VOWEL",
+    "F": "FRICATIVE",
+    "G": "VOICED_STOP",
+    "H": "LARYNGEAL",
+    "J": "GLIDE",
+    "K": "DORSAL",
+    "Ḱ": "DORSAL",
+    "L": "LIQUID",
+    "N": "NASAL",
+    "O": "OBSTRUENT",
+    "P": "LABIAL",
+    "Q": "DORSAL",
+    "R": "SONORANT",
+    "S": "STOP",
+    "T": "VOICELESS_STOP",
+    "V": "VOWEL",
+    "W": "GLIDE",
+    "Z": "FRICATIVE",
+    # Common multi-letter macro series attested in Index Diachronica shards
+    "TS": "SIBILANT",
+    "TŠ": "AFFRICATE",
+    "TŠʷ": "AFFRICATE",
+    "TṢ": "AFFRICATE",
+    "TŁ": "LIQUID",
+    "TH": "FRICATIVE",
+}
+
+
+def _load_global_cover_symbols() -> dict[str, str]:
+    """Load global_abbreviations.json (if present) and merge with canonical cover map."""
+    mapping = dict(_GLOBAL_COVER_TO_CLASS)
+    for cand in (
+        SHARDS_DIR / "global_abbreviations.json",
+        EXTRACTIONS_DIR / "global_abbreviations.json",
+    ):
+        if cand.exists():
+            doc = json.loads(cand.read_text(encoding="utf-8"))
+            for sym, meaning in doc.get("cover_classes", {}).items():
+                if sym in mapping:
+                    continue
+                low = str(meaning).lower()
+                if "affricate" in low:
+                    mapping[sym] = "AFFRICATE"
+                elif "back vowel" in low:
+                    mapping[sym] = "BACK_VOWEL"
+                elif "front vowel" in low:
+                    mapping[sym] = "FRONT_VOWEL"
+                elif "voiced plosive" in low:
+                    mapping[sym] = "VOICED_STOP"
+                elif "voiceless plosive" in low:
+                    mapping[sym] = "VOICELESS_STOP"
+                elif "plosive" in low or "stop" in low:
+                    mapping[sym] = "STOP"
+                elif "fricative" in low or "continuant" in low:
+                    mapping[sym] = "FRICATIVE"
+                elif "laryngeal" in low:
+                    mapping[sym] = "LARYNGEAL"
+                elif "liquid" in low:
+                    mapping[sym] = "LIQUID"
+                elif "nasal" in low:
+                    mapping[sym] = "NASAL"
+                elif "obstruent" in low:
+                    mapping[sym] = "OBSTRUENT"
+                elif "labial" in low:
+                    mapping[sym] = "LABIAL"
+                elif "velar" in low or "uvular" in low:
+                    mapping[sym] = "DORSAL"
+                elif "resonant" in low or "sonorant" in low:
+                    mapping[sym] = "SONORANT"
+                elif "approximant" in low or "semivowel" in low:
+                    mapping[sym] = "GLIDE"
+                elif "vowel" in low:
+                    mapping[sym] = "VOWEL"
+                elif "consonant" in low:
+                    mapping[sym] = "CONSONANT"
+            break
+    return mapping
+
+
+def _resolve_local_override_class(sym: str, local_overrides: dict[str, str], global_map: dict[str, str]) -> str | None:
+    """Resolve a single cover symbol to a STANDARD_NATURAL_CLASSES key using local overrides first."""
+    override_meaning = local_overrides.get(sym)
+    if override_meaning:
+        low = override_meaning.lower()
+        if "click" in low:
+            return "CLICK"
+        if "uvular" in low or "velar" in low:
+            return "DORSAL"
+        if "affricate" in low:
+            return "AFFRICATE"
+        if "palatal" in low:
+            return "CORONAL"
+        if "dental" in low and "stop" in low:
+            return "STOP"
+        if "dental" in low:
+            return "FRICATIVE"
+        if "retroflex" in low:
+            return "CORONAL"
+        if "lateral" in low:
+            return "LIQUID"
+        if "open vowel" in low or "low vowel" in low:
+            return "LOW_VOWEL"
+        if "close" in low and "vowel" in low:
+            return "HIGH_VOWEL"
+        if "rounded vowel" in low:
+            return "ROUND_VOWEL"
+        if "vowel" in low:
+            return "VOWEL"
+    return global_map.get(sym)
+
+
+def _strip_cover_token(raw: str) -> str:
+    s = _nfc(raw.strip())
+    s = s.lstrip("*ˈˌ”\"").rstrip("*")
+    return s.strip()
+
+
+def _refine_cover_class(cls_id: str | None, mod_feats: dict[str, str]) -> str | None:
+    """Refine a base cover natural class using parsed bracket/diacritic feature modifiers."""
+    if cls_id is None or not mod_feats:
+        return cls_id
+    if cls_id == "VOWEL":
+        if mod_feats.get("long") == "+":
+            cls_id = "LONG_VOWEL"
+        elif mod_feats.get("nasal") == "+":
+            cls_id = "NASAL_VOWEL"
+    elif cls_id in {"CONSONANT", "STOP", "VOICELESS_STOP", "OBSTRUENT"}:
+        if mod_feats.get("spread_glottis") == "+":
+            cls_id = "ASPIRATED"
+        elif mod_feats.get("constricted_glottis") == "+" and mod_feats.get("airstream") == "+":
+            cls_id = "EJECTIVE"
+    if cls_id == "FRICATIVE":
+        if mod_feats.get("voice") == "+":
+            cls_id = "VOICED_OBSTRUENT"
+        elif mod_feats.get("voice") == "-":
+            cls_id = "VOICELESS_OBSTRUENT"
+    elif cls_id == "STOP":
+        if mod_feats.get("voice") == "+":
+            cls_id = "VOICED_STOP"
+        elif mod_feats.get("voice") == "-":
+            cls_id = "VOICELESS_STOP"
+    elif cls_id == "OBSTRUENT":
+        if mod_feats.get("voice") == "+":
+            cls_id = "VOICED_OBSTRUENT"
+        elif mod_feats.get("voice") == "-":
+            cls_id = "VOICELESS_OBSTRUENT"
+    return cls_id
+
+
+def _parse_cover_token(
+    raw: str,
+    local_overrides: dict[str, str],
+    global_map: dict[str, str],
+) -> tuple[str | None, str, dict[str, str]]:
+    """Parse a cover token (e.g. 'Vː', 'F[+voice]', 'T', 'Q') into (class_id, base_sym, mod_features)."""
+    s = _strip_cover_token(raw)
+    if not s or s in _NULL_TOKENS:
+        return None, "", {}
+
+    # Reject multi-segment sequences like 'iC', 'Vn', '”Vʕ', or algebraic subscripts 'C1'
+    if re.search(r"\d", s):
+        return None, "", {}
+
+    mod_feats: dict[str, str] = {}
+    # Extract bracketed feature annotations e.g. V[-long], F[+voice], V[+nas]
+    bracket_m = re.match(r"^([^\[\]]+)\[([^\[\]]+)\]$", s)
+    if bracket_m:
+        base_part = bracket_m.group(1).strip()
+        feat_str = bracket_m.group(2).strip().lower().replace("\u00a0", " ")
+        if "tone" in feat_str:
+            return None, "", {}
+        for sign, key in re.findall(r"([+-])\s*([a-z]+)", feat_str):
+            if key in {"long", "length"}:
+                mod_feats["long"] = sign
+            elif key in {"voice", "voiced"}:
+                mod_feats["voice"] = sign
+            elif key in {"nas", "nasal", "nasalized"}:
+                mod_feats["nasal"] = sign
+            elif key in {"asp", "aspirated"}:
+                mod_feats["spread_glottis"] = sign
+            elif key in {"cont", "continuant"}:
+                mod_feats["continuant"] = sign
+            elif key in {"round", "rounded", "lab", "labial"}:
+                mod_feats["round"] = sign
+            elif key in {"high"}:
+                mod_feats["high"] = sign
+            elif key in {"low"}:
+                mod_feats["low"] = sign
+            elif key in {"back"}:
+                mod_feats["back"] = sign
+            elif key in {"front"}:
+                mod_feats["back"] = "-" if sign == "+" else "+"
+            elif key in {"glottal", "glottalized", "ejective", "creaky"}:
+                mod_feats["constricted_glottis"] = sign
+                mod_feats["creaky"] = sign
+            elif key in {"son", "sonorant"}:
+                mod_feats["sonorant"] = sign
+        s = base_part
+
+    # Check multi-letter exact macro first (TS, TŠ, TŠʷ, TṢ, TŁ, TH)
+    cls_exact = _resolve_local_override_class(s, local_overrides, global_map)
+    if cls_exact is not None:
+        return _refine_cover_class(cls_exact, mod_feats), s, mod_feats
+
+    # Strip trailing diacritics/modifiers on single-letter cover symbols (Vː, Ṽ, Cʰ, Cʼ, Cʲ, Cʷ, Vˀ)
+    if len(s) >= 2 and s[0] in global_map:
+        base = s[0]
+        tail = s[1:]
+        allowed_mods = set("ːʰʷʲʼˀ\u0303\u0324\u0330\u0325")
+        if all(ch in allowed_mods for ch in tail):
+            cls_id = _resolve_local_override_class(base, local_overrides, global_map)
+            if "ː" in tail:
+                mod_feats["long"] = "+"
+            if "\u0303" in tail:
+                mod_feats["nasal"] = "+"
+            if "ʰ" in tail:
+                mod_feats["spread_glottis"] = "+"
+            if "ʼ" in tail:
+                mod_feats["constricted_glottis"] = "+"
+                mod_feats["airstream"] = "+"
+            if "ˀ" in tail:
+                mod_feats["constricted_glottis"] = "+"
+                mod_feats["creaky"] = "+"
+            if "ʷ" in tail:
+                mod_feats["round"] = "+"
+            if "ʲ" in tail:
+                mod_feats["high"] = "+"
+                mod_feats["back"] = "-"
+            if "\u0325" in tail:
+                mod_feats["voice"] = "-"
+            cls_id = _refine_cover_class(cls_id, mod_feats)
+            return cls_id, base, mod_feats
+
+    return None, "", {}
+
+
+def _infer_cover_feature_delta(
+    src_class: str,
+    src_base: str,
+    src_mods: dict[str, str],
+    dst_class: str,
+    dst_base: str,
+    dst_mods: dict[str, str],
+) -> dict[str, str]:
+    """Infer an exact 28-feature delta for a cover-symbol -> cover-symbol shift."""
+    delta: dict[str, str] = {}
+    # 1. Explicit modifier changes when same base cover symbol (e.g. V -> Vː, Vː -> V, Cː -> Cʰ)
+    if src_base == dst_base:
+        for k, v in dst_mods.items():
+            if src_mods.get(k) != v:
+                delta[k] = v
+        for k, v in src_mods.items():
+            if k not in dst_mods and v == "+":
+                delta[k] = "-"
+        return {k: v for k, v in delta.items() if k in FEATURE_NAMES}
+
+    # 2. Cross-class phonological shifts
+    if src_class in {"VOICELESS_STOP", "VOICELESS_OBSTRUENT", "STOP"} and dst_class in {"VOICED_STOP", "VOICED_OBSTRUENT"}:
+        delta["voice"] = "+"
+    elif src_class in {"VOICED_STOP", "VOICED_OBSTRUENT", "STOP"} and dst_class in {"VOICELESS_STOP", "VOICELESS_OBSTRUENT"}:
+        delta["voice"] = "-"
+    elif src_class in {"STOP", "VOICELESS_STOP", "VOICED_STOP", "OBSTRUENT", "AFFRICATE", "SIBILANT"} and dst_class == "FRICATIVE":
+        delta["continuant"] = "+"
+        delta["delayed_release"] = "0"
+    elif src_class == "FRICATIVE" and dst_class in {"STOP", "VOICELESS_STOP", "VOICED_STOP"}:
+        delta["continuant"] = "-"
+        delta["delayed_release"] = "-"
+    elif src_class in {"STOP", "VOICELESS_STOP", "VOICED_STOP", "DORSAL", "CORONAL"} and dst_class in {"AFFRICATE", "SIBILANT"}:
+        delta["delayed_release"] = "+"
+        delta["strident"] = "+"
+        if src_class == "DORSAL":
+            delta["coronal"] = "+"
+            delta["dorsal"] = "-"
+    elif src_class == "DORSAL" and dst_class == "DORSAL" and src_base == "Q" and dst_base == "K":
+        delta["high"] = "+"
+    elif src_class == "AFFRICATE" and dst_class == "SIBILANT":
+        delta["anterior"] = "+"
+        delta["distributed"] = "-"
+    elif src_class == "FRONT_VOWEL" and dst_class == "BACK_VOWEL":
+        delta["back"] = "+"
+    elif src_class == "BACK_VOWEL" and dst_class == "FRONT_VOWEL":
+        delta["back"] = "-"
+    elif src_class in {"STOP", "VOICED_STOP", "NASAL"} and dst_class in {"SONORANT", "LIQUID", "GLIDE"}:
+        delta["sonorant"] = "+"
+        delta["continuant"] = "+"
+    elif src_class == "STOP" and dst_class == "NASAL":
+        delta["sonorant"] = "+"
+        delta["nasal"] = "+"
+    elif src_class == "NASAL" and dst_class == "LARYNGEAL":
+        delta["consonantal"] = "-"
+        delta["sonorant"] = "-"
+        delta["nasal"] = "-"
+
+    # Apply any extra target modifiers
+    for k, v in dst_mods.items():
+        if k in FEATURE_NAMES:
+            delta[k] = v
+    return {k: v for k, v in delta.items() if k in FEATURE_NAMES}
+
+
+def _tightest_natural_class(segments: list[str]) -> str | None:
+    """Return the tightest STANDARD_NATURAL_CLASSES key matching all BIPA segments."""
+    if not segments:
+        return None
+    fvs = [get_feature_vector(seg) for seg in segments if seg in BIPA_INVENTORY]
+    if len(fvs) != len(segments):
+        return None
+    for cls_id in _SPECIFICITY_ORDERED_CLASSES:
+        bundle = STANDARD_NATURAL_CLASSES[cls_id]
+        if all(fv.matches(bundle) for fv in fvs):
+            return cls_id
+    return None
+
+
+def _parse_context_classes_and_position(
+    raw_contexts: list[str],
+    side_conditions: list[str],
+    local_overrides: dict[str, str],
+    global_map: dict[str, str],
+) -> tuple[str, str | None, str | None]:
+    """Extract (syllable_position, left_class_id, right_class_id) on STANDARD_NATURAL_CLASSES."""
+    sc_set = set(side_conditions)
+    ctx_parts = [c.strip() for c in raw_contexts if c.strip()]
+    ctx_blob = " ".join(ctx_parts)
+
+    # 1. Canonical syllable_position matching ChronologicalRuleTruth.syllable_position
+    if "intervocalic" in sc_set or "V_V" in ctx_blob:
+        syl_pos = "intervocalic"
+    elif "word_final" in sc_set or "_#" in ctx_blob:
+        syl_pos = "word_final"
+    elif "word_initial" in sc_set or "#_" in ctx_blob:
+        syl_pos = "word_initial"
+    elif "unstressed" in sc_set:
+        syl_pos = "unstressed"
+    elif "stressed" in sc_set:
+        syl_pos = "stressed"
+    elif "syllable_coda" in sc_set or "closed_syllable" in sc_set or "_$" in ctx_blob or "_%" in ctx_blob:
+        syl_pos = "coda"
+    elif "syllable_onset" in sc_set or "$_" in ctx_blob or "%_" in ctx_blob:
+        syl_pos = "onset"
+    else:
+        syl_pos = "any"
+
+    # 2. Extract left / right natural class around '_'
+    left_cands: list[str] = []
+    right_cands: list[str] = []
+
+    def _side_to_class(side_tok: str) -> str | None:
+        tok = side_tok.strip().strip("#$%(){}")
+        if not tok:
+            return None
+        # If alternation e.g. i|e, try mapping all alternatives
+        alts = [a.strip() for a in tok.split("|") if a.strip()]
+        if len(alts) > 1:
+            bipa_alts = [m for m in (map_to_canonical_bipa(a) for a in alts) if m is not None]
+            if len(bipa_alts) == len(alts):
+                return _tightest_natural_class(bipa_alts)
+            tok = alts[0]
+        # Single cover symbol
+        cls_id, _, _ = _parse_cover_token(tok, local_overrides, global_map)
+        if cls_id is not None:
+            return cls_id
+        # Single canonical BIPA segment -> tightest class
+        bipa = map_to_canonical_bipa(tok)
+        if bipa is not None:
+            return _tightest_natural_class([bipa])
+        return None
+
+    for raw_c in ctx_parts:
+        for alt_c in raw_c.split("|"):
+            if "_" not in alt_c:
+                continue
+            left_s, right_s = alt_c.split("_", 1)
+            # Immediate adjacent symbol to the left / right of '_'
+            l_tok = left_s.strip()[-1:] if left_s.strip() and left_s.strip()[-1] in global_map else left_s.strip()
+            r_tok = right_s.strip()[:1] if right_s.strip() and right_s.strip()[0] in global_map else right_s.strip()
+            lc = _side_to_class(l_tok)
+            rc = _side_to_class(r_tok)
+            if lc is not None:
+                left_cands.append(lc)
+            if rc is not None:
+                right_cands.append(rc)
+
+    left_class_id = Counter(left_cands).most_common(1)[0][0] if left_cands else None
+    right_class_id = Counter(right_cands).most_common(1)[0][0] if right_cands else None
+
+    if syl_pos == "intervocalic":
+        left_class_id = left_class_id or "VOWEL"
+        right_class_id = right_class_id or "VOWEL"
+    if right_class_id is None:
+        if "front_vowel_env" in sc_set:
+            right_class_id = "FRONT_VOWEL"
+        elif "back_vowel_env" in sc_set:
+            right_class_id = "BACK_VOWEL"
+        elif "nasal_env" in sc_set:
+            right_class_id = "NASAL"
+
+    # Guarantee outputs are valid STANDARD_NATURAL_CLASSES keys or None
+    if left_class_id not in STANDARD_NATURAL_CLASSES:
+        left_class_id = None
+    if right_class_id not in STANDARD_NATURAL_CLASSES:
+        right_class_id = None
+    return syl_pos, left_class_id, right_class_id
+
+
+def _extract_natural_class_transitions(
+    kept_rules: list[Any],
+    kept_cascades: dict[str, Any],
+    pre_by_id: dict[str, dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Compile cover-symbol and multi-phoneme/parallel-series rules into natural_class_transitions."""
+    global_map = _load_global_cover_symbols()
+
+    # Key: (rule_family, source_class_id, operation, delta_items, cond_type, syl_pos, left_cls, right_cls)
+    agg_counts: dict[tuple[Any, ...], float] = defaultdict(float)
+    agg_pairs: dict[tuple[Any, ...], Counter[tuple[str, str]]] = defaultdict(Counter)
+    stats: Counter[str] = Counter()
+
+    for r in kept_rules:
+        if r.has_algebraic_placeholder:
+            continue
+        casc = kept_cascades[r.cascade_id]
+        local_overrides = dict(casc.local_macro_overrides)
+        atomics = pre_by_id[r.rule_id]["atomic_rows"]
+        raw_ctxs = [a["context"] for a in atomics]
+        syl_pos, left_cls, right_cls = _parse_context_classes_and_position(
+            raw_ctxs, r.prose_side_conditions, local_overrides, global_map
+        )
+        rf_val = r.rule_family.value
+        cond_type = r.conditioning_kind
+
+        # --- Path 1: Cover-symbol rules within atomic rows ---
+        cover_extracted = False
+        for atomic in atomics:
+            f_parts = [p.strip() for p in atomic["from"].split("|") if p.strip()]
+            t_parts = [p.strip() for p in atomic["to"].split("|") if p.strip()]
+            if not f_parts or not t_parts:
+                continue
+            # Check if any source part is a cover symbol
+            parsed_f = [_parse_cover_token(fp, local_overrides, global_map) for fp in f_parts]
+            valid_f = [(cid, base, mods) for cid, base, mods in parsed_f if cid is not None]
+            if not valid_f:
+                continue
+
+            row_weight = 1.0 / len(valid_f)
+            # Deletion: COVER > ∅
+            if all(tp in _NULL_TOKENS for tp in t_parts):
+                for src_cid, _, _ in valid_f:
+                    if src_cid not in STANDARD_NATURAL_CLASSES:
+                        continue
+                    key = (rf_val, src_cid, "delete", (), cond_type, syl_pos, left_cls, right_cls)
+                    agg_counts[key] += row_weight
+                    cover_extracted = True
+                    stats["cover_delete_rows"] += 1
+                continue
+
+            # Substitution: COVER -> COVER (with feature delta) or COVER -> canonical BIPA
+            for idx_f, (src_cid, src_base, src_mods) in enumerate(valid_f):
+                if src_cid not in STANDARD_NATURAL_CLASSES:
+                    continue
+                tp = t_parts[idx_f] if len(t_parts) == len(valid_f) else t_parts[0]
+                if tp in _NULL_TOKENS:
+                    key = (rf_val, src_cid, "delete", (), cond_type, syl_pos, left_cls, right_cls)
+                    agg_counts[key] += row_weight
+                    cover_extracted = True
+                    stats["cover_delete_rows"] += 1
+                    continue
+                dst_cid, dst_base, dst_mods = _parse_cover_token(tp, local_overrides, global_map)
+                if dst_cid is not None:
+                    delta = _infer_cover_feature_delta(
+                        src_cid, src_base, src_mods, dst_cid, dst_base, dst_mods
+                    )
+                    if delta:
+                        delta_items = tuple(sorted(delta.items()))
+                        key = (
+                            rf_val,
+                            src_cid,
+                            "substitute",
+                            delta_items,
+                            cond_type,
+                            syl_pos,
+                            left_cls,
+                            right_cls,
+                        )
+                        agg_counts[key] += row_weight
+                        cover_extracted = True
+                        stats["cover_substitute_rows"] += 1
+                else:
+                    dst_bipa = map_to_canonical_bipa(tp)
+                    if dst_bipa is not None:
+                        # Neutralization of a natural class to a single canonical segment (e.g. N > h, V > ə)
+                        dst_fv = get_feature_vector(dst_bipa)
+                        src_bundle = STANDARD_NATURAL_CLASSES[src_cid]
+                        # Compute delta features where target differs from class defining bundle
+                        delta = {
+                            k: dst_fv[k]
+                            for k, v in src_bundle.items()
+                            if dst_fv[k] != v
+                        }
+                        # Pick up to 3 representative BIPA examples from the class
+                        members = [
+                            seg
+                            for seg in ("p", "t", "k", "b", "d", "g", "m", "n", "ŋ", "s", "f", "x", "l", "r", "i", "e", "a", "o", "u", "ʔ", "h")
+                            if seg != dst_bipa and seg in BIPA_INVENTORY and BIPA_INVENTORY[seg].matches(src_bundle)
+                        ][:3]
+                        if not delta and members:
+                            # Use shared manner/quality delta from representative members -> dst_bipa
+                            shared = {
+                                f: dst_fv[f]
+                                for f in ("continuant", "nasal", "lateral", "vibrant", "voice", "long", "high", "low", "back", "round")
+                                if dst_fv[f] != "0" and any(get_feature_vector(m)[f] != dst_fv[f] for m in members)
+                            }
+                            delta = shared
+                        if delta:
+                            delta_items = tuple(sorted(delta.items()))
+                            key = (
+                                rf_val,
+                                src_cid,
+                                "substitute",
+                                delta_items,
+                                cond_type,
+                                syl_pos,
+                                left_cls,
+                                right_cls,
+                            )
+                            agg_counts[key] += row_weight
+                            for mem in members:
+                                agg_pairs[key][(mem, dst_bipa)] += row_weight
+                            cover_extracted = True
+                            stats["cover_neutralization_rows"] += 1
+
+        if cover_extracted:
+            stats["cover_rules"] += 1
+            continue
+
+        # --- Path 2: Multi-phoneme / parallel-series BIPA rules ({p,t,k} > {b,d,g}, multi-row series) ---
+        sub_pairs: list[tuple[str, str]] = []
+        del_segs: list[str] = []
+        for atomic in atomics:
+            for fm, tm, _w in _expand_bipa_pairs(atomic["from"], atomic["to"]):
+                if fm is not None and tm is not None and fm != tm:
+                    if (fm, tm) not in sub_pairs:
+                        sub_pairs.append((fm, tm))
+                elif fm is not None and tm is None:
+                    if fm not in del_segs:
+                        del_segs.append(fm)
+
+        # Parallel BIPA substitution (>= 2 distinct source segments sharing a coherent feature delta)
+        unique_sub_sources = {fm for fm, _ in sub_pairs}
+        if len(unique_sub_sources) >= 2:
+            # Group pairs by their exact per-pair feature delta (or shared core delta)
+            pair_deltas: list[tuple[str, str, dict[str, str]]] = []
+            for fm, tm in sub_pairs:
+                fa, fb = get_feature_vector(fm), get_feature_vector(tm)
+                d = {feat: fb[feat] for feat in FEATURE_NAMES if fa[feat] != fb[feat]}
+                if d:
+                    pair_deltas.append((fm, tm, d))
+            if len(pair_deltas) >= 2:
+                # Compute shared intersection of (feat, val) across all pairs first
+                shared_items = set(pair_deltas[0][2].items())
+                for _, _, d in pair_deltas[1:]:
+                    shared_items &= set(d.items())
+                coherent_pairs = [(fm, tm) for fm, tm, _ in pair_deltas]
+                if not shared_items:
+                    # Fallback: find largest group of >=2 pairs sharing an identical delta
+                    by_delta: dict[tuple[tuple[str, str], ...], list[tuple[str, str]]] = defaultdict(list)
+                    for fm, tm, d in pair_deltas:
+                        by_delta[tuple(sorted(d.items()))].append((fm, tm))
+                    best_delta_t, best_group = max(
+                        by_delta.items(), key=lambda kv: (len({a for a, _ in kv[1]}), -len(kv[0]))
+                    )
+                    if len({a for a, _ in best_group}) >= 2:
+                        shared_items = set(best_delta_t)
+                        coherent_pairs = best_group
+
+                if shared_items and len({a for a, _ in coherent_pairs}) >= 2:
+                    src_segs = sorted({a for a, _ in coherent_pairs})
+                    src_cid = _tightest_natural_class(src_segs)
+                    if src_cid is not None:
+                        delta_items = tuple(sorted(shared_items))
+                        key = (
+                            rf_val,
+                            src_cid,
+                            "substitute",
+                            delta_items,
+                            cond_type,
+                            syl_pos,
+                            left_cls,
+                            right_cls,
+                        )
+                        agg_counts[key] += 1.0
+                        for fm, tm in coherent_pairs:
+                            agg_pairs[key][(fm, tm)] += 1.0
+                        stats["parallel_bipa_sub_rules"] += 1
+
+        # Parallel BIPA deletion (>= 2 distinct source segments deleted together)
+        if len(del_segs) >= 2:
+            src_cid = _tightest_natural_class(del_segs)
+            if src_cid is not None:
+                key = (rf_val, src_cid, "delete", (), cond_type, syl_pos, left_cls, right_cls)
+                agg_counts[key] += 1.0
+                stats["parallel_bipa_del_rules"] += 1
+
+    # Filter & rank compactly so bundled JSON stays fast (<50ms) and compact (<1.2 MB)
+    sorted_items = sorted(
+        agg_counts.items(),
+        key=lambda kv: (
+            -kv[1],
+            kv[0][0],
+            kv[0][1],
+            kv[0][2],
+            kv[0][3],
+            kv[0][4],
+            kv[0][5],
+            kv[0][6] or "",
+            kv[0][7] or "",
+        ),
+    )
+    # Keep entries with raw_count >= 1.0, capped at top 350 for size/load-time hygiene
+    kept_items = [(k, cnt) for k, cnt in sorted_items if cnt >= 1.0][:350]
+    total_weight = float(sum(cnt for _, cnt in kept_items)) or 1.0
+
+    entries: list[dict[str, Any]] = []
+    for key, cnt in kept_items:
+        rf_val, src_cid, op, delta_items, cond_type, syl_pos, left_cls, right_cls = key
+        if op == "substitute" and not delta_items:
+            continue
+        if op == "delete" and delta_items:
+            continue
+        top_pairs = [
+            [fm, tm]
+            for (fm, tm), _ in sorted(
+                agg_pairs.get(key, Counter()).items(),
+                key=lambda pv: (-pv[1], pv[0][0], pv[0][1]),
+            )[:6]
+        ]
+        entries.append(
+            {
+                "rule_family": rf_val,
+                "source_class_id": src_cid,
+                "operation": op,
+                "feature_delta": dict(delta_items),
+                "sample_pairs": top_pairs,
+                "conditioning_type": cond_type,
+                "syllable_position": syl_pos,
+                "left_class_id": left_cls,
+                "right_class_id": right_cls,
+                "raw_count": round(float(cnt), 4),
+                "weight": round(float(cnt) / total_weight, 6),
+            }
+        )
+
+    stats["compiled_entries"] = len(entries)
+    stats["total_raw_patterns"] = len(agg_counts)
+    return entries, dict(stats)
+
+
+# ---------------------------------------------------------------------------
 # Checks 1–3: Verification & De-contamination
 # ---------------------------------------------------------------------------
 
@@ -730,6 +1438,13 @@ def compile_diachronica_priors(verif: dict[str, Any]) -> tuple[dict[str, Any], d
 
     flat_top_transitions.sort(key=lambda x: (-x[2], -x[3], x[0], x[1]))
 
+    # 5. Natural-class transitions from cover-symbol & multi-phoneme parallel-series rules
+    natural_class_transitions, nc_stats = _extract_natural_class_transitions(
+        kept_rules=kept_rules,
+        kept_cascades=kept_cascades,
+        pre_by_id=pre_by_id,
+    )
+
     diachronica_payload = {
         "schema_version": "diachronica-priors-v1",
         "source": "Index Diachronica (non-holdout cascades & rules)",
@@ -743,6 +1458,7 @@ def compile_diachronica_priors(verif: dict[str, Any]) -> tuple[dict[str, Any], d
             "macro_families_count": len(macro_names),
             "bound_inventory_cascades": bound_cascade_count,
             "unique_canonical_transitions": sum(len(v) for v in segment_transitions.values()),
+            "natural_class_transition_count": len(natural_class_transitions),
             "exposure_anomaly_count": len(anomalies),
         },
         "dirichlet_rule_family": {
@@ -770,6 +1486,7 @@ def compile_diachronica_priors(verif: dict[str, Any]) -> tuple[dict[str, Any], d
         "segment_exposure": segment_exposure,
         "exposure_anomalies": anomalies,
         "segment_transitions": segment_transitions,
+        "natural_class_transitions": natural_class_transitions,
         "deletion_segments": {
             seg: {"raw_count": round(float(cnt), 4), "prob": round(float(cnt) / sum(del_counts.values()), 6)}
             for seg, cnt in del_counts.most_common()
@@ -782,6 +1499,7 @@ def compile_diachronica_priors(verif: dict[str, Any]) -> tuple[dict[str, Any], d
 
     diagnostics = {
         "minka_iterations": minika_iters,
+        "natural_class_extraction_stats": nc_stats,
         "top_30_bipa_transitions": [
             {
                 "from_bipa": fm,

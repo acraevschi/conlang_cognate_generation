@@ -14,6 +14,8 @@ import pytest
 
 from conlang_cognate_generation.phonology.features import (
     BIPA_INVENTORY,
+    FEATURE_NAMES,
+    STANDARD_NATURAL_CLASSES,
     canonicalize_bipa_token,
     is_chao_tone_token,
     is_known_bipa_segment,
@@ -27,6 +29,7 @@ from conlang_cognate_generation.priors import (
     load_bundled_priors,
     rebuild_priors_cli_entry,
 )
+from conlang_cognate_generation.priors.loader import NaturalClassTransitionEntry
 from conlang_cognate_generation.schemas import GenerationManifest, PartOfSpeech, PresetName, RuleFamily
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -325,3 +328,74 @@ def test_audit_summary_matches_compiled_priors_when_present() -> None:
     assert len(sample) == 50
     sample_families = {item["extracted_annotation"]["rule_family"] for item in sample}
     assert sample_families == {rf.value for rf in RuleFamily}
+
+
+def test_natural_class_transitions_and_compact_bundle_budget() -> None:
+    load_bundled_priors.cache_clear()
+    priors = load_bundled_priors(verify_checksums=True)
+    assert priors.manifest.total_bundle_bytes < int(1.2 * 1024 * 1024)
+
+    nc_list = priors.diachronica.natural_class_transitions
+    assert len(nc_list) >= 100
+    assert priors.diachronica.counts["natural_class_transition_count"] == len(nc_list)
+
+    ops = {entry.operation for entry in nc_list}
+    assert ops == {"substitute", "delete"}
+    assert math.isclose(sum(entry.weight for entry in nc_list), 1.0, abs_tol=1e-3)
+
+    valid_features = set(FEATURE_NAMES)
+    for entry in nc_list:
+        assert entry.source_class_id in STANDARD_NATURAL_CLASSES
+        if entry.left_class_id is not None:
+            assert entry.left_class_id in STANDARD_NATURAL_CLASSES
+        if entry.right_class_id is not None:
+            assert entry.right_class_id in STANDARD_NATURAL_CLASSES
+        assert set(entry.feature_delta) <= valid_features
+        assert entry.raw_count > 0.0
+        assert entry.weight > 0.0
+        for src, dst in entry.sample_pairs:
+            _assert_canonical_bipa(src)
+            _assert_canonical_bipa(dst)
+            assert src != dst
+
+    # Schema rejects invalid class IDs and unknown feature keys
+    with pytest.raises(ValidationError):
+        NaturalClassTransitionEntry(
+            rule_family=RuleFamily.LENITION,
+            source_class_id="NOT_A_REAL_CLASS",
+            operation="delete",
+            raw_count=1.0,
+            weight=0.01,
+        )
+    with pytest.raises(ValidationError):
+        NaturalClassTransitionEntry(
+            rule_family=RuleFamily.LENITION,
+            source_class_id="STOP",
+            operation="substitute",
+            feature_delta={"not_a_feature": "+"},
+            raw_count=1.0,
+            weight=0.01,
+        )
+
+    # S11: Zero empty feature_delta on substitute entries & zero non-empty feature_delta on delete entries
+    assert sum(1 for e in nc_list if e.operation == "substitute" and not e.feature_delta) == 0
+    assert sum(1 for e in nc_list if e.operation == "delete" and bool(e.feature_delta)) == 0
+    with pytest.raises(ValidationError):
+        NaturalClassTransitionEntry(
+            rule_family=RuleFamily.LENITION,
+            source_class_id="STOP",
+            operation="substitute",
+            feature_delta={},
+            raw_count=1.0,
+            weight=0.01,
+        )
+    with pytest.raises(ValidationError):
+        NaturalClassTransitionEntry(
+            rule_family=RuleFamily.DELETION_EPENTHESIS,
+            source_class_id="STOP",
+            operation="delete",
+            feature_delta={"voice": "+"},
+            raw_count=1.0,
+            weight=0.01,
+        )
+

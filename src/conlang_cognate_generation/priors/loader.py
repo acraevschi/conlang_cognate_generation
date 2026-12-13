@@ -11,10 +11,14 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
+from conlang_cognate_generation.phonology.features import (
+    FEATURE_NAMES,
+    STANDARD_NATURAL_CLASSES,
+)
 from conlang_cognate_generation.schemas.common import (
     NonEmptyStr,
     NonNegFloat,
@@ -106,6 +110,63 @@ class SegmentTransitionEntry(SynthPhyloModel):
     exposure_normalized_weight: NonNegFloat
 
 
+class NaturalClassTransitionEntry(SynthPhyloModel):
+    """Compiled cover-symbol or parallel-series natural-class sound-change transition."""
+
+    rule_family: RuleFamily
+    source_class_id: NonEmptyStr
+    operation: Literal["substitute", "delete"]
+    feature_delta: dict[NonEmptyStr, Literal["+", "-", "0"]] = Field(default_factory=dict)
+    sample_pairs: tuple[tuple[NonEmptyStr, NonEmptyStr], ...] = ()
+    conditioning_type: NonEmptyStr = "unconditioned"
+    syllable_position: Literal[
+        "any",
+        "onset",
+        "nucleus",
+        "coda",
+        "word_initial",
+        "word_final",
+        "intervocalic",
+        "stressed",
+        "unstressed",
+    ] = "any"
+    left_class_id: NonEmptyStr | None = None
+    right_class_id: NonEmptyStr | None = None
+    raw_count: PosFloat
+    weight: PosFloat
+
+    @field_validator("source_class_id", "left_class_id", "right_class_id", mode="after")
+    @classmethod
+    def _validate_class_id(cls, value: str | None) -> str | None:
+        if value is not None and value not in STANDARD_NATURAL_CLASSES:
+            raise ValueError(
+                f"Unknown natural class {value!r}; expected a key in STANDARD_NATURAL_CLASSES"
+            )
+        return value
+
+    @field_validator("feature_delta", mode="after")
+    @classmethod
+    def _validate_feature_delta(
+        cls, value: dict[str, Literal["+", "-", "0"]]
+    ) -> dict[str, Literal["+", "-", "0"]]:
+        unknown = set(value) - set(FEATURE_NAMES)
+        if unknown:
+            raise ValueError(f"Unknown feature key(s) in NaturalClassTransitionEntry: {sorted(unknown)}")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_operation_feature_delta(self) -> NaturalClassTransitionEntry:
+        if self.operation == "substitute" and not self.feature_delta:
+            raise ValueError(
+                "NaturalClassTransitionEntry with operation='substitute' requires non-empty feature_delta"
+            )
+        if self.operation == "delete" and self.feature_delta:
+            raise ValueError(
+                "NaturalClassTransitionEntry with operation='delete' requires empty feature_delta"
+            )
+        return self
+
+
 class DiachronicaPriors(SynthPhyloModel):
     """Non-holdout empirical diachronic priors compiled from Index Diachronica."""
 
@@ -122,6 +183,7 @@ class DiachronicaPriors(SynthPhyloModel):
     segment_exposure: dict[NonEmptyStr, SegmentExposureEntry]
     exposure_anomalies: tuple[dict[NonEmptyStr, Any], ...]
     segment_transitions: dict[NonEmptyStr, dict[NonEmptyStr, SegmentTransitionEntry]]
+    natural_class_transitions: tuple[NaturalClassTransitionEntry, ...] = ()
     deletion_segments: dict[NonEmptyStr, dict[NonEmptyStr, NonNegFloat]]
     epenthesis_segments: dict[NonEmptyStr, dict[NonEmptyStr, NonNegFloat]]
 
@@ -270,13 +332,18 @@ def _sha256_hex(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-@lru_cache(maxsize=2)
-def load_bundled_priors(*, verify_sha256: bool = True) -> BundledPriors:
+@lru_cache(maxsize=4)
+def load_bundled_priors(
+    *,
+    verify_sha256: bool = True,
+    verify_checksums: bool | None = None,
+) -> BundledPriors:
     """Load, optionally SHA-256-verify, and cache all bundled empirical prior tables."""
+    do_verify = verify_sha256 if verify_checksums is None else bool(verify_checksums)
     manifest_bytes = _read_prior_bytes("priors_manifest.json")
     manifest = PriorsManifest.model_validate_json(manifest_bytes)
 
-    if verify_sha256:
+    if do_verify:
         expected_tables = set(PRIOR_TABLE_FILENAMES)
         if set(manifest.prior_table_sha256.keys()) != expected_tables:
             raise ValueError(
@@ -292,7 +359,7 @@ def load_bundled_priors(*, verify_sha256: bool = True) -> BundledPriors:
     raw_tables: dict[str, bytes] = {}
     for fname in PRIOR_TABLE_FILENAMES:
         raw = _read_prior_bytes(fname)
-        if verify_sha256:
+        if do_verify:
             expected = manifest.prior_table_sha256.get(fname)
             if expected is None:
                 raise ValueError(f"priors_manifest.json is missing SHA-256 entry for {fname!r}")
@@ -315,7 +382,7 @@ def load_bundled_priors(*, verify_sha256: bool = True) -> BundledPriors:
                 )
         raw_tables[fname] = raw
 
-    if verify_sha256:
+    if do_verify:
         actual_total_bytes = sum(len(raw) for raw in raw_tables.values())
         if actual_total_bytes != manifest.total_bundle_bytes:
             raise ValueError(
@@ -402,6 +469,7 @@ __all__ = [
     "InventoryPriors",
     "InventoryQuantiles",
     "InventorySourcePriors",
+    "NaturalClassTransitionEntry",
     "PhonotacticPriors",
     "PriorFileDigest",
     "PriorsManifest",
