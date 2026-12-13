@@ -648,11 +648,31 @@ def simulate_geography(
         )
         z1, z2 = rng_rate.standard_normal(2)
         z_phon = float(z1)
-        z_lex = float(rho * z1 + sqrt_one_minus_rho2 * z2)
-
         loc = mu_0 - beta_iso * mean_iso
         raw_phon_by_branch[bid] = math.exp(loc + sigma_clock * z_phon)
-        raw_lex_by_branch[bid] = math.exp(loc + sigma_clock * z_lex)
+
+        epoch_ky = float(getattr(geo_config, "piecewise_rate_epoch_ky", 1.25))
+        piecewise_threshold = max(1.5, epoch_ky)
+        # Calibration note (M8): Crossing ``duration_ky > piecewise_threshold`` intentionally
+        # introduces a discrete 1/k_epochs variance step-down for ``raw_lex_by_branch``
+        # (starting at k_epochs >= 2) while ``raw_phon_by_branch`` stays single-epoch. This
+        # preserves exact marginal expectation E[raw_r_lex] and exact Corr(z_phon, mean(y_epochs)) = rho.
+        if edge.duration_ky > piecewise_threshold and epoch_ky > 0.0:
+            k_epochs = max(2, math.ceil(edge.duration_ky / epoch_ky))
+            # Partition long branches into k_epochs sub-epochs so extreme lexical rate draws
+            # mean-revert across millennia (~1/sqrt(k) tail damping) while preserving exact
+            # correlation rho with z_phon and identical marginal expectation E[raw_r_lex].
+            xi = rng_rate.standard_normal(k_epochs)
+            x_epochs = (z_phon / math.sqrt(k_epochs)) + (xi - float(np.mean(xi)))
+            w_epochs = np.empty(k_epochs, dtype=np.float64)
+            w_epochs[0] = float(z2)
+            if k_epochs > 1:
+                w_epochs[1:] = rng_rate.standard_normal(k_epochs - 1)
+            y_epochs = rho * x_epochs + sqrt_one_minus_rho2 * w_epochs
+            raw_lex_by_branch[bid] = float(np.mean(np.exp(loc + sigma_clock * y_epochs)))
+        else:
+            z_lex = float(rho * z1 + sqrt_one_minus_rho2 * z2)
+            raw_lex_by_branch[bid] = math.exp(loc + sigma_clock * z_lex)
 
     # Optional mean-preserving normalization (computed over ingroup branches so the ingroup
     # mean r_phon/r_lex stays pinned to exp(mu_0) when an outgroup is attached; note that

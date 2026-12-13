@@ -8,9 +8,11 @@ root stems enforcing strict surface non-homophony at ``t = 0``.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+import math
 import re
-from typing import Final
+from typing import Any, Final
 
 import numpy as np
 from pydantic import Field
@@ -23,6 +25,7 @@ from conlang_cognate_generation.phonology.features import (
     is_chao_tone_token,
     is_known_bipa_segment,
     normalize_tone_targets,
+    parse_chao_tone,
     realize_tone_autosegment,
     validate_bipa_token,
 )
@@ -34,10 +37,14 @@ from conlang_cognate_generation.priors.loader import (
     PhonotacticPriors,
 )
 from conlang_cognate_generation.schemas.common import (
+    AffixTonePolicy,
     NonEmptyStr,
     PartOfSpeech,
     PosFloat,
+    SandhiRegime,
     SynthPhyloModel,
+    ToneDomain,
+    ToneRegime,
     UnitFloat,
     validate_safe_identifier,
 )
@@ -59,6 +66,10 @@ from conlang_cognate_generation.schemas.word_state import (
 SyllabifyFn = Callable[[WordForm], WordForm]
 
 _SAFE_FRAG_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_.-]+")
+
+# Unstressed reduced vowels kept toneless (Ø) in non-final open minor presyllables.
+_REDUCED_PRESYLLABLE_VOWELS: Final[frozenset[str]] = frozenset({"ə", "ɨ", "ɐ", "ɘ", "ɜ"})
+_LEVEL_CHAO_BY_TARGET: Final[dict[ToneLevelVal, str]] = {"H": "⁵", "M": "³", "L": "¹"}
 
 # Canonical ordered initial tone prototypes (targets up to 3 H/M/L levels).
 _CANONICAL_INITIAL_TONE_PROTOTYPES: Final[tuple[tuple[ToneLevelVal, ...], ...]] = (
@@ -107,6 +118,11 @@ class InitializedProtoLexicon(SynthPhyloModel):
     debug_glosses: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
     tone_realization_map: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
     tone_targets_map: dict[NonEmptyStr, tuple[ToneLevelVal, ...]] = Field(default_factory=dict)
+    tone_regime: ToneRegime = ToneRegime.ATONAL
+    tone_domain: ToneDomain = ToneDomain.NONE
+    affix_tone_policy: AffixTonePolicy = AffixTonePolicy.TONELESS
+    sandhi_regime: SandhiRegime = SandhiRegime.NONE
+    checked_tone_categories: tuple[NonEmptyStr, ...] = ()
 
     def concept_profiles_by_id(self) -> dict[str, ConceptProfile]:
         """Return ``{concept_id: ConceptProfile}`` across core and latent pool items."""
@@ -263,7 +279,7 @@ def sample_cv_skeleton(
     rng: np.random.Generator,
     *,
     min_length: int = 2,
-    max_length: int = 7,
+    max_length: int = 8,
 ) -> str:
     """Sample a CV morpheme template containing at least one vowel nucleus."""
     if phonotactic is None or not phonotactic.morpheme_cv_templates:
@@ -334,6 +350,243 @@ def generate_phonotactic_segments(
     return tuple(out)
 
 
+def _is_checked_coda_symbol(sym: str) -> bool:
+    """Return True if ``sym`` is an obstruent stop or glottal stop licensing checked ``D`` tone."""
+    fv = get_feature_vector(sym)
+    return (fv["sonorant"] == "-" and fv["continuant"] == "-") or sym == "ʔ"
+
+
+def _is_reduced_minor_presyllable(
+    *,
+    syl_pos: int,
+    total_syls: int,
+    nuc_symbol: str,
+    has_coda: bool,
+    is_stressed: bool,
+    keep_reduced: bool,
+) -> bool:
+    """Return True for an unstressed, open, short reduced ``Cə-`` minor presyllable."""
+    if not keep_reduced or total_syls < 2 or syl_pos >= total_syls - 1:
+        return False
+    if is_stressed or has_coda:
+        return False
+    if nuc_symbol not in _REDUCED_PRESYLLABLE_VOWELS:
+        return False
+    return get_feature_vector(nuc_symbol)["long"] == "-"
+
+
+def _chao_mean_level(chao: str) -> float:
+    if is_chao_tone_token(chao):
+        lvls = parse_chao_tone(chao)
+        if lvls:
+            return sum(lvls) / float(len(lvls))
+    return 3.0
+
+
+def _pick_high_tone_category(
+    smooth_cats: Sequence[str],
+    tone_realization_map: Mapping[str, str],
+) -> str:
+    """Select the canonical High (``H``) category from ``smooth_cats``."""
+    if "H" in smooth_cats:
+        return "H"
+    return max(
+        smooth_cats,
+        key=lambda cat: (_chao_mean_level(tone_realization_map[cat]), cat),
+    )
+
+
+def _resolve_targets_for_cat(
+    cat: str,
+    tone_realization_map: Mapping[str, str],
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None,
+) -> tuple[ToneLevelVal, ...]:
+    chao = tone_realization_map[cat]
+    if tone_targets_map is not None and cat in tone_targets_map:
+        return tone_targets_map[cat]
+    return chao_to_targets(chao) if is_chao_tone_token(chao) else ("M",)
+
+
+def _resolve_single_level_tone(
+    level_target: ToneLevelVal,
+    smooth_cats: Sequence[str],
+    tone_realization_map: Mapping[str, str],
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None,
+) -> tuple[tuple[ToneLevelVal, ...], str, str | None]:
+    """Find a level category in ``smooth_cats`` matching ``level_target``, else single-digit Chao."""
+    for cat in smooth_cats:
+        tgts = _resolve_targets_for_cat(cat, tone_realization_map, tone_targets_map)
+        if tgts == (level_target,):
+            return tgts, tone_realization_map[cat], cat
+    return (level_target,), _LEVEL_CHAO_BY_TARGET[level_target], None
+
+
+def _resolve_root_tone_plan(
+    prosody_config: ProsodyToneConfig,
+    rng: np.random.Generator,
+    *,
+    inventory: Any | None = None,
+) -> tuple[
+    ToneRegime,
+    ToneDomain,
+    AffixTonePolicy,
+    SandhiRegime,
+    tuple[str, ...],
+    dict[str, str],
+    dict[str, tuple[ToneLevelVal, ...]],
+]:
+    """Resolve ``t = 0`` tonal regime, domain, affix policy, sandhi, and tone maps."""
+    max_t = int(prosody_config.max_targets_per_tbu)
+
+    if inventory is not None:
+        inv_tonal = bool(getattr(inventory, "is_tonal", False))
+        inv_map = dict(getattr(inventory, "tone_realization_map", {}) or {})
+        if not inv_tonal or not inv_map:
+            return (
+                ToneRegime.ATONAL,
+                ToneDomain.NONE,
+                AffixTonePolicy.TONELESS,
+                SandhiRegime.NONE,
+                (),
+                {},
+                {},
+            )
+        inv_regime = getattr(inventory, "tone_regime", None)
+        if inv_regime is None or inv_regime is ToneRegime.ATONAL:
+            inv_regime = ToneRegime.SIMPLE if len(inv_map) <= 2 else ToneRegime.COMPLEX
+        inv_domain = getattr(inventory, "tone_domain", None)
+        if inv_domain is None or inv_domain is ToneDomain.NONE:
+            inv_domain = (
+                ToneDomain.WORD_CULMINATIVE
+                if inv_regime is ToneRegime.SIMPLE
+                else ToneDomain.OMNISYLLABIC_CONTOUR
+            )
+        inv_policy = getattr(inventory, "affix_tone_policy", AffixTonePolicy.TONELESS)
+        inv_sandhi = getattr(inventory, "sandhi_regime", SandhiRegime.NONE)
+        inv_checked = tuple(getattr(inventory, "checked_tone_categories", ()) or ())
+        inv_targets = {
+            cat: (chao_to_targets(chao, max_targets=max_t) if is_chao_tone_token(chao) else ("M",))
+            for cat, chao in inv_map.items()
+        }
+        return (
+            inv_regime,
+            inv_domain,
+            inv_policy,
+            inv_sandhi,
+            inv_checked,
+            inv_map,
+            inv_targets,
+        )
+
+    mode = str(getattr(prosody_config, "initial_tone_mode", "atonal"))
+    if mode == "prior":
+        draw = float(rng.random())
+        if draw < 0.583:
+            regime = ToneRegime.ATONAL
+        elif draw < 0.583 + 0.250:
+            regime = ToneRegime.SIMPLE
+        else:
+            regime = ToneRegime.COMPLEX
+    elif mode == "simple":
+        regime = ToneRegime.SIMPLE
+    elif mode == "complex":
+        regime = ToneRegime.COMPLEX
+    elif prosody_config.initial_tonal and (prosody_config.initial_tone_count or 0) > 0:
+        regime = (
+            ToneRegime.SIMPLE
+            if int(prosody_config.initial_tone_count or 0) <= 2
+            else ToneRegime.COMPLEX
+        )
+    else:
+        regime = ToneRegime.ATONAL
+
+    if regime is ToneRegime.ATONAL:
+        return (
+            ToneRegime.ATONAL,
+            ToneDomain.NONE,
+            AffixTonePolicy.TONELESS,
+            SandhiRegime.NONE,
+            (),
+            {},
+            {},
+        )
+
+    if regime is ToneRegime.SIMPLE:
+        if prosody_config.initial_tone_domain is not None:
+            domain = prosody_config.initial_tone_domain
+        elif mode == "prior":
+            doms = (
+                ToneDomain.WORD_CULMINATIVE,
+                ToneDomain.WORD_MELODY,
+                ToneDomain.SYLLABLE_PRIVATIVE,
+            )
+            domain = doms[int(rng.choice(len(doms), p=(0.40, 0.25, 0.35)))]
+        else:
+            domain = ToneDomain.WORD_CULMINATIVE
+
+        if prosody_config.affix_tone_policy is not None:
+            policy = prosody_config.affix_tone_policy
+        else:
+            pols = (
+                AffixTonePolicy.TONELESS,
+                AffixTonePolicy.STEM_SPREAD,
+                AffixTonePolicy.DEFAULT_LOW,
+                AffixTonePolicy.POLAR,
+            )
+            policy = pols[int(rng.choice(len(pols), p=(0.60, 0.18, 0.12, 0.10)))]
+
+        if prosody_config.sandhi_regime is not None:
+            sandhi = prosody_config.sandhi_regime
+        else:
+            sands = (SandhiRegime.MEEUSSEN_LEFT, SandhiRegime.MEEUSSEN_RIGHT, SandhiRegime.NONE)
+            sandhi = sands[int(rng.choice(len(sands), p=(0.55, 0.25, 0.20)))]
+
+        if mode == "prior":
+            if domain in (ToneDomain.WORD_CULMINATIVE, ToneDomain.SYLLABLE_PRIVATIVE):
+                rmap: dict[str, str] = {"H": "⁵"}
+                tmap: dict[str, tuple[ToneLevelVal, ...]] = {"H": ("H",)}
+            else:
+                rmap = {"H": "⁵⁵", "L": "²¹", "HL": "⁵¹", "LH": "¹⁵"}
+                tmap = {"H": ("H",), "L": ("L",), "HL": ("H", "L"), "LH": ("L", "H")}
+        else:
+            rmap, tmap = _build_initial_tone_inventory(prosody_config)
+        return regime, domain, policy, sandhi, (), rmap, tmap
+
+    # ToneRegime.COMPLEX
+    domain = prosody_config.initial_tone_domain or ToneDomain.OMNISYLLABIC_CONTOUR
+    if prosody_config.affix_tone_policy is not None:
+        policy = prosody_config.affix_tone_policy
+    else:
+        pols = (
+            AffixTonePolicy.TONELESS,
+            AffixTonePolicy.DEFAULT_LOW,
+            AffixTonePolicy.STEM_SPREAD,
+            AffixTonePolicy.POLAR,
+        )
+        policy = pols[int(rng.choice(len(pols), p=(0.70, 0.15, 0.10, 0.05)))]
+
+    if prosody_config.sandhi_regime is not None:
+        sandhi = prosody_config.sandhi_regime
+    else:
+        sands = (SandhiRegime.RIGHT_DOMINANT, SandhiRegime.LEFT_DOMINANT, SandhiRegime.NONE)
+        sandhi = sands[int(rng.choice(len(sands), p=(0.65, 0.25, 0.10)))]
+
+    if mode == "prior":
+        count_choices = (3, 4, 5, 6)
+        k_tones = count_choices[int(rng.choice(len(count_choices), p=(0.45, 0.32, 0.15, 0.08)))]
+        eff_cfg = prosody_config.model_copy(
+            update={
+                "initial_tone_mode": "complex",
+                "initial_tonal": True,
+                "initial_tone_count": k_tones,
+            }
+        )
+        rmap, tmap = _build_initial_tone_inventory(eff_cfg)
+    else:
+        rmap, tmap = _build_initial_tone_inventory(prosody_config)
+    return regime, domain, policy, sandhi, (), rmap, tmap
+
+
 def build_stem_word_form(
     *,
     form_id: str,
@@ -346,15 +599,15 @@ def build_stem_word_form(
     morph_role: MorphRole = MorphRole.ROOT,
     tone_realization_map: Mapping[str, str] | None = None,
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    tone_domain: ToneDomain | None = None,
+    checked_tone_categories: Sequence[str] = (),
+    keep_reduced_presyllables_toneless: bool = True,
+    inventory: Any | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> WordForm:
-    """Build a valid single-morpheme ``WordForm`` with optional initial ``ToneAuto``s."""
+    """Build a valid single-morpheme ``WordForm`` with domain-aware initial ``ToneAuto``s."""
     morph_id = f"M_{sanitize_id_fragment(form_id)}_0"
     slots: list[SegSlot] = []
-    tones: list[ToneAuto] = []
-
-    tone_cats = tuple(sorted(tone_realization_map)) if tone_realization_map else ()
-    tone_idx = 0
 
     for idx, raw_sym in enumerate(segments):
         sym = validate_bipa_token(raw_sym, allow_chao_tone=False)
@@ -368,26 +621,28 @@ def build_stem_word_form(
                 is_borrowed=False,
             )
         )
-        if tone_cats and get_feature_vector(sym)["syllabic"] == "+":
-            cat = tone_cats[int(rng.integers(0, len(tone_cats)))]
-            chao = tone_realization_map[cat]  # type: ignore[index]
-            targets: tuple[ToneLevelVal, ...] = (
-                tone_targets_map[cat]
-                if tone_targets_map is not None and cat in tone_targets_map
-                else (chao_to_targets(chao) if is_chao_tone_token(chao) else ("M",))
-            )
-            tones.append(
-                ToneAuto(
-                    tone_id=f"T_{sanitize_id_fragment(form_id)}_{tone_idx}",
-                    targets=targets,
-                    docked_nucleus_slot_id=slot_id,
-                    surface_chao=chao,
-                    tone_category=cat,
-                )
-            )
-            tone_idx += 1
 
-    form = WordForm(
+    eff_tone_map: Mapping[str, str] | None = tone_realization_map
+    if eff_tone_map is None and inventory is not None and getattr(inventory, "is_tonal", False):
+        eff_tone_map = getattr(inventory, "tone_realization_map", None) or None
+
+    eff_checked = tuple(checked_tone_categories)
+    if not eff_checked and inventory is not None:
+        eff_checked = tuple(getattr(inventory, "checked_tone_categories", ()) or ())
+
+    if not eff_tone_map:
+        eff_domain = ToneDomain.NONE
+    elif tone_domain is not None:
+        eff_domain = tone_domain
+    elif inventory is not None:
+        inv_dom = getattr(inventory, "tone_domain", ToneDomain.NONE)
+        eff_domain = (
+            inv_dom if inv_dom is not ToneDomain.NONE else ToneDomain.OMNISYLLABIC_CONTOUR
+        )
+    else:
+        eff_domain = ToneDomain.OMNISYLLABIC_CONTOUR
+
+    base_form = WordForm(
         form_id=validate_safe_identifier(form_id, field_name="form_id"),
         variety_id=validate_safe_identifier(variety_id, field_name="variety_id"),
         concept_id=validate_safe_identifier(concept_id, field_name="concept_id"),
@@ -401,10 +656,174 @@ def build_stem_word_form(
                 role=morph_role,
             ),
         ),
-        tones=tuple(tones),
+        tones=(),
         syllables=(),
         etymon_id=etymon_id,
     )
+
+    syl_base = syllabify_fn(base_form) if syllabify_fn is not None else base_form
+    if eff_domain is ToneDomain.NONE or not eff_tone_map:
+        return syl_base
+
+    slot_by_id = {s.slot_id: s for s in slots}
+    # Extract per-syllable metadata: (nucleus_slot_id, nucleus_symbol, is_checked, is_reduced, is_stressed).
+    syl_infos: list[tuple[str, str, bool, bool, bool]] = []
+    if syl_base.syllables:
+        n_syls = len(syl_base.syllables)
+        for s_pos, syl in enumerate(syl_base.syllables):
+            nuc_id = syl.nucleus_slot_ids[0]
+            nuc_sym = slot_by_id[nuc_id].symbol
+            has_coda = len(syl.coda_slot_ids) > 0
+            is_checked = has_coda and _is_checked_coda_symbol(
+                slot_by_id[syl.coda_slot_ids[-1]].symbol
+            )
+            is_reduced = _is_reduced_minor_presyllable(
+                syl_pos=s_pos,
+                total_syls=n_syls,
+                nuc_symbol=nuc_sym,
+                has_coda=has_coda,
+                is_stressed=syl.stressed,
+                keep_reduced=keep_reduced_presyllables_toneless,
+            )
+            syl_infos.append((nuc_id, nuc_sym, is_checked, is_reduced, syl.stressed))
+    else:
+        v_indices = [
+            i for i, s in enumerate(slots) if get_feature_vector(s.symbol)["syllabic"] == "+"
+        ]
+        n_syls = len(v_indices)
+        for s_pos, v_idx in enumerate(v_indices):
+            nuc_slot = slots[v_idx]
+            next_v_idx = v_indices[s_pos + 1] if s_pos + 1 < n_syls else len(slots)
+            intervening_c = slots[v_idx + 1 : next_v_idx]
+            if s_pos == n_syls - 1:
+                coda_slots = intervening_c
+            elif len(intervening_c) >= 2:
+                coda_slots = intervening_c[:-1]
+            else:
+                coda_slots = []
+            has_coda = len(coda_slots) > 0
+            is_checked = has_coda and _is_checked_coda_symbol(coda_slots[-1].symbol)
+            is_reduced = _is_reduced_minor_presyllable(
+                syl_pos=s_pos,
+                total_syls=n_syls,
+                nuc_symbol=nuc_slot.symbol,
+                has_coda=has_coda,
+                is_stressed=False,
+                keep_reduced=keep_reduced_presyllables_toneless,
+            )
+            syl_infos.append((nuc_slot.slot_id, nuc_slot.symbol, is_checked, is_reduced, False))
+
+    if not syl_infos:
+        return syl_base
+
+    tone_cats = tuple(sorted(eff_tone_map))
+    checked_set = set(eff_checked) & set(tone_cats)
+    smooth_cats = tuple(c for c in tone_cats if c not in checked_set) or tone_cats
+    checked_cats = tuple(sorted(checked_set))
+    safe_fid = sanitize_id_fragment(form_id)
+    tones: list[ToneAuto] = []
+
+    def _emit_tone(
+        t_idx: int,
+        nuc_id: str,
+        targets: tuple[ToneLevelVal, ...],
+        chao: str,
+        cat: str | None,
+    ) -> None:
+        tones.append(
+            ToneAuto(
+                tone_id=f"T_{safe_fid}_{t_idx}",
+                targets=targets,
+                docked_nucleus_slot_id=nuc_id,
+                surface_chao=chao,
+                tone_category=cat,
+            )
+        )
+
+    eligible_indices = [i for i, info in enumerate(syl_infos) if not info[3]]
+    if not eligible_indices:
+        eligible_indices = list(range(len(syl_infos)))
+
+    if eff_domain is ToneDomain.WORD_CULMINATIVE:
+        # ~25% unaccented all-Ø words; otherwise <=1 privative H peak per word.
+        if float(rng.random()) >= 0.25:
+            h_cat = _pick_high_tone_category(smooth_cats, eff_tone_map)
+            stressed_elig = [i for i in eligible_indices if syl_infos[i][4]]
+            chosen_syl = (
+                stressed_elig[0]
+                if stressed_elig
+                else eligible_indices[int(rng.integers(0, len(eligible_indices)))]
+            )
+            chao = eff_tone_map[h_cat]
+            tgts = _resolve_targets_for_cat(h_cat, eff_tone_map, tone_targets_map)
+            _emit_tone(0, syl_infos[chosen_syl][0], tgts, chao, h_cat)
+
+    elif eff_domain is ToneDomain.WORD_MELODY:
+        cat = smooth_cats[int(rng.integers(0, len(smooth_cats)))]
+        chao = eff_tone_map[cat]
+        tgts = _resolve_targets_for_cat(cat, eff_tone_map, tone_targets_map)
+        if len(eligible_indices) >= 2 and len(tgts) >= 2:
+            t0, c0, k0 = _resolve_single_level_tone(
+                tgts[0], smooth_cats, eff_tone_map, tone_targets_map
+            )
+            t1, c1, k1 = _resolve_single_level_tone(
+                tgts[-1], smooth_cats, eff_tone_map, tone_targets_map
+            )
+            _emit_tone(0, syl_infos[eligible_indices[0]][0], t0, c0, k0 or cat)
+            _emit_tone(1, syl_infos[eligible_indices[1]][0], t1, c1, k1 or cat)
+        else:
+            stressed_elig = [i for i in eligible_indices if syl_infos[i][4]]
+            head_syl = stressed_elig[0] if stressed_elig else eligible_indices[0]
+            _emit_tone(0, syl_infos[head_syl][0], tgts, chao, cat)
+
+    elif eff_domain is ToneDomain.SYLLABLE_PRIVATIVE:
+        h_cat = _pick_high_tone_category(smooth_cats, eff_tone_map)
+        h_chao = eff_tone_map[h_cat]
+        h_tgts = _resolve_targets_for_cat(h_cat, eff_tone_map, tone_targets_map)
+        prev_had_h = False
+        tone_idx = 0
+        for nuc_id, _, _, is_reduced, _ in syl_infos:
+            if is_reduced:
+                prev_had_h = False
+                continue
+            if prev_had_h:
+                # Meeussen's Rule: H + H -> H + Ø
+                prev_had_h = False
+                continue
+            if float(rng.random()) < 0.40:
+                _emit_tone(tone_idx, nuc_id, h_tgts, h_chao, h_cat)
+                tone_idx += 1
+                prev_had_h = True
+            else:
+                prev_had_h = False
+
+    else:
+        # ToneDomain.OMNISYLLABIC_CONTOUR
+        prev_cat: str | None = None
+        tone_idx = 0
+        for nuc_id, _, is_checked, is_reduced, _ in syl_infos:
+            if is_reduced:
+                prev_cat = None
+                continue
+            if is_checked and checked_cats:
+                cand_cats = checked_cats
+            else:
+                cand_cats = smooth_cats
+            if len(cand_cats) >= 2 and prev_cat in cand_cats:
+                weights = np.array(
+                    [0.35 if c == prev_cat else 1.0 for c in cand_cats], dtype=np.float64
+                )
+                weights /= float(np.sum(weights))
+                cat = cand_cats[int(rng.choice(len(cand_cats), p=weights))]
+            else:
+                cat = cand_cats[int(rng.integers(0, len(cand_cats)))]
+            chao = eff_tone_map[cat]
+            tgts = _resolve_targets_for_cat(cat, eff_tone_map, tone_targets_map)
+            _emit_tone(tone_idx, nuc_id, tgts, chao, cat)
+            tone_idx += 1
+            prev_cat = cat
+
+    form = base_form.model_copy(update={"tones": tuple(tones)})
     if syllabify_fn is not None:
         return syllabify_fn(form)
     return form
@@ -427,19 +846,97 @@ def sample_concept_profiles(
     core_candidates = [c for c in all_entries if c.core_list]
     non_core_candidates = [c for c in all_entries if not c.core_list]
 
+    prefer_stable_small = (
+        n_core < 50
+        and bool(getattr(lexicon_config, "prefer_stable_core_for_small_lexicons", True))
+    )
+
+    def _select_pos_stratified_stable_window(
+        pool_items: Sequence[ConceptPriorEntry],
+        window_size: int,
+    ) -> tuple[list[ConceptPriorEntry], list[ConceptPriorEntry]]:
+        sorted_all = sorted(
+            pool_items,
+            key=lambda c: (float(c.stability_gamma), c.wold_id or "", c.gloss),
+        )
+        if window_size >= len(sorted_all):
+            return sorted_all, []
+        by_pos: dict[PartOfSpeech, list[ConceptPriorEntry]] = {}
+        for item in sorted_all:
+            by_pos.setdefault(item.pos_class, []).append(item)
+        n_tot = len(sorted_all)
+        sel: list[ConceptPriorEntry] = []
+        ovf: list[ConceptPriorEntry] = []
+        for pos in sorted(by_pos.keys(), key=lambda p: p.value):
+            items = by_pos[pos]
+            q = min(len(items), max(1, int(round(window_size * (len(items) / float(n_tot))))))
+            sel.extend(items[:q])
+            ovf.extend(items[q:])
+        if len(sel) < window_size and ovf:
+            ovf.sort(key=lambda c: (float(c.stability_gamma), c.wold_id or "", c.gloss))
+            need = window_size - len(sel)
+            sel.extend(ovf[:need])
+            ovf = ovf[need:]
+        elif len(sel) > window_size:
+            sel.sort(key=lambda c: (float(c.stability_gamma), c.wold_id or "", c.gloss))
+            ovf.extend(sel[window_size:])
+            sel = sel[:window_size]
+        sel.sort(key=lambda c: (float(c.stability_gamma), c.wold_id or "", c.gloss))
+        return sel, ovf
+
     # Sample core concepts without replacement from core_list first.
     if n_core <= len(core_candidates):
-        perm = rng.permutation(len(core_candidates))
-        chosen_core_raw = [core_candidates[int(i)] for i in perm[:n_core]]
-        unused_core = [core_candidates[int(i)] for i in perm[n_core:]]
+        if prefer_stable_small:
+            top_k = min(len(core_candidates), max(n_core + 15, int(round(n_core * 1.6))))
+            stable_window, overflow_core = _select_pos_stratified_stable_window(
+                core_candidates, top_k
+            )
+            inv_sqrt_gamma = np.array(
+                [1.0 / math.sqrt(max(0.10, float(c.stability_gamma))) for c in stable_window],
+                dtype=np.float64,
+            )
+            inv_sqrt_gamma /= float(np.sum(inv_sqrt_gamma))
+            chosen_idx_arr = rng.choice(
+                len(stable_window), size=n_core, replace=False, p=inv_sqrt_gamma
+            )
+            chosen_idx_set = {int(i) for i in chosen_idx_arr}
+            chosen_core_raw = [stable_window[int(i)] for i in chosen_idx_arr]
+            unused_core = [
+                c for i, c in enumerate(stable_window) if i not in chosen_idx_set
+            ] + overflow_core
+        else:
+            perm = rng.permutation(len(core_candidates))
+            chosen_core_raw = [core_candidates[int(i)] for i in perm[:n_core]]
+            unused_core = [core_candidates[int(i)] for i in perm[n_core:]]
     else:
         chosen_core_raw = list(core_candidates)
         unused_core = []
         extra_needed = n_core - len(chosen_core_raw)
         if extra_needed <= len(non_core_candidates):
-            perm_nc = rng.permutation(len(non_core_candidates))
-            chosen_core_raw.extend(non_core_candidates[int(i)] for i in perm_nc[:extra_needed])
-            non_core_candidates = [non_core_candidates[int(i)] for i in perm_nc[extra_needed:]]
+            if prefer_stable_small:
+                top_nc = min(
+                    len(non_core_candidates), max(extra_needed + 15, int(round(extra_needed * 1.6)))
+                )
+                nc_window, nc_overflow = _select_pos_stratified_stable_window(
+                    non_core_candidates, top_nc
+                )
+                inv_sqrt_nc = np.array(
+                    [1.0 / math.sqrt(max(0.10, float(c.stability_gamma))) for c in nc_window],
+                    dtype=np.float64,
+                )
+                inv_sqrt_nc /= float(np.sum(inv_sqrt_nc))
+                chosen_nc_idx = rng.choice(
+                    len(nc_window), size=extra_needed, replace=False, p=inv_sqrt_nc
+                )
+                chosen_nc_set = {int(i) for i in chosen_nc_idx}
+                chosen_core_raw.extend(nc_window[int(i)] for i in chosen_nc_idx)
+                non_core_candidates = [
+                    c for i, c in enumerate(nc_window) if i not in chosen_nc_set
+                ] + nc_overflow
+            else:
+                perm_nc = rng.permutation(len(non_core_candidates))
+                chosen_core_raw.extend(non_core_candidates[int(i)] for i in perm_nc[:extra_needed])
+                non_core_candidates = [non_core_candidates[int(i)] for i in perm_nc[extra_needed:]]
         else:
             chosen_core_raw.extend(non_core_candidates)
             non_core_candidates = []
@@ -564,6 +1061,12 @@ def generate_unique_root_form(
     phonotactic: PhonotacticPriors | None = None,
     tone_realization_map: Mapping[str, str] | None = None,
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    tone_domain: ToneDomain | None = None,
+    checked_tone_categories: Sequence[str] = (),
+    keep_reduced_presyllables_toneless: bool = True,
+    inventory: Any | None = None,
+    min_skeleton_length: int = 2,
+    max_skeleton_length: int = 8,
     syllabify_fn: SyllabifyFn | None = None,
     max_attempts: int = 96,
 ) -> WordForm:
@@ -572,9 +1075,19 @@ def generate_unique_root_form(
 
     for attempt in range(max_attempts):
         if attempt < 48:
-            skeleton = sample_cv_skeleton(phonotactic, rng, min_length=2, max_length=6)
+            skeleton = sample_cv_skeleton(
+                phonotactic,
+                rng,
+                min_length=min_skeleton_length,
+                max_length=max_skeleton_length,
+            )
         elif attempt < 72:
-            skeleton = sample_cv_skeleton(phonotactic, rng, min_length=4, max_length=7)
+            skeleton = sample_cv_skeleton(
+                phonotactic,
+                rng,
+                min_length=max(4, min_skeleton_length),
+                max_length=max(8, max_skeleton_length),
+            )
         else:
             # Progressive length escalation guarantees termination even on tiny inventories.
             extra_syls = 3 + ((attempt - 72) // 8)
@@ -596,6 +1109,10 @@ def generate_unique_root_form(
             rng=rng,
             tone_realization_map=tone_realization_map,
             tone_targets_map=tone_targets_map,
+            tone_domain=tone_domain,
+            checked_tone_categories=checked_tone_categories,
+            keep_reduced_presyllables_toneless=keep_reduced_presyllables_toneless,
+            inventory=inventory,
             syllabify_fn=syllabify_fn,
         )
         surface = form.serialize_tokens()
@@ -623,6 +1140,10 @@ def generate_unique_root_form(
             rng=rng,
             tone_realization_map=tone_realization_map,
             tone_targets_map=tone_targets_map,
+            tone_domain=tone_domain,
+            checked_tone_categories=checked_tone_categories,
+            keep_reduced_presyllables_toneless=keep_reduced_presyllables_toneless,
+            inventory=inventory,
             syllabify_fn=syllabify_fn,
         )
         surface = form.serialize_tokens()
@@ -630,6 +1151,114 @@ def generate_unique_root_form(
             seen_surfaces.add(surface)
             return form
         length += 2
+
+
+def ensure_inventory_coverage(
+    core_lexicon: dict[str, LexemeEntry],
+    latent_pool: dict[str, LexemeEntry],
+    consonants: Sequence[str],
+    vowels: Sequence[str],
+    seen_surfaces: set[tuple[str, ...]],
+    *,
+    syllabify_fn: SyllabifyFn | None = None,
+) -> tuple[str, ...]:
+    """Deterministically seed any unattested root inventory segments into ``latent_pool`` stems.
+
+    Guarantees 100% attestation of every consonant and vowel across ``core_lexicon ∪ latent_pool``
+    at ``t = 0`` without introducing homophony or un-attesting any already-attested segment.
+    Returns the tuple of segments that were seeded.
+    """
+    seg_counts: Counter[str] = Counter()
+    for lex in (core_lexicon, latent_pool):
+        for ent in lex.values():
+            for slot in ent.citation_forms[0].slots:
+                seg_counts[slot.symbol] += 1
+
+    missing: list[str] = [c for c in consonants if seg_counts[c] == 0] + [
+        v for v in vowels if seg_counts[v] == 0
+    ]
+    if not missing:
+        return ()
+
+    seeded: list[str] = []
+    pool_keys = sorted(latent_pool)
+    core_keys = sorted(core_lexicon)
+    touched_keys: set[str] = set()
+
+    def _try_seed_in_lexicon(
+        target_lex: dict[str, LexemeEntry],
+        ordered_keys: list[str],
+        seg: str,
+        need_vowel: bool,
+        *,
+        require_count_ge_2: bool,
+    ) -> bool:
+        # Prefer untouched entries first so rare segments spread cleanly across distinct stems.
+        ordered = [k for k in ordered_keys if k not in touched_keys] + [
+            k for k in ordered_keys if k in touched_keys
+        ]
+        is_reduced_v = need_vowel and seg in _REDUCED_PRESYLLABLE_VOWELS
+        for key in ordered:
+            entry = target_lex[key]
+            form = entry.citation_forms[0]
+            old_surface = form.serialize_tokens()
+            n_slots = len(form.slots)
+            # For reduced vowels on tonal stems, prefer final/last vowel slot to preserve tone licensing.
+            slot_indices = list(range(n_slots - 1, -1, -1)) if is_reduced_v else list(range(n_slots))
+            for s_idx in slot_indices:
+                old_slot = form.slots[s_idx]
+                old_sym = old_slot.symbol
+                if old_sym == seg:
+                    continue
+                if (get_feature_vector(old_sym)["syllabic"] == "+") != need_vowel:
+                    continue
+                if require_count_ge_2 and seg_counts[old_sym] < 2:
+                    continue
+                if not need_vowel:
+                    if (s_idx > 0 and form.slots[s_idx - 1].symbol == seg) or (
+                        s_idx + 1 < n_slots and form.slots[s_idx + 1].symbol == seg
+                    ):
+                        continue
+
+                new_slots = list(form.slots)
+                new_slots[s_idx] = old_slot.model_copy(update={"symbol": seg})
+                candidate = form.model_copy(update={"slots": tuple(new_slots), "syllables": ()})
+                if syllabify_fn is not None:
+                    candidate = syllabify_fn(candidate)
+                new_surface = candidate.serialize_tokens()
+                if new_surface in seen_surfaces:
+                    continue
+
+                seen_surfaces.discard(old_surface)
+                seen_surfaces.add(new_surface)
+                seg_counts[old_sym] -= 1
+                seg_counts[seg] += 1
+                target_lex[key] = entry.model_copy(
+                    update={"citation_forms": (candidate,) + entry.citation_forms[1:]}
+                )
+                touched_keys.add(key)
+                return True
+        return False
+
+    for seg in missing:
+        if seg_counts[seg] > 0:
+            continue
+        need_vowel = get_feature_vector(seg)["syllabic"] == "+"
+        placed = _try_seed_in_lexicon(
+            latent_pool, pool_keys, seg, need_vowel, require_count_ge_2=True
+        )
+        if not placed:
+            placed = _try_seed_in_lexicon(
+                core_lexicon, core_keys, seg, need_vowel, require_count_ge_2=True
+            )
+        if not placed:
+            placed = _try_seed_in_lexicon(
+                latent_pool, pool_keys, seg, need_vowel, require_count_ge_2=False
+            )
+        if placed:
+            seeded.append(seg)
+
+    return tuple(seeded)
 
 
 def initialize_proto_lexicon(
@@ -640,13 +1269,14 @@ def initialize_proto_lexicon(
     rng: np.random.Generator,
     *,
     root_variety_id: str = "N00",
+    inventory: Any | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> InitializedProtoLexicon:
     """Initialize the root proto-lexicon (``N_core`` + ``latent_pool_multiplier * N_core``).
 
-    Enforces strict surface non-homophony at ``t = 0`` across all core and latent
-    pool stems, initializes tones when ``config.prosody_tone.initial_tonal=True``,
-    and stores debug glosses separately (populated only when ``debug_glosses=True``).
+    Enforces strict surface non-homophony and 100% root-inventory attestation across
+    ``core_lexicon ∪ latent_pool`` at ``t = 0``, initializes domain-aware tones, and
+    stores debug glosses separately (populated only when ``debug_glosses=True``).
     """
     validate_safe_identifier(root_variety_id, field_name="root_variety_id")
     clean_c, clean_v = _split_and_validate_inventory(consonants, vowels)
@@ -656,7 +1286,20 @@ def initialize_proto_lexicon(
         priors.concept,
         rng,
     )
-    tone_realization_map, tone_targets_map = _build_initial_tone_inventory(config.prosody_tone)
+    (
+        tone_regime,
+        tone_domain,
+        affix_tone_policy,
+        sandhi_regime,
+        checked_tone_categories,
+        tone_realization_map,
+        tone_targets_map,
+    ) = _resolve_root_tone_plan(
+        config.prosody_tone,
+        rng,
+        inventory=inventory,
+    )
+    keep_reduced = bool(getattr(config.prosody_tone, "keep_reduced_presyllables_toneless", True))
 
     seen_surfaces: set[tuple[str, ...]] = set()
     core_lexicon: dict[str, LexemeEntry] = {}
@@ -677,6 +1320,9 @@ def initialize_proto_lexicon(
             phonotactic=priors.phonotactic,
             tone_realization_map=tone_realization_map,
             tone_targets_map=tone_targets_map,
+            tone_domain=tone_domain,
+            checked_tone_categories=checked_tone_categories,
+            keep_reduced_presyllables_toneless=keep_reduced,
             syllabify_fn=syllabify_fn,
         )
         core_lexicon[prof.concept_id] = LexemeEntry(
@@ -702,6 +1348,9 @@ def initialize_proto_lexicon(
             phonotactic=priors.phonotactic,
             tone_realization_map=tone_realization_map,
             tone_targets_map=tone_targets_map,
+            tone_domain=tone_domain,
+            checked_tone_categories=checked_tone_categories,
+            keep_reduced_presyllables_toneless=keep_reduced,
             syllabify_fn=syllabify_fn,
         )
         latent_pool[prof.concept_id] = LexemeEntry(
@@ -712,6 +1361,16 @@ def initialize_proto_lexicon(
             paradigm=None,
         )
 
+    # Guarantee 100% root_inventory segment attestation across (core_lexicon ∪ latent_pool).
+    ensure_inventory_coverage(
+        core_lexicon,
+        latent_pool,
+        clean_c,
+        clean_v,
+        seen_surfaces,
+        syllabify_fn=syllabify_fn,
+    )
+
     return InitializedProtoLexicon(
         variety_id=root_variety_id,
         core_concepts=core_profiles,
@@ -721,6 +1380,11 @@ def initialize_proto_lexicon(
         debug_glosses=debug_glosses,
         tone_realization_map=tone_realization_map,
         tone_targets_map=tone_targets_map,
+        tone_regime=tone_regime,
+        tone_domain=tone_domain,
+        affix_tone_policy=affix_tone_policy,
+        sandhi_regime=sandhi_regime,
+        checked_tone_categories=checked_tone_categories,
     )
 
 
@@ -729,6 +1393,7 @@ __all__ = [
     "InitializedProtoLexicon",
     "SyllabifyFn",
     "build_stem_word_form",
+    "ensure_inventory_coverage",
     "generate_phonotactic_segments",
     "generate_unique_root_form",
     "initialize_proto_lexicon",

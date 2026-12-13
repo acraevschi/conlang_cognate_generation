@@ -13,7 +13,8 @@ Implements diachronic morphological innovations on ``WordForm``s and
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Literal
+import math
+from typing import Any, Literal
 
 import numpy as np
 
@@ -23,7 +24,10 @@ from conlang_cognate_generation.lexicon.initializer import (
     generate_phonotactic_segments,
     sanitize_id_fragment,
 )
-from conlang_cognate_generation.morphology.paradigms import ParadigmEvolutionResult
+from conlang_cognate_generation.morphology.paradigms import (
+    ParadigmEvolutionResult,
+    resolve_policy_affix_tone,
+)
 from conlang_cognate_generation.phonology.features import (
     get_feature_vector,
     is_chao_tone_token,
@@ -33,6 +37,7 @@ from conlang_cognate_generation.phonology.prosody import chao_to_targets
 from conlang_cognate_generation.phonology.syllable import syllabify_word
 from conlang_cognate_generation.priors.loader import BundledPriors
 from conlang_cognate_generation.schemas.common import (
+    AffixTonePolicy,
     PartOfSpeech,
     validate_safe_identifier,
 )
@@ -52,6 +57,41 @@ from conlang_cognate_generation.schemas.word_state import (
 )
 
 
+def accretion_length_throttle(
+    mean_segment_length: float,
+    *,
+    midpoint: float = 5.3,
+    scale: float = 0.70,
+) -> float:
+    """Return logistic accretion throttle ``g_acc(L_bar) = 1 / (1 + exp((L_bar - 5.3) / 0.70))``."""
+    return 1.0 / (1.0 + math.exp((float(mean_segment_length) - midpoint) / scale))
+
+
+def fusion_length_boosted_probability(
+    base_probability: float,
+    mean_segment_length: float,
+    *,
+    target_length: float = 5.0,
+    scale: float = 0.75,
+    max_probability: float = 0.80,
+) -> float:
+    """Boost boundary fusion probability when ``L_bar > target_length``."""
+    base = float(base_probability)
+    if base <= 0.0:
+        return 0.0
+    if mean_segment_length <= target_length:
+        return base
+    sigma_long = 1.0 / (1.0 + math.exp(-(float(mean_segment_length) - target_length) / scale))
+    ceiling = max(max_probability, base)
+    return min(ceiling, base + 0.25 * sigma_long)
+
+
+def _lexicon_mean_segment_length(lexemes: Mapping[str, LexemeEntry]) -> float:
+    if not lexemes:
+        return 0.0
+    return sum(len(ent.citation_forms[0].slots) for ent in lexemes.values()) / float(len(lexemes))
+
+
 def _attach_affix_to_word_form(
     form: WordForm,
     affix_segments: Sequence[str],
@@ -62,11 +102,14 @@ def _attach_affix_to_word_form(
     affix_gloss: str | None = None,
     tone_realization_map: Mapping[str, str] | None = None,
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
-    affix_slot_tones: Mapping[int, tuple[tuple[ToneLevelVal, ...], str, str]] | None = None,
+    affix_slot_tones: Mapping[int, tuple[tuple[ToneLevelVal, ...], str, str | None]] | None = None,
+    affix_tone_policy: AffixTonePolicy | None = None,
+    checked_tone_categories: Sequence[str] = (),
     rng: np.random.Generator | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> tuple[WordForm, tuple[str, ...]]:
     """Attach a ``-``-bounded prefix or suffix morph to ``form`` without clobbering existing morphs."""
+    _ = rng
     if not affix_segments:
         return form, ()
 
@@ -89,7 +132,6 @@ def _attach_affix_to_word_form(
     existing_sids = {s.slot_id for s in form.slots}
     affix_slots: list[SegSlot] = []
     extra_tones: list[ToneAuto] = []
-    tone_cats = tuple(sorted(tone_realization_map)) if tone_realization_map else ()
     existing_tids = {t.tone_id for t in form.tones}
 
     for idx, raw_seg in enumerate(affix_segments):
@@ -108,22 +150,29 @@ def _attach_affix_to_word_form(
             )
         )
         if get_feature_vector(sym)["syllabic"] == "+":
-            chosen_spec: tuple[tuple[ToneLevelVal, ...], str, str] | None = None
-            if affix_slot_tones is not None and idx in affix_slot_tones:
-                chosen_spec = affix_slot_tones[idx]
-            elif tone_cats:
-                cat = (
-                    tone_cats[int(rng.integers(0, len(tone_cats)))]
-                    if rng is not None
-                    else tone_cats[0]
+            chosen_spec: tuple[tuple[ToneLevelVal, ...], str, str | None] | None = None
+            if affix_slot_tones is not None:
+                chosen_spec = affix_slot_tones.get(idx)
+            elif affix_tone_policy is not None and tone_realization_map:
+                t_targets, t_chao, t_cat = resolve_policy_affix_tone(
+                    affix_policy=affix_tone_policy,
+                    tone_realization_map=tone_realization_map,
+                    tone_targets_map=tone_targets_map,
+                    stem_form=form,
+                    affix_role=role,
+                    checked_tone_categories=checked_tone_categories,
                 )
-                chao = tone_realization_map[cat]  # type: ignore[index]
-                targets: tuple[ToneLevelVal, ...] = (
-                    tone_targets_map[cat]
-                    if tone_targets_map is not None and cat in tone_targets_map
-                    else (chao_to_targets(chao) if is_chao_tone_token(chao) else ("M",))
+                if t_chao is not None and t_targets is not None:
+                    chosen_spec = (t_targets, t_chao, t_cat)
+            elif tone_realization_map:
+                t_targets, t_chao, t_cat = resolve_policy_affix_tone(
+                    affix_policy=AffixTonePolicy.DEFAULT_LOW,
+                    tone_realization_map=tone_realization_map,
+                    tone_targets_map=tone_targets_map,
+                    checked_tone_categories=checked_tone_categories,
                 )
-                chosen_spec = (targets, chao, cat)
+                if t_chao is not None and t_targets is not None:
+                    chosen_spec = (t_targets, t_chao, t_cat)
             if chosen_spec is not None:
                 targets, chao, cat = chosen_spec
                 tid = f"T_{safe_fid}_aff_{idx}"
@@ -233,11 +282,29 @@ def apply_clade_affixation(
     max_targets: int = 12,
     tone_realization_map: Mapping[str, str] | None = None,
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    affix_tone_policy: AffixTonePolicy | None = None,
+    inventory: Any | None = None,
+    length_modulation: bool = True,
+    target_word_length_segments: float = 5.0,
+    mean_length_override: float | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> ParadigmEvolutionResult:
     """Attach a clade-specific fossilized prefix or suffix across a semantic cluster or POS subset."""
     if not lexemes:
         return ParadigmEvolutionResult(lexemes={})
+
+    # Upper-length accretion throttle above target_word_length_segments (live lexicon homeostasis).
+    # Optional ``mean_length_override`` freezes the Track-A mean length during Track-C replay (M7).
+    if length_modulation and target_concept_ids is None:
+        mean_len = (
+            float(mean_length_override)
+            if mean_length_override is not None
+            else _lexicon_mean_segment_length(lexemes)
+        )
+        if mean_len > target_word_length_segments:
+            g_acc = accretion_length_throttle(mean_len)
+            if float(rng.random()) >= g_acc:
+                return ParadigmEvolutionResult(lexemes=dict(lexemes))
 
     chosen_role: Literal[MorphRole.PREFIX, MorphRole.SUFFIX]
     if role is not None:
@@ -312,20 +379,42 @@ def apply_clade_affixation(
     event_id = f"EVT_AFFIX_{safe_branch}_{step_order}"
     affix_etymon_id = f"ETY_CLADE_AFFIX_{safe_branch}_{step_order}"
 
-    # Sample clade affix tone(s) ONCE per vocalic affix slot and reuse across all targets/cells.
-    affix_slot_tones: dict[int, tuple[tuple[ToneLevelVal, ...], str, str]] = {}
-    if tone_realization_map:
-        tone_cats = tuple(sorted(tone_realization_map))
-        for seg_idx, sym in enumerate(segs):
-            if get_feature_vector(sym)["syllabic"] == "+":
-                cat = tone_cats[int(rng.integers(0, len(tone_cats)))]
-                chao = tone_realization_map[cat]
-                targets: tuple[ToneLevelVal, ...] = (
-                    tone_targets_map[cat]
-                    if tone_targets_map is not None and cat in tone_targets_map
-                    else (chao_to_targets(chao) if is_chao_tone_token(chao) else ("M",))
-                )
-                affix_slot_tones[seg_idx] = (targets, chao, cat)
+    # Resolve clade affix tone via AffixTonePolicy (eliminating uniform random affix contour sampling).
+    eff_tone_map = tone_realization_map
+    if eff_tone_map is None and inventory is not None and getattr(inventory, "is_tonal", False):
+        eff_tone_map = getattr(inventory, "tone_realization_map", None) or None
+    eff_checked = (
+        tuple(getattr(inventory, "checked_tone_categories", ()) or ())
+        if inventory is not None
+        else ()
+    )
+    if affix_tone_policy is not None:
+        eff_policy = affix_tone_policy
+    elif inventory is not None:
+        eff_policy = getattr(inventory, "affix_tone_policy", AffixTonePolicy.TONELESS)
+    elif eff_tone_map:
+        eff_policy = AffixTonePolicy.DEFAULT_LOW
+    else:
+        eff_policy = AffixTonePolicy.TONELESS
+
+    affix_slot_tones: dict[int, tuple[tuple[ToneLevelVal, ...], str, str | None]] | None = {}
+    if eff_tone_map:
+        if eff_policy is AffixTonePolicy.TONELESS:
+            affix_slot_tones = {}
+        elif eff_policy is AffixTonePolicy.DEFAULT_LOW:
+            t_targets, t_chao, t_cat = resolve_policy_affix_tone(
+                affix_policy=AffixTonePolicy.DEFAULT_LOW,
+                tone_realization_map=eff_tone_map,
+                tone_targets_map=tone_targets_map,
+                checked_tone_categories=eff_checked,
+            )
+            if t_chao is not None and t_targets is not None:
+                for seg_idx, sym in enumerate(segs):
+                    if get_feature_vector(sym)["syllabic"] == "+":
+                        affix_slot_tones[seg_idx] = (t_targets, t_chao, t_cat)
+        else:
+            # STEM_SPREAD and POLAR resolve per target form against adjacent stem edge.
+            affix_slot_tones = None
 
     updated: dict[str, LexemeEntry] = dict(lexemes)
     edges: list[DerivationEdge] = []
@@ -346,9 +435,11 @@ def apply_clade_affixation(
                     affix_etymon_id=affix_etymon_id,
                     new_form_id=new_fid,
                     affix_gloss=f"clade_{chosen_role.value}",
-                    tone_realization_map=tone_realization_map,
+                    tone_realization_map=eff_tone_map,
                     tone_targets_map=tone_targets_map,
                     affix_slot_tones=affix_slot_tones,
+                    affix_tone_policy=eff_policy,
+                    checked_tone_categories=eff_checked,
                     rng=None,
                     syllabify_fn=syllabify_fn,
                 )
@@ -388,9 +479,11 @@ def apply_clade_affixation(
                 affix_etymon_id=affix_etymon_id,
                 new_form_id=new_fid,
                 affix_gloss=f"clade_{chosen_role.value}",
-                tone_realization_map=tone_realization_map,
+                tone_realization_map=eff_tone_map,
                 tone_targets_map=tone_targets_map,
                 affix_slot_tones=affix_slot_tones,
+                affix_tone_policy=eff_policy,
+                checked_tone_categories=eff_checked,
                 rng=None,
                 syllabify_fn=syllabify_fn,
             )
@@ -602,11 +695,25 @@ def apply_reduplication(
     mode: Literal["partial_cv", "full", "auto"] = "auto",
     target_concept_ids: Sequence[str] | None = None,
     max_targets: int = 4,
+    length_modulation: bool = True,
+    target_word_length_segments: float = 5.0,
+    mean_length_override: float | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> ParadigmEvolutionResult:
     """Apply partial (``CV-``) or full stem reduplication to selected lexemes."""
     if not lexemes:
         return ParadigmEvolutionResult(lexemes={})
+
+    # Optional ``mean_length_override`` freezes the Track-A mean length during Track-C replay (M7).
+    mean_len = (
+        float(mean_length_override)
+        if mean_length_override is not None
+        else _lexicon_mean_segment_length(lexemes)
+    )
+    if length_modulation and target_concept_ids is None and mean_len > target_word_length_segments:
+        g_acc = accretion_length_throttle(mean_len)
+        if float(rng.random()) >= g_acc:
+            return ParadigmEvolutionResult(lexemes=dict(lexemes))
 
     chosen_mode: Literal["partial_cv", "full"]
     if mode == "auto":
@@ -623,6 +730,10 @@ def apply_reduplication(
             for cid, ent in lexemes.items()
             if not any(m.role is MorphRole.REDUPLICANT for m in ent.citation_forms[0].morphs)
         )
+        if length_modulation and mean_len > target_word_length_segments:
+            short_eligible = [cid for cid in eligible if len(lexemes[cid].citation_forms[0].slots) <= 6]
+            if short_eligible:
+                eligible = short_eligible
         if not eligible:
             return ParadigmEvolutionResult(lexemes=dict(lexemes))
         k = min(len(eligible), max(1, int(rng.integers(1, max(2, min(max_targets, len(eligible)) + 1)))))
@@ -801,6 +912,9 @@ def apply_boundary_fusion(
     fusion_probability: float = 0.35,
     boundary_symbol: Literal["+", "-", "any"] = "any",
     target_concept_ids: Sequence[str] | None = None,
+    length_modulation: bool = True,
+    target_word_length_segments: float = 5.0,
+    mean_length_override: float | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> ParadigmEvolutionResult:
     """Fuse ``+`` or ``-`` boundaries on fossilized forms while keeping ``SegSlot.morph_id`` intact.
@@ -812,6 +926,20 @@ def apply_boundary_fusion(
     """
     if not lexemes or fusion_probability <= 0.0:
         return ParadigmEvolutionResult(lexemes=dict(lexemes))
+
+    eff_fusion_prob = float(fusion_probability)
+    # Optional ``mean_length_override`` freezes the Track-A mean length during Track-C replay (M7).
+    if length_modulation and target_concept_ids is None:
+        mean_len = (
+            float(mean_length_override)
+            if mean_length_override is not None
+            else _lexicon_mean_segment_length(lexemes)
+        )
+        eff_fusion_prob = fusion_length_boosted_probability(
+            eff_fusion_prob,
+            mean_len,
+            target_length=target_word_length_segments,
+        )
 
     safe_branch = sanitize_id_fragment(branch_id)
     event_id = f"EVT_FUSION_{safe_branch}_{step_order}"
@@ -842,7 +970,7 @@ def apply_boundary_fusion(
 
         if not has_candidate_boundary:
             continue
-        if target_set is None and float(rng.random()) >= fusion_probability:
+        if target_set is None and float(rng.random()) >= eff_fusion_prob:
             continue
 
         if entry.paradigm is not None:
@@ -948,8 +1076,10 @@ def apply_boundary_fusion(
 
 
 __all__ = [
+    "accretion_length_throttle",
     "apply_boundary_fusion",
     "apply_clade_affixation",
     "apply_reduplication",
     "fuse_word_form_boundaries",
+    "fusion_length_boosted_probability",
 ]

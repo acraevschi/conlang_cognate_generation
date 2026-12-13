@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping, Sequence
 import math
-from typing import Final, Literal
+from typing import Any, Final, Literal
 
 import numpy as np
 from pydantic import Field
@@ -29,14 +29,17 @@ from conlang_cognate_generation.phonology.features import (
     FeatureValue,
     apply_feature_delta,
     canonicalize_bipa_token,
+    feature_distance,
     get_feature_vector,
     is_chao_tone_token,
+    parse_chao_tone,
     validate_bipa_token,
 )
 from conlang_cognate_generation.phonology.prosody import chao_to_targets
 from conlang_cognate_generation.phonology.syllable import syllabify_word
 from conlang_cognate_generation.priors.loader import BundledPriors
 from conlang_cognate_generation.schemas.common import (
+    AffixTonePolicy,
     MorphologyProfile,
     NonEmptyStr,
     PartOfSpeech,
@@ -125,6 +128,7 @@ class ParadigmTemplateSet(SynthPhyloModel):
 
     profile: MorphologyProfile
     templates: dict[PartOfSpeech, ParadigmTemplate]
+    affix_tone_policy: AffixTonePolicy = AffixTonePolicy.TONELESS
 
     def for_pos(self, pos: PartOfSpeech) -> ParadigmTemplate:
         """Return the ``ParadigmTemplate`` for ``pos``."""
@@ -174,27 +178,127 @@ def _sample_distinct_affix_segments(
     return segs
 
 
+_AFFIX_LEVEL_CHAO: Final[dict[ToneLevelVal, str]] = {"H": "⁵", "M": "³", "L": "¹"}
+
+
+def _pick_level_tone_for_target(
+    desired_target: ToneLevelVal,
+    smooth_cats: Sequence[str],
+    tone_realization_map: Mapping[str, str],
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None,
+) -> tuple[tuple[ToneLevelVal, ...], str, str | None]:
+    """Select a level tone category matching ``desired_target``, else a single-digit Chao level."""
+    for cat in smooth_cats:
+        chao = tone_realization_map[cat]
+        tgts: tuple[ToneLevelVal, ...] = (
+            tone_targets_map[cat]
+            if tone_targets_map is not None and cat in tone_targets_map
+            else (chao_to_targets(chao) if is_chao_tone_token(chao) else ("M",))
+        )
+        if tgts == (desired_target,):
+            return tgts, chao, cat
+    return (desired_target,), _AFFIX_LEVEL_CHAO[desired_target], None
+
+
+def _adjacent_stem_edge_target(
+    stem_form: WordForm | None,
+    affix_role: MorphRole,
+) -> ToneLevelVal | None:
+    """Return the adjacent stem syllable's pitch target (``targets[0]`` for prefix, ``targets[-1]`` for suffix)."""
+    if stem_form is None or not stem_form.tones:
+        return None
+    slot_pos = {s.slot_id: idx for idx, s in enumerate(stem_form.slots)}
+    docked_tones = [
+        (slot_pos[t.docked_nucleus_slot_id], t)
+        for t in stem_form.tones
+        if t.docked_nucleus_slot_id is not None and t.docked_nucleus_slot_id in slot_pos and t.targets
+    ]
+    if not docked_tones:
+        return None
+    docked_tones.sort(key=lambda pair: pair[0])
+    if affix_role is MorphRole.PREFIX:
+        return docked_tones[0][1].targets[0]
+    return docked_tones[-1][1].targets[-1]
+
+
+def resolve_policy_affix_tone(
+    *,
+    affix_policy: AffixTonePolicy,
+    tone_realization_map: Mapping[str, str] | None,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    stem_form: WordForm | None = None,
+    affix_role: MorphRole = MorphRole.SUFFIX,
+    checked_tone_categories: Sequence[str] = (),
+) -> tuple[tuple[ToneLevelVal, ...] | None, str | None, str | None]:
+    """Deterministically resolve an affix's ``(targets, surface_chao, tone_category)`` per ``AffixTonePolicy``."""
+    if not tone_realization_map or affix_policy is AffixTonePolicy.TONELESS:
+        return None, None, None
+
+    all_cats = tuple(sorted(tone_realization_map))
+    checked_set = set(checked_tone_categories) & set(all_cats)
+    smooth_cats = tuple(c for c in all_cats if c not in checked_set) or all_cats
+
+    if affix_policy is AffixTonePolicy.DEFAULT_LOW:
+        def _low_level_key(cat: str) -> tuple[int, float, int, str]:
+            chao = tone_realization_map[cat]
+            lvls = parse_chao_tone(chao) if is_chao_tone_token(chao) else (3,)
+            is_non_level = 0 if len(set(lvls)) <= 1 else 1
+            mean_lvl = sum(lvls) / float(len(lvls))
+            span = max(lvls) - min(lvls)
+            return (is_non_level, mean_lvl, span, cat)
+
+        best_cat = min(smooth_cats, key=_low_level_key)
+        chao = tone_realization_map[best_cat]
+        targets: tuple[ToneLevelVal, ...] = (
+            tone_targets_map[best_cat]
+            if tone_targets_map is not None and best_cat in tone_targets_map
+            else (chao_to_targets(chao) if is_chao_tone_token(chao) else ("L",))
+        )
+        return targets, chao, best_cat
+
+    edge_target = _adjacent_stem_edge_target(stem_form, affix_role)
+    if affix_policy is AffixTonePolicy.STEM_SPREAD:
+        if edge_target is None:
+            return None, None, None
+        return _pick_level_tone_for_target(
+            edge_target, smooth_cats, tone_realization_map, tone_targets_map
+        )
+
+    # AffixTonePolicy.POLAR
+    if stem_form is None:
+        return None, None, None
+    desired: ToneLevelVal = "L" if edge_target == "H" else "H"
+    return _pick_level_tone_for_target(
+        desired, smooth_cats, tone_realization_map, tone_targets_map
+    )
+
+
 def _pick_optional_affix_tone(
     segments: Sequence[str],
     tone_realization_map: Mapping[str, str] | None,
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None,
-    rng: np.random.Generator,
+    rng: np.random.Generator | None = None,
+    *,
+    affix_tone_policy: AffixTonePolicy | None = None,
+    checked_tone_categories: Sequence[str] = (),
 ) -> tuple[tuple[ToneLevelVal, ...] | None, str | None, str | None]:
-    """Pick an optional tone for a vocalic affix when the language is tonal."""
+    """Deterministically resolve static template tone for a vocalic affix via ``AffixTonePolicy``."""
+    _ = rng
     if not tone_realization_map or not segments:
         return None, None, None
     has_vowel = any(get_feature_vector(s)["syllabic"] == "+" for s in segments)
     if not has_vowel:
         return None, None, None
-    cats = tuple(sorted(tone_realization_map))
-    cat = cats[int(rng.integers(0, len(cats)))]
-    chao = tone_realization_map[cat]
-    targets: tuple[ToneLevelVal, ...] = (
-        tone_targets_map[cat]
-        if tone_targets_map is not None and cat in tone_targets_map
-        else (chao_to_targets(chao) if is_chao_tone_token(chao) else ("M",))
+    policy = affix_tone_policy if affix_tone_policy is not None else AffixTonePolicy.TONELESS
+    # STEM_SPREAD and POLAR depend on each word's adjacent stem edge and are resolved in inflect_stem().
+    if policy is not AffixTonePolicy.DEFAULT_LOW:
+        return None, None, None
+    return resolve_policy_affix_tone(
+        affix_policy=AffixTonePolicy.DEFAULT_LOW,
+        tone_realization_map=tone_realization_map,
+        tone_targets_map=tone_targets_map,
+        checked_tone_categories=checked_tone_categories,
     )
-    return targets, chao, cat
 
 
 def build_paradigm_templates(
@@ -206,11 +310,28 @@ def build_paradigm_templates(
     priors: BundledPriors | None = None,
     tone_realization_map: Mapping[str, str] | None = None,
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    affix_tone_policy: AffixTonePolicy | None = None,
+    inventory: Any | None = None,
 ) -> ParadigmTemplateSet:
     """Build POS-level ``ParadigmTemplate``s calibrated to ``MorphologyConfig``."""
     profile = morphology_config.profile
     clean_c = tuple(dict.fromkeys(validate_bipa_token(c) for c in consonants))
     clean_v = tuple(dict.fromkeys(validate_bipa_token(v) for v in vowels))
+
+    eff_tone_map = tone_realization_map
+    if eff_tone_map is None and inventory is not None and getattr(inventory, "is_tonal", False):
+        eff_tone_map = getattr(inventory, "tone_realization_map", None) or None
+    if affix_tone_policy is not None:
+        eff_policy = affix_tone_policy
+    elif inventory is not None:
+        eff_policy = getattr(inventory, "affix_tone_policy", AffixTonePolicy.TONELESS)
+    else:
+        eff_policy = AffixTonePolicy.TONELESS
+    eff_checked = (
+        tuple(getattr(inventory, "checked_tone_categories", ()) or ())
+        if inventory is not None
+        else ()
+    )
 
     templates: dict[PartOfSpeech, ParadigmTemplate] = {}
 
@@ -231,7 +352,11 @@ def build_paradigm_templates(
                 citation_cell_id="citation",
                 cells=(cell_spec,),
             )
-        return ParadigmTemplateSet(profile=profile, templates=templates)
+        return ParadigmTemplateSet(
+            profile=profile,
+            templates=templates,
+            affix_tone_policy=eff_policy if eff_tone_map else AffixTonePolicy.TONELESS,
+        )
 
     pos_cell_plans: dict[PartOfSpeech, tuple[tuple[str, tuple[str, ...], bool], ...]] = {
         PartOfSpeech.NOUN: NOUN_CELL_SPECS[: morphology_config.noun_paradigm_cells],
@@ -277,7 +402,12 @@ def build_paradigm_templates(
                         skels, clean_c, clean_v, used_affixes, rng, priors=priors
                     )
                 t_targets, t_chao, t_cat = _pick_optional_affix_tone(
-                    segs, tone_realization_map, tone_targets_map, rng
+                    segs,
+                    eff_tone_map,
+                    tone_targets_map,
+                    rng,
+                    affix_tone_policy=eff_policy,
+                    checked_tone_categories=eff_checked,
                 )
                 cell_specs.append(
                     ParadigmAffixSpec(
@@ -327,7 +457,12 @@ def build_paradigm_templates(
                     early_fuse = cell_idx >= 2 and float(rng.random()) < 0.25
 
                 t_targets, t_chao, t_cat = _pick_optional_affix_tone(
-                    segs, tone_realization_map, tone_targets_map, rng
+                    segs,
+                    eff_tone_map,
+                    tone_targets_map,
+                    rng,
+                    affix_tone_policy=eff_policy,
+                    checked_tone_categories=eff_checked,
                 )
                 cell_specs.append(
                     ParadigmAffixSpec(
@@ -353,7 +488,129 @@ def build_paradigm_templates(
             cells=tuple(cell_specs),
         )
 
-    return ParadigmTemplateSet(profile=profile, templates=templates)
+    return ParadigmTemplateSet(
+        profile=profile,
+        templates=templates,
+        affix_tone_policy=eff_policy if eff_tone_map else AffixTonePolicy.TONELESS,
+    )
+
+
+def _nativize_affix_segment_to_inventory(
+    symbol: str,
+    inv_set: set[str],
+    inv_consonants: tuple[str, ...],
+    inv_vowels: tuple[str, ...],
+    inv_all: tuple[str, ...],
+) -> str:
+    """Map an out-of-inventory affix segment to the nearest live same-syllabicity segment.
+
+    Uses articulatory ``feature_distance`` with deterministic lexicographic tie-breaking
+    so extinct proto-segments are never resurrected by descendant replacements or loans.
+    """
+    canon = canonicalize_bipa_token(symbol)
+    if not inv_set or canon in inv_set:
+        return canon
+    is_v = get_feature_vector(canon)["syllabic"] == "+"
+    pool = inv_vowels if (is_v and inv_vowels) else (inv_consonants if (not is_v and inv_consonants) else inv_all)
+    return min(pool, key=lambda cand: (feature_distance(canon, cand), cand))
+
+
+def adapt_paradigm_templates_to_inventory(
+    templates: ParadigmTemplateSet,
+    inventory: Any,
+    *,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+) -> ParadigmTemplateSet:
+    """Synchronize inflectional affix segments and tones to a lineage's live ``inventory``.
+
+    Nativizes any out-of-inventory segment in ``ParadigmAffixSpec.segments`` to the
+    nearest live same-syllabicity segment (by articulatory feature distance, tie-broken
+    lexicographically) so descendant lexical replacements and borrowings never resurrect
+    extinct proto-segments, and updates affix tone specs when a lineage gains, drifts,
+    or loses tone.
+    """
+    is_tonal = bool(getattr(inventory, "is_tonal", False))
+    tone_map = dict(getattr(inventory, "tone_realization_map", {}) or {})
+    policy = getattr(inventory, "affix_tone_policy", AffixTonePolicy.TONELESS)
+    checked_cats = tuple(getattr(inventory, "checked_tone_categories", ()) or ())
+
+    inv_cons = tuple(
+        sorted(
+            {
+                canonicalize_bipa_token(s)
+                for s in (getattr(inventory, "consonants", ()) or ())
+            }
+        )
+    )
+    inv_vows = tuple(
+        sorted(
+            {
+                canonicalize_bipa_token(s)
+                for s in (getattr(inventory, "vowels", ()) or ())
+            }
+        )
+    )
+    inv_all = tuple(sorted(set(inv_cons) | set(inv_vows)))
+    inv_set = set(inv_all)
+
+    if not is_tonal or not tone_map:
+        eff_policy = AffixTonePolicy.TONELESS
+        default_spec: tuple[tuple[ToneLevelVal, ...] | None, str | None, str | None] = (
+            None,
+            None,
+            None,
+        )
+    else:
+        eff_policy = policy
+        if eff_policy is AffixTonePolicy.DEFAULT_LOW:
+            default_spec = resolve_policy_affix_tone(
+                affix_policy=AffixTonePolicy.DEFAULT_LOW,
+                tone_realization_map=tone_map,
+                tone_targets_map=tone_targets_map,
+                checked_tone_categories=checked_cats,
+            )
+        else:
+            # TONELESS keeps affixes toneless; STEM_SPREAD and POLAR resolve dynamically per stem.
+            default_spec = (None, None, None)
+
+    new_templates: dict[PartOfSpeech, ParadigmTemplate] = {}
+    for pos, tmpl in templates.templates.items():
+        new_cells: list[ParadigmAffixSpec] = []
+        for cell in tmpl.cells:
+            adapted_segs = (
+                tuple(
+                    _nativize_affix_segment_to_inventory(
+                        s, inv_set, inv_cons, inv_vows, inv_all
+                    )
+                    for s in cell.segments
+                )
+                if (inv_set and cell.segments)
+                else cell.segments
+            )
+            has_vowel = bool(adapted_segs) and any(
+                get_feature_vector(s)["syllabic"] == "+" for s in adapted_segs
+            )
+            if has_vowel and default_spec[1] is not None:
+                t_targets, t_chao, t_cat = default_spec
+            else:
+                t_targets, t_chao, t_cat = None, None, None
+            new_cells.append(
+                cell.model_copy(
+                    update={
+                        "segments": adapted_segs,
+                        "tone_targets": t_targets,
+                        "surface_chao": t_chao,
+                        "tone_category": t_cat,
+                    }
+                )
+            )
+        new_templates[pos] = tmpl.model_copy(update={"cells": tuple(new_cells)})
+
+    return ParadigmTemplateSet(
+        profile=templates.profile,
+        templates=new_templates,
+        affix_tone_policy=eff_policy,
+    )
 
 
 def _apply_fusional_metaphony_to_slots(
@@ -407,6 +664,11 @@ def inflect_stem(
     concept_id: str | None = None,
     form_id_prefix: str | None = None,
     available_vowels: Sequence[str] | None = None,
+    affix_tone_policy: AffixTonePolicy | None = None,
+    tone_realization_map: Mapping[str, str] | None = None,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    checked_tone_categories: Sequence[str] = (),
+    inventory: Any | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> InflectionalParadigm:
     """Inflect a stem ``WordForm`` across every cell of ``template``."""
@@ -423,6 +685,16 @@ def inflect_stem(
         if form_id_prefix is not None
         else f"F_{sanitize_id_fragment(target_variety)}_{sanitize_id_fragment(target_concept)}"
     )
+
+    eff_policy = affix_tone_policy
+    if eff_policy is None and inventory is not None:
+        eff_policy = getattr(inventory, "affix_tone_policy", AffixTonePolicy.TONELESS)
+    eff_tone_map = tone_realization_map
+    if eff_tone_map is None and inventory is not None and getattr(inventory, "is_tonal", False):
+        eff_tone_map = getattr(inventory, "tone_realization_map", None) or None
+    eff_checked = tuple(checked_tone_categories)
+    if not eff_checked and inventory is not None:
+        eff_checked = tuple(getattr(inventory, "checked_tone_categories", ()) or ())
 
     cells: list[ParadigmCell] = []
     for cell_spec in template.cells:
@@ -513,21 +785,43 @@ def inflect_stem(
                         is_borrowed=False,
                     )
                 )
-                if (
-                    cell_spec.surface_chao is not None
-                    and cell_spec.tone_targets is not None
-                    and get_feature_vector(seg)["syllabic"] == "+"
-                ):
-                    all_tones.append(
-                        ToneAuto(
-                            tone_id=f"T_{cell_form_id}_affix_{affix_tone_idx}",
-                            targets=cell_spec.tone_targets,
-                            docked_nucleus_slot_id=a_sid,
-                            surface_chao=cell_spec.surface_chao,
-                            tone_category=cell_spec.tone_category,
+                if get_feature_vector(seg)["syllabic"] == "+":
+                    t_targets: tuple[ToneLevelVal, ...] | None = None
+                    t_chao: str | None = None
+                    t_cat: str | None = None
+                    if eff_policy is AffixTonePolicy.TONELESS:
+                        t_targets, t_chao, t_cat = None, None, None
+                    elif eff_policy in (AffixTonePolicy.STEM_SPREAD, AffixTonePolicy.POLAR) and eff_tone_map:
+                        t_targets, t_chao, t_cat = resolve_policy_affix_tone(
+                            affix_policy=eff_policy,
+                            tone_realization_map=eff_tone_map,
+                            tone_targets_map=tone_targets_map,
+                            stem_form=stem_form,
+                            affix_role=cell_spec.role,
+                            checked_tone_categories=eff_checked,
                         )
-                    )
-                    affix_tone_idx += 1
+                    elif cell_spec.surface_chao is not None and cell_spec.tone_targets is not None:
+                        t_targets = cell_spec.tone_targets
+                        t_chao = cell_spec.surface_chao
+                        t_cat = cell_spec.tone_category
+                    elif eff_policy is AffixTonePolicy.DEFAULT_LOW and eff_tone_map:
+                        t_targets, t_chao, t_cat = resolve_policy_affix_tone(
+                            affix_policy=AffixTonePolicy.DEFAULT_LOW,
+                            tone_realization_map=eff_tone_map,
+                            tone_targets_map=tone_targets_map,
+                            checked_tone_categories=eff_checked,
+                        )
+                    if t_chao is not None and t_targets is not None:
+                        all_tones.append(
+                            ToneAuto(
+                                tone_id=f"T_{cell_form_id}_affix_{affix_tone_idx}",
+                                targets=t_targets,
+                                docked_nucleus_slot_id=a_sid,
+                                surface_chao=t_chao,
+                                tone_category=t_cat,
+                            )
+                        )
+                        affix_tone_idx += 1
 
             if cell_spec.role is MorphRole.PREFIX:
                 shift = len(affix_slots)
@@ -628,17 +922,36 @@ def initialize_paradigms(
     rng: np.random.Generator,
     *,
     priors: BundledPriors | None = None,
+    affix_tone_policy: AffixTonePolicy | None = None,
+    inventory: Any | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> tuple[dict[str, LexemeEntry], dict[str, LexemeEntry], ParadigmTemplateSet]:
     """Build paradigm templates and inflect every core and latent-pool root lexeme."""
+    if affix_tone_policy is not None:
+        eff_policy = affix_tone_policy
+    elif inventory is not None:
+        eff_policy = getattr(inventory, "affix_tone_policy", AffixTonePolicy.TONELESS)
+    else:
+        eff_policy = getattr(proto_lexicon, "affix_tone_policy", AffixTonePolicy.TONELESS)
+
+    eff_tone_map = proto_lexicon.tone_realization_map or None
+    eff_targets_map = proto_lexicon.tone_targets_map or None
+    eff_checked = (
+        tuple(getattr(inventory, "checked_tone_categories", ()) or ())
+        if inventory is not None
+        else tuple(getattr(proto_lexicon, "checked_tone_categories", ()) or ())
+    )
+
     templates = build_paradigm_templates(
         morphology_config,
         consonants,
         vowels,
         rng,
         priors=priors,
-        tone_realization_map=proto_lexicon.tone_realization_map or None,
-        tone_targets_map=proto_lexicon.tone_targets_map or None,
+        tone_realization_map=eff_tone_map,
+        tone_targets_map=eff_targets_map,
+        affix_tone_policy=eff_policy,
+        inventory=inventory,
     )
 
     def _inflect_map(entries: Mapping[str, LexemeEntry]) -> dict[str, LexemeEntry]:
@@ -652,6 +965,10 @@ def initialize_paradigms(
                 variety_id=proto_lexicon.variety_id,
                 concept_id=cid,
                 available_vowels=vowels,
+                affix_tone_policy=eff_policy,
+                tone_realization_map=eff_tone_map,
+                tone_targets_map=eff_targets_map,
+                checked_tone_categories=eff_checked,
                 syllabify_fn=syllabify_fn,
             )
             citation_cell = next(c for c in paradigm.cells if c.cell_id == paradigm.citation_cell_id)
@@ -869,7 +1186,7 @@ def _replace_morph_slots_by_analogy(
         etymon_id=target_form.etymon_id,
         is_loan=target_form.is_loan,
         loan_event_id=target_form.loan_event_id,
-        has_noise=target_form.has_noise,
+        has_noise=target_form.has_noise or (model_form is not None and model_form.has_noise),
     )
     if syllabify_fn is not None:
         rebuilt = syllabify_fn(rebuilt)
@@ -1265,6 +1582,8 @@ def apply_citation_cell_shift(
 
     candidates = eligible_by_pos[chosen_pos]
     # Rank eroded / syncretized citation forms higher when taking a lexical subset.
+    # Note (M7): Ranking reads live paradigm cells; under heavy Track-C lexical diffusion
+    # noise, a skipped deletion rule on a boundary cell could slightly perturb erosion rank.
     if prefer_eroded_or_syncretized:
         def _erosion_priority(cid: str) -> tuple[int, int, str]:
             par = lexemes[cid].paradigm
@@ -1408,10 +1727,12 @@ __all__ = [
     "ParadigmEvolutionResult",
     "ParadigmTemplate",
     "ParadigmTemplateSet",
+    "adapt_paradigm_templates_to_inventory",
     "apply_analogical_leveling",
     "apply_citation_cell_shift",
     "build_paradigm_templates",
     "inflect_stem",
     "initialize_paradigms",
     "leveling_resistance_multiplier",
+    "resolve_policy_affix_tone",
 ]

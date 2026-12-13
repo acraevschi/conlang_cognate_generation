@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import math
-from typing import Final
+from typing import Any, Final
 
 import numpy as np
 from pydantic import Field
@@ -26,6 +26,11 @@ from pydantic import Field
 from conlang_cognate_generation.lexicon.initializer import (
     ConceptProfile,
     SyllabifyFn,
+    _is_checked_coda_symbol,
+    _is_reduced_minor_presyllable,
+    _pick_high_tone_category,
+    _resolve_single_level_tone,
+    _resolve_targets_for_cat,
     generate_phonotactic_segments,
     sample_cv_skeleton,
     sanitize_id_fragment,
@@ -42,17 +47,20 @@ from conlang_cognate_generation.phonology.features import (
     get_feature_vector,
     is_chao_tone_token,
     nearest_bipa_segment,
+    parse_chao_tone,
     validate_bipa_token,
 )
 from conlang_cognate_generation.phonology.prosody import chao_to_targets
 from conlang_cognate_generation.priors.loader import BundledPriors
 from conlang_cognate_generation.rng import SeedHierarchy
 from conlang_cognate_generation.schemas.common import (
+    AffixTonePolicy,
     LoanCognacyMode,
     NonEmptyStr,
     NonNegFloat,
     PosFloat,
     SynthPhyloModel,
+    ToneDomain,
     UnitFloat,
     validate_safe_identifier,
 )
@@ -243,11 +251,22 @@ def _nativize_tone_for_recipient(
     *,
     tone_id: str,
     docked_slot_id: str,
+    recipient_tone_domain: ToneDomain | None = None,
+    is_reduced_presyllable: bool = False,
+    is_checked_syllable: bool = False,
+    checked_tone_categories: Sequence[str] = (),
 ) -> ToneAuto | None:
-    """Adapt or assign a tone on a borrowed vowel nucleus to match recipient's tonal system."""
-    if not recipient_tone_realization_map:
+    """Adapt or assign a tone on a borrowed vowel nucleus respecting recipient's ``ToneDomain``."""
+    if not recipient_tone_realization_map or recipient_tone_domain is ToneDomain.NONE:
         return None
-    cats = sorted(recipient_tone_realization_map)
+    if is_reduced_presyllable:
+        return None
+    all_cats = tuple(sorted(recipient_tone_realization_map))
+    checked_set = set(checked_tone_categories) & set(all_cats)
+    smooth_cats = tuple(c for c in all_cats if c not in checked_set) or all_cats
+    checked_cats = tuple(sorted(checked_set))
+    cats = checked_cats if (is_checked_syllable and checked_cats) else smooth_cats
+
     if donor_tone is not None and donor_tone.surface_chao is not None:
         best_cat = min(
             cats,
@@ -277,6 +296,296 @@ def _nativize_tone_for_recipient(
     )
 
 
+def _donor_tone_peak_pitch(donor_tone: ToneAuto | None) -> float:
+    if donor_tone is None:
+        return -1.0
+    if donor_tone.surface_chao is not None and is_chao_tone_token(donor_tone.surface_chao):
+        lvls = parse_chao_tone(donor_tone.surface_chao)
+        if lvls:
+            return float(max(lvls))
+    if "H" in donor_tone.targets:
+        return 5.0
+    if "M" in donor_tone.targets:
+        return 3.0
+    if "L" in donor_tone.targets:
+        return 1.0
+    return 0.0
+
+
+def _nativize_stem_tones_for_recipient(
+    *,
+    base_stem: WordForm,
+    donor_tone_by_new_slot: Mapping[str, ToneAuto | None],
+    recipient_tone_realization_map: Mapping[str, str] | None,
+    recipient_tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None,
+    recipient_tone_domain: ToneDomain,
+    checked_tone_categories: Sequence[str] = (),
+    keep_reduced_presyllables_toneless: bool = True,
+    syllabify_fn: SyllabifyFn | None = None,
+) -> tuple[ToneAuto, ...]:
+    """Assign domain-aware recipient tones across a borrowed stem's vowel nuclei."""
+    if not recipient_tone_realization_map or recipient_tone_domain is ToneDomain.NONE:
+        return ()
+
+    syl_base = syllabify_fn(base_stem) if syllabify_fn is not None else base_stem
+    slot_by_id = {s.slot_id: s for s in base_stem.slots}
+    # (nuc_slot_id, nuc_sym, is_checked, is_reduced, is_stressed)
+    syl_infos: list[tuple[str, str, bool, bool, bool]] = []
+    if syl_base.syllables:
+        n_syls = len(syl_base.syllables)
+        for s_pos, syl in enumerate(syl_base.syllables):
+            nuc_id = syl.nucleus_slot_ids[0]
+            nuc_sym = slot_by_id[nuc_id].symbol
+            has_coda = len(syl.coda_slot_ids) > 0
+            is_checked = has_coda and _is_checked_coda_symbol(
+                slot_by_id[syl.coda_slot_ids[-1]].symbol
+            )
+            is_reduced = _is_reduced_minor_presyllable(
+                syl_pos=s_pos,
+                total_syls=n_syls,
+                nuc_symbol=nuc_sym,
+                has_coda=has_coda,
+                is_stressed=syl.stressed,
+                keep_reduced=keep_reduced_presyllables_toneless,
+            )
+            syl_infos.append((nuc_id, nuc_sym, is_checked, is_reduced, syl.stressed))
+    else:
+        v_indices = [
+            i for i, s in enumerate(base_stem.slots) if get_feature_vector(s.symbol)["syllabic"] == "+"
+        ]
+        n_syls = len(v_indices)
+        for s_pos, v_idx in enumerate(v_indices):
+            nuc_slot = base_stem.slots[v_idx]
+            next_v_idx = v_indices[s_pos + 1] if s_pos + 1 < n_syls else len(base_stem.slots)
+            intervening_c = base_stem.slots[v_idx + 1 : next_v_idx]
+            if s_pos == n_syls - 1:
+                coda_slots = intervening_c
+            elif len(intervening_c) >= 2:
+                coda_slots = intervening_c[:-1]
+            else:
+                coda_slots = ()
+            has_coda = len(coda_slots) > 0
+            is_checked = has_coda and _is_checked_coda_symbol(coda_slots[-1].symbol)
+            is_reduced = _is_reduced_minor_presyllable(
+                syl_pos=s_pos,
+                total_syls=n_syls,
+                nuc_symbol=nuc_slot.symbol,
+                has_coda=has_coda,
+                is_stressed=False,
+                keep_reduced=keep_reduced_presyllables_toneless,
+            )
+            syl_infos.append((nuc_slot.slot_id, nuc_slot.symbol, is_checked, is_reduced, False))
+
+    if not syl_infos:
+        return ()
+
+    safe_fid = sanitize_id_fragment(base_stem.form_id)
+    all_cats = tuple(sorted(recipient_tone_realization_map))
+    checked_set = set(checked_tone_categories) & set(all_cats)
+    smooth_cats = tuple(c for c in all_cats if c not in checked_set) or all_cats
+    eligible = [i for i, info in enumerate(syl_infos) if not info[3]]
+
+    if recipient_tone_domain is ToneDomain.WORD_CULMINATIVE:
+        if not eligible:
+            return ()
+        h_cat = _pick_high_tone_category(smooth_cats, recipient_tone_realization_map)
+        h_chao = recipient_tone_realization_map[h_cat]
+        h_tgts = _resolve_targets_for_cat(
+            h_cat, recipient_tone_realization_map, recipient_tone_targets_map
+        )
+        # Place at most one H peak on highest-pitch donor syllable, else stressed, else first eligible.
+        scored = [
+            (
+                _donor_tone_peak_pitch(donor_tone_by_new_slot.get(syl_infos[i][0])),
+                1 if syl_infos[i][4] else 0,
+                -i,
+                i,
+            )
+            for i in eligible
+        ]
+        chosen_i = max(scored)[3]
+        return (
+            ToneAuto(
+                tone_id=f"T_{safe_fid}_0",
+                targets=h_tgts,
+                docked_nucleus_slot_id=syl_infos[chosen_i][0],
+                surface_chao=h_chao,
+                tone_category=h_cat,
+            ),
+        )
+
+    if recipient_tone_domain is ToneDomain.WORD_MELODY:
+        if not eligible:
+            return ()
+        first_donor = next(
+            (
+                donor_tone_by_new_slot.get(syl_infos[i][0])
+                for i in eligible
+                if donor_tone_by_new_slot.get(syl_infos[i][0]) is not None
+            ),
+            None,
+        )
+        adapted = _nativize_tone_for_recipient(
+            first_donor,
+            recipient_tone_realization_map,
+            recipient_tone_targets_map,
+            tone_id=f"T_{safe_fid}_0",
+            docked_slot_id=syl_infos[eligible[0]][0],
+            recipient_tone_domain=ToneDomain.WORD_MELODY,
+            checked_tone_categories=checked_tone_categories,
+        )
+        if adapted is None:
+            return ()
+        if len(eligible) >= 2 and len(adapted.targets) >= 2:
+            t0, c0, k0 = _resolve_single_level_tone(
+                adapted.targets[0],
+                smooth_cats,
+                recipient_tone_realization_map,
+                recipient_tone_targets_map,
+            )
+            t1, c1, k1 = _resolve_single_level_tone(
+                adapted.targets[-1],
+                smooth_cats,
+                recipient_tone_realization_map,
+                recipient_tone_targets_map,
+            )
+            return (
+                ToneAuto(
+                    tone_id=f"T_{safe_fid}_0",
+                    targets=t0,
+                    docked_nucleus_slot_id=syl_infos[eligible[0]][0],
+                    surface_chao=c0,
+                    tone_category=k0 or adapted.tone_category,
+                ),
+                ToneAuto(
+                    tone_id=f"T_{safe_fid}_1",
+                    targets=t1,
+                    docked_nucleus_slot_id=syl_infos[eligible[1]][0],
+                    surface_chao=c1,
+                    tone_category=k1 or adapted.tone_category,
+                ),
+            )
+        return (adapted,)
+
+    if recipient_tone_domain is ToneDomain.SYLLABLE_PRIVATIVE:
+        h_cat = _pick_high_tone_category(smooth_cats, recipient_tone_realization_map)
+        h_chao = recipient_tone_realization_map[h_cat]
+        h_tgts = _resolve_targets_for_cat(
+            h_cat, recipient_tone_realization_map, recipient_tone_targets_map
+        )
+        donor_had_any_tone = any(
+            donor_tone_by_new_slot.get(info[0]) is not None for info in syl_infos
+        )
+        stressed_elig = [i for i in eligible if syl_infos[i][4]]
+        default_peak_idx = stressed_elig[0] if stressed_elig else (eligible[0] if eligible else -1)
+
+        out_tones: list[ToneAuto] = []
+        prev_had_h = False
+        t_idx = 0
+        for i, (nuc_id, _, _, is_reduced, _) in enumerate(syl_infos):
+            if is_reduced:
+                prev_had_h = False
+                continue
+            if prev_had_h:
+                # Meeussen's Rule: H + H -> H + Ø
+                prev_had_h = False
+                continue
+            d_tone = donor_tone_by_new_slot.get(nuc_id)
+            assign_h = (
+                _donor_tone_peak_pitch(d_tone) >= 4.0
+                if donor_had_any_tone
+                else (i == default_peak_idx)
+            )
+            if assign_h:
+                out_tones.append(
+                    ToneAuto(
+                        tone_id=f"T_{safe_fid}_{t_idx}",
+                        targets=h_tgts,
+                        docked_nucleus_slot_id=nuc_id,
+                        surface_chao=h_chao,
+                        tone_category=h_cat,
+                    )
+                )
+                t_idx += 1
+                prev_had_h = True
+            else:
+                prev_had_h = False
+        return tuple(out_tones)
+
+    # ToneDomain.OMNISYLLABIC_CONTOUR
+    out_tones = []
+    for idx, (nuc_id, _, is_checked, is_reduced, _) in enumerate(syl_infos):
+        adapted = _nativize_tone_for_recipient(
+            donor_tone_by_new_slot.get(nuc_id),
+            recipient_tone_realization_map,
+            recipient_tone_targets_map,
+            tone_id=f"T_{safe_fid}_{idx}",
+            docked_slot_id=nuc_id,
+            recipient_tone_domain=recipient_tone_domain,
+            is_reduced_presyllable=is_reduced,
+            is_checked_syllable=is_checked,
+            checked_tone_categories=checked_tone_categories,
+        )
+        if adapted is not None:
+            out_tones.append(adapted)
+    return tuple(out_tones)
+
+
+def compute_expected_borrowing_rates_per_ky(
+    *,
+    concept_ids: Sequence[str],
+    concept_profiles: Mapping[str, ConceptProfile],
+    geography: SimulatedGeography,
+    borrowing_config: BorrowingConfig,
+    branch_id: str,
+    branch_baseline_b100: float,
+    t_ky: float,
+) -> dict[str, float]:
+    """Return per-concept expected borrowing hazard (loans/ky) for shared turnover coupling."""
+    ordered_cids = sorted(concept_ids)
+    if not borrowing_config.enabled or not ordered_cids:
+        return {cid: 0.0 for cid in ordered_cids}
+
+    active_ids = {edge.branch_id for edge in geography.phylogeny.active_branches_at(t_ky)}
+    if branch_id not in active_ids:
+        return {cid: 0.0 for cid in ordered_cids}
+
+    c_factor = geography.normalized_contact_factor(branch_id, t_ky)
+    raw_donor_weights = geography.donor_contact_weights(branch_id, t_ky)
+    donor_weight_sum = sum(
+        float(w) for bid, w in raw_donor_weights.items() if bid != branch_id and bid in active_ids and w > 0.0
+    )
+    branch_geo = geography.branch(branch_id)
+    ext_contact_scale = min(0.05, c_factor) if branch_geo.is_island_barrier else 1.0
+
+    raw_b_by_cid = {
+        cid: (float(prof.borrowability_b) if (prof := concept_profiles.get(cid)) is not None else 0.25)
+        for cid in ordered_cids
+    }
+    mean_b = sum(raw_b_by_cid.values()) / float(len(raw_b_by_cid))
+    b_norm_denom = max(mean_b, 1e-6)
+
+    out: dict[str, float] = {}
+    for cid in ordered_cids:
+        b_concept = raw_b_by_cid[cid]
+        if b_concept <= 0.0:
+            out[cid] = 0.0
+            continue
+        rel_b = b_concept / b_norm_denom
+        rate_internal = (
+            (float(branch_baseline_b100) / 100.0) * c_factor * rel_b
+            if donor_weight_sum > 1e-12
+            else 0.0
+        )
+        rate_external = (
+            (float(borrowing_config.external_substrate_rate_per_100_ky) / 100.0)
+            * ext_contact_scale
+            * rel_b
+        )
+        out[cid] = max(0.0, rate_internal + rate_external)
+    return out
+
+
 def execute_borrowing_event(
     *,
     concept_id: str,
@@ -297,12 +606,49 @@ def execute_borrowing_event(
     recipient_paradigm_templates: ParadigmTemplateSet | None = None,
     recipient_tone_realization_map: Mapping[str, str] | None = None,
     recipient_tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    recipient_tone_domain: ToneDomain | None = None,
+    recipient_affix_tone_policy: AffixTonePolicy | None = None,
+    recipient_checked_tone_categories: Sequence[str] = (),
+    keep_reduced_presyllables_toneless: bool = True,
+    recipient_inventory: Any | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> tuple[LexemeEntry, LoanCognacyMetadata, DerivationEdge, SimulationEventTruth]:
     """Copy a donor citation stem, nativize out-of-inventory segments, and re-inflect in recipient."""
     safe_branch = sanitize_id_fragment(recipient_branch_id)
     safe_cid = sanitize_id_fragment(concept_id)
     loan_event_id = f"EVT_LOAN_{safe_branch}_{step_order}_{safe_cid}"
+
+    eff_tone_map = recipient_tone_realization_map
+    if (
+        eff_tone_map is None
+        and recipient_inventory is not None
+        and getattr(recipient_inventory, "is_tonal", False)
+    ):
+        eff_tone_map = getattr(recipient_inventory, "tone_realization_map", None) or None
+
+    if not eff_tone_map:
+        eff_domain = ToneDomain.NONE
+    elif recipient_tone_domain is not None:
+        eff_domain = recipient_tone_domain
+    elif recipient_inventory is not None:
+        inv_dom = getattr(recipient_inventory, "tone_domain", ToneDomain.NONE)
+        eff_domain = inv_dom if inv_dom is not ToneDomain.NONE else ToneDomain.OMNISYLLABIC_CONTOUR
+    else:
+        eff_domain = ToneDomain.OMNISYLLABIC_CONTOUR
+
+    eff_affix_policy = recipient_affix_tone_policy
+    if eff_affix_policy is None and recipient_inventory is not None:
+        eff_affix_policy = getattr(
+            recipient_inventory, "affix_tone_policy", AffixTonePolicy.TONELESS
+        )
+    elif eff_affix_policy is None and recipient_paradigm_templates is not None:
+        eff_affix_policy = getattr(
+            recipient_paradigm_templates, "affix_tone_policy", AffixTonePolicy.TONELESS
+        )
+
+    eff_checked = tuple(recipient_checked_tone_categories)
+    if not eff_checked and recipient_inventory is not None:
+        eff_checked = tuple(getattr(recipient_inventory, "checked_tone_categories", ()) or ())
 
     donor_stem = _extract_stem_only_form(
         donor_form,
@@ -359,7 +705,7 @@ def execute_borrowing_event(
     new_morphs: list[Morph] = []
     new_slots: list[SegSlot] = []
     new_boundaries: list[BoundarySlot] = []
-    new_tones: list[ToneAuto] = []
+    donor_tone_by_new_slot: dict[str, ToneAuto | None] = {}
 
     if collapse_donor_morphs:
         root_mid = f"M_{safe_fid}_loanroot"
@@ -384,15 +730,7 @@ def execute_borrowing_event(
                 )
             )
             if get_feature_vector(mapped_sym)["syllabic"] == "+":
-                adapted_tone = _nativize_tone_for_recipient(
-                    donor_tone_by_slot.get(src_slot.slot_id),
-                    recipient_tone_realization_map,
-                    recipient_tone_targets_map,
-                    tone_id=f"T_{safe_fid}_{idx}",
-                    docked_slot_id=sid,
-                )
-                if adapted_tone is not None:
-                    new_tones.append(adapted_tone)
+                donor_tone_by_new_slot[sid] = donor_tone_by_slot.get(src_slot.slot_id)
     else:
         is_separated = (
             is_external_substrate
@@ -442,15 +780,7 @@ def execute_borrowing_event(
                 )
             )
             if get_feature_vector(mapped_sym)["syllabic"] == "+":
-                adapted_tone = _nativize_tone_for_recipient(
-                    donor_tone_by_slot.get(src_slot.slot_id),
-                    recipient_tone_realization_map,
-                    recipient_tone_targets_map,
-                    tone_id=f"T_{safe_fid}_{idx}",
-                    docked_slot_id=sid,
-                )
-                if adapted_tone is not None:
-                    new_tones.append(adapted_tone)
+                donor_tone_by_new_slot[sid] = donor_tone_by_slot.get(src_slot.slot_id)
         for idx, b in enumerate(donor_stem.boundaries):
             if 0 <= b.after_slot_index < len(new_slots) - 1:
                 new_boundaries.append(
@@ -463,7 +793,7 @@ def execute_borrowing_event(
                     )
                 )
 
-    borrowed_stem = WordForm(
+    base_borrowed_stem = WordForm(
         form_id=stem_fid,
         variety_id=validate_safe_identifier(recipient_variety_id, field_name="variety_id"),
         concept_id=validate_safe_identifier(concept_id, field_name="concept_id"),
@@ -471,13 +801,24 @@ def execute_borrowing_event(
         slots=tuple(new_slots),
         boundaries=tuple(new_boundaries),
         morphs=tuple(new_morphs),
-        tones=tuple(new_tones),
+        tones=(),
         syllables=(),
         etymon_id=metadata.exported_cognateset_id,
         is_loan=True,
         loan_event_id=loan_event_id,
         has_noise=False,
     )
+    adapted_tones = _nativize_stem_tones_for_recipient(
+        base_stem=base_borrowed_stem,
+        donor_tone_by_new_slot=donor_tone_by_new_slot,
+        recipient_tone_realization_map=eff_tone_map,
+        recipient_tone_targets_map=recipient_tone_targets_map,
+        recipient_tone_domain=eff_domain,
+        checked_tone_categories=eff_checked,
+        keep_reduced_presyllables_toneless=keep_reduced_presyllables_toneless,
+        syllabify_fn=syllabify_fn,
+    )
+    borrowed_stem = base_borrowed_stem.model_copy(update={"tones": adapted_tones})
 
     new_paradigm: InflectionalParadigm | None = None
     if recipient_paradigm_templates is not None:
@@ -488,6 +829,10 @@ def execute_borrowing_event(
             concept_id=concept_id,
             form_id_prefix=stem_fid,
             available_vowels=recipient_vowels,
+            affix_tone_policy=eff_affix_policy,
+            tone_realization_map=eff_tone_map,
+            tone_targets_map=recipient_tone_targets_map,
+            checked_tone_categories=eff_checked,
             syllabify_fn=syllabify_fn,
         )
         cit_cell = next(c for c in new_paradigm.cells if c.cell_id == new_paradigm.citation_cell_id)
@@ -618,7 +963,13 @@ def simulate_time_slice_borrowing(
     recipient_paradigm_templates: ParadigmTemplateSet | None = None,
     recipient_tone_realization_map: Mapping[str, str] | None = None,
     recipient_tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    recipient_tone_domain: ToneDomain | None = None,
+    recipient_affix_tone_policy: AffixTonePolicy | None = None,
+    recipient_checked_tone_categories: Sequence[str] = (),
+    keep_reduced_presyllables_toneless: bool = True,
+    recipient_inventory: Any | None = None,
     collapse_donor_morphs: bool = True,
+    min_t_by_branch: Mapping[str, float] | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> BorrowingResult:
     """Simulate ``ContacTrees`` horizontal borrowing on ``recipient_branch_id`` across ``[t_start_ky, t_end_ky]``."""
@@ -710,9 +1061,25 @@ def simulate_time_slice_borrowing(
             donor_geo = geography.branch(donor_bid)
             donor_node_id = donor_geo.child_id
             is_ext = False
-            lo_t = max(float(t_start_ky), float(branch_geo.t_start_ky), float(donor_geo.t_start_ky))
+            base_lo_t = max(float(t_start_ky), float(branch_geo.t_start_ky), float(donor_geo.t_start_ky))
+            rec_floor = (
+                float(min_t_by_branch[recipient_branch_id]) + 1e-6
+                if (min_t_by_branch is not None and recipient_branch_id in min_t_by_branch)
+                else 0.0
+            )
+            donor_floor = (
+                float(min_t_by_branch[donor_bid]) + 1e-6
+                if (min_t_by_branch is not None and donor_bid in min_t_by_branch)
+                else 0.0
+            )
+            lo_t = max(base_lo_t, rec_floor, donor_floor)
             hi_t = min(float(t_end_ky), float(branch_geo.t_end_ky), float(donor_geo.t_end_ky))
-            t_loan = lo_t + u_time * max(0.0, hi_t - lo_t) if hi_t >= lo_t else t_mid
+            if hi_t >= lo_t:
+                t_loan = lo_t + u_time * max(0.0, hi_t - lo_t)
+            elif hi_t >= base_lo_t:
+                t_loan = hi_t
+            else:
+                t_loan = t_mid
         else:
             donor_bid = None
             donor_node_id = EXTERNAL_SUBSTRATE_NODE_ID
@@ -726,9 +1093,20 @@ def simulate_time_slice_borrowing(
                 priors=priors,
             )
             is_ext = True
-            lo_t = max(float(t_start_ky), float(branch_geo.t_start_ky))
+            base_lo_t = max(float(t_start_ky), float(branch_geo.t_start_ky))
+            rec_floor = (
+                float(min_t_by_branch[recipient_branch_id]) + 1e-6
+                if (min_t_by_branch is not None and recipient_branch_id in min_t_by_branch)
+                else 0.0
+            )
+            lo_t = max(base_lo_t, rec_floor)
             hi_t = min(float(t_end_ky), float(branch_geo.t_end_ky))
-            t_loan = lo_t + u_time * max(0.0, hi_t - lo_t) if hi_t >= lo_t else t_mid
+            if hi_t >= lo_t:
+                t_loan = lo_t + u_time * max(0.0, hi_t - lo_t)
+            elif hi_t >= base_lo_t:
+                t_loan = hi_t
+            else:
+                t_loan = t_mid
 
         new_entry, meta, edge, event = execute_borrowing_event(
             concept_id=cid,
@@ -749,6 +1127,11 @@ def simulate_time_slice_borrowing(
             recipient_paradigm_templates=recipient_paradigm_templates,
             recipient_tone_realization_map=recipient_tone_realization_map,
             recipient_tone_targets_map=recipient_tone_targets_map,
+            recipient_tone_domain=recipient_tone_domain,
+            recipient_affix_tone_policy=recipient_affix_tone_policy,
+            recipient_checked_tone_categories=recipient_checked_tone_categories,
+            keep_reduced_presyllables_toneless=keep_reduced_presyllables_toneless,
+            recipient_inventory=recipient_inventory,
             syllabify_fn=syllabify_fn,
         )
         updated_lexicon[cid] = new_entry
@@ -770,6 +1153,7 @@ __all__ = [
     "BorrowingResult",
     "LoanCognacyMetadata",
     "assign_loan_cognacy_metadata",
+    "compute_expected_borrowing_rates_per_ky",
     "execute_borrowing_event",
     "nativize_segment",
     "sample_branch_borrowing_baseline",
