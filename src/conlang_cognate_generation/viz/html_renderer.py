@@ -60,10 +60,7 @@ def _serialize_embedded_payload(normalized: Mapping[str, Any]) -> str:
 _STANDALONE_THEME_FALLBACK_JS = r"""
 (function applyStandaloneThemeFallback() {
   const root = document.documentElement;
-  const computed = getComputedStyle(root);
-  if (computed.getPropertyValue('--background').trim() !== '') return;
-  const dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-  const tokens = dark ? {
+  const DARK_TOKENS = {
     '--background': '#0f1117',
     '--content': '#141720',
     '--card': '#181c26',
@@ -89,7 +86,8 @@ _STANDALONE_THEME_FALLBACK_JS = r"""
     '--chart-4': '#c084fc',
     '--chart-5': '#f472b6',
     '--chart-6': '#2dd4bf'
-  } : {
+  };
+  const LIGHT_TOKENS = {
     '--background': '#f8fafc',
     '--content': '#ffffff',
     '--card': '#ffffff',
@@ -116,10 +114,218 @@ _STANDALONE_THEME_FALLBACK_JS = r"""
     '--chart-5': '#be185d',
     '--chart-6': '#0369a1'
   };
-  for (const [k, v] of Object.entries(tokens)) {
-    root.style.setProperty(k, v);
+
+  function readSavedTheme() {
+    try {
+      const saved = window.localStorage ? window.localStorage.getItem('synthphylo-theme') : null;
+      return (saved === 'dark' || saved === 'light') ? saved : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function saveTheme(mode) {
+    try {
+      if (window.localStorage) window.localStorage.setItem('synthphylo-theme', mode);
+    } catch (_) {}
+  }
+
+  function systemPrefersDark() {
+    return Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  }
+
+  function setTheme(mode, persist, dispatchEvt) {
+    const normalized = mode === 'dark' ? 'dark' : 'light';
+    const tokens = normalized === 'dark' ? DARK_TOKENS : LIGHT_TOKENS;
+    for (const [k, v] of Object.entries(tokens)) {
+      root.style.setProperty(k, v);
+    }
+    root.style.colorScheme = normalized;
+    if (typeof root.setAttribute === 'function') {
+      root.setAttribute('data-sp-theme', normalized);
+    }
+    if (persist) saveTheme(normalized);
+    if (dispatchEvt && typeof window.dispatchEvent === 'function' && typeof Event === 'function') {
+      try {
+        window.dispatchEvent(new Event('themechange'));
+      } catch (_) {}
+    }
+    return normalized;
+  }
+
+  window.__SYNTHPHYLO_STANDALONE__ = true;
+  window.__setSynthPhyloTheme = function __setSynthPhyloTheme(mode) {
+    return setTheme(mode, true, true);
+  };
+
+  const computed = typeof getComputedStyle === 'function' ? getComputedStyle(root) : null;
+  const hostHasTokens = computed && computed.getPropertyValue('--background').trim() !== '';
+  if (!hostHasTokens) {
+    const initialMode = readSavedTheme() || (systemPrefersDark() ? 'dark' : 'light');
+    setTheme(initialMode, false, false);
+  }
+
+  if (window.matchMedia) {
+    try {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      const onMediaChange = ev => {
+        if (!readSavedTheme()) {
+          setTheme(ev.matches ? 'dark' : 'light', false, true);
+        }
+      };
+      if (typeof mq.addEventListener === 'function') {
+        mq.addEventListener('change', onMediaChange);
+      } else if (typeof mq.addListener === 'function') {
+        mq.addListener(onMediaChange);
+      }
+    } catch (_) {}
   }
 })();
+"""
+
+
+_RESPONSIVE_CSS = r"""
+<style id="sp-responsive-css">
+  #sp-shell {
+    padding-top: max(0.75rem, env(safe-area-inset-top, 0px));
+    padding-left: max(0.75rem, env(safe-area-inset-left, 0px));
+    padding-right: max(0.75rem, env(safe-area-inset-right, 0px));
+    padding-bottom: max(1rem, env(safe-area-inset-bottom, 0px));
+  }
+  @media (min-width: 1280px) {
+    #sp-shell {
+      padding-left: max(1.5rem, env(safe-area-inset-left, 0px));
+      padding-right: max(1.5rem, env(safe-area-inset-right, 0px));
+    }
+  }
+  h1, h2, h3 { text-wrap: balance; }
+  p, li { text-wrap: pretty; }
+  body { overflow-wrap: break-word; }
+  img, video { max-inline-size: 100%; block-size: auto; }
+  :where(a, code) { overflow-wrap: anywhere; }
+
+  #sp-geo-wrap {
+    touch-action: none;
+  }
+  #sp-phylo-jump-bar {
+    bottom: max(0.5rem, env(safe-area-inset-bottom, 0px));
+  }
+
+  .sp-tablist {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scroll-snap-type: inline proximity;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .sp-tablist::-webkit-scrollbar {
+    display: none;
+  }
+  .sp-tablist [role="tab"] {
+    position: relative;
+    flex: none;
+    scroll-snap-align: start;
+    white-space: nowrap;
+  }
+  .sp-tablist [role="tab"][aria-selected="true"] {
+    color: var(--primary);
+  }
+  .sp-tablist [role="tab"][aria-selected="true"]::after {
+    content: "";
+    position: absolute;
+    inset: auto 0 0;
+    border-block-end: 3px solid var(--primary);
+  }
+
+  .sp-hscroll {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .sp-hscroll::-webkit-scrollbar {
+    display: none;
+  }
+  @media (min-width: 640px) {
+    .sp-hscroll {
+      flex-wrap: wrap;
+      overflow-x: visible;
+    }
+  }
+
+  .sp-table-scroll {
+    overflow: auto;
+    max-inline-size: 100%;
+    max-block-size: min(640px, 72dvh);
+    -webkit-overflow-scrolling: touch;
+  }
+  .sp-sticky-table {
+    border-collapse: separate;
+    border-spacing: 0;
+  }
+  .sp-sticky-table thead tr > th {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    background: var(--card);
+    border-bottom: 1px solid var(--border);
+  }
+  .sp-sticky-table tbody tr > td {
+    border-bottom: 1px solid var(--card-border);
+  }
+  .sp-sticky-table.sp-has-sticky-col tbody td:first-child,
+  .sp-sticky-table.sp-has-sticky-col thead th:first-child {
+    position: sticky;
+    inset-inline-start: 0;
+    background: var(--card);
+  }
+  .sp-sticky-table.sp-has-sticky-col tbody td:first-child {
+    z-index: 1;
+  }
+  .sp-sticky-table.sp-has-sticky-col thead th:first-child {
+    z-index: 3;
+  }
+  .sp-sticky-table tbody tr.sp-row-active > td,
+  .sp-sticky-table.sp-has-sticky-col tbody tr.sp-row-active > td:first-child {
+    background: var(--accent);
+  }
+  .sp-sticky-table tbody tr.sp-row-hoverable:hover > td,
+  .sp-sticky-table.sp-has-sticky-col tbody tr.sp-row-hoverable:hover > td:first-child {
+    background: var(--accent);
+  }
+  .sp-sticky-table.sp-has-sticky-col tbody tr.sp-row-ancestor > td:first-child {
+    box-shadow: inset 3px 0 0 var(--primary);
+  }
+
+  @media (max-width: 639px) {
+    #sp-shell select,
+    #sp-shell input[type="text"],
+    #sp-shell input[type="search"] {
+      font-size: 16px;
+    }
+  }
+
+  @media (pointer: coarse) {
+    #sp-shell :where(
+      button,
+      [role="tab"],
+      select,
+      input[type="text"],
+      input[type="search"],
+      input[type="range"],
+      label:has(input[type="checkbox"], input[type="file"])
+    ) {
+      min-block-size: 44px;
+      min-inline-size: 44px;
+    }
+    #sp-shell label:has(input[type="checkbox"], input[type="file"]) {
+      display: inline-flex;
+      align-items: center;
+    }
+  }
+</style>
 """
 
 
@@ -158,8 +364,13 @@ _APP_SCRIPT_JS = r"""
     oracleView: 'raw_tokens',
     oracleSubset: 'all_concepts',
     oracleSelectedKey: null,
-    // Mobile control drawer
-    mobileFiltersOpen: false
+    // Mobile & responsive state
+    mobileHeaderOpen: false,
+    mobilePhyloView: 'both',
+    mobileTreeFit: false,
+    mobileConceptPane: 'forms',
+    mobileFiltersOpen: false,
+    tabUserChanged: false
   };
 
   function esc(str) {
@@ -557,7 +768,7 @@ _APP_SCRIPT_JS = r"""
   }
 
   // Unified color-coded morpheme chips with integrated Chao tone superscripts
-  function renderMorphTokens(tokens, slices) {
+  function renderMorphTokens(tokens, slices, nowrap) {
     const toks = tokens || [];
     if (!toks.length) return '';
 
@@ -638,7 +849,7 @@ _APP_SCRIPT_JS = r"""
       );
     });
 
-    return '<span class="inline-flex flex-wrap items-center gap-y-1">' + htmlParts.join('') + '</span>';
+    return '<span class="inline-flex ' + (nowrap ? 'flex-nowrap whitespace-nowrap' : 'flex-wrap') + ' items-center gap-y-1">' + htmlParts.join('') + '</span>';
   }
 
   function renderBadges(badges) {
@@ -660,6 +871,28 @@ _APP_SCRIPT_JS = r"""
       guard++;
     }
     return path.reverse();
+  }
+
+  function currentStandaloneTheme() {
+    const attr = document.documentElement && document.documentElement.getAttribute
+      ? document.documentElement.getAttribute('data-sp-theme')
+      : null;
+    if (attr === 'dark' || attr === 'light') return attr;
+    if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) return 'dark';
+    return 'light';
+  }
+
+  function isNarrowViewport() {
+    return (window.innerWidth || 1280) < 1024;
+  }
+
+  function smoothScrollToId(id) {
+    const target = document.getElementById(id);
+    if (target && typeof target.scrollIntoView === 'function') {
+      try {
+        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } catch (_) {}
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -684,6 +917,12 @@ _APP_SCRIPT_JS = r"""
         '</button>'
       );
     }).join('');
+
+    const familySelectOptions = state.families.map((f, idx) => (
+      '<option value="' + idx + '"' + (idx === state.familyIdx ? ' selected' : '') + '>' +
+      esc(f.family_id + ' · ' + humanPreset(f.preset)) +
+      '</option>'
+    )).join('');
 
     const tonalVal = s.is_tonal
       ? ('Tonal (' + String(s.tonal_node_count || 0) + ' nodes)')
@@ -716,11 +955,11 @@ _APP_SCRIPT_JS = r"""
     const tabHtml = tabs.map(t => {
       const active = state.tab === t.id;
       const cls = active
-        ? 'border-b-2 border-[var(--primary)] text-[var(--primary)] font-semibold'
-        : 'border-b-2 border-transparent text-[var(--muted-foreground)] hover:text-[var(--foreground)]';
+        ? 'text-[var(--primary)]'
+        : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]';
       return (
-        '<button type="button" data-tab="' + t.id + '" ' +
-        'class="shrink-0 px-3 py-2 text-xs transition-colors ' + cls + '">' + esc(t.label) + '</button>'
+        '<button type="button" role="tab" id="sp-tab-' + t.id + '" data-tab="' + t.id + '" aria-selected="' + (active ? 'true' : 'false') + '" ' +
+        'class="px-3 py-2.5 text-xs font-medium transition-colors ' + cls + '">' + esc(t.label) + '</button>'
       );
     }).join('');
 
@@ -735,29 +974,95 @@ _APP_SCRIPT_JS = r"""
       ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]'
       : 'bg-[var(--card)] text-[var(--foreground)] border-[var(--border)] hover:bg-[var(--accent)]';
 
+    const showThemeBtn = Boolean(window.__SYNTHPHYLO_STANDALONE__);
+    const themeNow = currentStandaloneTheme();
+    const themeBtnHtml = showThemeBtn
+      ? '<button id="sp-theme-btn" type="button" aria-label="Switch color theme" title="Switch color theme" ' +
+        'class="px-3 py-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--foreground)] inline-flex items-center gap-1.5">' +
+        (themeNow === 'dark'
+          ? '<span aria-hidden="true">☀</span><span>Light</span>'
+          : '<span aria-hidden="true">☾</span><span>Dark</span>') +
+        '</button>'
+      : '';
+
+    const headerActionBtns =
+      themeBtnHtml +
+      '<button id="sp-presentation-btn" type="button" title="Toggle compact projector/demo layout and hide technical IDs" class="px-3 py-1.5 rounded-md border text-xs font-medium transition-colors ' + presBtnCls + '">' +
+      (state.presentationMode ? 'Exit Presentation' : 'Presentation View') +
+      '</button>' +
+      '<label class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--foreground)] cursor-pointer">' +
+      '  <span>Load JSON</span>' +
+      '  <input id="sp-file-input" type="file" accept=".json,application/json" class="hidden" />' +
+      '</label>';
+
     el.innerHTML =
       '<div class="flex flex-wrap items-center justify-between gap-2 pb-1.5">' +
-      '  <div class="min-w-0">' +
-      '    <h1 class="text-base font-semibold text-[var(--foreground)] truncate" title="De-contaminated forward-simulated language family with known ground-truth history.">' + esc(document.title) + '</h1>' +
-      '    <p class="text-xs text-[var(--muted-foreground)]">' + subtitleCore + seedPill + '</p>' +
+      '  <div class="order-1 flex-1 min-w-0">' +
+      '    <h1 class="text-base font-semibold text-[var(--foreground)] leading-snug" title="De-contaminated forward-simulated language family with known ground-truth history.">' + esc(document.title) + '</h1>' +
+      '    <p class="hidden sm:block text-xs text-[var(--muted-foreground)]">' + subtitleCore + seedPill + '</p>' +
       '  </div>' +
-      '  <div class="flex items-center gap-2 shrink-0">' +
-      '    <button id="sp-presentation-btn" type="button" title="Toggle compact projector/demo layout and hide technical IDs" class="px-3 py-1.5 rounded-md border text-xs font-medium transition-colors ' + presBtnCls + '">' +
-      (state.presentationMode ? 'Exit Presentation' : 'Presentation View') +
-      '    </button>' +
-      '    <label class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--foreground)] cursor-pointer">' +
-      '      <span>Load JSON</span>' +
-      '      <input id="sp-file-input" type="file" accept=".json,application/json" class="hidden" />' +
-      '    </label>' +
+      '  <button id="sp-mobile-header-btn" type="button" aria-expanded="' + (state.mobileHeaderOpen ? 'true' : 'false') + '" aria-controls="sp-header-actions" ' +
+      '    class="order-2 sm:hidden shrink-0 px-3 py-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--foreground)]">' +
+      '    Info &amp; Actions <span aria-hidden="true">' + (state.mobileHeaderOpen ? '▴' : '▾') + '</span>' +
+      '  </button>' +
+      (state.families.length > 1
+        ? '<div class="order-3 w-full sm:hidden min-w-0">' +
+          '  <label for="sp-family-select" class="sr-only">Select language family</label>' +
+          '  <select id="sp-family-select" aria-label="Select language family" class="w-full px-3 py-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] text-xs font-medium text-[var(--foreground)]">' + familySelectOptions + '</select>' +
+          '</div>'
+        : '') +
+      '  <div id="sp-header-actions" class="order-4 sm:order-2 w-full sm:w-auto ' + (state.mobileHeaderOpen ? 'flex' : 'hidden') + ' sm:flex flex-wrap items-center gap-2 shrink-0 min-w-0">' +
+      '    <p class="sm:hidden w-full text-xs text-[var(--muted-foreground)]">' + subtitleCore + seedPill + '</p>' +
+      headerActionBtns +
       '  </div>' +
       '</div>' +
       (state.families.length > 1
-        ? '<div class="flex items-center gap-2 overflow-x-auto whitespace-nowrap pb-1.5">' + switcherButtons + '</div>'
+        ? '<div class="hidden sm:flex items-center gap-2 overflow-x-auto whitespace-nowrap pb-1.5">' + switcherButtons + '</div>'
         : '') +
       (!state.presentationMode
-        ? '<div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 pb-2">' + kpiHtml + '</div>'
+        ? '<div class="' + (state.mobileHeaderOpen ? 'grid' : 'hidden') + ' sm:grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 pb-2">' + kpiHtml + '</div>'
         : '') +
-      '<div class="flex items-center gap-1 overflow-x-auto whitespace-nowrap border-b border-[var(--border)]">' + tabHtml + '</div>';
+      '<div id="sp-tablist" role="tablist" aria-label="Inspector sections" class="sp-tablist items-center gap-1 border-b border-[var(--border)]">' + tabHtml + '</div>';
+
+    if (state.tabUserChanged) {
+      state.tabUserChanged = false;
+      const activeTabEl = el.querySelector('[role="tab"][aria-selected="true"]');
+      if (activeTabEl && typeof activeTabEl.scrollIntoView === 'function') {
+        try {
+          activeTabEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        } catch (_) {}
+      }
+    }
+
+    const mobHeaderBtn = document.getElementById('sp-mobile-header-btn');
+    if (mobHeaderBtn) {
+      mobHeaderBtn.addEventListener('click', () => {
+        state.mobileHeaderOpen = !state.mobileHeaderOpen;
+        renderHeader();
+      });
+    }
+
+    const famSelect = document.getElementById('sp-family-select');
+    if (famSelect) {
+      famSelect.addEventListener('change', () => {
+        const idx = Number(famSelect.value);
+        if (!Number.isNaN(idx) && idx !== state.familyIdx) {
+          state.familyIdx = idx;
+          initFamilyDefaults(curFam());
+          renderAll();
+        }
+      });
+    }
+
+    const themeBtn = document.getElementById('sp-theme-btn');
+    if (themeBtn) {
+      themeBtn.addEventListener('click', () => {
+        const nextMode = currentStandaloneTheme() === 'dark' ? 'light' : 'dark';
+        if (typeof window.__setSynthPhyloTheme === 'function') {
+          window.__setSynthPhyloTheme(nextMode);
+        }
+      });
+    }
 
     el.querySelectorAll('[data-fam-idx]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -770,11 +1075,31 @@ _APP_SCRIPT_JS = r"""
       });
     });
 
-    el.querySelectorAll('[data-tab]').forEach(btn => {
+    const tabBtns = Array.from(el.querySelectorAll('[data-tab]'));
+    function activateTab(tabId, focusTab) {
+      stopPlayback();
+      state.tab = tabId;
+      state.tabUserChanged = true;
+      renderAll();
+      if (focusTab) {
+        const nextBtn = document.getElementById('sp-tab-' + tabId);
+        if (nextBtn && typeof nextBtn.focus === 'function') nextBtn.focus();
+      }
+    }
+    tabBtns.forEach((btn, idx) => {
       btn.addEventListener('click', () => {
-        stopPlayback();
-        state.tab = btn.getAttribute('data-tab');
-        renderAll();
+        activateTab(btn.getAttribute('data-tab'), false);
+      });
+      btn.addEventListener('keydown', ev => {
+        let nextIdx = -1;
+        if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % tabBtns.length;
+        else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + tabBtns.length) % tabBtns.length;
+        else if (ev.key === 'Home') nextIdx = 0;
+        else if (ev.key === 'End') nextIdx = tabBtns.length - 1;
+        if (nextIdx >= 0) {
+          ev.preventDefault();
+          activateTab(tabBtns[nextIdx].getAttribute('data-tab'), true);
+        }
       });
     });
 
@@ -859,7 +1184,8 @@ _APP_SCRIPT_JS = r"""
 
     const haloStyle = 'paint-order:stroke;stroke:' + cCard + ';stroke-width:3.5px;stroke-linejoin:round;';
 
-    let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" class="w-full h-auto min-w-[540px] select-none" role="img" aria-label="Time-calibrated cladogram">';
+    const svgMinCls = state.mobileTreeFit ? 'min-w-0 sm:min-w-[600px]' : 'min-w-[600px]';
+    let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" class="w-full h-auto ' + svgMinCls + ' select-none" role="img" aria-label="Time-calibrated cladogram">';
     svg += '<defs>' +
       '<marker id="sp-clado-loan-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">' +
       '<path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="' + cLoan + '" /></marker>' +
@@ -969,9 +1295,12 @@ _APP_SCRIPT_JS = r"""
         (isJump && !selected ? ' stroke-dasharray="6 2.5"' : '') +
         ' opacity="' + (selected ? '1' : '0.84') + '" />';
 
-      // Wide invisible hit target for easy clicking
-      svg += '<path data-branch-id="' + esc(b.id) + '" d="' + d + '" fill="none" stroke="transparent" stroke-width="13" class="cursor-pointer">' +
-        '<title>' + esc(b.parent_id + ' → ' + b.child_id + ' | ' + b.rule_count + ' sound laws | sound-change rate rₑ=' + fmtNum(rate, 2) + (isJump ? ' | Island jump dispersal' : (isIslandClade ? ' | Island clade' : ''))) + '</title></path>';
+      // Wide invisible hit targets for easy clicking and touch tapping (elbow + horizontal line)
+      const branchTitle = esc(b.parent_id + ' → ' + b.child_id + ' | ' + b.rule_count + ' sound laws | sound-change rate rₑ=' + fmtNum(rate, 2) + (isJump ? ' | Island jump dispersal' : (isIslandClade ? ' | Island clade' : '')));
+      svg += '<path data-branch-id="' + esc(b.id) + '" d="' + d + '" fill="none" stroke="transparent" stroke-width="16" class="cursor-pointer">' +
+        '<title>' + branchTitle + '</title></path>';
+      svg += '<line data-branch-id="' + esc(b.id) + '" x1="' + x1.toFixed(1) + '" y1="' + y2.toFixed(1) + '" x2="' + x2.toFixed(1) + '" y2="' + y2.toFixed(1) + '" stroke="transparent" stroke-width="16" stroke-linecap="round" class="cursor-pointer">' +
+        '<title>' + branchTitle + '</title></line>';
 
       const spanW = x2 - x1;
       if (b.rule_count > 0 && spanW >= 32) {
@@ -1048,8 +1377,10 @@ _APP_SCRIPT_JS = r"""
       const fill = selected ? cPrimary : (isIsland ? (n.is_leaf || isJump ? cWarn : cCard) : (n.is_leaf ? cChart1 : cCard));
       const stroke = selected ? cFg : (isIsland ? cWarn : cChart1);
 
-      svg += '<circle data-node-id="' + esc(n.id) + '" cx="' + cx.toFixed(1) + '" cy="' + cy.toFixed(1) + '" r="' + r + '" fill="' + fill + '" stroke="' + stroke + '" stroke-width="2" class="cursor-pointer">' +
-        '<title>' + esc(n.id + ' (t=' + fmtNum(n.t_end_ky, 2) + ' ky, ' + (n.inventory || []).length + ' phonemes' + (isIsland ? ', island clade' : '') + ')') + '</title></circle>';
+      const nodeTip = esc(n.id + ' (t=' + fmtNum(n.t_end_ky, 2) + ' ky, ' + (n.inventory || []).length + ' phonemes' + (isIsland ? ', island clade' : '') + ')');
+      svg += '<circle cx="' + cx.toFixed(1) + '" cy="' + cy.toFixed(1) + '" r="' + r + '" fill="' + fill + '" stroke="' + stroke + '" stroke-width="2" class="pointer-events-none" />';
+      svg += '<circle data-node-id="' + esc(n.id) + '" cx="' + cx.toFixed(1) + '" cy="' + cy.toFixed(1) + '" r="15" fill="transparent" class="cursor-pointer">' +
+        '<title>' + nodeTip + '</title></circle>';
 
       if (n.is_leaf) {
         const toneMark = (n.tones && Object.keys(n.tones).length) ? ' ♪' : '';
@@ -1453,12 +1784,12 @@ _APP_SCRIPT_JS = r"""
           (px + d).toFixed(1) + ',' + py.toFixed(1) + ' ' +
           px.toFixed(1) + ',' + (py + d).toFixed(1) + ' ' +
           (px - d).toFixed(1) + ',' + py.toFixed(1);
-        svg += '<polygon data-geo-node="' + esc(a.id) + '" data-geo-branch="' + esc(a.branchId || '') + '" points="' + pts + '" fill="' + col + '" stroke="' + cFg + '" stroke-width="' + (selected ? '2' : '1.2') + '" class="cursor-pointer">' +
-          '<title>' + esc(tipText) + '</title></polygon>';
+        svg += '<polygon points="' + pts + '" fill="' + col + '" stroke="' + cFg + '" stroke-width="' + (selected ? '2' : '1.2') + '" class="pointer-events-none" />';
       } else {
-        svg += '<circle data-geo-node="' + esc(a.id) + '" data-geo-branch="' + esc(a.branchId || '') + '" cx="' + px.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="' + dotR + '" fill="' + col + '" stroke="' + cFg + '" stroke-width="' + (selected ? '2' : '1.1') + '" class="cursor-pointer">' +
-          '<title>' + esc(tipText) + '</title></circle>';
+        svg += '<circle cx="' + px.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="' + dotR + '" fill="' + col + '" stroke="' + cFg + '" stroke-width="' + (selected ? '2' : '1.1') + '" class="pointer-events-none" />';
       }
+      svg += '<circle data-geo-node="' + esc(a.id) + '" data-geo-branch="' + esc(a.branchId || '') + '" cx="' + px.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="15" fill="transparent" class="cursor-pointer">' +
+        '<title>' + esc(tipText) + '</title></circle>';
 
       labelInputs.push({ ax: px, ay: py, dotR, label: a.id, selected });
     });
@@ -1532,12 +1863,12 @@ _APP_SCRIPT_JS = r"""
           const deltaStr = Object.entries(r.delta || {}).map(([k, v]) => v + k).join(', ');
           const classHints = (r.classes || []).map(cid => {
             const mem = (classMap[cid] || []).slice(0, 10).join(' ');
-            return '<span class="text-xs text-[var(--muted-foreground)] font-mono">$' + esc(cid) + '={' + esc(mem) + '}</span>';
+            return '<span class="text-xs text-[var(--muted-foreground)] font-mono break-words">$' + esc(cid) + '={' + esc(mem) + '}</span>';
           }).join(' ');
           return (
-            '<div class="p-2.5 rounded border border-[var(--card-border)] bg-[var(--content)] space-y-1">' +
-            '  <div class="flex flex-wrap items-center justify-between gap-2">' +
-            '    <span class="font-mono text-xs font-semibold text-[var(--foreground)]">#' + esc(r.step_order) + ' · ' + esc(r.dsl) + '</span>' +
+            '<div class="p-2.5 rounded border border-[var(--card-border)] bg-[var(--content)] space-y-1 min-w-0">' +
+            '  <div class="flex flex-wrap items-center justify-between gap-2 min-w-0">' +
+            '    <span class="font-mono text-xs font-semibold text-[var(--foreground)] break-words min-w-0">#' + esc(r.step_order) + ' · ' + esc(r.dsl) + '</span>' +
             '    <span class="text-xs font-mono text-[var(--muted-foreground)]">t=' + fmtNum(r.time_ky, 2) + ' ky · ' + esc(humanRuleFamily(r.family)) + ' · ' + esc(r.affected) + ' forms</span>' +
             '  </div>' +
             (deltaStr || flags.length ? '<div class="flex flex-wrap items-center gap-1.5 text-xs">' + (deltaStr ? '<span class="font-mono text-[var(--code-foreground)]">Δ[' + esc(deltaStr) + ']</span>' : '') + flags.join(' ') + '</div>' : '') +
@@ -1595,6 +1926,8 @@ _APP_SCRIPT_JS = r"""
 
     const cladoSpan = state.mapExpanded ? 'lg:col-span-12' : 'lg:col-span-6';
     const mapSpan = state.mapExpanded ? 'lg:col-span-12' : 'lg:col-span-6';
+    const cladoVisCls = state.mobilePhyloView === 'map' ? 'hidden lg:flex' : 'flex';
+    const mapVisCls = state.mobilePhyloView === 'tree' ? 'hidden lg:flex' : 'flex';
 
     const fitCls = state.geoViewMode === 'fit'
       ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]'
@@ -1603,17 +1936,30 @@ _APP_SCRIPT_JS = r"""
       ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]'
       : 'bg-[var(--content)] text-[var(--muted-foreground)] border-[var(--border)] hover:bg-[var(--accent)]';
 
+    const treeScrollCls = !state.mobileTreeFit
+      ? 'bg-[var(--primary)] text-[var(--primary-foreground)]'
+      : 'bg-[var(--content)] text-[var(--muted-foreground)] hover:bg-[var(--accent)]';
+    const treeFitCls = state.mobileTreeFit
+      ? 'bg-[var(--primary)] text-[var(--primary-foreground)]'
+      : 'bg-[var(--content)] text-[var(--muted-foreground)] hover:bg-[var(--accent)]';
+
     const cladoCardHtml =
-      '    <div class="' + cladoSpan + ' bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0 flex flex-col justify-between">' +
-      '      <div>' +
+      '    <div class="' + cladoSpan + ' ' + cladoVisCls + ' bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0 flex-col justify-between">' +
+      '      <div class="min-w-0">' +
       '        <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">' +
       '          <h2 class="text-sm font-semibold text-[var(--foreground)]">Time-Calibrated Cladogram</h2>' +
-      '          <label class="inline-flex items-center gap-1.5 text-xs text-[var(--muted-foreground)] cursor-pointer">' +
-      '            <input id="sp-toggle-loans" type="checkbox" class="accent-[var(--primary)]"' + (state.showLoanArcs ? ' checked' : '') + ' />' +
-      '            <span>Borrowing arcs (' + esc((fam.loans || []).length) + ')</span>' +
-      '          </label>' +
+      '          <div class="flex flex-wrap items-center gap-2">' +
+      '            <div class="sm:hidden inline-flex rounded overflow-hidden border border-[var(--border)]" role="group" aria-label="Cladogram mobile width">' +
+      '              <button id="sp-clado-scroll-btn" type="button" aria-pressed="' + (!state.mobileTreeFit ? 'true' : 'false') + '" class="px-2 py-1 text-xs font-medium ' + treeScrollCls + '">Scroll 1:1</button>' +
+      '              <button id="sp-clado-fit-btn" type="button" aria-pressed="' + (state.mobileTreeFit ? 'true' : 'false') + '" class="px-2 py-1 text-xs font-medium ' + treeFitCls + '">Fit Width</button>' +
+      '            </div>' +
+      '            <label class="inline-flex items-center gap-1.5 text-xs text-[var(--muted-foreground)] cursor-pointer">' +
+      '              <input id="sp-toggle-loans" type="checkbox" class="accent-[var(--primary)]"' + (state.showLoanArcs ? ' checked' : '') + ' />' +
+      '              <span>Borrowing arcs (' + esc((fam.loans || []).length) + ')</span>' +
+      '            </label>' +
+      '          </div>' +
       '        </div>' +
-      '        <div id="sp-clado-wrap" class="overflow-x-auto pt-2">' + cladoSvg + '</div>' +
+      '        <div id="sp-clado-wrap" role="region" tabindex="0" aria-label="Time-calibrated cladogram" class="overflow-x-auto pt-2" style="-webkit-overflow-scrolling:touch;">' + cladoSvg + '</div>' +
       '      </div>' +
       '      <div class="pt-2 mt-2 border-t border-[var(--card-border)] flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--muted-foreground)]">' +
       '        <span class="inline-flex items-center gap-1"><span class="inline-block w-3 h-0.5" style="background:var(--chart-1)"></span>Mainland branch</span>' +
@@ -1629,36 +1975,36 @@ _APP_SCRIPT_JS = r"""
     const worldBtnLabel = geoDomainR === 10 ? 'Full World (R=10)' : ('Full World (R=' + geoDomainR + ')');
 
     const mapCardHtml =
-      '    <div class="' + mapSpan + ' bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0 flex flex-col justify-between">' +
-      '      <div>' +
+      '    <div class="' + mapSpan + ' ' + mapVisCls + ' bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0 flex-col justify-between">' +
+      '      <div class="min-w-0">' +
       '        <div class="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-[var(--card-border)]">' +
       '          <div class="min-w-0">' +
       '            <h2 class="text-sm font-semibold text-[var(--foreground)]">Spatial Dispersal &amp; Geographic Isolation</h2>' +
       '            <p class="text-xs text-[var(--muted-foreground)]">Simulated 2D migration from the Proto-Root homeland (★); dashed amber arcs show long-range island jumps.</p>' +
       '          </div>' +
-      '          <div class="flex flex-wrap items-center gap-1.5 shrink-0">' +
+      '          <div class="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">' +
       '            <div class="inline-flex rounded overflow-hidden border border-[var(--border)]">' +
       '              <button id="sp-geo-mode-fit" type="button" class="px-2 py-1 text-xs font-medium ' + fitCls + '">Fit Clade</button>' +
       '              <button id="sp-geo-mode-world" type="button" class="px-2 py-1 text-xs font-medium ' + worldCls + '">' + esc(worldBtnLabel) + '</button>' +
       '            </div>' +
-      '            <div class="inline-flex items-center gap-0.5">' +
-      '              <button id="sp-geo-zoom-in" type="button" title="Zoom in" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-mono text-[var(--foreground)]">+</button>' +
-      '              <button id="sp-geo-zoom-out" type="button" title="Zoom out" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-mono text-[var(--foreground)]">−</button>' +
+      '            <div class="inline-flex items-center gap-1">' +
+      '              <button id="sp-geo-zoom-in" type="button" aria-label="Zoom in map" title="Zoom in" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-mono text-[var(--foreground)]">+</button>' +
+      '              <button id="sp-geo-zoom-out" type="button" aria-label="Zoom out map" title="Zoom out" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-mono text-[var(--foreground)]">−</button>' +
       '              <button id="sp-geo-zoom-reset" type="button" title="Reset zoom and pan" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs text-[var(--foreground)]">Reset</button>' +
       '            </div>' +
-      '            <button id="sp-map-expand-btn" type="button" class="px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--foreground)]">' + (state.mapExpanded ? 'Split' : 'Expand Map') + '</button>' +
+      '            <button id="sp-map-expand-btn" type="button" class="hidden lg:inline-flex px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--foreground)]">' + (state.mapExpanded ? 'Split' : 'Expand Map') + '</button>' +
       '            <button id="sp-play-btn" type="button" class="px-2.5 py-1 rounded border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-medium">' + (state.playing ? 'Pause' : 'Play') + '</button>' +
       '          </div>' +
       '        </div>' +
-      '        <div id="sp-geo-wrap" class="pt-2">' + geoRes.svg + '</div>' +
+      '        <div id="sp-geo-wrap" class="pt-2" style="touch-action:none;">' + geoRes.svg + '</div>' +
       '      </div>' +
       '      <div class="pt-2 border-t border-[var(--card-border)] space-y-2">' +
       '        <div class="space-y-1">' +
-      '          <div class="flex items-center justify-between text-xs text-[var(--muted-foreground)]">' +
-      '            <span>Time Scrubber (scroll to zoom · drag to pan)</span>' +
+      '          <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted-foreground)]">' +
+      '            <span>Time Scrubber (pinch/scroll to zoom · drag to pan)</span>' +
       '            <span id="sp-time-readout" class="font-mono tabular-nums text-[var(--foreground)]">t = ' + state.timeKy.toFixed(2) + ' / ' + maxT.toFixed(2) + ' ky</span>' +
       '          </div>' +
-      '          <input id="sp-time-slider" type="range" min="0" max="' + maxT.toFixed(3) + '" step="' + Math.max(0.02, maxT / 100).toFixed(3) + '" value="' + state.timeKy.toFixed(3) + '" class="w-full accent-[var(--primary)]" />' +
+      '          <input id="sp-time-slider" type="range" aria-label="Phylogenetic time depth scrubber" min="0" max="' + maxT.toFixed(3) + '" step="' + Math.max(0.02, maxT / 100).toFixed(3) + '" value="' + state.timeKy.toFixed(3) + '" class="w-full accent-[var(--primary)]" />' +
       '        </div>' +
       '        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--muted-foreground)]">' +
       '          <span><span style="color:var(--primary)">★</span> Proto-Root homeland</span>' +
@@ -1673,19 +2019,49 @@ _APP_SCRIPT_JS = r"""
 
     const topGridHtml = state.mapExpanded ? (mapCardHtml + cladoCardHtml) : (cladoCardHtml + mapCardHtml);
 
+    const mobilePhyloSwitcher =
+      '<div class="lg:hidden flex items-center gap-1 p-1 rounded-lg bg-[var(--card)] border border-[var(--border)]" role="group" aria-label="Phylogeny mobile view">' +
+      [
+        { id: 'both', label: 'Stacked' },
+        { id: 'tree', label: 'Cladogram' },
+        { id: 'map', label: '2D Map' }
+      ].map(v => {
+        const act = state.mobilePhyloView === v.id;
+        const cls = act
+          ? 'bg-[var(--primary)] text-[var(--primary-foreground)]'
+          : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]';
+        return '<button type="button" data-phylo-view="' + v.id + '" aria-pressed="' + (act ? 'true' : 'false') + '" class="flex-1 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ' + cls + '">' + v.label + '</button>';
+      }).join('') +
+      '</div>';
+
+    const selInvCount = (selNode && selNode.inventory) ? selNode.inventory.length : 0;
+    const jumpBarHtml = selNode
+      ? '<div id="sp-phylo-jump-bar" class="lg:hidden sticky bottom-2 z-10 flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border border-[var(--primary)] bg-[var(--card)] shadow-sm text-xs">' +
+        '  <span class="font-medium text-[var(--foreground)] min-w-0">Selected: <span class="font-mono font-semibold text-[var(--primary)]">' + esc(selNode.id) + '</span> · ' + esc(selInvCount) + ' phonemes</span>' +
+        '  <button type="button" id="sp-jump-inspector-btn" class="shrink-0 px-2.5 py-1.5 rounded bg-[var(--primary)] text-[var(--primary-foreground)] font-medium">Jump to Phonology &amp; Rules <span aria-hidden="true">↓</span></button>' +
+        '</div>'
+      : '';
+
     return (
       '<div class="space-y-3">' +
-      '  <div class="grid grid-cols-1 lg:grid-cols-12 gap-3">' +
+      '  <div id="sp-phylo-top" class="space-y-2.5">' +
+      mobilePhyloSwitcher +
+      '    <div class="grid grid-cols-1 lg:grid-cols-12 gap-3">' +
       topGridHtml +
+      '    </div>' +
+      jumpBarHtml +
       '  </div>' +
-      '  <div class="grid grid-cols-1 lg:grid-cols-12 gap-3">' +
+      '  <div id="sp-node-inspector" class="grid grid-cols-1 lg:grid-cols-12 gap-3">' +
       '    <div class="lg:col-span-5 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-2.5 min-w-0">' +
       '      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--card-border)] pb-2">' +
       '        <h3 class="text-sm font-semibold text-[var(--foreground)]">Lineage: ' + esc(selNode ? selNode.id : '—') + '</h3>' +
-      '        <span class="text-xs font-mono text-[var(--muted-foreground)]">' + (selNode && selNode.is_leaf ? 'Daughter Language' : (selNode && selNode.is_root ? 'Proto-Root' : 'Proto-Node')) + ' · t=' + fmtNum(selNode && selNode.t_end_ky, 2) + ' ky</span>' +
+      '        <div class="flex flex-wrap items-center gap-2">' +
+      '          <span class="text-xs font-mono text-[var(--muted-foreground)]">' + (selNode && selNode.is_leaf ? 'Daughter Language' : (selNode && selNode.is_root ? 'Proto-Root' : 'Proto-Node')) + ' · t=' + fmtNum(selNode && selNode.t_end_ky, 2) + ' ky</span>' +
+      '          <button type="button" id="sp-back-to-diagram-btn" class="lg:hidden px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--foreground)]"><span aria-hidden="true">↑</span> Back to Diagram</button>' +
+      '        </div>' +
       '      </div>' +
       '      <div class="text-xs text-[var(--muted-foreground)]">' + esc(geoSummary) + '</div>' +
-      '      <div><div class="text-xs font-medium text-[var(--muted-foreground)] mb-1">Phoneme Inventory (' + esc((selNode && selNode.inventory) ? selNode.inventory.length : 0) + ')</div><div class="flex flex-wrap gap-1">' + invHtml + '</div></div>' +
+      '      <div><div class="text-xs font-medium text-[var(--muted-foreground)] mb-1">Phoneme Inventory (' + esc(selInvCount) + ')</div><div class="flex flex-wrap gap-1">' + invHtml + '</div></div>' +
       '      <div><div class="text-xs font-medium text-[var(--muted-foreground)] mb-1">Tonal System</div><div class="flex flex-wrap gap-1">' + tonesHtml + '</div>' + toneMetaHtml + '</div>' +
       '    </div>' +
       '    <div class="lg:col-span-7 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-2.5 min-w-0">' +
@@ -1713,21 +2089,63 @@ _APP_SCRIPT_JS = r"""
       updateGeoSvgOnly(curFam() || fam);
     }, { passive: false });
 
-    let dragging = false;
+    const activePointers = new Map();
+    let gestureMode = 'idle';
     let moved = false;
     let startX = 0, startY = 0, origPanX = 0, origPanY = 0;
+    let pinchStartDist = 1, pinchStartZoom = 1, pinchStartMidX = 0, pinchStartMidY = 0, pinchOrigPanX = 0, pinchOrigPanY = 0;
+    let lastTapTime = 0, lastTapX = 0, lastTapY = 0;
+
+    function getScaleX() {
+      const svgEl = document.getElementById('sp-geo-svg');
+      const rect = (svgEl || geoWrap).getBoundingClientRect();
+      const vbW = state.mapExpanded ? 960 : 640;
+      return rect.width > 0 ? (vbW / rect.width) : 1;
+    }
+
+    function beginSinglePan() {
+      const first = activePointers.values().next().value;
+      if (!first) return;
+      gestureMode = 'pan';
+      startX = first.x;
+      startY = first.y;
+      origPanX = state.geoPanX;
+      origPanY = state.geoPanY;
+    }
+
+    function beginPinch() {
+      const pts = Array.from(activePointers.values());
+      if (pts.length < 2) return;
+      const p1 = pts[0], p2 = pts[1];
+      gestureMode = 'pinch';
+      pinchStartDist = Math.max(1, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+      pinchStartZoom = state.geoZoom;
+      pinchStartMidX = (p1.x + p2.x) * 0.5;
+      pinchStartMidY = (p1.y + p2.y) * 0.5;
+      pinchOrigPanX = state.geoPanX;
+      pinchOrigPanY = state.geoPanY;
+    }
+
+    geoWrap.addEventListener('dblclick', ev => {
+      if (ev.target && ev.target.closest && ev.target.closest('[data-geo-node]')) return;
+      resetGeoCamera();
+      updateGeoSvgOnly(curFam() || fam);
+    });
 
     geoWrap.addEventListener('pointerdown', ev => {
       if (ev.button !== undefined && ev.button !== 0) return;
       if (ev.target && ev.target.closest && ev.target.closest('[data-geo-node]')) return;
-      dragging = true;
-      moved = false;
-      startX = ev.clientX;
-      startY = ev.clientY;
-      origPanX = state.geoPanX;
-      origPanY = state.geoPanY;
+      const pid = ev.pointerId !== undefined ? ev.pointerId : 0;
+      activePointers.set(pid, { x: ev.clientX, y: ev.clientY });
       if (geoWrap.setPointerCapture) {
         try { geoWrap.setPointerCapture(ev.pointerId); } catch (_) {}
+      }
+      if (activePointers.size === 1) {
+        moved = false;
+        beginSinglePan();
+      } else if (activePointers.size >= 2) {
+        moved = true;
+        beginPinch();
       }
       geoWrap.classList.add('cursor-grabbing');
       const curSvg = document.getElementById('sp-geo-svg');
@@ -1735,31 +2153,73 @@ _APP_SCRIPT_JS = r"""
     });
 
     geoWrap.addEventListener('pointermove', ev => {
-      if (!dragging) return;
-      const svgEl = document.getElementById('sp-geo-svg');
-      const rect = (svgEl || geoWrap).getBoundingClientRect();
-      const vbW = state.mapExpanded ? 960 : 640;
-      const scaleX = rect.width > 0 ? (vbW / rect.width) : 1;
-      const dx = (ev.clientX - startX) * scaleX;
-      const dy = (ev.clientY - startY) * scaleX;
-      if (Math.hypot(dx, dy) > 3) moved = true;
-      state.geoPanX = origPanX + dx;
-      state.geoPanY = origPanY + dy;
+      const pid = ev.pointerId !== undefined ? ev.pointerId : 0;
+      if (!activePointers.has(pid)) return;
+      activePointers.set(pid, { x: ev.clientX, y: ev.clientY });
+      const scaleX = getScaleX();
+
+      if (activePointers.size >= 2) {
+        if (gestureMode !== 'pinch') beginPinch();
+        const pts = Array.from(activePointers.values());
+        const p1 = pts[0], p2 = pts[1];
+        const dist = Math.max(1, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+        const midX = (p1.x + p2.x) * 0.5;
+        const midY = (p1.y + p2.y) * 0.5;
+        state.geoZoom = Math.max(0.4, Math.min(6.0, pinchStartZoom * (dist / pinchStartDist)));
+        state.geoPanX = pinchOrigPanX + (midX - pinchStartMidX) * scaleX;
+        state.geoPanY = pinchOrigPanY + (midY - pinchStartMidY) * scaleX;
+        moved = true;
+      } else if (gestureMode === 'pan') {
+        const dx = (ev.clientX - startX) * scaleX;
+        const dy = (ev.clientY - startY) * scaleX;
+        if (Math.hypot(dx, dy) > 3) moved = true;
+        state.geoPanX = origPanX + dx;
+        state.geoPanY = origPanY + dy;
+      } else {
+        return;
+      }
       updateGeoSvgOnly(curFam() || fam);
       const newSvg = document.getElementById('sp-geo-svg');
       if (newSvg) newSvg.classList.add('cursor-grabbing');
     });
 
     const endDrag = ev => {
-      if (!dragging) return;
-      dragging = false;
+      const pid = ev && ev.pointerId !== undefined ? ev.pointerId : 0;
+      const hadPointer = activePointers.delete(pid);
       if (ev && ev.pointerId !== undefined && geoWrap.releasePointerCapture) {
         try { geoWrap.releasePointerCapture(ev.pointerId); } catch (_) {}
       }
+      if (!hadPointer && gestureMode === 'idle') return;
+
+      if (activePointers.size === 1) {
+        beginSinglePan();
+        return;
+      }
+      if (activePointers.size >= 2) {
+        beginPinch();
+        return;
+      }
+
+      const wasMoved = moved;
+      gestureMode = 'idle';
       geoWrap.classList.remove('cursor-grabbing');
       const curSvg = document.getElementById('sp-geo-svg');
       if (curSvg) curSvg.classList.remove('cursor-grabbing');
-      if (moved) {
+
+      if (!wasMoved && ev && ev.type === 'pointerup' && ev.pointerType === 'touch') {
+        const now = Date.now();
+        if (now - lastTapTime < 320 && Math.hypot((ev.clientX || 0) - lastTapX, (ev.clientY || 0) - lastTapY) < 28) {
+          lastTapTime = 0;
+          resetGeoCamera();
+          updateGeoSvgOnly(curFam() || fam);
+          return;
+        }
+        lastTapTime = now;
+        lastTapX = ev.clientX || 0;
+        lastTapY = ev.clientY || 0;
+      }
+
+      if (wasMoved) {
         updateGeoSvgOnly(curFam() || fam);
       }
     };
@@ -1843,6 +2303,37 @@ _APP_SCRIPT_JS = r"""
 
     wirePhyloSvgHandlers(fam);
 
+    container.querySelectorAll('[data-phylo-view]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.mobilePhyloView = btn.getAttribute('data-phylo-view') || 'both';
+        renderContent();
+      });
+    });
+
+    const cladoScrollBtn = document.getElementById('sp-clado-scroll-btn');
+    if (cladoScrollBtn) {
+      cladoScrollBtn.addEventListener('click', () => {
+        state.mobileTreeFit = false;
+        renderContent();
+      });
+    }
+    const cladoFitBtn = document.getElementById('sp-clado-fit-btn');
+    if (cladoFitBtn) {
+      cladoFitBtn.addEventListener('click', () => {
+        state.mobileTreeFit = true;
+        renderContent();
+      });
+    }
+
+    const jumpInspectorBtn = document.getElementById('sp-jump-inspector-btn');
+    if (jumpInspectorBtn) {
+      jumpInspectorBtn.addEventListener('click', () => smoothScrollToId('sp-node-inspector'));
+    }
+    const backToDiagramBtn = document.getElementById('sp-back-to-diagram-btn');
+    if (backToDiagramBtn) {
+      backToDiagramBtn.addEventListener('click', () => smoothScrollToId('sp-phylo-top'));
+    }
+
     const toggleLoans = document.getElementById('sp-toggle-loans');
     if (toggleLoans) {
       toggleLoans.addEventListener('change', () => {
@@ -1909,6 +2400,8 @@ _APP_SCRIPT_JS = r"""
         }
         if (nid) state.traceTargetNodeId = nid;
         state.tab = 'concept';
+        state.tabUserChanged = true;
+        if (isNarrowViewport()) state.mobileConceptPane = 'trace';
         renderAll();
       });
     });
@@ -2000,7 +2493,7 @@ _APP_SCRIPT_JS = r"""
       const cls = act
         ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]'
         : 'bg-[var(--content)] text-[var(--muted-foreground)] border-[var(--border)]';
-      return '<button type="button" data-cfilter="' + f.id + '" class="px-2 py-1 rounded border text-xs ' + cls + '">' + esc(f.label) + '</button>';
+      return '<button type="button" data-cfilter="' + f.id + '" class="shrink-0 px-2.5 py-1 rounded border text-xs whitespace-nowrap ' + cls + '">' + esc(f.label) + '</button>';
     }).join('');
 
     const conceptOptions = filtered.length
@@ -2024,23 +2517,23 @@ _APP_SCRIPT_JS = r"""
       const isTraceTarget = n.id === state.traceTargetNodeId;
       const onAncestorPath = ancestorIds.has(n.id);
       const indentPx = (Number(n.depth) || 0) * 14;
-      const rowCls = (isTraceTarget ? 'bg-[var(--accent)] ' : '') + (onAncestorPath ? 'border-l-2 border-l-[var(--primary)]' : '');
+      const rowCls = (isTraceTarget ? 'sp-row-active ' : '') + (onAncestorPath ? 'sp-row-ancestor' : '');
       if (!flist.length) {
-        return '<tr class="border-b border-[var(--card-border)] ' + rowCls + '">' +
-          '<td class="py-1.5 px-2 text-xs font-mono" style="padding-left:' + (8 + indentPx) + 'px">' + esc(n.id) + '</td>' +
+        return '<tr class="' + rowCls + '">' +
+          '<td class="py-1.5 px-2 text-xs font-mono whitespace-nowrap" style="padding-left:' + (8 + indentPx) + 'px">' + esc(n.id) + '</td>' +
           '<td colspan="4" class="py-1.5 px-2 text-xs text-[var(--muted-foreground)]">—</td></tr>';
       }
       return flist.map((f, fIdx) => {
         const cogLabel = state.showGroundTruth ? (f.etymon_id || '—') : (f.blind_cog_id || '—');
         return (
-          '<tr data-trace-node="' + esc(n.id) + '" class="border-b border-[var(--card-border)] hover:bg-[var(--accent)] cursor-pointer ' + rowCls + '">' +
+          '<tr data-trace-node="' + esc(n.id) + '" class="sp-row-hoverable cursor-pointer ' + rowCls + '">' +
           '  <td class="py-1.5 px-2 text-xs font-mono whitespace-nowrap" style="padding-left:' + (8 + indentPx) + 'px">' +
           '    <span class="' + (n.is_leaf ? 'font-semibold text-[var(--foreground)]' : (onAncestorPath ? 'font-medium text-[var(--primary)]' : 'text-[var(--muted-foreground)]')) + '">' +
           (n.is_leaf ? '└ ' : '▸ ') + esc(n.id) + (fIdx > 0 ? ' (syn)' : '') + '</span>' +
           '  </td>' +
           '  <td class="py-1.5 px-2 text-xs font-mono tabular-nums text-[var(--muted-foreground)] whitespace-nowrap">' + fmtNum(n.t_end_ky, 2) + ' ky</td>' +
           '  <td class="py-1.5 px-2 text-xs font-mono font-semibold text-[var(--foreground)] whitespace-nowrap">' + (n.is_leaf ? '' : '*') + esc(f.form) + '</td>' +
-          '  <td class="py-1.5 px-2">' + renderMorphTokens(f.tokens, f.slices) + '</td>' +
+          '  <td class="py-1.5 px-2 whitespace-nowrap">' + renderMorphTokens(f.tokens, f.slices, true) + '</td>' +
           '  <td class="py-1.5 px-2 text-xs whitespace-nowrap">' +
           '    <span class="font-mono text-[var(--muted-foreground)] mr-1.5">' + esc(cogLabel) + '</span>' +
           renderBadges(f.badges) +
@@ -2140,31 +2633,37 @@ _APP_SCRIPT_JS = r"""
       '<span class="inline-flex items-center gap-1 text-xs text-[var(--muted-foreground)]"><span class="inline-block w-2.5 h-2.5 rounded-sm" style="background:' + roleColorVar(r) + '"></span>' + esc(lbl) + '</span>'
     ).join(' ');
 
+    const formsPaneVisCls = state.mobileConceptPane === 'trace' ? 'hidden lg:block' : 'block';
+    const tracePaneVisCls = state.mobileConceptPane === 'forms' ? 'hidden lg:block' : 'block';
+    const mobilePaneSwitcher =
+      '<div class="lg:hidden flex items-center gap-1 p-1 rounded-lg bg-[var(--card)] border border-[var(--border)]" role="group" aria-label="Concept mobile view">' +
+      '  <button type="button" data-concept-pane="forms" aria-pressed="' + (state.mobileConceptPane === 'forms' ? 'true' : 'false') + '" class="flex-1 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ' +
+      (state.mobileConceptPane === 'forms' ? 'bg-[var(--primary)] text-[var(--primary-foreground)]' : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]') + '">Tree Forms</button>' +
+      '  <button type="button" data-concept-pane="trace" aria-pressed="' + (state.mobileConceptPane === 'trace' ? 'true' : 'false') + '" class="flex-1 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ' +
+      (state.mobileConceptPane === 'trace' ? 'bg-[var(--primary)] text-[var(--primary-foreground)]' : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]') + '">Derivation Trace (' + esc(state.traceTargetNodeId || '—') + ')</button>' +
+      '</div>';
+
     const bodyHtml = filtered.length
       ? (
+          mobilePaneSwitcher +
           '  <div class="grid grid-cols-1 lg:grid-cols-12 gap-3">' +
-          '    <div class="lg:col-span-7 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0">' +
+          '    <div id="sp-concept-forms-card" class="' + formsPaneVisCls + ' lg:col-span-6 xl:col-span-7 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0">' +
           '      <h2 class="text-sm font-semibold text-[var(--foreground)] pb-2 border-b border-[var(--card-border)]">Forms Across Tree (' + esc(cid || '—') + ') — click any row to trace</h2>' +
-          '      <div class="overflow-x-auto">' +
-          '        <table class="w-full text-left border-collapse">' +
-          '          <thead><tr class="border-b border-[var(--border)] text-xs text-[var(--muted-foreground)]">' +
-          '            <th class="py-1.5 px-2">Lineage</th><th class="py-1.5 px-2">Time</th><th class="py-1.5 px-2">Form</th><th class="py-1.5 px-2">Morpheme Structure</th><th class="py-1.5 px-2">' + (state.showGroundTruth ? 'Etymon' : 'Cognate Set') + ' / Events</th>' +
+          '      <div class="sp-table-scroll" role="region" tabindex="0" aria-label="Forms across tree">' +
+          '        <table class="sp-sticky-table sp-has-sticky-col w-full text-left">' +
+          '          <thead><tr class="text-xs text-[var(--muted-foreground)]">' +
+          '            <th class="py-1.5 px-2 whitespace-nowrap">Node</th><th class="py-1.5 px-2 whitespace-nowrap">Time</th><th class="py-1.5 px-2 whitespace-nowrap">Form</th><th class="py-1.5 px-2 whitespace-nowrap">Morpheme Structure</th><th class="py-1.5 px-2 whitespace-nowrap">' + (state.showGroundTruth ? 'Etymon' : 'Cognate Set') + ' / Events</th>' +
           '          </tr></thead>' +
           '          <tbody>' + rowsHtml + '</tbody>' +
           '        </table>' +
           '      </div>' +
           '    </div>' +
-          '    <div class="lg:col-span-5 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0 overflow-hidden space-y-2">' +
+          '    <div id="sp-concept-trace-card" class="' + tracePaneVisCls + ' lg:col-span-6 xl:col-span-5 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0 overflow-hidden space-y-2">' +
+          '      <button type="button" id="sp-back-to-forms-btn" class="lg:hidden w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--foreground)]"><span aria-hidden="true">←</span> Back to Forms Across Tree</button>' +
           '      <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">' +
           '        <h2 class="text-sm font-semibold text-[var(--foreground)]">Root-to-Leaf Derivation Trace</h2>' +
-          '        <div class="flex flex-wrap items-center gap-2">' +
-          (!state.presentationMode
-            ? '<label class="inline-flex items-center gap-1 text-xs text-[var(--muted-foreground)] cursor-pointer">' +
-              '  <input id="sp-toggle-tech-ids" type="checkbox" class="accent-[var(--primary)]"' + (state.showTechIds ? ' checked' : '') + ' />' +
-              '  <span>Show technical IDs</span>' +
-              '</label>'
-            : '') +
-          '          <select id="sp-trace-node-select" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] text-xs font-mono text-[var(--foreground)]">' +
+          '        <div class="flex flex-wrap items-center gap-2 min-w-0">' +
+          '          <select id="sp-trace-node-select" aria-label="Derivation target lineage" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] text-xs font-mono text-[var(--foreground)] max-w-full min-w-0">' +
           nodes.map(n => '<option value="' + esc(n.id) + '"' + (n.id === state.traceTargetNodeId ? ' selected' : '') + '>' + esc(n.id + (n.is_leaf ? ' (daughter)' : '')) + '</option>').join('') +
           '          </select>' +
           '        </div>' +
@@ -2181,19 +2680,27 @@ _APP_SCRIPT_JS = r"""
     return (
       '<div class="space-y-3">' +
       '  <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-2">' +
-      '    <div class="flex flex-wrap items-center justify-between gap-2">' +
-      '      <div class="flex flex-wrap items-center gap-2 flex-1 min-w-[200px]">' +
-      '        <input id="sp-concept-search" type="search" value="' + esc(state.conceptSearch) + '" placeholder="Search concept or etymon..." class="px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] text-xs text-[var(--foreground)] min-w-[160px]" />' +
-      '        <select id="sp-concept-select" class="px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] text-xs font-mono text-[var(--foreground)] max-w-full"' + (filtered.length ? '' : ' disabled') + '>' + conceptOptions + '</select>' +
-      '        <button id="sp-mobile-filters-btn" type="button" class="sm:hidden px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] text-xs font-medium text-[var(--foreground)]">' + (state.mobileFiltersOpen ? 'Hide Filters ▴' : 'Filters &amp; Legend ▾') + '</button>' +
+      '    <div class="flex flex-wrap items-center justify-between gap-2 min-w-0">' +
+      '      <div class="flex flex-wrap items-center gap-2 flex-1 min-w-0">' +
+      '        <input id="sp-concept-search" type="search" aria-label="Search concept or etymon" value="' + esc(state.conceptSearch) + '" placeholder="Search concept or etymon..." class="order-1 flex-1 min-w-[140px] max-w-full px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] text-xs text-[var(--foreground)]" />' +
+      '        <button id="sp-mobile-filters-btn" type="button" aria-expanded="' + (state.mobileFiltersOpen ? 'true' : 'false') + '" aria-controls="sp-concept-secondary" class="order-2 sm:hidden shrink-0 px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] text-xs font-medium text-[var(--foreground)]">' + (state.mobileFiltersOpen ? 'Options <span aria-hidden="true">▴</span>' : 'Options <span aria-hidden="true">▾</span>') + '</button>' +
+      '        <select id="sp-concept-select" aria-label="Select concept" class="order-3 sm:order-2 w-full sm:w-auto px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] text-xs font-mono text-[var(--foreground)] max-w-full min-w-0"' + (filtered.length ? '' : ' disabled') + '>' + conceptOptions + '</select>' +
       '      </div>' +
-      '      <label class="' + (state.mobileFiltersOpen ? 'inline-flex' : 'hidden') + ' sm:inline-flex items-center gap-1.5 text-xs text-[var(--foreground)] cursor-pointer">' +
-      '        <input id="sp-toggle-truth" type="checkbox" class="accent-[var(--primary)]"' + (state.showGroundTruth ? ' checked' : '') + ' />' +
-      '        <span>' + esc(revealLabel) + '</span>' +
-      '      </label>' +
       '    </div>' +
-      '    <div id="sp-concept-secondary" class="' + (state.mobileFiltersOpen ? 'flex' : 'hidden') + ' sm:flex flex-wrap items-center justify-between gap-2">' +
-      '      <div class="flex flex-wrap items-center gap-1.5">' + filterButtons + '</div>' +
+      '    <div class="sp-hscroll items-center gap-1.5 pb-0.5" role="group" aria-label="Concept filters">' + filterButtons + '</div>' +
+      '    <div id="sp-concept-secondary" class="' + (state.mobileFiltersOpen ? 'flex' : 'hidden') + ' sm:flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--card-border)]">' +
+      '      <div class="flex flex-wrap items-center gap-3">' +
+      '        <label class="inline-flex items-center gap-1.5 text-xs text-[var(--foreground)] cursor-pointer">' +
+      '          <input id="sp-toggle-truth" type="checkbox" class="accent-[var(--primary)]"' + (state.showGroundTruth ? ' checked' : '') + ' />' +
+      '          <span>' + esc(revealLabel) + '</span>' +
+      '        </label>' +
+      (!state.presentationMode
+        ? '        <label class="inline-flex items-center gap-1.5 text-xs text-[var(--muted-foreground)] cursor-pointer">' +
+          '          <input id="sp-toggle-tech-ids" type="checkbox" class="accent-[var(--primary)]"' + (state.showTechIds ? ' checked' : '') + ' />' +
+          '          <span>Show technical IDs</span>' +
+          '        </label>'
+        : '') +
+      '      </div>' +
       '      <div class="flex flex-wrap items-center gap-2.5">' + legendItems + '</div>' +
       '    </div>' +
       '  </div>' +
@@ -2226,6 +2733,20 @@ _APP_SCRIPT_JS = r"""
         renderContent();
       });
     }
+    document.querySelectorAll('[data-concept-pane]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.mobileConceptPane = btn.getAttribute('data-concept-pane') || 'forms';
+        renderContent();
+      });
+    });
+    const backToFormsBtn = document.getElementById('sp-back-to-forms-btn');
+    if (backToFormsBtn) {
+      backToFormsBtn.addEventListener('click', () => {
+        state.mobileConceptPane = 'forms';
+        renderContent();
+        smoothScrollToId('sp-concept-forms-card');
+      });
+    }
     const truthEl = document.getElementById('sp-toggle-truth');
     if (truthEl) {
       truthEl.addEventListener('change', () => {
@@ -2249,7 +2770,10 @@ _APP_SCRIPT_JS = r"""
     document.querySelectorAll('[data-trace-node]').forEach(tr => {
       tr.addEventListener('click', () => {
         state.traceTargetNodeId = tr.getAttribute('data-trace-node');
+        const narrow = isNarrowViewport();
+        if (narrow) state.mobileConceptPane = 'trace';
         renderContent();
+        if (narrow) smoothScrollToId('sp-concept-trace-card');
       });
     });
     const traceSel = document.getElementById('sp-trace-node-select');
@@ -2324,23 +2848,23 @@ _APP_SCRIPT_JS = r"""
 
       const cellTds = cellsOrder.map(cellId => {
         const cell = nodePar.cells[cellId];
-        if (!cell) return '<td class="py-2 px-2 text-xs text-[var(--muted-foreground)]">—</td>';
+        if (!cell) return '<td class="py-2 px-2 text-xs text-[var(--muted-foreground)] whitespace-nowrap">—</td>';
         const isCit = cell.is_citation || cellId === nodePar.citation_cell_id;
         return (
-          '<td class="py-2 px-2 align-top ' + (isCit ? 'bg-[var(--accent)]' : '') + '">' +
+          '<td class="py-2 px-2 align-top whitespace-nowrap ' + (isCit ? 'bg-[var(--accent)]' : '') + '">' +
           '  <div class="text-xs font-mono font-semibold text-[var(--foreground)]">' +
           (n.is_leaf ? '' : '*') + esc(cell.form) +
           (isCit ? ' <span class="text-[var(--primary)]" title="Citation cell">★</span>' : '') +
           '  </div>' +
-          '  <div class="mt-1">' + renderMorphTokens(cell.tokens, cell.slices) + '</div>' +
+          '  <div class="mt-1">' + renderMorphTokens(cell.tokens, cell.slices, true) + '</div>' +
           '</td>'
         );
       }).join('');
 
       return (
-        '<tr class="border-b border-[var(--card-border)]">' +
-        '  <td class="py-2 px-2 text-xs font-mono whitespace-nowrap" style="padding-left:' + (8 + indentPx) + 'px">' +
-        '    <div class="' + (n.is_leaf ? 'font-semibold text-[var(--foreground)]' : 'text-[var(--muted-foreground)]') + '">' + esc(n.id) + '</div>' +
+        '<tr>' +
+        '  <td class="py-2 px-2 text-xs font-mono min-w-[110px] max-w-[165px] sm:max-w-none" style="padding-left:' + (8 + indentPx) + 'px">' +
+        '    <div class="whitespace-nowrap ' + (n.is_leaf ? 'font-semibold text-[var(--foreground)]' : 'text-[var(--muted-foreground)]') + '">' + esc(n.id) + '</div>' +
         '    <div class="mt-0.5 flex flex-wrap gap-1">' + renderBadges(rowBadges) + '</div>' +
         '  </td>' +
         cellTds +
@@ -2351,10 +2875,10 @@ _APP_SCRIPT_JS = r"""
     return (
       '<div class="space-y-3">' +
       '  <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-1.5">' +
-      '    <div class="flex flex-wrap items-center justify-between gap-2">' +
-      '      <div class="flex flex-wrap items-center gap-2">' +
+      '    <div class="flex flex-wrap items-center justify-between gap-2 min-w-0">' +
+      '      <div class="flex flex-wrap items-center gap-2 min-w-0 max-w-full">' +
       '        <span class="text-xs font-medium text-[var(--muted-foreground)]">Paradigm Concept</span>' +
-      '        <select id="sp-par-concept" class="px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] text-xs font-mono text-[var(--foreground)]">' + optionsHtml + '</select>' +
+      '        <select id="sp-par-concept" aria-label="Select paradigm concept" class="w-full sm:w-auto px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] text-xs font-mono text-[var(--foreground)] max-w-full min-w-0">' + optionsHtml + '</select>' +
       '      </div>' +
       '      <div class="text-xs text-[var(--muted-foreground)]">Morphology: <strong class="text-[var(--foreground)]">' + esc(humanMorphology(par.profile)) + '</strong> · ★ = citation cell</div>' +
       '    </div>' +
@@ -2362,14 +2886,16 @@ _APP_SCRIPT_JS = r"""
       '  </div>' +
       isolatingNotice +
       pCompHtml +
-      '  <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 overflow-x-auto">' +
-      '    <table class="w-full text-left border-collapse">' +
-      '      <thead><tr class="border-b border-[var(--border)] text-xs text-[var(--muted-foreground)]">' +
-      '        <th class="py-1.5 px-2">Lineage / Morphological Events</th>' +
-      cellsOrder.map(cidCell => '<th class="py-1.5 px-2 font-mono" title="' + esc(cidCell) + '">' + esc(humanCellHeader(cidCell)) + '</th>').join('') +
-      '      </tr></thead>' +
-      '      <tbody>' + rowsHtml + '</tbody>' +
-      '    </table>' +
+      '  <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0">' +
+      '    <div class="sp-table-scroll" role="region" tabindex="0" aria-label="Inflectional paradigms across varieties">' +
+      '      <table class="sp-sticky-table sp-has-sticky-col w-full text-left">' +
+      '        <thead><tr class="text-xs text-[var(--muted-foreground)]">' +
+      '          <th class="py-1.5 px-2 whitespace-nowrap" title="Lineage / Variety &amp; Morphological Events">Variety</th>' +
+      cellsOrder.map(cidCell => '<th class="py-1.5 px-2 font-mono whitespace-nowrap" title="' + esc(cidCell) + '">' + esc(humanCellHeader(cidCell)) + '</th>').join('') +
+      '        </tr></thead>' +
+      '        <tbody>' + rowsHtml + '</tbody>' +
+      '      </table>' +
+      '    </div>' +
       '  </div>' +
       '</div>'
     );
@@ -2404,7 +2930,7 @@ _APP_SCRIPT_JS = r"""
     const cErr = cssVar('--error', '#b91c1c');
     const cWarn = cssVar('--warning', '#b45309');
 
-    let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" class="w-full h-auto min-w-[520px]" role="img" aria-label="Reconstructibility failure mode counts">';
+    let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" class="w-full h-auto min-w-[480px]" role="img" aria-label="Reconstructibility failure mode counts">';
     entries.forEach(([mode, cnt], i) => {
       const y = padT + i * rowH;
       const w = Math.max(4, (cnt / maxV) * barW);
@@ -2484,7 +3010,7 @@ _APP_SCRIPT_JS = r"""
           '</td>'
         );
       }).join('');
-      return '<tr class="border-b border-[var(--card-border)]"><td class="py-1 px-2 text-xs font-mono text-[var(--foreground)] whitespace-nowrap">' + esc(c.id) + '</td>' + cells + '</tr>';
+      return '<tr><td class="py-1 px-2 text-xs font-mono text-[var(--foreground)] whitespace-nowrap">' + esc(c.id) + '</td>' + cells + '</tr>';
     }).join('');
 
     // Selected cell deep-dive
@@ -2544,9 +3070,9 @@ _APP_SCRIPT_JS = r"""
         '  </div>' +
         '  <div><div class="text-xs font-medium text-[var(--muted-foreground)] mb-1">Competing Proto-Form Candidates</div><div class="flex flex-wrap gap-1.5">' + altsHtml + '</div></div>' +
         pcompBlock +
-        '  <div class="overflow-x-auto">' +
-        '    <table class="w-full text-left border-collapse">' +
-        '      <thead><tr class="border-b border-[var(--border)] text-xs text-[var(--muted-foreground)]">' +
+        '  <div class="sp-table-scroll" role="region" tabindex="0" aria-label="Per-position proto-phoneme candidates">' +
+        '    <table class="sp-sticky-table w-full text-left">' +
+        '      <thead><tr class="text-xs text-[var(--muted-foreground)]">' +
         '        <th class="py-1 px-2">Pos.</th><th class="py-1 px-2">True</th><th class="py-1 px-2">Tied</th><th class="py-1 px-2">Reason</th><th class="py-1 px-2">Candidate Phonemes</th>' +
         '      </tr></thead>' +
         '      <tbody>' + slotsRows + '</tbody>' +
@@ -2559,28 +3085,28 @@ _APP_SCRIPT_JS = r"""
       '<div class="space-y-3">' +
       '  <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-2.5">' +
       '    <p class="text-xs text-[var(--muted-foreground)]">Checks whether each proto-form is mathematically recoverable from daughter forms alone — separating genuine reconstruction errors from inherent historical ambiguity.</p>' +
-      '    <div class="flex flex-wrap items-center gap-3">' +
-      '      <label class="text-xs text-[var(--muted-foreground)] flex items-center gap-1.5">Evidence Regime' +
-      '        <select id="sp-ora-regime" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] text-xs text-[var(--foreground)]">' +
+      '    <div class="flex flex-wrap items-center gap-3 min-w-0">' +
+      '      <label class="text-xs text-[var(--muted-foreground)] flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-1.5 w-full sm:w-auto min-w-0">Evidence Regime' +
+      '        <select id="sp-ora-regime" class="w-full sm:w-auto max-w-full min-w-0 px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] text-xs text-[var(--foreground)]">' +
       regimes.map(r => '<option value="' + esc(r) + '"' + (r === state.oracleRegime ? ' selected' : '') + '>' + esc(humanOracleRegime(r)) + '</option>').join('') +
       '        </select></label>' +
-      '      <label class="text-xs text-[var(--muted-foreground)] flex items-center gap-1.5">Transcription View' +
-      '        <select id="sp-ora-view" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] text-xs text-[var(--foreground)]">' +
+      '      <label class="text-xs text-[var(--muted-foreground)] flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-1.5 w-full sm:w-auto min-w-0">Transcription View' +
+      '        <select id="sp-ora-view" class="w-full sm:w-auto max-w-full min-w-0 px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] text-xs text-[var(--foreground)]">' +
       views.map(v => '<option value="' + esc(v) + '"' + (v === state.oracleView ? ' selected' : '') + '>' + esc(humanOracleView(v)) + '</option>').join('') +
       '        </select></label>' +
-      '      <label class="text-xs text-[var(--muted-foreground)] flex items-center gap-1.5">Concept Subset' +
-      '        <select id="sp-ora-subset" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] text-xs text-[var(--foreground)]">' +
+      '      <label class="text-xs text-[var(--muted-foreground)] flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-1.5 w-full sm:w-auto min-w-0">Concept Subset' +
+      '        <select id="sp-ora-subset" class="w-full sm:w-auto max-w-full min-w-0 px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] text-xs text-[var(--foreground)]">' +
       subsets.map(sub => '<option value="' + esc(sub) + '"' + (sub === state.oracleSubset ? ' selected' : '') + '>' + esc(humanOracleSubset(sub)) + '</option>').join('') +
       '        </select></label>' +
       '    </div>' +
       '    <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">' + metricsHtml + '</div>' +
       '  </div>' +
-      '  <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3">' +
+      '  <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0">' +
       '    <h2 class="text-sm font-semibold text-[var(--foreground)] pb-1">Sources of Reconstruction Ambiguity</h2>' +
-      '    <div class="overflow-x-auto">' + buildFailureBarSvg(summary && summary.fmc) + '</div>' +
+      '    <div class="overflow-x-auto" role="region" tabindex="0" aria-label="Sources of reconstruction ambiguity">' + buildFailureBarSvg(summary && summary.fmc) + '</div>' +
       '  </div>' +
       '  <div class="grid grid-cols-1 lg:grid-cols-12 gap-3">' +
-      '    <div class="lg:col-span-6 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0 space-y-2">' +
+      '    <div id="sp-oracle-matrix" class="lg:col-span-6 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0 space-y-2">' +
       '      <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">' +
       '        <h2 class="text-sm font-semibold text-[var(--foreground)]">Proto-Node × Concept Reconstructibility Matrix</h2>' +
       '      </div>' +
@@ -2589,18 +3115,21 @@ _APP_SCRIPT_JS = r"""
       '        <span><strong style="color:var(--warning)">~</strong> Identifiable up to relabeling</span>' +
       '        <span><strong style="color:var(--error)">×</strong> Ambiguous (N tied candidates)</span>' +
       '      </div>' +
-      '      <div class="overflow-x-auto">' +
-      '        <table class="w-full text-left border-collapse">' +
-      '          <thead><tr class="border-b border-[var(--border)] text-xs text-[var(--muted-foreground)]">' +
-      '            <th class="py-1.5 px-2">Concept</th>' +
-      internalNodes.map(nid => '<th class="py-1.5 px-1 text-center font-mono">' + esc(nid) + '</th>').join('') +
+      '      <div class="sp-table-scroll" role="region" tabindex="0" aria-label="Proto-Node by Concept Reconstructibility Matrix">' +
+      '        <table class="sp-sticky-table sp-has-sticky-col w-full text-left">' +
+      '          <thead><tr class="text-xs text-[var(--muted-foreground)]">' +
+      '            <th class="py-1.5 px-2 whitespace-nowrap">Concept</th>' +
+      internalNodes.map(nid => '<th class="py-1.5 px-1 text-center font-mono whitespace-nowrap">' + esc(nid) + '</th>').join('') +
       '          </tr></thead>' +
       '          <tbody>' + matrixRows + '</tbody>' +
       '        </table>' +
       '      </div>' +
       '    </div>' +
-      '    <div class="lg:col-span-6 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0">' +
-      '      <h2 class="text-sm font-semibold text-[var(--foreground)] pb-2 border-b border-[var(--card-border)]">Proto-Form Reconstructibility Inspector</h2>' +
+      '    <div id="sp-oracle-detail" class="lg:col-span-6 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0">' +
+      '      <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">' +
+      '        <h2 class="text-sm font-semibold text-[var(--foreground)]">Proto-Form Reconstructibility Inspector</h2>' +
+      '        <button type="button" id="sp-back-to-matrix-btn" class="lg:hidden px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--foreground)]"><span aria-hidden="true">↑</span> Back to Matrix</button>' +
+      '      </div>' +
       '      <div class="pt-2">' + detailHtml + '</div>' +
       '    </div>' +
       '  </div>' +
@@ -2619,14 +3148,22 @@ _APP_SCRIPT_JS = r"""
       btn.addEventListener('click', () => {
         state.oracleSelectedKey = btn.getAttribute('data-ora-key');
         renderContent();
+        if (isNarrowViewport()) smoothScrollToId('sp-oracle-detail');
       });
     });
+    const backBtn = document.getElementById('sp-back-to-matrix-btn');
+    if (backBtn) {
+      backBtn.addEventListener('click', () => smoothScrollToId('sp-oracle-matrix'));
+    }
   }
 
   function renderContent() {
     const fam = curFam();
     const content = document.getElementById('sp-content');
     if (!fam || !content) return;
+    if (typeof content.setAttribute === 'function') {
+      content.setAttribute('aria-labelledby', 'sp-tab-' + state.tab);
+    }
     if (state.tab === 'phylo') {
       content.innerHTML = renderPhyloTab(fam);
       wirePhyloEvents(fam);
@@ -2703,15 +3240,16 @@ def render_family_inspector_html(
         '<html lang="en">\n'
         "<head>\n"
         '  <meta charset="utf-8" />\n'
-        '  <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n'
+        '  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />\n'
         f"  <title>{safe_title}</title>\n"
         f'  <script src="{TAILWIND_SCRIPT_URL}"></script>\n'
+        f"  {_RESPONSIVE_CSS}\n"
         f"  {fallback_tag}\n"
         "</head>\n"
         '<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">\n'
-        '  <div class="w-full max-w-[1920px] mx-auto px-4 xl:px-6 py-3 space-y-3 min-w-0">\n'
+        '  <div id="sp-shell" class="w-full max-w-[1920px] mx-auto px-4 xl:px-6 py-3 space-y-3 min-w-0">\n'
         '    <header id="sp-header" class="space-y-1"></header>\n'
-        '    <main id="sp-content" class="min-w-0">\n'
+        '    <main id="sp-content" role="tabpanel" aria-labelledby="sp-tab-phylo" class="min-w-0">\n'
         '      <div class="p-4 text-xs text-[var(--muted-foreground)]">Loading SynthPhylo Language Family Inspector…</div>\n'
         "    </main>\n"
         "  </div>\n"

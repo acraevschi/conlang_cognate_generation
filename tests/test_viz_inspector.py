@@ -1358,3 +1358,329 @@ def test_v02_b7_s13_geo_pan_wiring_and_zero_cladogram_collisions(golden_bundle_d
         assert res.returncode == 0, f"JSC B7/S13 harness failed:\nstdout={res.stdout}\nstderr={res.stderr}"
         assert "OK_B7_S13" in res.stdout
 
+
+# ---------------------------------------------------------------------------
+# 10. Mobile, Touch, Responsive Tables & Standalone Public Web Mode Tests
+# ---------------------------------------------------------------------------
+
+
+def test_mobile_responsive_css_accessibility_and_standalone_theme_markers(
+    six_preset_bundles: list[tuple[str, Path]],
+) -> None:
+    """Verify viewport-fit=cover, coarse pointer 44px targets, 16px iOS guard, ARIA tablist, sticky tables, and standalone theme."""
+    bundle_dirs = [path for _, path in six_preset_bundles]
+    multi_payload = extract_multi_family_payload(bundle_dirs)
+
+    standalone_html = render_family_inspector_html(multi_payload, antigravity_ui=False)
+    ag_html = render_family_inspector_html(multi_payload, antigravity_ui=True)
+
+    for html_text in (standalone_html, ag_html):
+        _assert_antigravity_token_hygiene(html_text)
+        assert 'content="width=device-width, initial-scale=1.0, viewport-fit=cover"' in html_text
+        assert '<style id="sp-responsive-css">' in html_text
+        assert "env(safe-area-inset-left, 0px)" in html_text
+        assert "env(safe-area-inset-bottom, 0px)" in html_text
+        assert "@media (pointer: coarse)" in html_text
+        assert "min-block-size: 44px;" in html_text
+        assert "min-inline-size: 44px;" in html_text
+        assert "@media (max-width: 639px)" in html_text
+        assert "font-size: 16px;" in html_text
+        assert "text-wrap: balance;" in html_text
+        assert "overflow-wrap: break-word;" in html_text
+        assert "touch-action: none;" in html_text
+        # Zero page-level horizontal clipping on html/body
+        assert "overflow-x: hidden" not in html_text
+
+        # Accessible tablist, sticky table regions, touch hitboxes, and mobile controls
+        for marker in (
+            'role="tablist"',
+            'aria-label="Inspector sections"',
+            'role="tab"',
+            'role="tabpanel"',
+            'border-block-end: 3px solid var(--primary)',
+            'sp-mobile-header-btn',
+            'sp-family-select',
+            'data-phylo-view',
+            'sp-clado-scroll-btn',
+            'sp-clado-fit-btn',
+            'sp-phylo-jump-bar',
+            'sp-node-inspector',
+            'sp-back-to-diagram-btn',
+            'data-concept-pane',
+            'sp-back-to-forms-btn',
+            'sp-oracle-matrix',
+            'sp-oracle-detail',
+            'sp-back-to-matrix-btn',
+            'sp-table-scroll',
+            'sp-sticky-table',
+            'role="region" tabindex="0"',
+            'aria-label="Zoom in map"',
+            'aria-label="Zoom out map"',
+            'aria-label="Switch color theme"',
+            'min-w-[480px]',
+            'r="15" fill="transparent"',
+            'stroke="transparent" stroke-width="16"',
+        ):
+            assert marker in html_text, f"Missing responsive/accessibility marker: {marker}"
+
+    # Standalone theme API & fallback tokens present ONLY when antigravity_ui=False
+    for standalone_marker in (
+        "applyStandaloneThemeFallback",
+        "window.__SYNTHPHYLO_STANDALONE__ = true",
+        "window.__setSynthPhyloTheme = function",
+        "synthphylo-theme",
+        "DARK_TOKENS",
+    ):
+        assert standalone_marker in standalone_html
+        assert standalone_marker not in ag_html
+
+
+def test_jsc_mobile_gestures_standalone_theme_and_zero_collisions(
+    six_preset_bundles: list[tuple[str, Path]],
+    tmp_path: Path,
+) -> None:
+    """Headless JSC behavioral check: standalone theme, 2-finger pinch-to-zoom, mobile toggles, XSS, and 0 SVG collisions."""
+    jsc = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+    if not jsc.is_file():
+        return
+
+    from conlang_cognate_generation.viz.html_renderer import (
+        _APP_SCRIPT_JS,
+        _STANDALONE_THEME_FALLBACK_JS,
+    )
+
+    # Expand 6 presets with 2 additional larger 12-leaf families (open & tonal) -> 8 total families
+    bundle_dirs = [path for _, path in six_preset_bundles]
+    for extra_idx, (preset_name, fam_id) in enumerate(
+        ((PresetName.OPEN.value, "FAM_OPEN_12"), (PresetName.HIGH_CONTACT_SPRACHBUND.value, "FAM_SPRACHBUND_12"))
+    ):
+        base = SimulationConfig.from_preset(preset_name)
+        cfg = base.model_copy(
+            update={
+                "family_id": fam_id,
+                "seed": 910 + extra_idx,
+                "tree": base.tree.model_copy(update={"num_leaves": 12}),
+                "lexicon": base.lexicon.model_copy(update={"num_core_concepts": 12}),
+                "emit_workbench_payload": False,
+            }
+        )
+        bundle = simulate_family(cfg)
+        exported = export_simulation_bundle(
+            bundle,
+            tmp_path,
+            emit_workbench_payload=False,
+            export_paradigms=cfg.morphology.export_paradigms,
+            export_schemas=False,
+        )
+        bundle_dirs.append(exported.bundle_root)
+
+    multi_payload = extract_multi_family_payload(bundle_dirs)
+    # Inject XSS string in one concept name to confirm zero raw script leaks in rendered HTML
+    multi_payload["families"][0]["concepts"][0]["name"] = "<script>alert('xss')</script>"
+
+    harness = r"""
+    const fbSrc = read(FB_JS_PATH);
+    const appSrc = read(APP_JS_PATH);
+    const multi = JSON.parse(read(PAYLOAD_PATH));
+
+    // Verify JSC syntax of both scripts
+    new Function(fbSrc);
+    new Function(appSrc);
+
+    const lsStore = {};
+    const styleProps = {};
+    const attrs = {};
+    const winListeners = {};
+    let mediaCb = null;
+
+    globalThis.window = globalThis;
+    globalThis.addEventListener = function(type, fn) {
+      (winListeners[type] = winListeners[type] || []).push(fn);
+    };
+    globalThis.dispatchEvent = function(ev) {
+      (winListeners[ev.type] || []).forEach(fn => fn(ev));
+    };
+    globalThis.localStorage = {
+      getItem(k) { return Object.prototype.hasOwnProperty.call(lsStore, k) ? lsStore[k] : null; },
+      setItem(k, v) { lsStore[k] = String(v); },
+    };
+    globalThis.matchMedia = function(q) {
+      return {
+        matches: false,
+        media: q,
+        addEventListener(t, fn) { if (t === 'change') mediaCb = fn; },
+      };
+    };
+    globalThis.getComputedStyle = function() {
+      return { getPropertyValue(k) { return styleProps[k] || ''; } };
+    };
+    globalThis.Event = function(type) { this.type = type; };
+
+    const wrapListeners = {};
+    const wrapEl = {
+      id: 'sp-geo-wrap',
+      dataset: {},
+      style: {},
+      classList: { add() {}, remove() {}, toggle() {} },
+      innerHTML: '',
+      captured: null,
+      setPointerCapture(id) { this.captured = id; },
+      releasePointerCapture(id) { if (this.captured === id) this.captured = null; },
+      addEventListener(type, fn) { (wrapListeners[type] = wrapListeners[type] || []).push(fn); },
+      querySelectorAll() { return []; },
+      getBoundingClientRect() { return { width: 360, height: 292.5, left: 0, top: 0 }; },
+    };
+    const headerEl = { innerHTML: '', querySelectorAll() { return []; } };
+    const contentEl = { innerHTML: '', setAttribute() {}, querySelectorAll() { return []; } };
+
+    globalThis.document = {
+      title: 'SynthPhylo Mobile Audit',
+      readyState: 'complete',
+      documentElement: {
+        style: { setProperty(k, v) { styleProps[k] = v; } },
+        setAttribute(k, v) { attrs[k] = v; },
+        getAttribute(k) { return attrs[k] || null; },
+      },
+      getElementById(id) {
+        if (id === 'sp-geo-wrap') return wrapEl;
+        if (id === 'sp-header') return headerEl;
+        if (id === 'sp-content') return contentEl;
+        if (id === 'sp-geo-svg') return { getBoundingClientRect() { return { width: 360, height: 292.5, left: 0, top: 0 }; }, classList: { add() {}, remove() {} } };
+        return null;
+      },
+      querySelectorAll() { return []; },
+      addEventListener() {},
+    };
+    globalThis.innerWidth = 375;
+
+    // 1. Standalone theme behavior
+    eval(fbSrc);
+    if (window.__SYNTHPHYLO_STANDALONE__ !== true) throw new Error('Standalone flag missing');
+    if (attrs['data-sp-theme'] !== 'light') throw new Error('Expected initial light theme');
+    mediaCb({ matches: true });
+    if (attrs['data-sp-theme'] !== 'dark') throw new Error('matchMedia dark transition failed');
+    window.__setSynthPhyloTheme('dark');
+    if (lsStore['synthphylo-theme'] !== 'dark') throw new Error('localStorage theme save failed');
+
+    // 2. App state, mobile toggles, XSS safety, and 0 SVG label collisions across 8 families
+    const exposed = appSrc.replace(
+      "  boot();",
+      "  globalThis.__SP_MOB__ = { state, initFamilyDefaults, renderHeader, renderPhyloTab, renderConceptTab, renderParadigmTab, renderOracleTab, buildCladogramSvg, buildGeoMapSvg, wireGeoPanZoom };"
+    );
+    eval(exposed);
+    const app = globalThis.__SP_MOB__;
+    app.state.families = multi.families;
+
+    function countTextOverlaps(svg, isGeo) {
+      const textRe = /<text\b([^>]*)>([^<]*)<\/text>/g;
+      const boxes = [];
+      let m;
+      while ((m = textRe.exec(svg)) !== null) {
+        const attrsStr = m[1];
+        const txt = m[2].replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+        if (isGeo && (txt.startsWith('t = ') || txt.startsWith('Mainland R=') || txt === '★')) continue;
+        const xm = /\bx="([^"]+)"/.exec(attrsStr);
+        const ym = /\by="([^"]+)"/.exec(attrsStr);
+        if (!xm || !ym) continue;
+        const x = parseFloat(xm[1]), y = parseFloat(ym[1]);
+        const fsM = /font-size="([^"]+)"/.exec(attrsStr);
+        const fs = fsM ? parseFloat(fsM[1]) : 11;
+        const anchorM = /text-anchor="([^"]+)"/.exec(attrsStr);
+        const anchor = anchorM ? anchorM[1] : 'start';
+        const w = txt.length * fs * 0.56;
+        const h = fs * 1.05;
+        let x1 = x;
+        if (anchor === 'middle') x1 = x - w / 2;
+        else if (anchor === 'end') x1 = x - w;
+        boxes.push({ txt, x1, y1: y - h * 0.85, x2: x1 + w, y2: y + h * 0.15 });
+      }
+      let overlaps = 0;
+      for (let i = 0; i < boxes.length; i++) {
+        for (let j = i + 1; j < boxes.length; j++) {
+          const a = boxes[i], b = boxes[j];
+          const ox = Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1);
+          const oy = Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1);
+          if (ox > 0.5 && oy > 0.5) overlaps++;
+        }
+      }
+      return overlaps;
+    }
+
+    for (let i = 0; i < multi.families.length; i++) {
+      app.state.familyIdx = i;
+      const fam = multi.families[i];
+      app.initFamilyDefaults(fam);
+      app.renderHeader();
+      if (!headerEl.innerHTML.includes('sp-theme-btn')) throw new Error('Theme button missing in standalone header');
+      const tabsHtml = [
+        app.renderPhyloTab(fam),
+        app.renderConceptTab(fam),
+        app.renderParadigmTab(fam),
+        app.renderOracleTab(fam),
+      ].join('\n');
+      if (tabsHtml.includes("<script>alert('xss')</script>")) {
+        throw new Error('Unescaped XSS found in rendered tab HTML');
+      }
+      if (countTextOverlaps(app.buildCladogramSvg(fam), false) !== 0) {
+        throw new Error('Cladogram label overlap in ' + fam.family_id);
+      }
+      app.state.timeKy = fam.tree.root_depth_ky || 1.0;
+      if (countTextOverlaps(app.buildGeoMapSvg(fam).svg, true) !== 0) {
+        throw new Error('Geo map label overlap in ' + fam.family_id);
+      }
+    }
+
+    // 3. Mobile view toggle state transitions
+    app.state.familyIdx = 0;
+    app.initFamilyDefaults(multi.families[0]);
+    app.state.mobilePhyloView = 'tree';
+    const treeOnly = app.renderPhyloTab(multi.families[0]);
+    if (!treeOnly.includes('data-phylo-view="tree" aria-pressed="true"')) throw new Error('mobilePhyloView tree state failed');
+    app.state.mobileTreeFit = true;
+    if (!app.buildCladogramSvg(multi.families[0]).includes('min-w-0')) throw new Error('mobileTreeFit toggle failed');
+    app.state.mobileTreeFit = false;
+
+    app.state.mobileConceptPane = 'trace';
+    const traceView = app.renderConceptTab(multi.families[0]);
+    if (!traceView.includes('data-concept-pane="trace" aria-pressed="true"')) throw new Error('mobileConceptPane trace failed');
+
+    // 4. 1-finger pan + 2-finger pinch-to-zoom + 2->1 lift + dblclick reset
+    app.wireGeoPanZoom(multi.families[0]);
+    const pDown = wrapListeners['pointerdown'][0];
+    const pMove = wrapListeners['pointermove'][0];
+    const pUp = wrapListeners['pointerup'][0];
+    const dblFn = wrapListeners['dblclick'][0];
+
+    pDown({ button: 0, pointerId: 1, clientX: 100, clientY: 150, target: { closest: () => null } });
+    pMove({ pointerId: 1, clientX: 120, clientY: 160 });
+    if (!(app.state.geoPanX > 0 && app.state.geoPanY > 0)) throw new Error('1-finger pan failed');
+    pDown({ button: 0, pointerId: 2, clientX: 220, clientY: 160, target: { closest: () => null } });
+    pMove({ pointerId: 1, clientX: 60, clientY: 170 });
+    pMove({ pointerId: 2, clientX: 260, clientY: 170 });
+    if (!(app.state.geoZoom > 1.5 && app.state.geoZoom <= 6.0)) throw new Error('2-finger pinch zoom failed: ' + app.state.geoZoom);
+    pUp({ pointerId: 2, clientX: 260, clientY: 170 });
+    pUp({ pointerId: 1, clientX: 60, clientY: 170 });
+    dblFn({ target: { closest: () => null } });
+    if (app.state.geoZoom !== 1.0 || app.state.geoPanX !== 0.0 || app.state.geoPanY !== 0.0) {
+      throw new Error('dblclick reset failed');
+    }
+    print('OK_MOBILE_ALL_8');
+    """
+
+    app_p = tmp_path / "app_mobile.js"
+    fb_p = tmp_path / "fb_mobile.js"
+    pay_p = tmp_path / "payload_mobile.json"
+    app_p.write_text(_APP_SCRIPT_JS, encoding="utf-8")
+    fb_p.write_text(_STANDALONE_THEME_FALLBACK_JS, encoding="utf-8")
+    pay_p.write_text(json.dumps(multi_payload, ensure_ascii=False), encoding="utf-8")
+
+    script = (
+        f"const FB_JS_PATH = {str(fb_p)!r};\n"
+        f"const APP_JS_PATH = {str(app_p)!r};\n"
+        f"const PAYLOAD_PATH = {str(pay_p)!r};\n"
+        + harness
+    )
+    res = subprocess.run([str(jsc), "-e", script], capture_output=True, text=True)
+    assert res.returncode == 0, f"JSC mobile audit failed:\nstdout={res.stdout}\nstderr={res.stderr}"
+    assert "OK_MOBILE_ALL_8" in res.stdout
+
