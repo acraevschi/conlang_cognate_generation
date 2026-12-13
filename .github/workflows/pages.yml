@@ -1,0 +1,101 @@
+name: Deploy SynthPhylo Family Inspector to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install package
+        run: pip install .
+
+      - name: Build 8-family interactive showcase HTML
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from conlang_cognate_generation.engine import export_simulation_bundle, simulate_family
+          from conlang_cognate_generation.golden import export_golden_fixture
+          from conlang_cognate_generation.schemas import (
+              LexiconConfig,
+              PresetName,
+              SimulationConfig,
+              TreeConfig,
+          )
+          from conlang_cognate_generation.viz import write_family_inspector
+
+          bundles_root = Path("_bundles")
+          bundles_root.mkdir(parents=True, exist_ok=True)
+
+          ordered_dirs = []
+          golden_dir = bundles_root / "SYNTH_GOLDEN_001"
+          export_golden_fixture(golden_dir)
+          ordered_dirs.append(golden_dir)
+
+          specs = [
+              ("SYNTH_OPEN_01", PresetName.OPEN, 7, 12),
+              ("SYNTH_OPEN_02", PresetName.OPEN, 17, 12),
+              ("SYNTH_STANDARD_01", PresetName.STANDARD, 101, 12),
+              ("SYNTH_ISOLATE_02", PresetName.ICELANDIC_ISOLATE, 202, 10),
+              ("SYNTH_TONAL_03", PresetName.TONAL_SINOSPHERE, 303, 12),
+              ("SYNTH_FUSIONAL_04", PresetName.FUSIONAL_PARADIGMATIC, 404, 10),
+              ("SYNTH_SPRACHBUND_05", PresetName.HIGH_CONTACT_SPRACHBUND, 505, 14),
+          ]
+          for fid, preset, seed, n_leaves in specs:
+              base_cfg = SimulationConfig.from_preset(preset, seed=seed, family_id=fid)
+              cfg = base_cfg.model_copy(
+                  update={
+                      "tree": base_cfg.tree.model_copy(update={"num_leaves": n_leaves}),
+                      "lexicon": base_cfg.lexicon.model_copy(update={"num_core_concepts": 30}),
+                  }
+              )
+              out_dir = bundles_root / fid
+              bundle = simulate_family(cfg)
+              export_simulation_bundle(bundle, out_dir)
+              ordered_dirs.append(out_dir)
+
+          site_dir = Path("_site")
+          site_dir.mkdir(parents=True, exist_ok=True)
+          (site_dir / ".nojekyll").write_text("", encoding="utf-8")
+          write_family_inspector(
+              ordered_dirs,
+              site_dir / "index.html",
+              title="SynthPhylo v0.2 — Interactive Language Family Inspector",
+              antigravity_ui=False,
+          )
+          PY
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
