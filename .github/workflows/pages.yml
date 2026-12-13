@@ -6,16 +6,14 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
-  pages: write
-  id-token: write
+  contents: write
 
 concurrency:
   group: "pages"
   cancel-in-progress: false
 
 jobs:
-  build:
+  build-and-deploy:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -33,69 +31,61 @@ jobs:
         run: |
           python - <<'PY'
           from pathlib import Path
-          from conlang_cognate_generation.engine import export_simulation_bundle, simulate_family
-          from conlang_cognate_generation.golden import export_golden_fixture
-          from conlang_cognate_generation.schemas import (
-              LexiconConfig,
-              PresetName,
-              SimulationConfig,
-              TreeConfig,
+          from conlang_cognate_generation.cli import main as cli_main
+          from conlang_cognate_generation.golden import write_golden_fixture
+
+          bundles_dir = Path("_bundles")
+          bundles_dir.mkdir(parents=True, exist_ok=True)
+
+          res_gold = write_golden_fixture(
+              bundles_dir,
+              family_id="SYNTH_GOLDEN_001",
+              emit_workbench_payload=True,
+              export_paradigms=True,
           )
-          from conlang_cognate_generation.viz import write_family_inspector
-
-          bundles_root = Path("_bundles")
-          bundles_root.mkdir(parents=True, exist_ok=True)
-
-          ordered_dirs = []
-          golden_dir = bundles_root / "SYNTH_GOLDEN_001"
-          export_golden_fixture(golden_dir)
-          ordered_dirs.append(golden_dir)
+          assert res_gold.validation_report.ok, res_gold.validation_report.errors
+          bundle_dirs = [str(res_gold.bundle_root)]
 
           specs = [
-              ("SYNTH_OPEN_01", PresetName.OPEN, 7, 12),
-              ("SYNTH_OPEN_02", PresetName.OPEN, 17, 12),
-              ("SYNTH_STANDARD_01", PresetName.STANDARD, 101, 12),
-              ("SYNTH_ISOLATE_02", PresetName.ICELANDIC_ISOLATE, 202, 10),
-              ("SYNTH_TONAL_03", PresetName.TONAL_SINOSPHERE, 303, 12),
-              ("SYNTH_FUSIONAL_04", PresetName.FUSIONAL_PARADIGMATIC, 404, 10),
-              ("SYNTH_SPRACHBUND_05", PresetName.HIGH_CONTACT_SPRACHBUND, 505, 14),
+              ("SYNTH_OPEN_01", "open", 7, False),
+              ("SYNTH_OPEN_02", "open", 17, False),
+              ("SYNTH_STANDARD_01", "standard", 101, False),
+              ("SYNTH_ISOLATE_02", "icelandic_isolate", 202, False),
+              ("SYNTH_TONAL_03", "tonal_sinosphere", 303, False),
+              ("SYNTH_FUSIONAL_04", "fusional_paradigmatic", 404, True),
+              ("SYNTH_SPRACHBUND_05", "high_contact_sprachbund", 505, False),
           ]
-          for fid, preset, seed, n_leaves in specs:
-              base_cfg = SimulationConfig.from_preset(preset, seed=seed, family_id=fid)
-              cfg = base_cfg.model_copy(
-                  update={
-                      "tree": base_cfg.tree.model_copy(update={"num_leaves": n_leaves}),
-                      "lexicon": base_cfg.lexicon.model_copy(update={"num_core_concepts": 30}),
-                  }
-              )
-              out_dir = bundles_root / fid
-              bundle = simulate_family(cfg)
-              export_simulation_bundle(bundle, out_dir)
-              ordered_dirs.append(out_dir)
+          for fam_id, preset, seed, export_paradigms in specs:
+              argv = [
+                  "generate",
+                  "--output-dir", str(bundles_dir),
+                  "--family-id", fam_id,
+                  "--preset", preset,
+                  "--seed", str(seed),
+                  "--num-concepts", "30",
+              ]
+              if export_paradigms:
+                  argv.append("--export-paradigms")
+              assert cli_main(argv) == 0
+              bundle_dirs.append(str(bundles_dir / fam_id))
 
           site_dir = Path("_site")
           site_dir.mkdir(parents=True, exist_ok=True)
           (site_dir / ".nojekyll").write_text("", encoding="utf-8")
-          write_family_inspector(
-              ordered_dirs,
-              site_dir / "index.html",
-              title="SynthPhylo v0.2 — Interactive Language Family Inspector",
-              antigravity_ui=False,
-          )
+          assert cli_main([
+              "inspect",
+              *bundle_dirs,
+              "--output", str(site_dir / "index.html"),
+              "--title", "SynthPhylo v0.2 — Interactive Language Family Inspector",
+          ]) == 0
           PY
 
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: _site
-
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: ubuntu-latest
-    needs: build
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+      - name: Publish _site to gh-pages branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          BLOB_NOJEKYLL=$(git hash-object -w _site/.nojekyll)
+          BLOB_HTML=$(git hash-object -w _site/index.html)
+          TREE_SHA=$(printf "100644 blob %s\t.nojekyll\n100644 blob %s\tindex.html\n" "$BLOB_NOJEKYLL" "$BLOB_HTML" | git mktree)
+          COMMIT_SHA=$(git commit-tree "$TREE_SHA" -m "deploy(pages): rebuild SynthPhylo Family Inspector from ${GITHUB_SHA}")
+          git push -f origin "${COMMIT_SHA}:refs/heads/gh-pages"
