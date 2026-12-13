@@ -755,3 +755,67 @@ def test_cli_validation_and_clean_error_exit_codes(tmp_path: Path) -> None:
     assert proc_dead.returncode == 2
     assert "unrecognized arguments" in proc_dead.stderr
 
+
+def test_cli_generate_defaults_to_open_preset_and_respects_seed(tmp_path: Path) -> None:
+    """`synthphylo generate` defaults to --preset open and samples Layer-1 traits from --seed."""
+    rc_default = cli_main(
+        [
+            "generate",
+            "--output-dir",
+            str(tmp_path / "open_default"),
+            "--family-id",
+            "SYNTH_OPEN_DEF_1",
+            "--seed",
+            "11",
+            "--num-leaves",
+            "4",
+            "--num-concepts",
+            "14",
+        ]
+    )
+    assert rc_default == 0
+    bundle_1 = tmp_path / "open_default" / "SYNTH_OPEN_DEF_1"
+    report_1 = validate_bundle(bundle_1)
+    assert report_1.ok, f"Open default bundle validation errors: {report_1.errors}"
+    manifest_1 = GenerationManifest.model_validate_json(
+        (bundle_1 / "generation_manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest_1.preset.value == "open"
+    assert manifest_1.seed == 11
+
+    rc_explicit = cli_main(
+        [
+            "generate",
+            "--output-dir",
+            str(tmp_path / "open_explicit"),
+            "--family-id",
+            "SYNTH_OPEN_DEF_2",
+            "--preset",
+            "open",
+            "--seed",
+            "29",
+            "--num-leaves",
+            "4",
+            "--num-concepts",
+            "14",
+        ]
+    )
+    assert rc_explicit == 0
+    bundle_2 = tmp_path / "open_explicit" / "SYNTH_OPEN_DEF_2"
+    report_2 = validate_bundle(bundle_2)
+    assert report_2.ok, f"Open explicit bundle validation errors: {report_2.errors}"
+    manifest_2 = GenerationManifest.model_validate_json(
+        (bundle_2 / "generation_manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest_2.preset.value == "open"
+    assert manifest_2.seed == 29
+    # Different seeds in open mode sample distinct Layer-1 continuous parameter vectors & topologies.
+    proto_1 = ProtoLexiconTruthFile.model_validate_json(
+        (bundle_1 / "truth" / "proto_lexicons.json").read_text(encoding="utf-8")
+    )
+    proto_2 = ProtoLexiconTruthFile.model_validate_json(
+        (bundle_2 / "truth" / "proto_lexicons.json").read_text(encoding="utf-8")
+    )
+    assert proto_1.node_inventories["N00"] != proto_2.node_inventories["N00"]
+    assert proto_1.newick != proto_2.newick
+

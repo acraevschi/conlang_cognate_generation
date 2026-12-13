@@ -128,8 +128,16 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             )
         base_config = _load_config_file(Path(args.config))
     else:
-        preset_name = args.preset or PresetName.STANDARD.value
-        base_config = SimulationConfig.from_preset(preset_name)
+        preset_name = args.preset or PresetName.OPEN.value
+        preset_kwargs: dict[str, Any] = {}
+        if args.seed is not None:
+            seed_val = int(args.seed)
+            if seed_val < 0:
+                raise ValueError(f"seed must be >= 0, got {seed_val}")
+            preset_kwargs["seed"] = seed_val
+        if args.family_id is not None:
+            preset_kwargs["family_id"] = args.family_id
+        base_config = SimulationConfig.from_preset(preset_name, **preset_kwargs)
 
     config = _apply_generate_overrides(base_config, args)
     bundle = simulate_family(config)
@@ -424,7 +432,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--preset",
         choices=[p.value for p in PresetName],
         default=None,
-        help="Built-in typological preset (defaults to 'standard' when --config is omitted).",
+        help="Built-in typological preset (defaults to 'open' when --config is omitted).",
     )
     p_gen.add_argument(
         "--config",

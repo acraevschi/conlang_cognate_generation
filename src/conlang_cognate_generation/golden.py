@@ -1569,6 +1569,14 @@ def build_golden_fixture_bundle(
             for nid, inv in node_inventories.items()
             if inv.tone_realization_map
         },
+        node_tone_regimes={
+            nid: inv.tone_regime
+            for nid, inv in node_inventories.items()
+        },
+        node_tone_domains={
+            nid: inv.tone_domain
+            for nid, inv in node_inventories.items()
+        },
     )
     branch_rules = BranchRulesTruthFile(
         family_id=config.family_id,

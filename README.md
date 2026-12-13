@@ -12,7 +12,7 @@ Because generated families use freshly sampled proto-lexicons, opaque identifier
 
 SynthPhylo is engineered as a modular, deterministic, zero-`lingpy` / zero-downstream-dependency Python 3.11+ package:
 
-1. **Common Random Numbers (`rng.py`)**: SHA-256-keyed `SeedHierarchy` splits independent PRNG streams across canonical subsystems (`tree`, `geography`, `priors`, `proto_lexicon`, `phonology`, `sound_change`, `prosody`, `morphology`, `lexical_replacement`, `borrowing`, `noise`, `oracle`) so toggling noise or borrowing leaves all upstream evolutionary events 100% invariant for exact ablation studies.
+1. **Common Random Numbers (`rng.py`)**: SHA-256-keyed `SeedHierarchy` splits independent PRNG streams across canonical subsystems (`tree`, `geography`, `priors`, `proto_lexicon`, `phonology`, `sound_change`, `prosody`, `morphology`, `lexical_replacement`, `borrowing`, `noise`, `oracle`) so toggling `noise.level` leaves all upstream Track A vertical evolution 100% bit-for-bit invariant, and toggling `borrowing.enabled` leaves Track A 100% invariant whenever `areal_tone_coupling_strength == 0` and `shared_turnover_coupling == 0`.
 2. **Time-Calibrated Phylogeny & Internal 2D Geography (`tree/`)**:
    - Exact Stadler (2011) / Yang & Rannala (1997) conditioned birth-death trees with controlled hard polytomies and optional outgroups.
    - Bounded 2D Ornstein–Uhlenbeck habitat trajectories, speciation-time island/barrier founder jumps, scale-invariant isolation scores, and shifted correlated bivariate lognormal phonological & lexical clocks.
@@ -58,7 +58,15 @@ Installing the package exposes the `synthphylo` console script (also runnable vi
 ### 1. Generate a Synthetic Language Family
 
 ```bash
-# Standard preset (12 leaves, 100 concepts, light_default noise, stratified loans)
+# Default open dynamic-typology mode (12 leaves, 100 concepts, continuous empirical draws)
+synthphylo generate \
+  --output-dir ./out \
+  --family-id SYNTH_OPEN_001 \
+  --seed 42 \
+  --preset open \
+  --emit-workbench-payload
+
+# Named preset bookmark (standard: 12 leaves, 100 concepts, light_default noise, stratified loans)
 synthphylo generate \
   --output-dir ./out \
   --family-id SYNTH_DEMO_001 \
@@ -86,7 +94,7 @@ synthphylo generate \
 
 Key `generate` flags:
 - `--output-dir <dir>`: Parent directory; bundle is written to `<output-dir>/<family_id>`.
-- `--family-id <id>`, `--seed <int>`, `--preset <name>`, `--config <json_or_yaml>`
+- `--family-id <id>`, `--seed <int>`, `--preset <name>` (default: `open`), `--config <json_or_yaml>`
 - `--num-leaves <int>`, `--num-concepts <int>`
 - `--export-paradigms` / `--no-export-paradigms`
 - `--emit-workbench-payload` / `--no-emit-workbench-payload`
@@ -130,11 +138,11 @@ synthphylo export-schemas --output-dir ./schemas
 
 ### 6. Interactive Language-Family Inspector (`synthphylo inspect`)
 
-Build a self-contained interactive HTML explorer (zero `matplotlib`/`PIL` dependencies) to inspect one or more exported SynthPhylo bundles family-by-family — including time-calibrated cladograms synchronized with 2D Ornstein–Uhlenbeck habitat maps, branch sound-change cascades, morpheme-slice derivation traces, inflectional paradigm matrices, and the 3-level Identifiability Oracle:
+Build a self-contained 32-inch-ready interactive HTML explorer (zero `matplotlib`/`PIL` dependencies) to inspect one or more exported SynthPhylo bundles family-by-family — featuring a fluid `1920px` layout, **Presentation View**, side-by-side **Split** / **Expand Map** view, **Fit Clade** auto-zoom & **Full World (R=10)** toggles with mouse-wheel zoom/pan and 2D collision-free node labels, open-fork cladogram labels with inherited island markers and directional borrowing arrows, unified color-coded morpheme chips with inline Chao tones, target-isolated textbook derivation traces (with optional **Show technical IDs**), inflectional paradigm matrices, and the 3-level Identifiability Oracle:
 
 ```bash
 synthphylo inspect \
-  ./out/SYNTH_GOLDEN_001 ./out/SYNTH_DEMO_001 \
+  ./out/SYNTH_GOLDEN_001 ./out/SYNTH_OPEN_001 \
   --output ./out/family_inspector.html \
   --export-json ./out/family_inspector.json \
   --title "SynthPhylo Family Explorer"
@@ -210,11 +218,12 @@ Every generated family is written to `<output-dir>/<family_id>/`:
 
 | Preset | Leaves | Depth (ky) | Morphology | Prosody / Tone | Contact / Geography |
 |---|---:|---:|---|---|---|
-| `standard` | 12 | 4.0 | Agglutinative (4N/5V) | Penultimate stress, 20% tonogenesis | Moderate contact, `light_default` noise |
+| `open` *(default)* | 12 | 4.0 | Open draw (`22%` iso / `48%` agg / `30%` fus) | WALS 13A root tone prior + unified CTMC (gain/split/drift/merger/tonoexodus) | Continuous 2D radius, island jumps, heterotachous rate, shared turnover |
+| `standard` | 12 | 4.0 | Agglutinative (4N/5V) | Penultimate stress, unified CTMC | Moderate contact, `light_default` noise |
 | `icelandic_isolate` | 10 | 4.5 | Fusional (5N/5V) | Initial stress | High island-jump rate & isolation damping |
-| `tonal_sinosphere` | 12 | 3.5 | Isolating (1N/1V) | 85% tonogenesis, 45% registrogenesis, drift | Moderate contact, high compounding |
+| `tonal_sinosphere` | 12 | 3.5 | Isolating (1N/1V) | Stressless, boosted coda tonogenesis & register splits, contour drift | Moderate contact, high compounding |
 | `fusional_paradigmatic` | 10 | 4.0 | Fusional (6N/6V, exported) | Weight-sensitive stress | High fusion, leveling & citation-cell shift |
-| `high_contact_sprachbund` | 14 | 4.0 | Agglutinative (4N/4V) | Penultimate stress, 30% tonogenesis | Compact habitat, zero island barriers, heavy borrowing |
+| `high_contact_sprachbund` | 14 | 4.0 | Agglutinative (4N/4V) | Penultimate stress, high areal tone coupling | Compact habitat, zero island barriers, heavy borrowing |
 | `golden_fixture` | 6 (4 in curated) | 3.0 (2.5) | Agglutinative (4N/4V, exported) | Coda-loss tonogenesis | `STRATIFIED` loans, `WorkbenchPayload` enabled |
 
 ### Curated 18-Concept Golden Fixture (`SYNTH_GOLDEN_001`)
