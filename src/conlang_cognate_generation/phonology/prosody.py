@@ -1,30 +1,31 @@
-"""3-stage Haudricourt–Thurgood–Gedney tonogenesis, registrogenesis, contour drift, and Goldsmith REDOCK.
+"""Unified tone/tonogenesis/tonoexodus CTMC, tone domains, deterministic sandhi, and Goldsmith REDOCK.
 
 Implements:
-- **System-wide tone initialization (Patch P3.4):** When an atonal lineage undergoes
-  tonogenesis or registrogenesis, every syllable of every word receives an explicit
-  ``ToneAuto`` (with unmarked modal smooth syllables receiving default ``"A"`` /
-  ``("M",)`` -> ``"³³"``).
-- **Stage 1 (Coda-driven tonogenesis):** Laryngeal coda loss (``*-ʔ`` -> ``B``,
-  ``*-h`` -> ``C``, checked oral stops -> ``D``, unmarked smooth -> ``A``), emitting
-  ``EdgeTag.TRANSPHON`` from deleted coda to nucleus/tone plus ``EdgeTag.DEL``.
-- **Stage 2 (Onset-driven register split / registrogenesis):** Onset voicing
-  neutralization (``*b/*d/*g > p/t/k`` or ``pʰ/tʰ/kʰ``) splitting existing tones into
-  Upper/High (``1``) vs Lower/Low (``2``) registers (``A->A1/A2``, ``B->B1/B2``,
-  ``C->C1/C2``, ``D->D1/D2``) or initiating a 2-way register system on an atonal
-  lineage, emitting ``EdgeTag.TRANSPHON`` plus ``EdgeTag.SUB``.
-- **Stage 3 (Contour drift & tone-box mergers):** Mutates per-lineage
-  ``tone_realization_map`` (contour flip-flops preserving category identity) or merges
-  two tone categories.
-- **Inter-syllabic Goldsmith Tonal Stability (``EdgeTag.REDOCK``):** Floating tone
-  redocking onto the adjacent surviving vowel nucleus on vowel deletion, capped at
-  ``ProsodyToneConfig.max_targets_per_tbu``.
+- **Live lexical tone preconditions & CTMC hazards:** ``LexicalTonePreconditions``,
+  ``compute_lexical_tone_preconditions``, and ``compute_prosody_ctmc_hazards`` gating
+  de novo coda tonogenesis, de novo onset registrogenesis, secondary register splits,
+  contour drift, tone-box mergers, and tonoexodus on actual lexicon syllable loads.
+- **Domain-aware tone licensing & affix policies:** ``enforce_tone_domain_invariants``,
+  ``resolve_affix_tone``, and ``classify_syllable_role`` supporting ``ToneDomain``
+  (``NONE``, ``WORD_CULMINATIVE``, ``WORD_MELODY``, ``SYLLABLE_PRIVATIVE``,
+  ``OMNISYLLABIC_CONTOUR``), ``AffixTonePolicy`` (``TONELESS``, ``STEM_SPREAD``,
+  ``DEFAULT_LOW``, ``POLAR``), and toneless reduced ``Cə-`` minor presyllables.
+- **100% deterministic intra-word tonal phonotactics:** ``apply_intraword_tone_constraints``
+  enforcing (1) checked-syllable (``D``) licensing and Ru-sheng opening, (2) minor
+  presyllable neutrality and affix tone resolution, (3) ``WORD_CULMINATIVE`` ``<= 1 H``
+  guard, Meeussen's Rule, and directional right/left-dominant sandhi, and (4) durational
+  contour-crowding simplification (``CVV > CVR > CVO > CV``).
+- **Diachronic prosody operators with lossless Derivation DAG edges:**
+  ``apply_coda_tonogenesis``, ``apply_onset_registrogenesis``, ``apply_tone_contour_drift``,
+  ``apply_tone_merger``, ``apply_tonoexodus``, and bounded ``resolve_floating_tones_on_deletion``.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+import math
 from typing import Final, Literal
 
 import numpy as np
@@ -33,6 +34,8 @@ from conlang_cognate_generation.phonology.features import (
     ToneLevel,
     apply_feature_delta,
     canonicalize_bipa_token,
+    chao_tone_distance,
+    format_chao_tone,
     get_feature_vector,
     is_chao_tone_token,
     normalize_tone_targets,
@@ -45,11 +48,20 @@ from conlang_cognate_generation.phonology.syllable import (
     syllabify_word,
 )
 from conlang_cognate_generation.priors.loader import BundledPriors
+from conlang_cognate_generation.schemas.common import (
+    AffixTonePolicy,
+    SandhiRegime,
+    ToneDomain,
+    ToneRegime,
+)
 from conlang_cognate_generation.schemas.config import ProsodyToneConfig
 from conlang_cognate_generation.schemas.word_state import (
     BoundarySlot,
     DerivationEdge,
+    DerivedSyllable,
     EdgeTag,
+    Morph,
+    MorphRole,
     SegSlot,
     ToneAuto,
     WordForm,
@@ -79,6 +91,10 @@ DEFAULT_STAGE2_TARGETS: Final[dict[str, tuple[ToneLevel, ...]]] = {
     "C2": ("M", "L"),
     "D1": ("H",),
     "D2": ("L",),
+    "H1": ("H",),
+    "H2": ("M", "H"),
+    "L1": ("M", "L"),
+    "L2": ("L",),
     "R1": ("H",),
     "R2": ("L",),
 }
@@ -92,16 +108,55 @@ DEFAULT_STAGE2_CHAO: Final[dict[str, str]] = {
     "C2": "³¹",
     "D1": "⁴⁴",
     "D2": "²²",
+    "H1": "⁵⁵",
+    "H2": "³⁵",
+    "L1": "³¹",
+    "L2": "²¹",
     "R1": "⁵⁵",
     "R2": "²¹",
 }
 
+_SINGLE_DIGIT_CHAO_TONES: Final[tuple[str, ...]] = ("⁵", "⁴", "³", "²", "¹")
+_LARYNGEAL_CODA_SEGMENTS: Final[frozenset[str]] = frozenset({"ʔ", "h", "ɦ"})
+_REDUCED_MINOR_VOWELS: Final[frozenset[str]] = frozenset({"ə", "ɨ", "ɐ", "ɘ", "ɜ"})
+_AFFIX_MORPH_ROLES: Final[frozenset[MorphRole]] = frozenset(
+    {MorphRole.PREFIX, MorphRole.SUFFIX, MorphRole.INFIX}
+)
+_STRESS_REANALYSIS_CHOICES: Final[tuple[Literal["penultimate", "initial", "final"], ...]] = (
+    "penultimate",
+    "initial",
+    "final",
+)
+_STRESS_REANALYSIS_PROBS: Final[tuple[float, ...]] = (0.55, 0.30, 0.15)
+
+
+@dataclass(frozen=True, slots=True)
+class LexicalTonePreconditions:
+    """Live lexical phonological load metrics gating unified CTMC prosody transitions."""
+
+    total_syllables: int
+    f_lar_coda: float
+    n_lar_stems: int
+    g_coda: float
+    f_vcd_ons: float
+    n_vcd_stems: int
+    g_ons: float
+    mean_root_syllables: float
+    h_near: float
+    p_comp: float
+
 
 @dataclass(frozen=True, slots=True)
 class TonogenesisResult:
-    """Outcome of a lexicon-wide tonogenesis, registrogenesis, or tone-drift step."""
+    """Outcome of a lexicon-wide tonogenesis, registrogenesis, drift, merger, or tonoexodus step."""
 
-    stage: Literal["coda_tonogenesis", "onset_registrogenesis", "contour_drift", "tone_merger"]
+    stage: Literal[
+        "coda_tonogenesis",
+        "onset_registrogenesis",
+        "contour_drift",
+        "tone_merger",
+        "tonoexodus",
+    ]
     forms: tuple[WordForm, ...]
     inventory: PhonemeInventory
     edges: tuple[DerivationEdge, ...]
@@ -144,7 +199,1253 @@ def _targets_for_category(
     return ("M",)
 
 
-_SINGLE_DIGIT_CHAO_TONES: Final[tuple[str, ...]] = ("⁵", "⁴", "³", "²", "¹")
+# ---------------------------------------------------------------------------
+# Live Lexical Tone Preconditions & Unified CTMC Hazards
+# ---------------------------------------------------------------------------
+
+
+def compute_lexical_tone_preconditions(
+    forms: Sequence[WordForm],
+    grammar: SyllabificationGrammar | None = None,
+    *,
+    prosody_cfg: ProsodyToneConfig | None = None,
+) -> LexicalTonePreconditions:
+    """Compute live lexical laryngeal-coda, voiced-onset, and compression/homophony loads."""
+    if not forms:
+        return LexicalTonePreconditions(
+            total_syllables=0,
+            f_lar_coda=0.0,
+            n_lar_stems=0,
+            g_coda=0.0,
+            f_vcd_ons=0.0,
+            n_vcd_stems=0,
+            g_ons=0.0,
+            mean_root_syllables=0.0,
+            h_near=0.0,
+            p_comp=0.0,
+        )
+
+    stress_sys = prosody_cfg.stress_system if prosody_cfg is not None else "none"
+    min_lar = prosody_cfg.min_laryngeal_coda_load if prosody_cfg is not None else 0.012
+    min_vcd = prosody_cfg.min_voiced_obstruent_onset_load if prosody_cfg is not None else 0.03
+
+    # Deduplicate multi-cell paradigms to one representative stem per lexeme when multiple cells exist.
+    distinct_cells = {f.cell_id for f in forms}
+    use_lexeme_key = len(distinct_cells) > 1
+
+    total_syllables = 0
+    lar_coda_syls = 0
+    vcd_ons_syls = 0
+    lar_stem_keys: set[object] = set()
+    vcd_stem_keys: set[object] = set()
+    root_syl_counts: list[int] = []
+
+    unique_root_neutral_map: dict[tuple[str, ...], tuple[str, ...]] = {}
+
+    for idx, form in enumerate(forms):
+        syl_form = (
+            form
+            if form.syllables
+            else syllabify_word(form, grammar=grammar, stress_system=stress_sys)
+        )
+        slot_by_id: dict[str, SegSlot] = {s.slot_id: s for s in syl_form.slots}
+        morph_role_by_id: dict[str, MorphRole] = {m.morph_id: m.role for m in syl_form.morphs}
+        stem_key: object = (form.concept_id, form.etymon_id) if use_lexeme_key else (form.form_id, idx)
+
+        form_has_lar = False
+        form_has_vcd = False
+        form_root_syls = 0
+        coda_slot_ids_all: set[str] = set()
+        onset_slot_ids_all: set[str] = set()
+
+        for syl in syl_form.syllables:
+            total_syllables += 1
+            nuc_morph_id = slot_by_id[syl.nucleus_slot_ids[0]].morph_id
+            if morph_role_by_id.get(nuc_morph_id) is MorphRole.ROOT:
+                form_root_syls += 1
+
+            if syl.coda_slot_ids:
+                coda_slot_ids_all.update(syl.coda_slot_ids)
+                final_coda_sym = canonicalize_bipa_token(slot_by_id[syl.coda_slot_ids[-1]].symbol)
+                if final_coda_sym in _LARYNGEAL_CODA_SEGMENTS:
+                    lar_coda_syls += 1
+                    form_has_lar = True
+
+            if syl.onset_slot_ids:
+                onset_slot_ids_all.add(syl.onset_slot_ids[0])
+                ons_fv = get_feature_vector(slot_by_id[syl.onset_slot_ids[0]].symbol)
+                if ons_fv["sonorant"] == "-" and ons_fv["voice"] == "+":
+                    vcd_ons_syls += 1
+                    form_has_vcd = True
+
+        if form_root_syls == 0:
+            form_root_syls = len(syl_form.syllables)
+        root_syl_counts.append(form_root_syls)
+
+        if form_has_lar:
+            lar_stem_keys.add(stem_key)
+        if form_has_vcd:
+            vcd_stem_keys.add(stem_key)
+
+        # Extract root slots for near-homophony (h_near) evaluation under laryngeal + voicing loss.
+        root_slots = [
+            s for s in syl_form.slots if morph_role_by_id.get(s.morph_id) is MorphRole.ROOT
+        ]
+        if not root_slots:
+            root_slots = list(syl_form.slots)
+        orig_root = tuple(canonicalize_bipa_token(s.symbol) for s in root_slots)
+        if orig_root not in unique_root_neutral_map:
+            neut: list[str] = []
+            for s in root_slots:
+                sym = canonicalize_bipa_token(s.symbol)
+                if s.slot_id in coda_slot_ids_all and sym in _LARYNGEAL_CODA_SEGMENTS:
+                    continue
+                if s.slot_id in onset_slot_ids_all:
+                    fv = get_feature_vector(sym)
+                    if fv["sonorant"] == "-" and fv["voice"] == "+":
+                        dev = apply_feature_delta(sym, {"voice": "-"}, allow_nearest_fallback=True)
+                        neut.append(dev if dev is not None else sym)
+                        continue
+                neut.append(sym)
+            unique_root_neutral_map[orig_root] = tuple(neut)
+
+    f_lar_coda = lar_coda_syls / total_syllables if total_syllables > 0 else 0.0
+    f_vcd_ons = vcd_ons_syls / total_syllables if total_syllables > 0 else 0.0
+    n_lar_stems = len(lar_stem_keys)
+    n_vcd_stems = len(vcd_stem_keys)
+
+    if f_lar_coda < min_lar or n_lar_stems < 2:
+        g_coda = 0.0
+    else:
+        g_coda = float(min(2.0, max(0.0, (f_lar_coda - min_lar) / 0.045)))
+
+    if f_vcd_ons < min_vcd or n_vcd_stems < 3:
+        g_ons = 0.0
+    else:
+        g_ons = float(min(1.8, max(0.0, (f_vcd_ons - min_vcd) / 0.09)))
+
+    mean_root_syllables = (
+        float(sum(root_syl_counts) / len(root_syl_counts)) if root_syl_counts else 0.0
+    )
+
+    n_unique_roots = len(unique_root_neutral_map)
+    if n_unique_roots >= 2:
+        neut_counts = Counter(unique_root_neutral_map.values())
+        collisions = sum(cnt - 1 for cnt in neut_counts.values() if cnt > 1)
+        h_near = float(min(1.0, collisions / n_unique_roots))
+    else:
+        h_near = 0.0
+
+    exponent = max(-60.0, min(60.0, (mean_root_syllables - 1.95) / 0.35))
+    sigmoid = 1.0 / (1.0 + math.exp(exponent))
+    p_comp = float(sigmoid * (0.60 + 1.40 * min(1.0, h_near / 0.08)))
+
+    return LexicalTonePreconditions(
+        total_syllables=total_syllables,
+        f_lar_coda=float(f_lar_coda),
+        n_lar_stems=n_lar_stems,
+        g_coda=g_coda,
+        f_vcd_ons=float(f_vcd_ons),
+        n_vcd_stems=n_vcd_stems,
+        g_ons=g_ons,
+        mean_root_syllables=mean_root_syllables,
+        h_near=h_near,
+        p_comp=p_comp,
+    )
+
+
+def select_coda_tonogenesis_target_regime(
+    preconditions: LexicalTonePreconditions,
+    prosody_cfg: ProsodyToneConfig,
+) -> ToneRegime:
+    """Return ``COMPLEX`` if short-word compression is high and stress is ``'none'``, else ``SIMPLE``."""
+    if preconditions.p_comp >= 0.42 and prosody_cfg.stress_system == "none":
+        return ToneRegime.COMPLEX
+    return ToneRegime.SIMPLE
+
+
+def compute_prosody_ctmc_hazards(
+    inventory: PhonemeInventory,
+    preconditions: LexicalTonePreconditions,
+    prosody_cfg: ProsodyToneConfig,
+    *,
+    r_phon: float = 1.0,
+    tonal_neighbor_fraction: float = 0.0,
+    has_neighbors: bool = False,
+) -> dict[str, float]:
+    """Compute instantaneous per-ky CTMC transition hazards for all 7 prosodic event channels."""
+    hazards: dict[str, float] = {
+        "coda_tonogenesis": 0.0,
+        "denovo_registrogenesis": 0.0,
+        "secondary_split": 0.0,
+        "tone_drift": 0.0,
+        "tone_merger": 0.0,
+        "tonoexodus": 0.0,
+        "direct_tone_collapse": 0.0,
+    }
+
+    rate = max(0.0, float(r_phon))
+    if rate == 0.0:
+        return hazards
+
+    p_comp = preconditions.p_comp
+    g_coda = preconditions.g_coda
+    g_ons = preconditions.g_ons
+    is_unstressed = prosody_cfg.stress_system == "none"
+    m_stress = 1.35 if is_unstressed else 0.55
+
+    if has_neighbors:
+        rho_tonal = min(1.0, max(0.0, float(tonal_neighbor_fraction)))
+        rho_atonal = 1.0 - rho_tonal
+        alpha_areal = float(prosody_cfg.areal_tone_coupling_strength)
+        m_contact_gain = 1.0 + alpha_areal * 0.8 * rho_tonal
+        m_contact_loss = 1.0 + alpha_areal * 0.6 * rho_atonal
+    else:
+        m_contact_gain = 1.0
+        m_contact_loss = 1.0
+
+    regime = inventory.tone_regime if inventory.is_tonal else ToneRegime.ATONAL
+    n_tones = len(inventory.tone_categories) or len(inventory.tone_realization_map)
+
+    if regime is ToneRegime.ATONAL:
+        # Calibrated de novo base multipliers matching live Lexibank phonotactic coda/onset densities
+        # so atonal-root open families evolve de novo tone ~15-18% over 4 ky while keeping WALS 13A stationary.
+        hazards["coda_tonogenesis"] = (
+            4.0
+            * float(prosody_cfg.base_coda_tonogenesis_rate_per_ky)
+            * g_coda
+            * (0.20 + 0.80 * p_comp)
+            * m_stress
+            * m_contact_gain
+            * rate
+        )
+        hazards["denovo_registrogenesis"] = (
+            1.6
+            * float(prosody_cfg.base_denovo_registrogenesis_rate_per_ky)
+            * g_ons
+            * (0.15 + 0.85 * p_comp)
+            * (1.0 if is_unstressed else 0.60)
+            * m_contact_gain
+            * rate
+        )
+    elif regime is ToneRegime.SIMPLE:
+        # 0.8 * 0.075 == 0.060 per spec §3.2C for S1 -> S2 secondary split.
+        s1_split_base = 0.8 * float(prosody_cfg.base_secondary_split_rate_per_ky)
+        hazards["secondary_split"] = s1_split_base * g_ons * (0.35 + 0.65 * p_comp) * rate
+        loss_comp = min(1.35, max(0.35, 1.35 - 0.65 * p_comp))
+        hazards["tonoexodus"] = (
+            float(prosody_cfg.base_tonoexodus_rate_per_ky)
+            * loss_comp
+            * m_contact_loss
+            * rate
+        )
+    else:
+        # ToneRegime.COMPLEX (S2)
+        if n_tones <= 4:
+            # 1.2 * 0.075 == 0.090 per spec §3.2C for S2 -> S2 Gedney register split.
+            s2_split_base = 1.2 * float(prosody_cfg.base_secondary_split_rate_per_ky)
+            hazards["secondary_split"] = s2_split_base * g_ons * rate
+        hazards["tone_drift"] = float(prosody_cfg.base_tone_drift_rate_per_ky) * rate
+        if n_tones >= 3:
+            hazards["tone_merger"] = (
+                float(prosody_cfg.base_tone_merger_rate_per_ky) * ((n_tones - 1) / 3.0) * rate
+            )
+        collapse_comp = min(1.25, max(0.25, 1.25 - 0.65 * p_comp))
+        hazards["direct_tone_collapse"] = (
+            float(prosody_cfg.base_direct_tone_collapse_rate_per_ky)
+            * collapse_comp
+            * m_contact_loss
+            * rate
+        )
+
+    return hazards
+
+
+# ---------------------------------------------------------------------------
+# Syllable Classification, Checked Licensing & Duration Helpers
+# ---------------------------------------------------------------------------
+
+
+def _group_syllables_by_compound_domain(form: WordForm) -> list[list[DerivedSyllable]]:
+    """Partition ``form.syllables`` into ``+``-delimited prosodic-word domains."""
+    if not form.syllables:
+        return []
+    slot_pos = {s.slot_id: idx for idx, s in enumerate(form.slots)}
+    compound_cuts = {b.after_slot_index for b in form.boundaries if b.symbol == "+"}
+    if not compound_cuts:
+        return [list(form.syllables)]
+
+    domain_of_pos: dict[int, int] = {}
+    cur_dom = 0
+    for idx in range(len(form.slots)):
+        domain_of_pos[idx] = cur_dom
+        if idx in compound_cuts:
+            cur_dom += 1
+
+    grouped: dict[int, list[DerivedSyllable]] = {}
+    for syl in form.syllables:
+        dom = domain_of_pos.get(slot_pos[syl.nucleus_slot_ids[0]], 0)
+        grouped.setdefault(dom, []).append(syl)
+    return [grouped[dom] for dom in sorted(grouped)]
+
+
+def is_checked_syllable(
+    syl: DerivedSyllable,
+    slot_by_id: Mapping[str, SegSlot],
+) -> bool:
+    """Return True iff ``syl`` ends in an oral obstruent stop or glottal stop ``ʔ``."""
+    if not syl.coda_slot_ids:
+        return False
+    last_sym = canonicalize_bipa_token(slot_by_id[syl.coda_slot_ids[-1]].symbol)
+    if last_sym == "ʔ":
+        return True
+    fv = get_feature_vector(last_sym)
+    return fv["sonorant"] == "-" and fv["continuant"] == "-"
+
+
+def is_reduced_minor_presyllable(
+    syl: DerivedSyllable,
+    domain_len: int,
+    syl_pos: int,
+    slot_by_id: Mapping[str, SegSlot],
+    prosody_cfg: ProsodyToneConfig,
+) -> bool:
+    """Return True iff ``syl`` is an unstressed open reduced minor ``Cə-`` presyllable."""
+    if not prosody_cfg.keep_reduced_presyllables_toneless:
+        return False
+    if domain_len < 2 or syl_pos >= domain_len - 1:
+        return False
+    if syl.stressed or syl.coda_slot_ids:
+        return False
+    nuc_sym = canonicalize_bipa_token(slot_by_id[syl.nucleus_slot_ids[0]].symbol)
+    if nuc_sym not in _REDUCED_MINOR_VOWELS:
+        return False
+    return get_feature_vector(nuc_sym)["long"] == "-"
+
+
+def classify_syllable_role(
+    form: WordForm,
+    syl: DerivedSyllable,
+    domain_len: int,
+    syl_pos: int,
+    prosody_cfg: ProsodyToneConfig,
+) -> tuple[MorphRole, bool, bool, bool]:
+    """Return ``(morph_role, is_affix_syllable, is_reduced_minor_presyllable, is_checked)``."""
+    slot_by_id = {s.slot_id: s for s in form.slots}
+    morph_role_by_id = {m.morph_id: m.role for m in form.morphs}
+    nuc_slot = slot_by_id[syl.nucleus_slot_ids[0]]
+    role = morph_role_by_id.get(nuc_slot.morph_id, MorphRole.ROOT)
+    is_affix = role in _AFFIX_MORPH_ROLES
+    is_minor = is_reduced_minor_presyllable(syl, domain_len, syl_pos, slot_by_id, prosody_cfg)
+    checked = is_checked_syllable(syl, slot_by_id)
+    return role, is_affix, is_minor, checked
+
+
+def local_max_targets_for_syllable(
+    syl: DerivedSyllable,
+    domain_len: int,
+    syl_pos: int,
+    slot_by_id: Mapping[str, SegSlot],
+) -> int:
+    """Durational contour-licensing ceiling (``CVV > CVR > CVO > CV``): 1, 2, or 3 targets."""
+    if is_checked_syllable(syl, slot_by_id):
+        return 1
+    nuc_fv = get_feature_vector(slot_by_id[syl.nucleus_slot_ids[0]].symbol)
+    if syl_pos == domain_len - 1 or syl.stressed or nuc_fv["long"] == "+":
+        return 3
+    return 2
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Affix Tone Policy & Intra-Word Tonal Phonotactics (Zero RNG)
+# ---------------------------------------------------------------------------
+
+
+def _lowest_level_category_and_chao(
+    inventory: PhonemeInventory,
+    max_targets: int,
+) -> tuple[str, str]:
+    """Pick the lowest-pitch smooth level category in ``inventory`` (fallback ``('L', '¹')``)."""
+    checked_set = set(inventory.checked_tone_categories)
+    candidates: list[tuple[int, float, int, str, str]] = []
+    for cat, chao in inventory.tone_realization_map.items():
+        if not is_chao_tone_token(chao) or len(chao) > max_targets:
+            continue
+        lvls = parse_chao_tone(chao)
+        is_checked = 1 if cat in checked_set else 0
+        is_nonlevel = 0 if len(set(lvls)) == 1 else 1
+        mean_pitch = sum(lvls) / len(lvls)
+        candidates.append((is_checked, mean_pitch + 0.5 * is_nonlevel, len(lvls), cat, chao))
+    if candidates:
+        candidates.sort()
+        _, _, _, cat, chao = candidates[0]
+        lvls = parse_chao_tone(chao)
+        # Prefer a short level/low contour (1-digit or flat level, or low ²¹) for DEFAULT_LOW.
+        if len(set(lvls)) == 1 or (len(lvls) == 2 and max(lvls) <= 2):
+            return cat, chao
+        low_digit = format_chao_tone((min(lvls),))
+        return cat, low_digit
+    return "L", "¹"
+
+
+def _match_level_category(
+    inventory: PhonemeInventory,
+    level: ToneLevel,
+) -> str:
+    """Find an inventory category matching ``level`` (``'H'``/``'M'``/``'L'``), else return ``level``."""
+    if level in inventory.tone_realization_map:
+        return level
+    checked_set = set(inventory.checked_tone_categories)
+    for cat, chao in inventory.tone_realization_map.items():
+        if cat in checked_set or not is_chao_tone_token(chao):
+            continue
+        tgts = chao_to_targets(chao, max_targets=3)
+        if tgts == (level,):
+            return cat
+    return level
+
+
+def resolve_affix_tone(
+    stem_form: WordForm,
+    affix_role: MorphRole,
+    inventory: PhonemeInventory,
+    prosody_cfg: ProsodyToneConfig,
+    *,
+    grammar: SyllabificationGrammar | None = None,
+) -> tuple[str, str] | None:
+    """Deterministically resolve ``(tone_category, surface_chao)`` for an affix attached to ``stem_form``.
+
+    Returns ``None`` for atonal lineages, ``ToneDomain.WORD_CULMINATIVE``, and
+    ``AffixTonePolicy.TONELESS``. Never invokes RNG.
+    """
+    if (
+        not inventory.is_tonal
+        or inventory.tone_regime is ToneRegime.ATONAL
+        or inventory.tone_domain is ToneDomain.NONE
+        or inventory.tone_domain is ToneDomain.WORD_CULMINATIVE
+    ):
+        return None
+
+    policy = inventory.affix_tone_policy
+    if policy is AffixTonePolicy.TONELESS:
+        return None
+
+    syl_stem = (
+        stem_form
+        if stem_form.syllables
+        else syllabify_word(stem_form, grammar=grammar, stress_system=prosody_cfg.stress_system)
+    )
+    tone_by_nuc: dict[str, ToneAuto] = {
+        t.docked_nucleus_slot_id: t
+        for t in syl_stem.tones
+        if t.docked_nucleus_slot_id is not None
+    }
+    slot_by_id = {s.slot_id: s for s in syl_stem.slots}
+    morph_role_by_id = {m.morph_id: m.role for m in syl_stem.morphs}
+
+    root_toned: list[ToneAuto] = []
+    any_toned: list[ToneAuto] = []
+    for syl in syl_stem.syllables:
+        nuc_id = syl.nucleus_slot_ids[0]
+        tone = tone_by_nuc.get(nuc_id)
+        if tone is None:
+            continue
+        any_toned.append(tone)
+        role = morph_role_by_id.get(slot_by_id[nuc_id].morph_id, MorphRole.ROOT)
+        if role not in _AFFIX_MORPH_ROLES:
+            root_toned.append(tone)
+
+    toned_seq = root_toned if root_toned else any_toned
+    if not toned_seq:
+        return None
+
+    if policy is AffixTonePolicy.DEFAULT_LOW:
+        return _lowest_level_category_and_chao(inventory, prosody_cfg.max_targets_per_tbu)
+
+    adj_tone = toned_seq[0] if affix_role is MorphRole.PREFIX else toned_seq[-1]
+    edge_target: ToneLevel = adj_tone.targets[0] if affix_role is MorphRole.PREFIX else adj_tone.targets[-1]
+
+    if policy is AffixTonePolicy.STEM_SPREAD:
+        chao = {"H": "⁵", "M": "³", "L": "¹"}[edge_target]
+        cat = _match_level_category(inventory, edge_target)
+        return cat, chao
+
+    # AffixTonePolicy.POLAR: H after L/M, L after H.
+    polar_target: ToneLevel = "L" if edge_target == "H" else "H"
+    chao = "¹" if polar_target == "L" else "⁵"
+    cat = _match_level_category(inventory, polar_target)
+    return cat, chao
+
+
+def _right_dominant_dissimilate(
+    chao: str,
+    levels: tuple[int, ...],
+    inventory: PhonemeInventory,
+    max_targets: int,
+    *,
+    is_checked: bool = False,
+) -> str:
+    """Deterministically dissimilate the left contour of an identical non-level pair.
+
+    Guarantees the returned Chao contour respects ``max_targets`` (target count ``<= eff_cap``)
+    and checked-syllable level/1-step licensing when ``is_checked=True``.
+    """
+    if is_checked:
+        return (
+            format_chao_tone((levels[0],))
+            if max_targets == 1
+            else format_chao_tone((levels[0], levels[0]))
+        )
+
+    # 1. Dipping / concave contour (e.g., 214 + 214 -> 35 + 214; 213 + 213 -> 35 + 213)
+    if len(levels) == 3 and levels[1] < levels[0] and levels[1] < levels[2]:
+        return "⁵" if max_targets == 1 else "³⁵"
+
+    # 2. Falling contour (e.g., 53+53 -> 55+53; 31+31 -> 33+31; 21+21 -> 24+21)
+    if levels[0] > levels[-1]:
+        if max_targets == 1:
+            return format_chao_tone((levels[0],))
+        if levels[0] >= 5:
+            return "⁵⁵"
+        if levels[0] == 3:
+            return "³³"
+        if levels[0] <= 2:
+            return "²⁴"
+        return format_chao_tone((levels[0], levels[0]))
+
+    # 3. Rising contour (e.g., 35+35 -> 33+35; 13+13 -> 11+13)
+    if levels[0] < levels[-1]:
+        if max_targets == 1:
+            return format_chao_tone((levels[0],))
+        if levels[0] <= 1:
+            return "¹¹"
+        if chao == "³⁵":
+            return "³³"
+        return format_chao_tone((levels[0], levels[0]))
+
+    # 4. Fallback (convex peaking e.g. 242+242, 453+453): nearest distinct inventory contour
+    # with opposite slope or level realization.
+    slope = levels[-1] - levels[0]
+    best: tuple[float, str] | None = None
+    for cand in sorted(set(inventory.tone_realization_map.values())):
+        if cand == chao or not is_chao_tone_token(cand) or len(cand) > max_targets:
+            continue
+        c_lvls = parse_chao_tone(cand)
+        if len(chao_to_targets(cand, max_targets=3)) > max_targets:
+            continue
+        c_slope = c_lvls[-1] - c_lvls[0]
+        is_level = len(set(c_lvls)) == 1
+        opposite_slope = (slope > 0 and c_slope < 0) or (slope < 0 and c_slope > 0)
+        if not (is_level or opposite_slope):
+            continue
+        dist = chao_tone_distance(chao, cand)
+        if dist > 0.0 and (best is None or dist < best[0]):
+            best = (dist, cand)
+    if best is not None:
+        return best[1]
+    return format_chao_tone((levels[0],)) if max_targets == 1 else format_chao_tone((levels[0], levels[0]))
+
+
+def _is_privative_simple_system(inventory: PhonemeInventory) -> bool:
+    """Return True if ``inventory`` is a privative H/Ø system rather than equipollent H/L."""
+    if inventory.tone_domain is ToneDomain.WORD_CULMINATIVE:
+        return True
+    if len(inventory.tone_categories) <= 1:
+        return True
+    if (
+        inventory.tone_domain is ToneDomain.SYLLABLE_PRIVATIVE
+        and "H" in inventory.tone_categories
+        and "L" not in inventory.tone_categories
+    ):
+        return True
+    return False
+
+
+def _is_high_for_meeussen(tone: ToneAuto, inventory: PhonemeInventory) -> bool:
+    """Return True if ``tone`` counts as an ``H`` trigger for Meeussen's Rule."""
+    if tone.targets == ("H",):
+        return True
+    if inventory.tone_regime is ToneRegime.SIMPLE and tone.targets and tone.targets[0] == "H":
+        return True
+    return False
+
+
+def _allocate_tone_id(nuc_id: str, used_ids: set[str]) -> str:
+    tid = f"t_{nuc_id}"
+    suffix = 1
+    while tid in used_ids:
+        tid = f"t_{nuc_id}_{suffix}"
+        suffix += 1
+    used_ids.add(tid)
+    return tid
+
+
+def apply_intraword_tone_constraints(
+    form: WordForm,
+    inventory: PhonemeInventory,
+    prosody_cfg: ProsodyToneConfig,
+    *,
+    grammar: SyllabificationGrammar | None = None,
+    emit_edges: bool = False,
+    branch_id: str = "branch",
+    event_id: str = "ev_sandhi",
+    source_form_id: str | None = None,
+    target_form_id: str | None = None,
+    edge_counter_start: int = 0,
+) -> tuple[WordForm, tuple[DerivationEdge, ...]]:
+    """Pure, 100% deterministic, strictly idempotent 4-pass intra-word tonal phonotactics & sandhi resolver.
+
+    Executes per ``+``-delimited prosodic-word domain (zero RNG calls):
+    - Pass 1: Checked-syllable (``D``) licensing & Ru-sheng opening on stop-coda deletion.
+    - Pass 2: Minor ``Cə-`` presyllable neutrality & ``AffixTonePolicy`` resolution.
+    - Pass 3: Positional durational contour-crowding simplification (``CVV > CVR > CVO > CV``).
+    - Pass 4: ``WORD_CULMINATIVE`` ``<= 1 H`` guard, Meeussen's Rule, & directional sandhi.
+    """
+    src_fid = source_form_id or form.form_id
+    tgt_fid = target_form_id or form.form_id
+
+    if (
+        not inventory.is_tonal
+        or inventory.tone_regime is ToneRegime.ATONAL
+        or inventory.tone_domain is ToneDomain.NONE
+    ):
+        if not form.tones:
+            return form, ()
+        del_edges: list[DerivationEdge] = []
+        if emit_edges:
+            for offset, old_t in enumerate(form.tones):
+                del_edges.append(
+                    DerivationEdge(
+                        edge_id=f"{event_id}_e{edge_counter_start + offset:04d}",
+                        branch_id=branch_id,
+                        event_id=event_id,
+                        tag=EdgeTag.DEL,
+                        source_form_id=src_fid,
+                        target_form_id=tgt_fid,
+                        source_tone_ids=(old_t.tone_id,),
+                        target_tone_ids=(),
+                        note="tone stripped on atonal lineage",
+                    )
+                )
+        cleared = form.model_copy(update={"tones": ()})
+        cleared = syllabify_word(cleared, grammar=grammar, stress_system=prosody_cfg.stress_system)
+        return cleared, tuple(del_edges)
+
+    syllabified = syllabify_word(form, grammar=grammar, stress_system=prosody_cfg.stress_system)
+    if not syllabified.syllables:
+        return syllabified, ()
+
+    slot_by_id: dict[str, SegSlot] = {s.slot_id: s for s in syllabified.slots}
+    morph_role_by_id: dict[str, MorphRole] = {m.morph_id: m.role for m in syllabified.morphs}
+    max_t = int(prosody_cfg.max_targets_per_tbu)
+
+    orig_tone_by_nuc: dict[str, ToneAuto] = {
+        t.docked_nucleus_slot_id: t
+        for t in syllabified.tones
+        if t.docked_nucleus_slot_id is not None
+    }
+    unattached_tones = [t for t in syllabified.tones if t.docked_nucleus_slot_id is None]
+    tone_by_nuc: dict[str, ToneAuto] = dict(orig_tone_by_nuc)
+    unattached_ids: set[str] = {t.tone_id for t in unattached_tones}
+
+    checked_cats = set(inventory.checked_tone_categories)
+    smooth_cats = [c for c in inventory.tone_categories if c not in checked_cats]
+    fallback_smooth_cat = smooth_cats[0] if smooth_cats else (
+        next(iter(inventory.tone_realization_map), "A")
+    )
+
+    domains = _group_syllables_by_compound_domain(syllabified)
+
+    for dom_syls in domains:
+        domain_len = len(dom_syls)
+        dom_nucs = [syl.nucleus_slot_ids[0] for syl in dom_syls]
+
+        # Run up to 3 bounded iterations per domain to guarantee exact mathematical idempotence
+        # even under interacting AffixTonePolicy (STEM_SPREAD/POLAR) + directional Meeussen sandhi.
+        for _fp_iter in range(3):
+            dom_before = tuple(tone_by_nuc.get(nid) for nid in dom_nucs)
+
+            # --- Pass 1: Checked-Syllable (D) Licensing & Ru-Sheng Opening ---
+            if prosody_cfg.enforce_checked_syllable_licensing:
+                for syl in dom_syls:
+                    nuc_id = syl.nucleus_slot_ids[0]
+                    tone = tone_by_nuc.get(nuc_id)
+                    if tone is None:
+                        continue
+                    checked = is_checked_syllable(syl, slot_by_id)
+                    # Ru-sheng opening: checked tone category on an opened (no longer checked) syllable.
+                    if tone.tone_category in checked_cats and not checked:
+                        new_cat = inventory.checked_opening_map.get(
+                            tone.tone_category, fallback_smooth_cat
+                        )
+                        new_chao = inventory.tone_realization_map.get(
+                            new_cat,
+                            "³" if max_t == 1 else "³³",
+                        )
+                        new_targets = chao_to_targets(new_chao, max_targets=max_t)
+                        tone = tone.model_copy(
+                            update={
+                                "tone_category": new_cat,
+                                "surface_chao": new_chao,
+                                "targets": new_targets,
+                            }
+                        )
+                        tone_by_nuc[nuc_id] = tone
+
+                    # Checked contour cap: obstruent-closed syllable restricted to short level or 1-step.
+                    if checked and tone.surface_chao is not None:
+                        lvls = parse_chao_tone(tone.surface_chao)
+                        span = max(lvls) - min(lvls)
+                        if len(lvls) > 2 or span > 1:
+                            if len(lvls) == 3 and abs(lvls[0] - lvls[1]) <= 1:
+                                capped_lvls: tuple[int, ...] = (lvls[0], lvls[1])
+                            else:
+                                capped_lvls = (lvls[0],)
+                            new_chao = format_chao_tone(capped_lvls)
+                            new_targets = chao_to_targets(
+                                new_chao, max_targets=min(max_t, len(capped_lvls))
+                            )
+                            tone_by_nuc[nuc_id] = tone.model_copy(
+                                update={"surface_chao": new_chao, "targets": new_targets}
+                            )
+
+            # --- Pass 2: Minor Presyllable & Affix Tone Resolution ---
+            if prosody_cfg.keep_reduced_presyllables_toneless:
+                for syl_pos, syl in enumerate(dom_syls):
+                    if is_reduced_minor_presyllable(syl, domain_len, syl_pos, slot_by_id, prosody_cfg):
+                        tone_by_nuc.pop(syl.nucleus_slot_ids[0], None)
+
+            eff_affix_policy = (
+                AffixTonePolicy.TONELESS
+                if inventory.tone_domain is ToneDomain.WORD_CULMINATIVE
+                else inventory.affix_tone_policy
+            )
+
+            for syl_pos, syl in enumerate(dom_syls):
+                nuc_id = syl.nucleus_slot_ids[0]
+                role = morph_role_by_id.get(slot_by_id[nuc_id].morph_id, MorphRole.ROOT)
+                if role not in _AFFIX_MORPH_ROLES:
+                    continue
+                if is_reduced_minor_presyllable(syl, domain_len, syl_pos, slot_by_id, prosody_cfg):
+                    tone_by_nuc.pop(nuc_id, None)
+                    continue
+
+                if eff_affix_policy is AffixTonePolicy.TONELESS:
+                    tone_by_nuc.pop(nuc_id, None)
+                    continue
+
+                # Locate adjacent toned root/stem syllable within the same prosodic-word domain.
+                adj_tone: ToneAuto | None = None
+                if role is MorphRole.PREFIX:
+                    for j in range(syl_pos + 1, domain_len):
+                        cand_nuc = dom_syls[j].nucleus_slot_ids[0]
+                        cand_role = morph_role_by_id.get(slot_by_id[cand_nuc].morph_id, MorphRole.ROOT)
+                        if cand_role not in _AFFIX_MORPH_ROLES and cand_nuc in tone_by_nuc:
+                            adj_tone = tone_by_nuc[cand_nuc]
+                            break
+                elif role is MorphRole.SUFFIX:
+                    for j in range(syl_pos - 1, -1, -1):
+                        cand_nuc = dom_syls[j].nucleus_slot_ids[0]
+                        cand_role = morph_role_by_id.get(slot_by_id[cand_nuc].morph_id, MorphRole.ROOT)
+                        if cand_role not in _AFFIX_MORPH_ROLES and cand_nuc in tone_by_nuc:
+                            adj_tone = tone_by_nuc[cand_nuc]
+                            break
+                else:
+                    # INFIX: search nearest root syllable left, then right.
+                    for offset in range(1, domain_len):
+                        for j in (syl_pos - offset, syl_pos + offset):
+                            if 0 <= j < domain_len:
+                                cand_nuc = dom_syls[j].nucleus_slot_ids[0]
+                                cand_role = morph_role_by_id.get(
+                                    slot_by_id[cand_nuc].morph_id, MorphRole.ROOT
+                                )
+                                if cand_role not in _AFFIX_MORPH_ROLES and cand_nuc in tone_by_nuc:
+                                    adj_tone = tone_by_nuc[cand_nuc]
+                                    break
+                        if adj_tone is not None:
+                            break
+
+                if adj_tone is None:
+                    continue
+
+                if eff_affix_policy is AffixTonePolicy.DEFAULT_LOW:
+                    aff_cat, aff_chao = _lowest_level_category_and_chao(inventory, max_t)
+                    aff_targets = chao_to_targets(aff_chao, max_targets=max_t)
+                else:
+                    edge_tgt: ToneLevel = (
+                        adj_tone.targets[0] if role is MorphRole.PREFIX else adj_tone.targets[-1]
+                    )
+                    if eff_affix_policy is AffixTonePolicy.STEM_SPREAD:
+                        tgt_lvl = edge_tgt
+                    else:
+                        tgt_lvl = "L" if edge_tgt == "H" else "H"
+                    aff_chao = {"H": "⁵", "M": "³", "L": "¹"}[tgt_lvl]
+                    aff_cat = _match_level_category(inventory, tgt_lvl)
+                    aff_targets = (tgt_lvl,)
+
+                existing_aff = tone_by_nuc.get(nuc_id)
+                if existing_aff is not None:
+                    tone_by_nuc[nuc_id] = existing_aff.model_copy(
+                        update={
+                            "tone_category": aff_cat,
+                            "surface_chao": aff_chao,
+                            "targets": aff_targets,
+                        }
+                    )
+                else:
+                    active_ids = {t.tone_id for t in tone_by_nuc.values()} | unattached_ids
+                    tid = _allocate_tone_id(nuc_id, active_ids)
+                    tone_by_nuc[nuc_id] = ToneAuto(
+                        tone_id=tid,
+                        targets=aff_targets,
+                        docked_nucleus_slot_id=nuc_id,
+                        surface_chao=aff_chao,
+                        tone_category=aff_cat,
+                    )
+
+            # --- Pass 3: Positional Contour-Crowding Simplification (BEFORE OCP/Sandhi for idempotence) ---
+            if prosody_cfg.enforce_contour_crowding_simplification:
+                for syl_pos, syl in enumerate(dom_syls):
+                    nuc_id = syl.nucleus_slot_ids[0]
+                    tone = tone_by_nuc.get(nuc_id)
+                    if tone is None or tone.surface_chao is None:
+                        continue
+                    local_cap = local_max_targets_for_syllable(syl, domain_len, syl_pos, slot_by_id)
+                    eff_cap = min(max_t, local_cap)
+                    lvls = parse_chao_tone(tone.surface_chao)
+
+                    if len(lvls) == 3 and eff_cap <= 2:
+                        new_lvls: tuple[int, ...] = lvls[:2]
+                        if eff_cap == 1 and abs(new_lvls[0] - new_lvls[-1]) >= 2:
+                            new_lvls = (new_lvls[0],)
+                        new_chao = format_chao_tone(new_lvls)
+                        tone_by_nuc[nuc_id] = tone.model_copy(
+                            update={
+                                "surface_chao": new_chao,
+                                "targets": chao_to_targets(new_chao, max_targets=eff_cap),
+                            }
+                        )
+                    elif len(lvls) >= 2 and eff_cap == 1 and abs(lvls[0] - lvls[-1]) >= 2:
+                        new_chao = format_chao_tone((lvls[0],))
+                        tone_by_nuc[nuc_id] = tone.model_copy(
+                            update={
+                                "surface_chao": new_chao,
+                                "targets": chao_to_targets(new_chao, max_targets=1),
+                            }
+                        )
+
+            # --- Pass 4: OCP, Meeussen's Rule & Dissimilatory Tone Sandhi ---
+            if prosody_cfg.enforce_ocp_and_sandhi:
+                # 4a. WORD_CULMINATIVE <= 1 H peak guard.
+                if inventory.tone_domain is ToneDomain.WORD_CULMINATIVE:
+                    h_syls = [
+                        syl
+                        for syl in dom_syls
+                        if syl.nucleus_slot_ids[0] in tone_by_nuc
+                        and (
+                            "H" in tone_by_nuc[syl.nucleus_slot_ids[0]].targets
+                            or tone_by_nuc[syl.nucleus_slot_ids[0]].tone_category == "H"
+                        )
+                    ]
+                    if len(h_syls) > 1:
+                        keeper = next((s for s in h_syls if s.stressed), h_syls[0])
+                        keeper_nuc = keeper.nucleus_slot_ids[0]
+                        for s in h_syls:
+                            snuc = s.nucleus_slot_ids[0]
+                            if snuc != keeper_nuc:
+                                tone_by_nuc.pop(snuc, None)
+
+                # 4b. Parameterized SandhiRegime.
+                sandhi = inventory.sandhi_regime
+                if sandhi is SandhiRegime.MEEUSSEN_LEFT:
+                    privative = _is_privative_simple_system(inventory)
+                    low_cat, low_chao = _lowest_level_category_and_chao(inventory, max_t)
+                    for i in range(domain_len - 1):
+                        n_l = dom_syls[i].nucleus_slot_ids[0]
+                        n_r = dom_syls[i + 1].nucleus_slot_ids[0]
+                        t_l = tone_by_nuc.get(n_l)
+                        t_r = tone_by_nuc.get(n_r)
+                        if (
+                            t_l is not None
+                            and t_r is not None
+                            and _is_high_for_meeussen(t_l, inventory)
+                            and _is_high_for_meeussen(t_r, inventory)
+                        ):
+                            if privative:
+                                tone_by_nuc.pop(n_r, None)
+                            else:
+                                tone_by_nuc[n_r] = t_r.model_copy(
+                                    update={
+                                        "tone_category": low_cat,
+                                        "surface_chao": low_chao,
+                                        "targets": ("L",),
+                                    }
+                                )
+
+                elif sandhi is SandhiRegime.MEEUSSEN_RIGHT:
+                    privative = _is_privative_simple_system(inventory)
+                    low_cat, low_chao = _lowest_level_category_and_chao(inventory, max_t)
+                    for i in range(domain_len - 2, -1, -1):
+                        n_l = dom_syls[i].nucleus_slot_ids[0]
+                        n_r = dom_syls[i + 1].nucleus_slot_ids[0]
+                        t_l = tone_by_nuc.get(n_l)
+                        t_r = tone_by_nuc.get(n_r)
+                        if (
+                            t_l is not None
+                            and t_r is not None
+                            and _is_high_for_meeussen(t_l, inventory)
+                            and _is_high_for_meeussen(t_r, inventory)
+                        ):
+                            if privative:
+                                tone_by_nuc.pop(n_l, None)
+                            else:
+                                tone_by_nuc[n_l] = t_l.model_copy(
+                                    update={
+                                        "tone_category": low_cat,
+                                        "surface_chao": low_chao,
+                                        "targets": ("L",),
+                                    }
+                                )
+
+                elif sandhi is SandhiRegime.RIGHT_DOMINANT:
+                    for i in range(domain_len - 2, -1, -1):
+                        n_l = dom_syls[i].nucleus_slot_ids[0]
+                        n_r = dom_syls[i + 1].nucleus_slot_ids[0]
+                        t_l = tone_by_nuc.get(n_l)
+                        t_r = tone_by_nuc.get(n_r)
+                        if (
+                            t_l is None
+                            or t_r is None
+                            or t_l.surface_chao is None
+                            or t_r.surface_chao is None
+                        ):
+                            continue
+                        if t_l.surface_chao == t_r.surface_chao:
+                            lvls = parse_chao_tone(t_l.surface_chao)
+                            if len(set(lvls)) >= 2:
+                                if prosody_cfg.enforce_contour_crowding_simplification:
+                                    eff_cap_l = min(
+                                        max_t,
+                                        local_max_targets_for_syllable(
+                                            dom_syls[i], domain_len, i, slot_by_id
+                                        ),
+                                    )
+                                else:
+                                    eff_cap_l = max_t
+                                checked_l = (
+                                    prosody_cfg.enforce_checked_syllable_licensing
+                                    and is_checked_syllable(dom_syls[i], slot_by_id)
+                                )
+                                new_chao = _right_dominant_dissimilate(
+                                    t_l.surface_chao,
+                                    lvls,
+                                    inventory,
+                                    eff_cap_l,
+                                    is_checked=checked_l,
+                                )
+                                tone_by_nuc[n_l] = t_l.model_copy(
+                                    update={
+                                        "surface_chao": new_chao,
+                                        "targets": chao_to_targets(new_chao, max_targets=eff_cap_l),
+                                    }
+                                )
+
+                elif sandhi is SandhiRegime.LEFT_DOMINANT and domain_len >= 2:
+                    # Anchor on the first toned root/stem syllable in the domain (skipping
+                    # toneless prefixes, Cə- minor presyllables, and policy-derived prefixes so
+                    # AffixTonePolicy never overwrites the lexical stem or oscillates under POLAR);
+                    # fall back to the first toned syllable if no toned non-affix syllable exists.
+                    head_idx: int | None = None
+                    first_toned_idx: int | None = None
+                    for cand_idx in range(domain_len):
+                        n_cand = dom_syls[cand_idx].nucleus_slot_ids[0]
+                        t_cand = tone_by_nuc.get(n_cand)
+                        if t_cand is not None and t_cand.surface_chao is not None:
+                            if first_toned_idx is None:
+                                first_toned_idx = cand_idx
+                            cand_role = morph_role_by_id.get(
+                                slot_by_id[n_cand].morph_id, MorphRole.ROOT
+                            )
+                            if cand_role not in _AFFIX_MORPH_ROLES:
+                                head_idx = cand_idx
+                                break
+                    if head_idx is None:
+                        head_idx = first_toned_idx
+                    if head_idx is not None and head_idx + 1 < domain_len:
+                        t_head = tone_by_nuc[dom_syls[head_idx].nucleus_slot_ids[0]]
+                        assert t_head.surface_chao is not None
+                        lvls_head = parse_chao_tone(t_head.surface_chao)
+                        # Preserve head syllable's citation contour; extend terminal digit onto
+                        # dom_syls[head_idx + 1], neutralize dom_syls[head_idx + 2:] to low level '¹'.
+                        n_next = dom_syls[head_idx + 1].nucleus_slot_ids[0]
+                        if n_next in tone_by_nuc:
+                            ext_chao = format_chao_tone((lvls_head[-1],))
+                            t_next = tone_by_nuc[n_next]
+                            tone_by_nuc[n_next] = t_next.model_copy(
+                                update={
+                                    "surface_chao": ext_chao,
+                                    "targets": chao_to_targets(ext_chao, max_targets=1),
+                                }
+                            )
+                        for i in range(head_idx + 2, domain_len):
+                            n_i = dom_syls[i].nucleus_slot_ids[0]
+                            if n_i in tone_by_nuc:
+                                t_i = tone_by_nuc[n_i]
+                                tone_by_nuc[n_i] = t_i.model_copy(
+                                    update={"surface_chao": "¹", "targets": ("L",)}
+                                )
+
+            dom_after = tuple(tone_by_nuc.get(nid) for nid in dom_nucs)
+            if dom_after == dom_before:
+                break
+
+    # Assemble deterministic ordered tones and optional derivation edges.
+    ordered_tones: list[ToneAuto] = []
+    for s in syllabified.slots:
+        if s.slot_id in tone_by_nuc:
+            ordered_tones.append(tone_by_nuc[s.slot_id])
+    ordered_tones.extend(unattached_tones)
+    final_tones = tuple(ordered_tones)
+
+    edges: list[DerivationEdge] = []
+    if emit_edges:
+        e_idx = edge_counter_start
+        for s in syllabified.slots:
+            sid = s.slot_id
+            old_t = orig_tone_by_nuc.get(sid)
+            new_t = tone_by_nuc.get(sid)
+            if old_t is None and new_t is not None:
+                edges.append(
+                    DerivationEdge(
+                        edge_id=f"{event_id}_e{e_idx:04d}",
+                        branch_id=branch_id,
+                        event_id=event_id,
+                        tag=EdgeTag.INS,
+                        source_form_id=src_fid,
+                        target_form_id=tgt_fid,
+                        target_slot_ids=(sid,),
+                        target_tone_ids=(new_t.tone_id,),
+                        note=f"affix/domain tone assigned {new_t.tone_category} ({new_t.surface_chao})",
+                    )
+                )
+                e_idx += 1
+            elif old_t is not None and new_t is None:
+                edges.append(
+                    DerivationEdge(
+                        edge_id=f"{event_id}_e{e_idx:04d}",
+                        branch_id=branch_id,
+                        event_id=event_id,
+                        tag=EdgeTag.DEL,
+                        source_form_id=src_fid,
+                        target_form_id=tgt_fid,
+                        source_slot_ids=(sid,),
+                        source_tone_ids=(old_t.tone_id,),
+                        target_tone_ids=(),
+                        note=f"tone neutralised/deleted ({old_t.surface_chao})",
+                    )
+                )
+                e_idx += 1
+            elif old_t is not None and new_t is not None and old_t != new_t:
+                edges.append(
+                    DerivationEdge(
+                        edge_id=f"{event_id}_e{e_idx:04d}",
+                        branch_id=branch_id,
+                        event_id=event_id,
+                        tag=EdgeTag.SUB,
+                        source_form_id=src_fid,
+                        target_form_id=tgt_fid,
+                        source_slot_ids=(sid,),
+                        target_slot_ids=(sid,),
+                        source_tone_ids=(old_t.tone_id,),
+                        target_tone_ids=(new_t.tone_id,),
+                        note=f"sandhi/constraint {old_t.surface_chao} > {new_t.surface_chao}",
+                    )
+                )
+                e_idx += 1
+
+    if final_tones == syllabified.tones:
+        return syllabified, tuple(edges)
+
+    updated = syllabified.model_copy(update={"tones": final_tones})
+    updated = syllabify_word(updated, grammar=grammar, stress_system=prosody_cfg.stress_system)
+    return updated, tuple(edges)
+
+
+def enforce_tone_domain_invariants(
+    form: WordForm,
+    inventory: PhonemeInventory,
+    prosody_cfg: ProsodyToneConfig,
+    *,
+    grammar: SyllabificationGrammar | None = None,
+    rng: np.random.Generator | None = None,
+) -> WordForm:
+    """Enforce lineage ``ToneDomain`` licensing on ``form``, then apply intra-word constraints.
+
+    Replaces unconditional Patch P3.4 stamping: respects ``NONE``, ``WORD_CULMINATIVE``,
+    ``WORD_MELODY``, ``SYLLABLE_PRIVATIVE``, and ``OMNISYLLABIC_CONTOUR``, keeps reduced
+    ``Cə-`` minor presyllables toneless, and delegates affix tones and sandhi to
+    ``apply_intraword_tone_constraints``.
+    """
+    if (
+        not inventory.is_tonal
+        or inventory.tone_regime is ToneRegime.ATONAL
+        or inventory.tone_domain is ToneDomain.NONE
+    ):
+        if not form.tones:
+            return form
+        cleared = form.model_copy(update={"tones": ()})
+        return syllabify_word(cleared, grammar=grammar, stress_system=prosody_cfg.stress_system)
+
+    syllabified = syllabify_word(form, grammar=grammar, stress_system=prosody_cfg.stress_system)
+    if not syllabified.syllables:
+        return syllabified
+
+    slot_by_id = {s.slot_id: s for s in syllabified.slots}
+    morph_role_by_id = {m.morph_id: m.role for m in syllabified.morphs}
+    tone_map = inventory.tone_realization_map
+    max_t = int(prosody_cfg.max_targets_per_tbu)
+    checked_cats = set(inventory.checked_tone_categories)
+
+    tone_by_nuc: dict[str, ToneAuto] = {
+        t.docked_nucleus_slot_id: t
+        for t in syllabified.tones
+        if t.docked_nucleus_slot_id is not None
+    }
+    used_tone_ids: set[str] = {t.tone_id for t in syllabified.tones}
+
+    # Pick canonical default smooth category for OMNISYLLABIC_CONTOUR.
+    default_smooth_cat = "A"
+    if tone_map and default_smooth_cat not in tone_map:
+        for cand in ("A", "A1", "A2", "R1", "H"):
+            if cand in tone_map and cand not in checked_cats:
+                default_smooth_cat = cand
+                break
+        else:
+            smooth_only = [c for c in tone_map if c not in checked_cats]
+            default_smooth_cat = smooth_only[0] if smooth_only else next(iter(tone_map))
+    default_smooth_chao = tone_map.get(default_smooth_cat, "³" if max_t == 1 else "³³")
+    default_checked_cat = inventory.checked_tone_categories[0] if inventory.checked_tone_categories else None
+
+    domains = _group_syllables_by_compound_domain(syllabified)
+    for dom_syls in domains:
+        domain_len = len(dom_syls)
+        major_root_syls = [
+            (pos, syl)
+            for pos, syl in enumerate(dom_syls)
+            if morph_role_by_id.get(slot_by_id[syl.nucleus_slot_ids[0]].morph_id, MorphRole.ROOT)
+            not in _AFFIX_MORPH_ROLES
+            and not is_reduced_minor_presyllable(syl, domain_len, pos, slot_by_id, prosody_cfg)
+        ]
+
+        if inventory.tone_domain is ToneDomain.OMNISYLLABIC_CONTOUR:
+            for _pos, syl in major_root_syls:
+                nuc_id = syl.nucleus_slot_ids[0]
+                if nuc_id in tone_by_nuc:
+                    continue
+                if default_checked_cat is not None and is_checked_syllable(syl, slot_by_id):
+                    cat = default_checked_cat
+                    chao = tone_map.get(cat, "⁴" if max_t == 1 else "⁴⁴")
+                else:
+                    cat = default_smooth_cat
+                    chao = default_smooth_chao
+                tid = _allocate_tone_id(nuc_id, used_tone_ids)
+                tone_by_nuc[nuc_id] = ToneAuto(
+                    tone_id=tid,
+                    targets=chao_to_targets(chao, max_targets=max_t),
+                    docked_nucleus_slot_id=nuc_id,
+                    surface_chao=chao,
+                    tone_category=cat,
+                )
+
+        elif inventory.tone_domain is ToneDomain.WORD_CULMINATIVE:
+            has_peak = any(syl.nucleus_slot_ids[0] in tone_by_nuc for _, syl in major_root_syls)
+            if not has_peak and major_root_syls and rng is not None:
+                # ~25% of words remain lexically unaccented all-Ø.
+                if float(rng.random()) < 0.75:
+                    stressed_cands = [syl for _, syl in major_root_syls if syl.stressed]
+                    if stressed_cands:
+                        chosen = stressed_cands[0]
+                    else:
+                        chosen = major_root_syls[int(rng.integers(0, len(major_root_syls)))][1]
+                    nuc_id = chosen.nucleus_slot_ids[0]
+                    h_cat = "H" if "H" in tone_map else _match_level_category(inventory, "H")
+                    h_chao = tone_map.get(h_cat, "⁵")
+                    tid = _allocate_tone_id(nuc_id, used_tone_ids)
+                    tone_by_nuc[nuc_id] = ToneAuto(
+                        tone_id=tid,
+                        targets=("H",),
+                        docked_nucleus_slot_id=nuc_id,
+                        surface_chao=h_chao,
+                        tone_category=h_cat,
+                    )
+
+        elif inventory.tone_domain is ToneDomain.WORD_MELODY:
+            has_melody = any(syl.nucleus_slot_ids[0] in tone_by_nuc for _, syl in major_root_syls)
+            if not has_melody and major_root_syls:
+                mel_cats = list(inventory.tone_categories) or list(tone_map.keys()) or ["H"]
+                if rng is not None:
+                    mel_cat = mel_cats[int(rng.integers(0, len(mel_cats)))]
+                else:
+                    mel_cat = mel_cats[0]
+                mel_chao = tone_map.get(mel_cat, "⁵⁵" if max_t >= 2 else "⁵")
+                mel_targets = chao_to_targets(mel_chao, max_targets=max_t)
+                if len(major_root_syls) >= 2 and len(mel_targets) == 2:
+                    # Split HL -> H.L or LH -> L.H across first two major root syllables.
+                    for idx_m, tgt_m in enumerate(mel_targets):
+                        nuc_m = major_root_syls[idx_m][1].nucleus_slot_ids[0]
+                        chao_m = {"H": "⁵", "M": "³", "L": "¹"}[tgt_m]
+                        tid = _allocate_tone_id(nuc_m, used_tone_ids)
+                        tone_by_nuc[nuc_m] = ToneAuto(
+                            tone_id=tid,
+                            targets=(tgt_m,),
+                            docked_nucleus_slot_id=nuc_m,
+                            surface_chao=chao_m,
+                            tone_category=mel_cat,
+                        )
+                else:
+                    head_syl = next(
+                        (syl for _, syl in major_root_syls if syl.stressed),
+                        major_root_syls[0][1],
+                    )
+                    nuc_h = head_syl.nucleus_slot_ids[0]
+                    tid = _allocate_tone_id(nuc_h, used_tone_ids)
+                    tone_by_nuc[nuc_h] = ToneAuto(
+                        tone_id=tid,
+                        targets=mel_targets,
+                        docked_nucleus_slot_id=nuc_h,
+                        surface_chao=mel_chao,
+                        tone_category=mel_cat,
+                    )
+
+        elif inventory.tone_domain is ToneDomain.SYLLABLE_PRIVATIVE:
+            if rng is not None:
+                h_cat = "H" if "H" in tone_map else _match_level_category(inventory, "H")
+                h_chao = tone_map.get(h_cat, "⁵")
+                for _pos, syl in major_root_syls:
+                    nuc_id = syl.nucleus_slot_ids[0]
+                    if nuc_id in tone_by_nuc:
+                        continue
+                    if float(rng.random()) < 0.40:
+                        tid = _allocate_tone_id(nuc_id, used_tone_ids)
+                        tone_by_nuc[nuc_id] = ToneAuto(
+                            tone_id=tid,
+                            targets=("H",),
+                            docked_nucleus_slot_id=nuc_id,
+                            surface_chao=h_chao,
+                            tone_category=h_cat,
+                        )
+
+    ordered_tones = [tone_by_nuc[s.slot_id] for s in syllabified.slots if s.slot_id in tone_by_nuc]
+    updated = syllabified.model_copy(update={"tones": tuple(ordered_tones)})
+    constrained, _ = apply_intraword_tone_constraints(
+        updated, inventory, prosody_cfg, grammar=grammar, emit_edges=False
+    )
+    return constrained
+
+
+# ---------------------------------------------------------------------------
+# Boundary & Stage Tone Map Builders
+# ---------------------------------------------------------------------------
 
 
 def adjust_boundaries_for_kept_indices(
@@ -161,7 +1462,6 @@ def adjust_boundaries_for_kept_indices(
     grouped: dict[int, list[BoundarySlot]] = {}
 
     for b in sorted(boundaries, key=lambda item: item.after_slot_index):
-        # Count how many kept slots lie at or to the left of b.after_slot_index.
         left_count = sum(1 for old_i in kept_old_indices if old_i <= b.after_slot_index)
         right_count = n_new - left_count
         if left_count == 0 or right_count == 0:
@@ -174,7 +1474,6 @@ def adjust_boundaries_for_kept_indices(
     new_boundaries: list[BoundarySlot] = []
     for new_after in sorted(grouped):
         colliding = grouped[new_after]
-        # Prioritize opaque '+' compound boundaries over transparent '-' affix boundaries.
         chosen = next((b for b in colliding if b.symbol == "+"), colliding[0])
         if kept_slots is not None:
             left_mid = kept_slots[new_after].morph_id
@@ -277,14 +1576,17 @@ def build_stage1_tone_map(
         return dict(DEFAULT_STAGE1_CHAO)
 
     used: set[str] = set()
-    # Unmarked smooth default "A" stays canonical "³³" (or "³" if max_targets == 1) per Patch P3.4.
     chao_a = "³" if max_t == 1 else "³³"
     used.add(chao_a)
     chao_b = _sample_chao_for_role("rising", priors, rng, max_targets=max_t, exclude=used)
     used.add(chao_b)
     chao_c = _sample_chao_for_role("falling", priors, rng, max_targets=max_t, exclude=used)
     used.add(chao_c)
-    chao_d = _sample_chao_for_role("high", priors, rng, max_targets=max_t, exclude=used)
+    # Checked category D prefers a short level tone ("⁴⁴", "⁵⁵", "⁴", "⁵").
+    checked_pool = ("⁴", "⁵", "³", "²", "¹") if max_t == 1 else ("⁴⁴", "⁵⁵", "²²", "¹¹", "⁴", "⁵")
+    chao_d = next((c for c in checked_pool if len(c) <= max_t and c not in used), None)
+    if chao_d is None:
+        chao_d = _sample_chao_for_role("high", priors, rng, max_targets=max_t, exclude=used)
     return {"A": chao_a, "B": chao_b, "C": chao_c, "D": chao_d}
 
 
@@ -303,6 +1605,7 @@ def build_stage2_tone_map(
     for cat in base_cats:
         c1 = f"{cat}1"
         c2 = f"{cat}2"
+        is_checked_base = cat == "D"
         if priors is None or rng is None:
             v1 = DEFAULT_STAGE2_CHAO.get(c1, "⁵⁵" if max_t >= 2 else "⁵")
             v2 = DEFAULT_STAGE2_CHAO.get(c2, "²¹" if max_t >= 2 else "¹")
@@ -319,16 +1622,41 @@ def build_stage2_tone_map(
                 default_v1 = default_v1[0]
             if default_v2 is not None and max_t == 1:
                 default_v2 = default_v2[0]
-            if default_v1 is not None and len(default_v1) <= max_t and default_v1 not in used and rng.random() < 0.6:
-                v1 = default_v1
+
+            if is_checked_base:
+                hi_pool = ("⁴", "⁵") if max_t == 1 else ("⁴⁴", "⁵⁵", "⁴", "⁵")
+                lo_pool = ("²", "¹") if max_t == 1 else ("²²", "¹¹", "²", "¹")
+                v1 = next(
+                    (c for c in hi_pool if len(c) <= max_t and c not in used),
+                    _sample_chao_for_role("high", priors, rng, max_targets=max_t, exclude=used),
+                )
+                used.add(v1)
+                v2 = next(
+                    (c for c in lo_pool if len(c) <= max_t and c not in used),
+                    _sample_chao_for_role("low", priors, rng, max_targets=max_t, exclude=used),
+                )
+                used.add(v2)
             else:
-                v1 = _sample_chao_for_role("high", priors, rng, max_targets=max_t, exclude=used)
-            used.add(v1)
-            if default_v2 is not None and len(default_v2) <= max_t and default_v2 not in used and rng.random() < 0.6:
-                v2 = default_v2
-            else:
-                v2 = _sample_chao_for_role("low", priors, rng, max_targets=max_t, exclude=used)
-            used.add(v2)
+                if (
+                    default_v1 is not None
+                    and len(default_v1) <= max_t
+                    and default_v1 not in used
+                    and rng.random() < 0.6
+                ):
+                    v1 = default_v1
+                else:
+                    v1 = _sample_chao_for_role("high", priors, rng, max_targets=max_t, exclude=used)
+                used.add(v1)
+                if (
+                    default_v2 is not None
+                    and len(default_v2) <= max_t
+                    and default_v2 not in used
+                    and rng.random() < 0.6
+                ):
+                    v2 = default_v2
+                else:
+                    v2 = _sample_chao_for_role("low", priors, rng, max_targets=max_t, exclude=used)
+                used.add(v2)
             tone_map[c1] = v1
             tone_map[c2] = v2
 
@@ -343,7 +1671,7 @@ def initialize_system_wide_tones(
     grammar: SyllabificationGrammar | None = None,
     default_category: str = "A",
 ) -> WordForm:
-    """Ensure EVERY syllable in ``form`` carries an explicit docked ``ToneAuto`` (Patch P3.4)."""
+    """Legacy Patch P3.4 helper ensuring every syllable carries an explicit ``ToneAuto``."""
     syllabified = syllabify_word(form, grammar=grammar, stress_system=prosody_cfg.stress_system)
     existing_by_nuc: dict[str, ToneAuto] = {
         t.docked_nucleus_slot_id: t
@@ -376,7 +1704,6 @@ def initialize_system_wide_tones(
         existing = existing_by_nuc.get(nuc_id)
         if existing is not None:
             cat = existing.tone_category or active_default_cat
-            # Preserve custom / redocked surface_chao instead of clobbering it with tone_map[cat].
             if existing.surface_chao is not None:
                 chao = existing.surface_chao
             else:
@@ -396,12 +1723,7 @@ def initialize_system_wide_tones(
                 )
             )
         else:
-            tid = f"t_{nuc_id}"
-            suffix = 1
-            while tid in used_tone_ids:
-                tid = f"t_{nuc_id}_{suffix}"
-                suffix += 1
-            used_tone_ids.add(tid)
+            tid = _allocate_tone_id(nuc_id, used_tone_ids)
             new_tones.append(
                 ToneAuto(
                     tone_id=tid,
@@ -416,28 +1738,85 @@ def initialize_system_wide_tones(
     return syllabify_word(updated, grammar=grammar, stress_system=prosody_cfg.stress_system)
 
 
+# ---------------------------------------------------------------------------
+# Stage 1: Coda Laryngeal Tonogenesis (SIMPLE & COMPLEX, Lossless TRANSPHON)
+# ---------------------------------------------------------------------------
+
+
 def apply_coda_tonogenesis_to_form(
     form: WordForm,
     *,
     tone_map: Mapping[str, str],
     prosody_cfg: ProsodyToneConfig,
     grammar: SyllabificationGrammar | None = None,
+    target_regime: ToneRegime = ToneRegime.COMPLEX,
+    tone_domain: ToneDomain | None = None,
+    affix_tone_policy: AffixTonePolicy | None = None,
+    sandhi_regime: SandhiRegime | None = None,
+    inventory: PhonemeInventory | None = None,
     branch_id: str = "branch",
     event_id: str = "ev_tono_coda",
     target_form_id: str | None = None,
     edge_counter_start: int = 0,
 ) -> tuple[WordForm, tuple[DerivationEdge, ...], bool]:
-    """Apply Stage-1 Haudricourt coda-driven tonogenesis to a single ``WordForm``.
+    """Apply coda-driven tonogenesis to a single ``WordForm`` respecting ``ToneDomain`` & ``AffixTonePolicy``.
 
-    - Deletes coda ``ʔ`` (assigning category ``"B"``) and coda ``h`` (assigning ``"C"``),
-      emitting both ``EdgeTag.TRANSPHON`` (coda -> nucleus & tone) and ``EdgeTag.DEL``.
-    - Assigns category ``"D"`` to checked oral-stop coda syllables and ``"A"`` to unmarked
-      smooth syllables so **every** syllable receives an explicit ``ToneAuto`` (Patch P3.4).
+    - Supports both ``ToneRegime.COMPLEX`` (Haudricourt ``A/B/C/D`` on major root syllables)
+      and ``ToneRegime.SIMPLE`` (privative ``H/Ø`` from laryngeal codas).
+    - Skips reduced ``Cə-`` minor presyllables when ``keep_reduced_presyllables_toneless=True``
+      and leaves grammatical affixes governed strictly by ``AffixTonePolicy`` (default ``TONELESS``).
+    - Emits lossless ``EdgeTag.TRANSPHON`` edges for **every** nucleus that acquires or
+      updates a tone, plus ``EdgeTag.DEL`` for every deleted laryngeal coda.
     """
     syllabified = syllabify_word(form, grammar=grammar, stress_system=prosody_cfg.stress_system)
     slot_by_id: dict[str, SegSlot] = {s.slot_id: s for s in syllabified.slots}
+    morph_role_by_id: dict[str, MorphRole] = {m.morph_id: m.role for m in syllabified.morphs}
     old_index_by_id: dict[str, int] = {s.slot_id: idx for idx, s in enumerate(syllabified.slots)}
     tgt_form_id = target_form_id or form.form_id
+
+    eff_domain = tone_domain
+    if eff_domain is None:
+        if inventory is not None and inventory.tone_domain is not ToneDomain.NONE:
+            eff_domain = inventory.tone_domain
+        elif target_regime is ToneRegime.SIMPLE:
+            eff_domain = (
+                ToneDomain.WORD_CULMINATIVE
+                if prosody_cfg.stress_system != "none"
+                else ToneDomain.SYLLABLE_PRIVATIVE
+            )
+        else:
+            eff_domain = ToneDomain.OMNISYLLABIC_CONTOUR
+
+    eff_affix_policy = (
+        affix_tone_policy
+        if affix_tone_policy is not None
+        else (
+            prosody_cfg.affix_tone_policy
+            if prosody_cfg.affix_tone_policy is not None
+            else (
+                inventory.affix_tone_policy
+                if inventory is not None
+                else AffixTonePolicy.TONELESS
+            )
+        )
+    )
+    eff_sandhi = (
+        sandhi_regime
+        if sandhi_regime is not None
+        else (
+            prosody_cfg.sandhi_regime
+            if prosody_cfg.sandhi_regime is not None
+            else (
+                inventory.sandhi_regime
+                if inventory is not None and inventory.sandhi_regime is not SandhiRegime.NONE
+                else (
+                    SandhiRegime.MEEUSSEN_LEFT
+                    if target_regime is ToneRegime.SIMPLE
+                    else SandhiRegime.RIGHT_DOMINANT
+                )
+            )
+        )
+    )
 
     existing_by_nuc: dict[str, ToneAuto] = {
         t.docked_nucleus_slot_id: t
@@ -458,93 +1837,207 @@ def apply_coda_tonogenesis_to_form(
         edge_idx += 1
         return eid
 
-    for syl in syllabified.syllables:
-        nuc_id = syl.nucleus_slot_ids[0]
-        coda_slots = [slot_by_id[cid] for cid in syl.coda_slot_ids]
+    domains = _group_syllables_by_compound_domain(syllabified)
+    for dom_syls in domains:
+        domain_len = len(dom_syls)
+        for syl_pos, syl in enumerate(dom_syls):
+            nuc_id = syl.nucleus_slot_ids[0]
+            coda_slots = [slot_by_id[cid] for cid in syl.coda_slot_ids]
+            role = morph_role_by_id.get(slot_by_id[nuc_id].morph_id, MorphRole.ROOT)
+            is_affix = role in _AFFIX_MORPH_ROLES
+            is_minor = is_reduced_minor_presyllable(syl, domain_len, syl_pos, slot_by_id, prosody_cfg)
 
-        # Inspect coda for laryngeal triggers ʔ or h, or checked oral obstruent stop.
-        trigger_slot: SegSlot | None = None
-        category = "A"
-        for c_slot in reversed(coda_slots):
-            sym = canonicalize_bipa_token(c_slot.symbol)
-            if sym == "ʔ":
-                trigger_slot = c_slot
-                category = "B"
-                break
-            if sym == "h":
-                trigger_slot = c_slot
-                category = "C"
-                break
+            # Inspect coda for laryngeal triggers ʔ or h, or checked oral obstruent stop.
+            trigger_slot: SegSlot | None = None
+            category = "A"
+            for c_slot in reversed(coda_slots):
+                sym = canonicalize_bipa_token(c_slot.symbol)
+                if sym == "ʔ":
+                    trigger_slot = c_slot
+                    category = "B"
+                    break
+                if sym in ("h", "ɦ"):
+                    trigger_slot = c_slot
+                    category = "C"
+                    break
 
-        if trigger_slot is None and coda_slots:
-            last_fv = get_feature_vector(coda_slots[-1].symbol)
-            if last_fv["sonorant"] == "-" and last_fv["continuant"] == "-":
-                category = "D"
+            if trigger_slot is None and coda_slots:
+                last_fv = get_feature_vector(coda_slots[-1].symbol)
+                if last_fv["sonorant"] == "-" and last_fv["continuant"] == "-":
+                    category = "D"
 
-        chao = tone_map.get(category)
-        if chao is None:
-            chao = DEFAULT_STAGE1_CHAO.get(category, "³³")
-            if prosody_cfg.max_targets_per_tbu == 1:
-                chao = chao[0]
-        targets = _targets_for_category(category, tone_map, max_targets=prosody_cfg.max_targets_per_tbu)
-
-        existing = existing_by_nuc.get(nuc_id)
-        if existing is not None:
-            tone_id = existing.tone_id
-        else:
-            tone_id = f"t_{nuc_id}"
-            suffix = 1
-            while tone_id in used_tone_ids:
-                tone_id = f"t_{nuc_id}_{suffix}"
-                suffix += 1
-            used_tone_ids.add(tone_id)
-            changed = True
-
-        tone_auto = ToneAuto(
-            tone_id=tone_id,
-            targets=targets,
-            docked_nucleus_slot_id=nuc_id,
-            surface_chao=chao,
-            tone_category=category,
-        )
-        new_tones.append(tone_auto)
-
-        if existing is not None and (
-            existing.tone_category != category or existing.surface_chao != chao
-        ):
-            changed = True
-
-        # Delete laryngeal coda if word retains >= 1 slot and emit TRANSPHON + DEL.
-        if trigger_slot is not None and (len(syllabified.slots) - len(deleted_slot_ids) > 1):
-            deleted_slot_ids.add(trigger_slot.slot_id)
-            changed = True
-            edges.append(
-                DerivationEdge(
-                    edge_id=next_edge_id(),
-                    branch_id=branch_id,
-                    event_id=event_id,
-                    tag=EdgeTag.TRANSPHON,
-                    source_form_id=form.form_id,
-                    target_form_id=tgt_form_id,
-                    source_slot_ids=(trigger_slot.slot_id,),
-                    target_slot_ids=(nuc_id,),
-                    target_tone_ids=(tone_id,),
-                    note=f"coda {trigger_slot.symbol} -> tone {category} ({chao})",
-                )
+            can_delete_trigger = (
+                trigger_slot is not None and (len(syllabified.slots) - len(deleted_slot_ids) > 1)
             )
-            edges.append(
-                DerivationEdge(
-                    edge_id=next_edge_id(),
-                    branch_id=branch_id,
-                    event_id=event_id,
-                    tag=EdgeTag.DEL,
-                    source_form_id=form.form_id,
-                    target_form_id=tgt_form_id,
-                    source_slot_ids=(trigger_slot.slot_id,),
-                    target_slot_ids=(),
-                    note=f"laryngeal coda {trigger_slot.symbol} lost in tonogenesis",
+
+            # Minor Cə- presyllables and grammatical affixes are NOT assigned independent lexical tones.
+            if is_minor or is_affix:
+                if can_delete_trigger and trigger_slot is not None:
+                    deleted_slot_ids.add(trigger_slot.slot_id)
+                    changed = True
+                    edges.append(
+                        DerivationEdge(
+                            edge_id=next_edge_id(),
+                            branch_id=branch_id,
+                            event_id=event_id,
+                            tag=EdgeTag.DEL,
+                            source_form_id=form.form_id,
+                            target_form_id=tgt_form_id,
+                            source_slot_ids=(trigger_slot.slot_id,),
+                            target_slot_ids=(),
+                            note=f"laryngeal coda {trigger_slot.symbol} lost on toneless/affix syllable",
+                        )
+                    )
+                continue
+
+            existing = existing_by_nuc.get(nuc_id)
+
+            if target_regime is ToneRegime.SIMPLE:
+                # Privative H/Ø: glottal/laryngeal coda -> H ('⁵'), unmarked stays Ø.
+                if trigger_slot is None:
+                    continue
+                simple_cat = "H" if "H" in tone_map else next(iter(tone_map), "H")
+                simple_chao = tone_map.get(simple_cat, "⁵")
+                simple_targets = chao_to_targets(simple_chao, max_targets=1)
+                tone_id = existing.tone_id if existing is not None else _allocate_tone_id(nuc_id, used_tone_ids)
+                tone_auto = ToneAuto(
+                    tone_id=tone_id,
+                    targets=simple_targets,
+                    docked_nucleus_slot_id=nuc_id,
+                    surface_chao=simple_chao,
+                    tone_category=simple_cat,
                 )
+                new_tones.append(tone_auto)
+                changed = True
+                if can_delete_trigger:
+                    deleted_slot_ids.add(trigger_slot.slot_id)
+                    edges.append(
+                        DerivationEdge(
+                            edge_id=next_edge_id(),
+                            branch_id=branch_id,
+                            event_id=event_id,
+                            tag=EdgeTag.TRANSPHON,
+                            source_form_id=form.form_id,
+                            target_form_id=tgt_form_id,
+                            source_slot_ids=(trigger_slot.slot_id,),
+                            target_slot_ids=(nuc_id,),
+                            source_tone_ids=(existing.tone_id,) if existing is not None else (),
+                            target_tone_ids=(tone_id,),
+                            note=f"coda {trigger_slot.symbol} -> simple tone {simple_cat} ({simple_chao})",
+                        )
+                    )
+                    edges.append(
+                        DerivationEdge(
+                            edge_id=next_edge_id(),
+                            branch_id=branch_id,
+                            event_id=event_id,
+                            tag=EdgeTag.DEL,
+                            source_form_id=form.form_id,
+                            target_form_id=tgt_form_id,
+                            source_slot_ids=(trigger_slot.slot_id,),
+                            target_slot_ids=(),
+                            note=f"laryngeal coda {trigger_slot.symbol} lost in simple tonogenesis",
+                        )
+                    )
+                else:
+                    edges.append(
+                        DerivationEdge(
+                            edge_id=next_edge_id(),
+                            branch_id=branch_id,
+                            event_id=event_id,
+                            tag=EdgeTag.TRANSPHON,
+                            source_form_id=form.form_id,
+                            target_form_id=tgt_form_id,
+                            source_slot_ids=(nuc_id,),
+                            target_slot_ids=(nuc_id,),
+                            source_tone_ids=(existing.tone_id,) if existing is not None else (),
+                            target_tone_ids=(tone_id,),
+                            note=f"simple tone {simple_cat} ({simple_chao}) initialized",
+                        )
+                    )
+                continue
+
+            # COMPLEX Haudricourt A/B/C/D assignment on major lexical root syllable.
+            chao = tone_map.get(category)
+            if chao is None:
+                chao = DEFAULT_STAGE1_CHAO.get(category, "³³")
+                if prosody_cfg.max_targets_per_tbu == 1:
+                    chao = chao[0]
+            targets = _targets_for_category(
+                category, tone_map, max_targets=prosody_cfg.max_targets_per_tbu
             )
+
+            if existing is not None:
+                tone_id = existing.tone_id
+            else:
+                tone_id = _allocate_tone_id(nuc_id, used_tone_ids)
+                changed = True
+
+            tone_auto = ToneAuto(
+                tone_id=tone_id,
+                targets=targets,
+                docked_nucleus_slot_id=nuc_id,
+                surface_chao=chao,
+                tone_category=category,
+            )
+            new_tones.append(tone_auto)
+
+            tone_mutated = (
+                existing is None
+                or existing.tone_category != category
+                or existing.surface_chao != chao
+            )
+            if tone_mutated:
+                changed = True
+
+            if can_delete_trigger and trigger_slot is not None:
+                deleted_slot_ids.add(trigger_slot.slot_id)
+                changed = True
+                edges.append(
+                    DerivationEdge(
+                        edge_id=next_edge_id(),
+                        branch_id=branch_id,
+                        event_id=event_id,
+                        tag=EdgeTag.TRANSPHON,
+                        source_form_id=form.form_id,
+                        target_form_id=tgt_form_id,
+                        source_slot_ids=(trigger_slot.slot_id,),
+                        target_slot_ids=(nuc_id,),
+                        source_tone_ids=(existing.tone_id,) if existing is not None else (),
+                        target_tone_ids=(tone_id,),
+                        note=f"coda {trigger_slot.symbol} -> tone {category} ({chao})",
+                    )
+                )
+                edges.append(
+                    DerivationEdge(
+                        edge_id=next_edge_id(),
+                        branch_id=branch_id,
+                        event_id=event_id,
+                        tag=EdgeTag.DEL,
+                        source_form_id=form.form_id,
+                        target_form_id=tgt_form_id,
+                        source_slot_ids=(trigger_slot.slot_id,),
+                        target_slot_ids=(),
+                        note=f"laryngeal coda {trigger_slot.symbol} lost in tonogenesis",
+                    )
+                )
+            elif tone_mutated:
+                # Lossless DAG edge for EVERY nucleus acquiring/changing tone (unmarked A, checked D).
+                edges.append(
+                    DerivationEdge(
+                        edge_id=next_edge_id(),
+                        branch_id=branch_id,
+                        event_id=event_id,
+                        tag=EdgeTag.TRANSPHON,
+                        source_form_id=form.form_id,
+                        target_form_id=tgt_form_id,
+                        source_slot_ids=(nuc_id,),
+                        target_slot_ids=(nuc_id,),
+                        source_tone_ids=(existing.tone_id,) if existing is not None else (),
+                        target_tone_ids=(tone_id,),
+                        note=f"nucleus tone initialized {category} ({chao})",
+                    )
+                )
 
     kept_slots = tuple(s for s in syllabified.slots if s.slot_id not in deleted_slot_ids)
     kept_old_indices = [old_index_by_id[s.slot_id] for s in kept_slots]
@@ -561,7 +2054,71 @@ def apply_coda_tonogenesis_to_form(
         }
     )
     updated = syllabify_word(updated, grammar=grammar, stress_system=prosody_cfg.stress_system)
-    return updated, tuple(edges), changed
+
+    # Run deterministic intra-word tone constraints (resolving affix policy, culminativity, sandhi).
+    if inventory is not None:
+        constraint_inv = inventory.with_tonal_state(
+            is_tonal=True,
+            tone_categories=tuple(tone_map.keys()) if tone_map else (("H",) if target_regime is ToneRegime.SIMPLE else ("A", "B", "C", "D")),
+            tone_realization_map=dict(tone_map) if tone_map else ({"H": "⁵"} if target_regime is ToneRegime.SIMPLE else dict(DEFAULT_STAGE1_CHAO)),
+            tone_regime=target_regime,
+            tone_domain=eff_domain,
+            affix_tone_policy=eff_affix_policy,
+            sandhi_regime=eff_sandhi,
+            checked_tone_categories=("D",) if (target_regime is ToneRegime.COMPLEX and "D" in tone_map) else (),
+            checked_opening_map={"D": "A"} if (target_regime is ToneRegime.COMPLEX and "D" in tone_map) else {},
+        )
+    else:
+        cons_present = tuple(
+            sorted(
+                {
+                    canonicalize_bipa_token(s.symbol)
+                    for s in kept_slots
+                    if get_feature_vector(s.symbol)["syllabic"] == "-"
+                }
+            )
+        )
+        vows_present = tuple(
+            sorted(
+                {
+                    canonicalize_bipa_token(s.symbol)
+                    for s in kept_slots
+                    if get_feature_vector(s.symbol)["syllabic"] == "+"
+                }
+            )
+        )
+        constraint_inv = PhonemeInventory(
+            consonants=cons_present,
+            vowels=vows_present,
+            is_tonal=True,
+            tone_categories=tuple(tone_map.keys()) if tone_map else (("H",) if target_regime is ToneRegime.SIMPLE else ("A", "B", "C", "D")),
+            tone_realization_map=dict(tone_map) if tone_map else ({"H": "⁵"} if target_regime is ToneRegime.SIMPLE else dict(DEFAULT_STAGE1_CHAO)),
+            tone_regime=target_regime,
+            tone_domain=eff_domain,
+            affix_tone_policy=eff_affix_policy,
+            sandhi_regime=eff_sandhi,
+            checked_tone_categories=("D",) if (target_regime is ToneRegime.COMPLEX and "D" in tone_map) else (),
+            checked_opening_map={"D": "A"} if (target_regime is ToneRegime.COMPLEX and "D" in tone_map) else {},
+        )
+
+    constrained, constraint_edges = apply_intraword_tone_constraints(
+        updated,
+        constraint_inv,
+        prosody_cfg,
+        grammar=grammar,
+        emit_edges=True,
+        branch_id=branch_id,
+        event_id=event_id,
+        source_form_id=form.form_id,
+        target_form_id=tgt_form_id,
+        edge_counter_start=edge_idx,
+    )
+    if constraint_edges:
+        edges.extend(constraint_edges)
+        edge_idx += len(constraint_edges)
+    if constrained.tones != updated.tones:
+        changed = True
+    return constrained, tuple(edges), changed
 
 
 def apply_coda_tonogenesis(
@@ -572,14 +2129,102 @@ def apply_coda_tonogenesis(
     rng: np.random.Generator | None = None,
     *,
     grammar: SyllabificationGrammar | None = None,
+    target_regime: ToneRegime | None = None,
+    tone_domain: ToneDomain | None = None,
+    affix_tone_policy: AffixTonePolicy | None = None,
+    sandhi_regime: SandhiRegime | None = None,
     branch_id: str = "branch",
     event_id: str = "ev_tono_coda",
 ) -> TonogenesisResult:
-    """Apply Stage-1 Haudricourt coda-driven tonogenesis across an entire lexicon."""
-    tone_map = dict(inventory.tone_realization_map)
-    stage1_defaults = build_stage1_tone_map(prosody_cfg, priors=priors, rng=rng)
-    for k, v in stage1_defaults.items():
-        tone_map.setdefault(k, v)
+    """Apply Stage-1 coda-driven tonogenesis across an entire lexicon (``SIMPLE`` or ``COMPLEX``)."""
+    eff_regime = target_regime if target_regime is not None else ToneRegime.COMPLEX
+
+    if eff_regime is ToneRegime.SIMPLE:
+        tone_map = {"H": "⁵"}
+        new_cats: tuple[str, ...] = ("H",)
+        if tone_domain is not None and tone_domain is not ToneDomain.NONE:
+            eff_domain = tone_domain
+        elif prosody_cfg.initial_tone_domain is not None and prosody_cfg.initial_tone_domain is not ToneDomain.NONE:
+            eff_domain = prosody_cfg.initial_tone_domain
+        elif rng is not None:
+            eff_domain = (
+                ToneDomain.WORD_CULMINATIVE
+                if float(rng.random()) < 0.55
+                else ToneDomain.SYLLABLE_PRIVATIVE
+            )
+        else:
+            eff_domain = (
+                ToneDomain.WORD_CULMINATIVE
+                if prosody_cfg.stress_system != "none"
+                else ToneDomain.SYLLABLE_PRIVATIVE
+            )
+        eff_sandhi = (
+            sandhi_regime
+            if sandhi_regime is not None
+            else (
+                prosody_cfg.sandhi_regime
+                if prosody_cfg.sandhi_regime is not None
+                else SandhiRegime.MEEUSSEN_LEFT
+            )
+        )
+        eff_affix_policy = (
+            affix_tone_policy
+            if affix_tone_policy is not None
+            else (
+                prosody_cfg.affix_tone_policy
+                if prosody_cfg.affix_tone_policy is not None
+                else inventory.affix_tone_policy
+            )
+        )
+        checked_cats: tuple[str, ...] = ()
+        checked_map: dict[str, str] = {}
+    else:
+        tone_map = dict(inventory.tone_realization_map)
+        stage1_defaults = build_stage1_tone_map(prosody_cfg, priors=priors, rng=rng)
+        for k, v in stage1_defaults.items():
+            tone_map.setdefault(k, v)
+        new_cats = tuple(dict.fromkeys(("A", "B", "C", "D") + inventory.tone_categories))
+        eff_domain = (
+            tone_domain
+            if (tone_domain is not None and tone_domain is not ToneDomain.NONE)
+            else ToneDomain.OMNISYLLABIC_CONTOUR
+        )
+        if sandhi_regime is not None:
+            eff_sandhi = sandhi_regime
+        elif prosody_cfg.sandhi_regime is not None:
+            eff_sandhi = prosody_cfg.sandhi_regime
+        elif rng is not None:
+            sandhi_choices = (
+                SandhiRegime.RIGHT_DOMINANT,
+                SandhiRegime.LEFT_DOMINANT,
+                SandhiRegime.NONE,
+            )
+            eff_sandhi = sandhi_choices[int(rng.choice(3, p=(0.65, 0.25, 0.10)))]
+        else:
+            eff_sandhi = SandhiRegime.RIGHT_DOMINANT
+        eff_affix_policy = (
+            affix_tone_policy
+            if affix_tone_policy is not None
+            else (
+                prosody_cfg.affix_tone_policy
+                if prosody_cfg.affix_tone_policy is not None
+                else inventory.affix_tone_policy
+            )
+        )
+        checked_cats = ("D",)
+        checked_map = {"D": "A"}
+
+    preview_inv = inventory.with_tonal_state(
+        is_tonal=True,
+        tone_categories=new_cats,
+        tone_realization_map=tone_map,
+        tone_regime=eff_regime,
+        tone_domain=eff_domain,
+        affix_tone_policy=eff_affix_policy,
+        sandhi_regime=eff_sandhi,
+        checked_tone_categories=checked_cats,
+        checked_opening_map=checked_map,
+    )
 
     out_forms: list[WordForm] = []
     all_edges: list[DerivationEdge] = []
@@ -592,6 +2237,11 @@ def apply_coda_tonogenesis(
             tone_map=tone_map,
             prosody_cfg=prosody_cfg,
             grammar=grammar,
+            target_regime=eff_regime,
+            tone_domain=eff_domain,
+            affix_tone_policy=eff_affix_policy,
+            sandhi_regime=eff_sandhi,
+            inventory=preview_inv,
             branch_id=branch_id,
             event_id=event_id,
             edge_counter_start=edge_counter,
@@ -602,15 +2252,9 @@ def apply_coda_tonogenesis(
         if changed:
             affected += 1
 
-    # Recompute active inventory categories present across all forms + preserve onset laryngeals if still attested.
     present_segs = {canonicalize_bipa_token(s.symbol) for f in out_forms for s in f.slots}
     to_remove = [sym for sym in ("ʔ", "h") if sym in inventory.consonant_set and sym not in present_segs]
-    new_cats = tuple(dict.fromkeys(("A", "B", "C", "D") + inventory.tone_categories))
-    new_inv = inventory.with_updated_segments(remove=to_remove).with_tonal_state(
-        is_tonal=True,
-        tone_categories=new_cats,
-        tone_realization_map=tone_map,
-    )
+    new_inv = preview_inv.with_updated_segments(remove=to_remove)
     return TonogenesisResult(
         stage="coda_tonogenesis",
         forms=tuple(out_forms),
@@ -619,9 +2263,18 @@ def apply_coda_tonogenesis(
         affected_form_count=affected,
         details={
             "tone_categories": ",".join(new_cats),
+            "tone_regime": eff_regime.value,
+            "tone_domain": eff_domain.value,
+            "affix_tone_policy": eff_affix_policy.value,
+            "sandhi_regime": eff_sandhi.value,
             "removed_segments": ",".join(to_remove) if to_remove else None,
         },
     )
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: Onset Registrogenesis / Secondary Register Split (Lossless TRANSPHON)
+# ---------------------------------------------------------------------------
 
 
 def apply_onset_registrogenesis_to_form(
@@ -632,22 +2285,68 @@ def apply_onset_registrogenesis_to_form(
     grammar: SyllabificationGrammar | None = None,
     aspirate_devoiced: bool = False,
     sonorant_pattern: Literal["low", "high"] = "low",
+    target_regime: ToneRegime = ToneRegime.COMPLEX,
+    tone_domain: ToneDomain | None = None,
+    affix_tone_policy: AffixTonePolicy | None = None,
+    sandhi_regime: SandhiRegime | None = None,
+    inventory: PhonemeInventory | None = None,
     branch_id: str = "branch",
     event_id: str = "ev_reg_onset",
     target_form_id: str | None = None,
     edge_counter_start: int = 0,
 ) -> tuple[WordForm, tuple[DerivationEdge, ...], bool]:
-    """Apply Stage-2 Gedney onset voicing split / registrogenesis to a single ``WordForm``.
+    """Apply onset voicing neutralization & register split to a single ``WordForm``.
 
-    - Splits each syllable's existing tone category ``X`` into ``X1`` (voiceless/high
-      register) vs ``X2`` (voiced/low register), or initializes ``A1``/``A2`` on an
-      atonal word so every syllable carries an explicit ``ToneAuto`` (Patch P3.4).
-    - Devoices voiced obstruent onsets (``*b/*d/*g > p/t/k`` or ``pʰ/tʰ/kʰ``) and emits
-      ``EdgeTag.TRANSPHON`` (onset -> nucleus & tone) plus ``EdgeTag.SUB`` (devoicing).
+    - Supports *de novo* ``SIMPLE`` 2-way register genesis (``H``/``L`` with ``max_targets=1``)
+      and secondary register splits (``S1 -> S2`` and ``S2 -> S2`` Gedney ``X -> X1/X2``).
+    - Respects ``ToneDomain``, ``AffixTonePolicy``, and ``keep_reduced_presyllables_toneless``.
+    - Emits lossless ``EdgeTag.TRANSPHON`` for **every** nucleus whose tone is initialized or
+      split, plus ``EdgeTag.SUB`` for every devoiced obstruent onset.
     """
     syllabified = syllabify_word(form, grammar=grammar, stress_system=prosody_cfg.stress_system)
     slot_by_id: dict[str, SegSlot] = {s.slot_id: s for s in syllabified.slots}
+    morph_role_by_id: dict[str, MorphRole] = {m.morph_id: m.role for m in syllabified.morphs}
     tgt_form_id = target_form_id or form.form_id
+
+    eff_domain = tone_domain
+    if eff_domain is None:
+        if inventory is not None and inventory.tone_domain is not ToneDomain.NONE:
+            eff_domain = inventory.tone_domain
+        elif target_regime is ToneRegime.SIMPLE:
+            eff_domain = ToneDomain.SYLLABLE_PRIVATIVE
+        else:
+            eff_domain = ToneDomain.OMNISYLLABIC_CONTOUR
+
+    eff_affix_policy = (
+        affix_tone_policy
+        if affix_tone_policy is not None
+        else (
+            prosody_cfg.affix_tone_policy
+            if prosody_cfg.affix_tone_policy is not None
+            else (
+                inventory.affix_tone_policy
+                if inventory is not None
+                else AffixTonePolicy.TONELESS
+            )
+        )
+    )
+    eff_sandhi = (
+        sandhi_regime
+        if sandhi_regime is not None
+        else (
+            prosody_cfg.sandhi_regime
+            if prosody_cfg.sandhi_regime is not None
+            else (
+                inventory.sandhi_regime
+                if inventory is not None and inventory.sandhi_regime is not SandhiRegime.NONE
+                else (
+                    SandhiRegime.MEEUSSEN_LEFT
+                    if target_regime is ToneRegime.SIMPLE
+                    else SandhiRegime.RIGHT_DOMINANT
+                )
+            )
+        )
+    )
 
     existing_by_nuc: dict[str, ToneAuto] = {
         t.docked_nucleus_slot_id: t
@@ -668,101 +2367,189 @@ def apply_onset_registrogenesis_to_form(
         edge_idx += 1
         return eid
 
-    for syl in syllabified.syllables:
-        nuc_id = syl.nucleus_slot_ids[0]
-        existing = existing_by_nuc.get(nuc_id)
-        base_cat = existing.tone_category if (existing is not None and existing.tone_category) else "A"
-        # Strip trailing 1/2 if already split so re-running stays clean.
-        clean_base = base_cat[:-1] if (len(base_cat) >= 2 and base_cat[-1] in ("1", "2")) else base_cat
+    is_denovo_simple = target_regime is ToneRegime.SIMPLE
+    eff_max_t = 1 if is_denovo_simple else int(prosody_cfg.max_targets_per_tbu)
 
-        # Classify onset voicing register.
-        onset_slot = slot_by_id[syl.onset_slot_ids[0]] if syl.onset_slot_ids else None
-        is_voiced_obstruent = False
-        is_low_register = False
+    domains = _group_syllables_by_compound_domain(syllabified)
+    for dom_syls in domains:
+        domain_len = len(dom_syls)
+        for syl_pos, syl in enumerate(dom_syls):
+            nuc_id = syl.nucleus_slot_ids[0]
+            existing = existing_by_nuc.get(nuc_id)
+            role = morph_role_by_id.get(slot_by_id[nuc_id].morph_id, MorphRole.ROOT)
+            is_affix = role in _AFFIX_MORPH_ROLES
+            is_minor = is_reduced_minor_presyllable(syl, domain_len, syl_pos, slot_by_id, prosody_cfg)
 
-        if onset_slot is not None:
-            fv = get_feature_vector(onset_slot.symbol)
-            if fv["sonorant"] == "-" and fv["voice"] == "+":
-                is_voiced_obstruent = True
-                is_low_register = True
-            elif fv["sonorant"] == "+" and fv["voice"] == "+":
-                is_low_register = (sonorant_pattern == "low")
+            onset_slot = slot_by_id[syl.onset_slot_ids[0]] if syl.onset_slot_ids else None
+            is_voiced_obstruent = False
+            is_low_register = False
+
+            if onset_slot is not None:
+                fv = get_feature_vector(onset_slot.symbol)
+                if fv["sonorant"] == "-" and fv["voice"] == "+":
+                    is_voiced_obstruent = True
+                    is_low_register = True
+                elif fv["sonorant"] == "+" and fv["voice"] == "+":
+                    is_low_register = sonorant_pattern == "low"
+                else:
+                    is_low_register = False
+
+            # Helper to devoice voiced obstruent onset (runs even on minor/affix syllables!).
+            def _compute_devoiced(slot: SegSlot) -> str | None:
+                delta: dict[str, Literal["+", "-", "0"]] = {"voice": "-"}
+                if aspirate_devoiced:
+                    delta["spread_glottis"] = "+"
+                dev = apply_feature_delta(slot.symbol, delta, allow_nearest_fallback=False)
+                if dev is None:
+                    dev = apply_feature_delta(slot.symbol, {"voice": "-"}, allow_nearest_fallback=True)
+                return dev
+
+            if is_minor or is_affix:
+                if is_voiced_obstruent and onset_slot is not None:
+                    devoiced = _compute_devoiced(onset_slot)
+                    if devoiced is not None and devoiced != onset_slot.symbol:
+                        updated_slot_symbols[onset_slot.slot_id] = devoiced
+                        changed = True
+                        edges.append(
+                            DerivationEdge(
+                                edge_id=next_edge_id(),
+                                branch_id=branch_id,
+                                event_id=event_id,
+                                tag=EdgeTag.SUB,
+                                source_form_id=form.form_id,
+                                target_form_id=tgt_form_id,
+                                source_slot_ids=(onset_slot.slot_id,),
+                                target_slot_ids=(onset_slot.slot_id,),
+                                note=f"onset devoicing {onset_slot.symbol} > {devoiced}",
+                            )
+                        )
+                continue
+
+            if is_denovo_simple:
+                # De novo onset registrogenesis enters SIMPLE (2-way H/L or privative H/Ø, max_targets=1).
+                if eff_domain in (ToneDomain.WORD_CULMINATIVE, ToneDomain.SYLLABLE_PRIVATIVE) and "L" not in tone_map:
+                    # Privative H/Ø: voiceless onset -> H ('⁵'), voiced/low -> Ø.
+                    if is_low_register:
+                        if is_voiced_obstruent and onset_slot is not None:
+                            devoiced = _compute_devoiced(onset_slot)
+                            if devoiced is not None and devoiced != onset_slot.symbol:
+                                updated_slot_symbols[onset_slot.slot_id] = devoiced
+                                changed = True
+                                edges.append(
+                                    DerivationEdge(
+                                        edge_id=next_edge_id(),
+                                        branch_id=branch_id,
+                                        event_id=event_id,
+                                        tag=EdgeTag.SUB,
+                                        source_form_id=form.form_id,
+                                        target_form_id=tgt_form_id,
+                                        source_slot_ids=(onset_slot.slot_id,),
+                                        target_slot_ids=(onset_slot.slot_id,),
+                                        note=f"onset devoicing {onset_slot.symbol} > {devoiced}",
+                                    )
+                                )
+                        continue
+                    new_cat = "H"
+                else:
+                    new_cat = "L" if is_low_register else "H"
+                chao = tone_map.get(new_cat, "¹" if is_low_register else "⁵")
+                if len(chao) > 1:
+                    chao = chao[0]
+                targets = chao_to_targets(chao, max_targets=1)
             else:
-                is_low_register = False
+                # Secondary split (S1 -> S2 or S2 -> S2): split base category X into X1 / X2.
+                if existing is not None and existing.tone_category:
+                    base_cat = existing.tone_category
+                elif "L1" in tone_map or "L2" in tone_map:
+                    # Unmarked syllable in a privative H/Ø system upgrading to 4-way H1/H2/L1/L2.
+                    base_cat = "L"
+                else:
+                    base_cat = "A"
+                clean_base = (
+                    base_cat[:-1]
+                    if (len(base_cat) >= 2 and base_cat[-1] in ("1", "2"))
+                    else base_cat
+                )
+                reg_suffix = "2" if is_low_register else "1"
+                new_cat = f"{clean_base}{reg_suffix}"
+                chao = tone_map.get(new_cat)
+                if chao is None:
+                    fallback = DEFAULT_STAGE2_CHAO.get(new_cat, "²¹" if is_low_register else "⁵⁵")
+                    chao = fallback[0] if eff_max_t == 1 else fallback
+                targets = _targets_for_category(new_cat, tone_map, max_targets=eff_max_t)
 
-        reg_suffix = "2" if is_low_register else "1"
-        new_cat = f"{clean_base}{reg_suffix}"
+            if existing is not None:
+                tone_id = existing.tone_id
+            else:
+                tone_id = _allocate_tone_id(nuc_id, used_tone_ids)
+                changed = True
 
-        chao = tone_map.get(new_cat)
-        if chao is None:
-            fallback = DEFAULT_STAGE2_CHAO.get(new_cat, "²¹" if is_low_register else "⁵⁵")
-            chao = fallback[0] if prosody_cfg.max_targets_per_tbu == 1 else fallback
-        targets = _targets_for_category(new_cat, tone_map, max_targets=prosody_cfg.max_targets_per_tbu)
-
-        if existing is not None:
-            tone_id = existing.tone_id
-        else:
-            tone_id = f"t_{nuc_id}"
-            suffix = 1
-            while tone_id in used_tone_ids:
-                tone_id = f"t_{nuc_id}_{suffix}"
-                suffix += 1
-            used_tone_ids.add(tone_id)
-            changed = True
-
-        new_tones.append(
-            ToneAuto(
-                tone_id=tone_id,
-                targets=targets,
-                docked_nucleus_slot_id=nuc_id,
-                surface_chao=chao,
-                tone_category=new_cat,
-            )
-        )
-
-        if existing is None or existing.tone_category != new_cat or existing.surface_chao != chao:
-            changed = True
-
-        # Devoice voiced obstruent onset and emit TRANSPHON + SUB edges.
-        if is_voiced_obstruent and onset_slot is not None:
-            delta: dict[str, Literal["+", "-", "0"]] = {"voice": "-"}
-            if aspirate_devoiced:
-                delta["spread_glottis"] = "+"
-            devoiced = apply_feature_delta(onset_slot.symbol, delta, allow_nearest_fallback=False)
-            if devoiced is None and aspirate_devoiced:
-                devoiced = apply_feature_delta(onset_slot.symbol, {"voice": "-"}, allow_nearest_fallback=True)
-            elif devoiced is None:
-                devoiced = apply_feature_delta(onset_slot.symbol, {"voice": "-"}, allow_nearest_fallback=True)
-
-            edges.append(
-                DerivationEdge(
-                    edge_id=next_edge_id(),
-                    branch_id=branch_id,
-                    event_id=event_id,
-                    tag=EdgeTag.TRANSPHON,
-                    source_form_id=form.form_id,
-                    target_form_id=tgt_form_id,
-                    source_slot_ids=(onset_slot.slot_id,),
-                    target_slot_ids=(nuc_id,),
-                    source_tone_ids=(existing.tone_id,) if existing is not None else (),
-                    target_tone_ids=(tone_id,),
-                    note=f"voiced onset {onset_slot.symbol} -> register {new_cat} ({chao})",
+            new_tones.append(
+                ToneAuto(
+                    tone_id=tone_id,
+                    targets=targets,
+                    docked_nucleus_slot_id=nuc_id,
+                    surface_chao=chao,
+                    tone_category=new_cat,
                 )
             )
-            if devoiced is not None and devoiced != onset_slot.symbol:
-                updated_slot_symbols[onset_slot.slot_id] = devoiced
+
+            tone_mutated = (
+                existing is None
+                or existing.tone_category != new_cat
+                or existing.surface_chao != chao
+            )
+            if tone_mutated:
                 changed = True
+
+            if is_voiced_obstruent and onset_slot is not None:
+                devoiced = _compute_devoiced(onset_slot)
                 edges.append(
                     DerivationEdge(
                         edge_id=next_edge_id(),
                         branch_id=branch_id,
                         event_id=event_id,
-                        tag=EdgeTag.SUB,
+                        tag=EdgeTag.TRANSPHON,
                         source_form_id=form.form_id,
                         target_form_id=tgt_form_id,
                         source_slot_ids=(onset_slot.slot_id,),
-                        target_slot_ids=(onset_slot.slot_id,),
-                        note=f"onset devoicing {onset_slot.symbol} > {devoiced}",
+                        target_slot_ids=(nuc_id,),
+                        source_tone_ids=(existing.tone_id,) if existing is not None else (),
+                        target_tone_ids=(tone_id,),
+                        note=f"voiced onset {onset_slot.symbol} -> register {new_cat} ({chao})",
+                    )
+                )
+                if devoiced is not None and devoiced != onset_slot.symbol:
+                    updated_slot_symbols[onset_slot.slot_id] = devoiced
+                    changed = True
+                    edges.append(
+                        DerivationEdge(
+                            edge_id=next_edge_id(),
+                            branch_id=branch_id,
+                            event_id=event_id,
+                            tag=EdgeTag.SUB,
+                            source_form_id=form.form_id,
+                            target_form_id=tgt_form_id,
+                            source_slot_ids=(onset_slot.slot_id,),
+                            target_slot_ids=(onset_slot.slot_id,),
+                            note=f"onset devoicing {onset_slot.symbol} > {devoiced}",
+                        )
+                    )
+            elif tone_mutated:
+                # Lossless DAG edge for EVERY nucleus whose tone is initialized or split.
+                edges.append(
+                    DerivationEdge(
+                        edge_id=next_edge_id(),
+                        branch_id=branch_id,
+                        event_id=event_id,
+                        tag=EdgeTag.TRANSPHON,
+                        source_form_id=form.form_id,
+                        target_form_id=tgt_form_id,
+                        source_slot_ids=(nuc_id,),
+                        target_slot_ids=(nuc_id,),
+                        source_tone_ids=(existing.tone_id,) if existing is not None else (),
+                        target_tone_ids=(tone_id,),
+                        note=f"onset register split -> {new_cat} ({chao})",
                     )
                 )
 
@@ -780,7 +2567,78 @@ def apply_onset_registrogenesis_to_form(
         }
     )
     updated = syllabify_word(updated, grammar=grammar, stress_system=prosody_cfg.stress_system)
-    return updated, tuple(edges), changed
+
+    # Run deterministic intra-word tone constraints.
+    checked_cats_out = tuple(c for c in ("D1", "D2") if c in tone_map)
+    checked_map_out: dict[str, str] = {}
+    if "D1" in tone_map:
+        checked_map_out["D1"] = "B1" if "B1" in tone_map else ("A1" if "A1" in tone_map else next(iter(tone_map)))
+    if "D2" in tone_map:
+        checked_map_out["D2"] = "C2" if "C2" in tone_map else ("A2" if "A2" in tone_map else next(iter(tone_map)))
+
+    if inventory is not None:
+        constraint_inv = inventory.with_tonal_state(
+            is_tonal=True,
+            tone_categories=tuple(tone_map.keys()),
+            tone_realization_map=dict(tone_map),
+            tone_regime=target_regime,
+            tone_domain=eff_domain,
+            affix_tone_policy=eff_affix_policy,
+            sandhi_regime=eff_sandhi,
+            checked_tone_categories=checked_cats_out,
+            checked_opening_map=checked_map_out,
+        )
+    else:
+        cons_present = tuple(
+            sorted(
+                {
+                    canonicalize_bipa_token(s.symbol)
+                    for s in new_slots
+                    if get_feature_vector(s.symbol)["syllabic"] == "-"
+                }
+            )
+        )
+        vows_present = tuple(
+            sorted(
+                {
+                    canonicalize_bipa_token(s.symbol)
+                    for s in new_slots
+                    if get_feature_vector(s.symbol)["syllabic"] == "+"
+                }
+            )
+        )
+        constraint_inv = PhonemeInventory(
+            consonants=cons_present,
+            vowels=vows_present,
+            is_tonal=True,
+            tone_categories=tuple(tone_map.keys()) if tone_map else ("A1", "A2"),
+            tone_realization_map=dict(tone_map) if tone_map else {"A1": "⁵⁵", "A2": "²¹"},
+            tone_regime=target_regime,
+            tone_domain=eff_domain,
+            affix_tone_policy=eff_affix_policy,
+            sandhi_regime=eff_sandhi,
+            checked_tone_categories=checked_cats_out,
+            checked_opening_map=checked_map_out,
+        )
+
+    constrained, constraint_edges = apply_intraword_tone_constraints(
+        updated,
+        constraint_inv,
+        prosody_cfg,
+        grammar=grammar,
+        emit_edges=True,
+        branch_id=branch_id,
+        event_id=event_id,
+        source_form_id=form.form_id,
+        target_form_id=tgt_form_id,
+        edge_counter_start=edge_idx,
+    )
+    if constraint_edges:
+        edges.extend(constraint_edges)
+        edge_idx += len(constraint_edges)
+    if constrained.tones != updated.tones:
+        changed = True
+    return constrained, tuple(edges), changed
 
 
 def apply_onset_registrogenesis(
@@ -793,21 +2651,133 @@ def apply_onset_registrogenesis(
     grammar: SyllabificationGrammar | None = None,
     aspirate_devoiced: bool = False,
     sonorant_pattern: Literal["low", "high"] = "low",
+    target_regime: ToneRegime | None = None,
+    tone_domain: ToneDomain | None = None,
+    affix_tone_policy: AffixTonePolicy | None = None,
+    sandhi_regime: SandhiRegime | None = None,
     branch_id: str = "branch",
     event_id: str = "ev_reg_onset",
 ) -> TonogenesisResult:
-    """Apply Stage-2 Gedney onset voicing neutralization & register split across a lexicon."""
-    base_cats: list[str] = []
-    for cat in inventory.tone_categories:
-        clean = cat[:-1] if (len(cat) >= 2 and cat[-1] in ("1", "2")) else cat
-        if clean not in base_cats:
-            base_cats.append(clean)
-    if not base_cats:
-        base_cats = ["A"]
+    """Apply onset voicing neutralization & register split across a lexicon.
 
-    split_map = build_stage2_tone_map(base_cats, prosody_cfg, priors=priors, rng=rng)
-    # Prune obsolete Stage-1 base keys ("A".."D") now that every category has split to Stage-2 ("A1".."D2").
-    tone_map = dict(split_map)
+    - From ``ATONAL`` (``S0``): initiates ``ToneRegime.SIMPLE`` (2-way ``H``/``L`` register,
+      ``max_targets=1``) unless ``target_regime=ToneRegime.COMPLEX`` is explicitly requested.
+    - From ``SIMPLE`` (``S1``): upgrades via secondary register split to ``ToneRegime.COMPLEX``
+      (4 categories, ``OMNISYLLABIC_CONTOUR``).
+    - From ``COMPLEX`` (``S2``): performs Gedney ``X -> X1/X2`` split (capped at ``<= 8`` tones).
+    """
+    is_denovo = (not inventory.is_tonal) or (inventory.tone_regime is ToneRegime.ATONAL)
+    if target_regime is not None:
+        eff_regime = target_regime
+    elif is_denovo:
+        eff_regime = ToneRegime.SIMPLE
+    else:
+        eff_regime = ToneRegime.COMPLEX
+
+    if eff_regime is ToneRegime.SIMPLE:
+        tone_map: dict[str, str] = {"H": "⁵", "L": "¹"}
+        split_cats: tuple[str, ...] = ("H", "L")
+        if tone_domain is not None and tone_domain is not ToneDomain.NONE:
+            eff_domain = tone_domain
+        elif prosody_cfg.initial_tone_domain is not None and prosody_cfg.initial_tone_domain is not ToneDomain.NONE:
+            eff_domain = prosody_cfg.initial_tone_domain
+        else:
+            eff_domain = ToneDomain.SYLLABLE_PRIVATIVE
+        eff_sandhi = (
+            sandhi_regime
+            if sandhi_regime is not None
+            else (
+                prosody_cfg.sandhi_regime
+                if prosody_cfg.sandhi_regime is not None
+                else SandhiRegime.MEEUSSEN_LEFT
+            )
+        )
+        eff_affix_policy = (
+            affix_tone_policy
+            if affix_tone_policy is not None
+            else (
+                prosody_cfg.affix_tone_policy
+                if prosody_cfg.affix_tone_policy is not None
+                else inventory.affix_tone_policy
+            )
+        )
+        checked_cats: tuple[str, ...] = ()
+        checked_map: dict[str, str] = {}
+    else:
+        base_cats: list[str] = []
+        if inventory.tone_regime is ToneRegime.SIMPLE:
+            # S1 -> S2 secondary split: ensure 2 base categories -> 4 split categories.
+            if set(inventory.tone_categories) == {"H"}:
+                base_cats = ["H", "L"]
+            elif len(inventory.tone_categories) == 2 and all(
+                len(c) >= 2 and c[-1] in ("1", "2") for c in inventory.tone_categories
+            ):
+                base_cats = ["H", "L"]
+            else:
+                for cat in inventory.tone_categories:
+                    clean = cat[:-1] if (len(cat) >= 2 and cat[-1] in ("1", "2")) else cat
+                    if clean not in base_cats:
+                        base_cats.append(clean)
+        else:
+            for cat in inventory.tone_categories:
+                clean = cat[:-1] if (len(cat) >= 2 and cat[-1] in ("1", "2")) else cat
+                if clean not in base_cats:
+                    base_cats.append(clean)
+        if not base_cats:
+            base_cats = ["A"]
+        # Cap at 4 base categories so split never exceeds 8 total categories.
+        base_cats = base_cats[:4]
+
+        split_map = build_stage2_tone_map(base_cats, prosody_cfg, priors=priors, rng=rng)
+        tone_map = dict(split_map)
+        split_cats = tuple(dict.fromkeys(k for k in split_map))
+        eff_domain = (
+            tone_domain
+            if (tone_domain is not None and tone_domain is not ToneDomain.NONE)
+            else ToneDomain.OMNISYLLABIC_CONTOUR
+        )
+        if sandhi_regime is not None:
+            eff_sandhi = sandhi_regime
+        elif prosody_cfg.sandhi_regime is not None:
+            eff_sandhi = prosody_cfg.sandhi_regime
+        elif inventory.sandhi_regime in (SandhiRegime.RIGHT_DOMINANT, SandhiRegime.LEFT_DOMINANT):
+            eff_sandhi = inventory.sandhi_regime
+        elif rng is not None:
+            sandhi_choices = (
+                SandhiRegime.RIGHT_DOMINANT,
+                SandhiRegime.LEFT_DOMINANT,
+                SandhiRegime.NONE,
+            )
+            eff_sandhi = sandhi_choices[int(rng.choice(3, p=(0.65, 0.25, 0.10)))]
+        else:
+            eff_sandhi = SandhiRegime.RIGHT_DOMINANT
+        eff_affix_policy = (
+            affix_tone_policy
+            if affix_tone_policy is not None
+            else (
+                prosody_cfg.affix_tone_policy
+                if prosody_cfg.affix_tone_policy is not None
+                else inventory.affix_tone_policy
+            )
+        )
+        checked_cats = tuple(c for c in ("D1", "D2") if c in tone_map)
+        checked_map = {}
+        if "D1" in tone_map:
+            checked_map["D1"] = "B1" if "B1" in tone_map else ("A1" if "A1" in tone_map else split_cats[0])
+        if "D2" in tone_map:
+            checked_map["D2"] = "C2" if "C2" in tone_map else ("A2" if "A2" in tone_map else split_cats[0])
+
+    preview_inv = inventory.with_tonal_state(
+        is_tonal=True,
+        tone_categories=split_cats,
+        tone_realization_map=tone_map,
+        tone_regime=eff_regime,
+        tone_domain=eff_domain,
+        affix_tone_policy=eff_affix_policy,
+        sandhi_regime=eff_sandhi,
+        checked_tone_categories=checked_cats,
+        checked_opening_map=checked_map,
+    )
 
     out_forms: list[WordForm] = []
     all_edges: list[DerivationEdge] = []
@@ -822,6 +2792,11 @@ def apply_onset_registrogenesis(
             grammar=grammar,
             aspirate_devoiced=aspirate_devoiced,
             sonorant_pattern=sonorant_pattern,
+            target_regime=eff_regime,
+            tone_domain=eff_domain,
+            affix_tone_policy=eff_affix_policy,
+            sandhi_regime=eff_sandhi,
+            inventory=preview_inv,
             branch_id=branch_id,
             event_id=event_id,
             edge_counter_start=edge_counter,
@@ -832,7 +2807,6 @@ def apply_onset_registrogenesis(
         if changed:
             affected += 1
 
-    # Recompute inventory segments (adding any newly created voiceless/aspirated stops, removing lost voiced ones).
     present_segs = {canonicalize_bipa_token(s.symbol) for f in out_forms for s in f.slots}
     added_segs = [s for s in present_segs if s not in inventory.segment_set]
     removed_segs = [
@@ -843,12 +2817,7 @@ def apply_onset_registrogenesis(
         and get_feature_vector(c)["voice"] == "+"
     ]
 
-    split_cats = tuple(dict.fromkeys(k for k in split_map))
-    new_inv = inventory.with_updated_segments(add=added_segs, remove=removed_segs).with_tonal_state(
-        is_tonal=True,
-        tone_categories=split_cats,
-        tone_realization_map=tone_map,
-    )
+    new_inv = preview_inv.with_updated_segments(add=added_segs, remove=removed_segs)
     return TonogenesisResult(
         stage="onset_registrogenesis",
         forms=tuple(out_forms),
@@ -857,8 +2826,359 @@ def apply_onset_registrogenesis(
         affected_form_count=affected,
         details={
             "tone_categories": ",".join(split_cats),
+            "tone_regime": eff_regime.value,
+            "tone_domain": eff_domain.value,
+            "affix_tone_policy": eff_affix_policy.value,
+            "sandhi_regime": eff_sandhi.value,
             "aspirate_devoiced": aspirate_devoiced,
             "sonorant_pattern": sonorant_pattern,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Stage 3: Contour Drift, Acoustically-Weighted Tone Merger & Tonoexodus
+# ---------------------------------------------------------------------------
+
+
+def apply_tonoexodus_to_form(
+    form: WordForm,
+    *,
+    stress_system: Literal["initial", "penultimate", "final", "weight_sensitive", "none"] = "penultimate",
+    grammar: SyllabificationGrammar | None = None,
+    branch_id: str = "branch",
+    event_id: str = "ev_tonoexodus",
+    target_form_id: str | None = None,
+    edge_counter_start: int = 0,
+) -> tuple[WordForm, tuple[DerivationEdge, ...], bool]:
+    """Strip all ``ToneAuto``s from ``form`` (tonoexodus), emitting ``EdgeTag.DEL`` per removed tone."""
+    tgt_form_id = target_form_id or form.form_id
+    if not form.tones:
+        resyl = syllabify_word(
+            form.model_copy(update={"form_id": tgt_form_id}),
+            grammar=grammar,
+            stress_system=stress_system,
+        )
+        return resyl, (), False
+
+    edges: list[DerivationEdge] = []
+    for offset, old_tone in enumerate(form.tones):
+        edges.append(
+            DerivationEdge(
+                edge_id=f"{event_id}_e{edge_counter_start + offset:04d}",
+                branch_id=branch_id,
+                event_id=event_id,
+                tag=EdgeTag.DEL,
+                source_form_id=form.form_id,
+                target_form_id=tgt_form_id,
+                source_slot_ids=(
+                    (old_tone.docked_nucleus_slot_id,)
+                    if old_tone.docked_nucleus_slot_id is not None
+                    else ()
+                ),
+                target_slot_ids=(),
+                source_tone_ids=(old_tone.tone_id,),
+                target_tone_ids=(),
+                note=f"tonoexodus: tone {old_tone.tone_category or ''} ({old_tone.surface_chao or ''}) lost".strip(),
+            )
+        )
+
+    cleared = form.model_copy(update={"form_id": tgt_form_id, "tones": ()})
+    cleared = syllabify_word(cleared, grammar=grammar, stress_system=stress_system)
+    return cleared, tuple(edges), True
+
+
+def apply_tonoexodus(
+    forms: Sequence[WordForm],
+    inventory: PhonemeInventory,
+    prosody_cfg: ProsodyToneConfig,
+    rng: np.random.Generator | None = None,
+    *,
+    grammar: SyllabificationGrammar | None = None,
+    assign_stress_if_none: bool = True,
+    branch_id: str = "branch",
+    event_id: str = "ev_tonoexodus",
+    reason: str = "tonoexodus",
+) -> TonogenesisResult:
+    """Apply complete tone loss (``S1/S2 -> S0``) across a lexicon, emitting ``EdgeTag.DEL`` edges.
+
+    Resets ``inventory`` to ``ToneRegime.ATONAL`` / ``ToneDomain.NONE`` and, when
+    ``prosody_cfg.stress_system == 'none'`` and ``assign_stress_if_none=True``, optionally
+    reanalyzes prosody into a predictable edge-aligned stress system (penultimate/initial/final).
+    """
+    new_stress: Literal["initial", "penultimate", "final", "weight_sensitive", "none"] = (
+        prosody_cfg.stress_system
+    )
+    reanalyzed_stress: str | None = None
+    if assign_stress_if_none and prosody_cfg.stress_system == "none":
+        if rng is not None:
+            new_stress = _STRESS_REANALYSIS_CHOICES[
+                int(rng.choice(len(_STRESS_REANALYSIS_CHOICES), p=_STRESS_REANALYSIS_PROBS))
+            ]
+        else:
+            new_stress = "penultimate"
+        reanalyzed_stress = new_stress
+
+    out_forms: list[WordForm] = []
+    all_edges: list[DerivationEdge] = []
+    affected = 0
+    edge_counter = 0
+
+    for form in forms:
+        new_form, edges, changed = apply_tonoexodus_to_form(
+            form,
+            stress_system=new_stress,
+            grammar=grammar,
+            branch_id=branch_id,
+            event_id=event_id,
+            edge_counter_start=edge_counter,
+        )
+        out_forms.append(new_form)
+        all_edges.extend(edges)
+        edge_counter += len(edges)
+        if changed:
+            affected += 1
+
+    new_inv = inventory.with_tonal_state(
+        is_tonal=False,
+        tone_categories=(),
+        tone_realization_map={},
+        tone_regime=ToneRegime.ATONAL,
+        tone_domain=ToneDomain.NONE,
+        affix_tone_policy=AffixTonePolicy.TONELESS,
+        sandhi_regime=SandhiRegime.NONE,
+        checked_tone_categories=(),
+        checked_opening_map={},
+    )
+    return TonogenesisResult(
+        stage="tonoexodus",
+        forms=tuple(out_forms),
+        inventory=new_inv,
+        edges=tuple(all_edges),
+        affected_form_count=affected,
+        details={
+            "reason": reason,
+            "previous_regime": inventory.tone_regime.value,
+            "previous_tone_count": len(inventory.tone_categories),
+            "reanalyzed_stress_system": reanalyzed_stress,
+        },
+    )
+
+
+def apply_tone_merger(
+    forms: Sequence[WordForm],
+    inventory: PhonemeInventory,
+    prosody_cfg: ProsodyToneConfig,
+    rng: np.random.Generator | None = None,
+    *,
+    grammar: SyllabificationGrammar | None = None,
+    branch_id: str = "branch",
+    event_id: str = "ev_tone_merger",
+) -> TonogenesisResult:
+    """Merge two acoustically close tone categories; demotes ``3 -> 2`` to ``SIMPLE`` and ``<=2`` to ``ATONAL``."""
+    if not inventory.is_tonal or not inventory.tone_categories:
+        return TonogenesisResult(
+            stage="tone_merger",
+            forms=tuple(forms),
+            inventory=inventory,
+            edges=(),
+            affected_form_count=0,
+            details={"skipped": True},
+        )
+
+    cats = list(inventory.tone_categories)
+    if len(cats) <= 2:
+        return apply_tonoexodus(
+            forms,
+            inventory,
+            prosody_cfg,
+            rng=rng,
+            grammar=grammar,
+            branch_id=branch_id,
+            event_id=event_id,
+            reason="final_contrast_merger",
+        )
+
+    local_rng = rng if rng is not None else np.random.default_rng(0)
+    tone_map = inventory.copy_tone_map()
+    max_t = int(prosody_cfg.max_targets_per_tbu)
+    checked_set = set(inventory.checked_tone_categories)
+
+    # Acoustically weighted pair selection (preferring close contours and smooth-smooth / checked-checked).
+    pair_candidates: list[tuple[str, str]] = []
+    pair_weights: list[float] = []
+    for i in range(len(cats)):
+        for j in range(i + 1, len(cats)):
+            c_a, c_b = cats[i], cats[j]
+            ch_a = tone_map.get(c_a, "³³" if max_t >= 2 else "³")
+            ch_b = tone_map.get(c_b, "³³" if max_t >= 2 else "³")
+            dist = chao_tone_distance(ch_a, ch_b)
+            same_checked = (c_a in checked_set) == (c_b in checked_set)
+            weight = (3.0 if same_checked else 1.0) / (0.15 + dist)
+            pair_candidates.append((c_a, c_b))
+            pair_weights.append(weight)
+
+    probs = np.array(pair_weights, dtype=float)
+    probs /= probs.sum()
+    chosen_a, chosen_b = pair_candidates[int(local_rng.choice(len(pair_candidates), p=probs))]
+    # Prefer merging a checked category into a smooth one if mixed, else random direction.
+    if (chosen_a in checked_set) != (chosen_b in checked_set):
+        src_cat, dst_cat = (chosen_a, chosen_b) if chosen_a in checked_set else (chosen_b, chosen_a)
+    elif float(local_rng.random()) < 0.5:
+        src_cat, dst_cat = chosen_a, chosen_b
+    else:
+        src_cat, dst_cat = chosen_b, chosen_a
+
+    dst_chao = tone_map.get(dst_cat, "³³" if max_t >= 2 else "³")
+    remaining_cats = tuple(c for c in cats if c != src_cat)
+    tone_map.pop(src_cat, None)
+
+    demoted_to_simple = len(remaining_cats) == 2
+    if demoted_to_simple:
+        # Cleanly demote 3 -> 2 COMPLEX to SIMPLE with 1-digit level H/L contours!
+        c0, c1 = remaining_cats[0], remaining_cats[1]
+        p0 = sum(parse_chao_tone(tone_map.get(c0, "⁵"))) / len(parse_chao_tone(tone_map.get(c0, "⁵")))
+        p1 = sum(parse_chao_tone(tone_map.get(c1, "¹"))) / len(parse_chao_tone(tone_map.get(c1, "¹")))
+        if p0 >= p1:
+            tone_map = {c0: "⁵", c1: "¹"}
+        else:
+            tone_map = {c0: "¹", c1: "⁵"}
+        dst_chao = tone_map[dst_cat]
+        new_regime = ToneRegime.SIMPLE
+        new_domain = ToneDomain.SYLLABLE_PRIVATIVE
+        new_sandhi = SandhiRegime.MEEUSSEN_LEFT
+        new_checked_cats: tuple[str, ...] = ()
+        new_checked_map: dict[str, str] = {}
+        eff_max_t = 1
+    else:
+        new_regime = inventory.tone_regime
+        new_domain = inventory.tone_domain
+        new_sandhi = inventory.sandhi_regime
+        new_checked_cats = tuple(c for c in inventory.checked_tone_categories if c != src_cat)
+        smooth_rem = [c for c in remaining_cats if c not in new_checked_cats]
+        fallback_smooth = smooth_rem[0] if smooth_rem else remaining_cats[0]
+        new_checked_map = {
+            k: (dst_cat if v == src_cat else v)
+            for k, v in inventory.checked_opening_map.items()
+            if k != src_cat
+        }
+        for k in new_checked_cats:
+            if k not in new_checked_map or new_checked_map[k] not in remaining_cats:
+                new_checked_map[k] = fallback_smooth
+        eff_max_t = max_t
+
+    dst_targets = chao_to_targets(dst_chao, max_targets=eff_max_t)
+    new_inv = inventory.with_tonal_state(
+        is_tonal=True,
+        tone_categories=remaining_cats,
+        tone_realization_map=tone_map,
+        tone_regime=new_regime,
+        tone_domain=new_domain,
+        sandhi_regime=new_sandhi,
+        checked_tone_categories=new_checked_cats,
+        checked_opening_map=new_checked_map,
+    )
+
+    out_forms: list[WordForm] = []
+    edges: list[DerivationEdge] = []
+    affected = 0
+    e_idx = 0
+
+    for form in forms:
+        form_changed = False
+        new_tones: list[ToneAuto] = []
+        for tone in form.tones:
+            if tone.tone_category == src_cat:
+                form_changed = True
+                new_tones.append(
+                    tone.model_copy(
+                        update={
+                            "tone_category": dst_cat,
+                            "targets": dst_targets,
+                            "surface_chao": dst_chao,
+                        }
+                    )
+                )
+                edges.append(
+                    DerivationEdge(
+                        edge_id=f"{event_id}_e{e_idx:04d}",
+                        branch_id=branch_id,
+                        event_id=event_id,
+                        tag=EdgeTag.SUB,
+                        source_form_id=form.form_id,
+                        target_form_id=form.form_id,
+                        source_tone_ids=(tone.tone_id,),
+                        target_tone_ids=(tone.tone_id,),
+                        note=f"tone-box merger {src_cat} > {dst_cat} ({dst_chao})",
+                    )
+                )
+                e_idx += 1
+            elif demoted_to_simple and tone.tone_category in tone_map:
+                simp_chao = tone_map[tone.tone_category]
+                simp_targets = chao_to_targets(simp_chao, max_targets=1)
+                if tone.surface_chao != simp_chao or tone.targets != simp_targets:
+                    form_changed = True
+                    new_tones.append(
+                        tone.model_copy(update={"surface_chao": simp_chao, "targets": simp_targets})
+                    )
+                    edges.append(
+                        DerivationEdge(
+                            edge_id=f"{event_id}_e{e_idx:04d}",
+                            branch_id=branch_id,
+                            event_id=event_id,
+                            tag=EdgeTag.SUB,
+                            source_form_id=form.form_id,
+                            target_form_id=form.form_id,
+                            source_tone_ids=(tone.tone_id,),
+                            target_tone_ids=(tone.tone_id,),
+                            note=f"demotion to SIMPLE {tone.tone_category}: {tone.surface_chao} > {simp_chao}",
+                        )
+                    )
+                    e_idx += 1
+                else:
+                    new_tones.append(tone)
+            else:
+                new_tones.append(tone)
+        candidate = (
+            syllabify_word(
+                form.model_copy(update={"tones": tuple(new_tones)}),
+                grammar=grammar,
+                stress_system=prosody_cfg.stress_system,
+            )
+            if form_changed
+            else form
+        )
+        constrained, c_edges = apply_intraword_tone_constraints(
+            candidate,
+            new_inv,
+            prosody_cfg,
+            grammar=grammar,
+            emit_edges=True,
+            branch_id=branch_id,
+            event_id=event_id,
+            source_form_id=form.form_id,
+            target_form_id=form.form_id,
+            edge_counter_start=e_idx,
+        )
+        if c_edges:
+            edges.extend(c_edges)
+            e_idx += len(c_edges)
+        if form_changed or constrained.tones != form.tones:
+            affected += 1
+        out_forms.append(constrained)
+
+    return TonogenesisResult(
+        stage="tone_merger",
+        forms=tuple(out_forms),
+        inventory=new_inv,
+        edges=tuple(edges),
+        affected_form_count=affected,
+        details={
+            "merged_from": src_cat,
+            "merged_into": dst_cat,
+            "surface_chao": dst_chao,
+            "demoted_to_simple": demoted_to_simple,
+            "tone_regime": new_regime.value,
         },
     )
 
@@ -889,105 +3209,61 @@ def apply_tone_contour_drift(
     local_rng = rng if rng is not None else np.random.default_rng(0)
     cats = list(inventory.tone_categories)
     tone_map = inventory.copy_tone_map()
-    max_t = prosody_cfg.max_targets_per_tbu
+    max_t = int(prosody_cfg.max_targets_per_tbu)
+    checked_set = set(inventory.checked_tone_categories)
 
     do_merge = len(cats) >= 3 and float(local_rng.random()) < merge_probability
-    stage_name: Literal["contour_drift", "tone_merger"] = "tone_merger" if do_merge else "contour_drift"
+    if do_merge:
+        return apply_tone_merger(
+            forms,
+            inventory,
+            prosody_cfg,
+            rng=local_rng,
+            grammar=grammar,
+            branch_id=branch_id,
+            event_id=event_id,
+        )
+
     details: dict[str, str | int | float | bool | None] = {}
 
-    if do_merge:
-        # Merge two tone categories (e.g. B2 -> C2 or two random categories).
-        pair_idx = local_rng.choice(len(cats), size=2, replace=False)
-        src_cat = cats[int(pair_idx[0])]
-        dst_cat = cats[int(pair_idx[1])]
-        dst_chao = tone_map.get(dst_cat, "³³" if max_t >= 2 else "³")
-        dst_targets = chao_to_targets(dst_chao, max_targets=max_t)
-        remaining_cats = tuple(c for c in cats if c != src_cat)
-        tone_map.pop(src_cat, None)
-        details = {"merged_from": src_cat, "merged_into": dst_cat, "surface_chao": dst_chao}
-
-        out_forms: list[WordForm] = []
-        edges: list[DerivationEdge] = []
-        affected = 0
-        e_idx = 0
-
-        for form in forms:
-            form_changed = False
-            new_tones: list[ToneAuto] = []
-            for tone in form.tones:
-                if tone.tone_category == src_cat:
-                    form_changed = True
-                    new_tones.append(
-                        tone.model_copy(
-                            update={
-                                "tone_category": dst_cat,
-                                "targets": dst_targets,
-                                "surface_chao": dst_chao,
-                            }
-                        )
-                    )
-                    edges.append(
-                        DerivationEdge(
-                            edge_id=f"{event_id}_e{e_idx:04d}",
-                            branch_id=branch_id,
-                            event_id=event_id,
-                            tag=EdgeTag.SUB,
-                            source_form_id=form.form_id,
-                            target_form_id=form.form_id,
-                            source_tone_ids=(tone.tone_id,),
-                            target_tone_ids=(tone.tone_id,),
-                            note=f"tone-box merger {src_cat} > {dst_cat} ({dst_chao})",
-                        )
-                    )
-                    e_idx += 1
-                else:
-                    new_tones.append(tone)
-            if form_changed:
-                affected += 1
-                updated = form.model_copy(update={"tones": tuple(new_tones)})
-                out_forms.append(
-                    syllabify_word(updated, grammar=grammar, stress_system=prosody_cfg.stress_system)
-                )
-            else:
-                out_forms.append(form)
-
-        new_inv = inventory.with_tonal_state(
-            is_tonal=True,
-            tone_categories=remaining_cats,
-            tone_realization_map=tone_map,
-        )
-        return TonogenesisResult(
-            stage=stage_name,
-            forms=tuple(out_forms),
-            inventory=new_inv,
-            edges=tuple(edges),
-            affected_form_count=affected,
-            details=details,
-        )
-
-    # Contour drift / flip-flop: keep tone_category identities distinct while mutating surface_chao.
-    if len(cats) >= 2 and float(local_rng.random()) < 0.45:
-        # Tone flip-flop: swap surface Chao contours between two categories!
-        pair_idx = local_rng.choice(len(cats), size=2, replace=False)
-        cat_a, cat_b = cats[int(pair_idx[0])], cats[int(pair_idx[1])]
+    # Contour drift / flip-flop: preserve checked D short/level contour constraints.
+    smooth_cats = [c for c in cats if c not in checked_set]
+    flip_pool = smooth_cats if len(smooth_cats) >= 2 else cats
+    if len(flip_pool) >= 2 and float(local_rng.random()) < 0.45:
+        pair_idx = local_rng.choice(len(flip_pool), size=2, replace=False)
+        cat_a, cat_b = flip_pool[int(pair_idx[0])], flip_pool[int(pair_idx[1])]
         chao_a = tone_map.get(cat_a, "⁵⁵" if max_t >= 2 else "⁵")
         chao_b = tone_map.get(cat_b, "²¹" if max_t >= 2 else "¹")
         if chao_a == chao_b:
-            chao_b = _sample_chao_for_role("falling", priors, local_rng, max_targets=max_t, exclude={chao_a})
+            chao_b = _sample_chao_for_role(
+                "falling", priors, local_rng, max_targets=max_t, exclude={chao_a}
+            )
         tone_map[cat_a] = chao_b
         tone_map[cat_b] = chao_a
         mutated_cats = {cat_a, cat_b}
         details = {"kind": "flip_flop", "cat_a": cat_a, "cat_b": cat_b, "new_a": chao_b, "new_b": chao_a}
     else:
-        # Single-category contour shift to a distinct empirically weighted Chao contour.
         target_cat = cats[int(local_rng.integers(0, len(cats)))]
+        is_checked_cat = target_cat in checked_set
         old_chao = tone_map.get(target_cat, "³³" if max_t >= 2 else "³")
         used_chaos = set(tone_map.values())
         candidate_chaos: list[tuple[str, float]] = []
-        if priors is not None:
+
+        if is_checked_cat:
+            # Checked categories only drift among short level or 1-step tones (len <= 2, span <= 1).
+            checked_pool = (
+                ("⁵", "⁴", "³", "²", "¹")
+                if max_t == 1
+                else ("⁵⁵", "⁴⁴", "³³", "²²", "¹¹", "⁵", "⁴", "³", "²", "¹", "²¹", "⁴⁵", "³⁴")
+            )
+            for chao in checked_pool:
+                if len(chao) <= max_t and chao not in used_chaos:
+                    candidate_chaos.append((chao, 1.0))
+        elif priors is not None:
             for chao, prob in sorted(priors.tonogenesis.chao_tone_probs.items()):
                 if is_chao_tone_token(chao) and len(chao) <= max_t and chao not in used_chaos:
                     candidate_chaos.append((chao, float(prob)))
+
         if candidate_chaos:
             weights = np.array([w for _, w in candidate_chaos], dtype=float)
             probs = weights / weights.sum()
@@ -1000,21 +3276,29 @@ def apply_tone_contour_drift(
                 alt_single = [c for c in _SINGLE_DIGIT_CHAO_TONES if c != old_chao]
                 new_chao = alt_single[int(local_rng.integers(0, len(alt_single)))]
         else:
-            new_chao = _sample_chao_for_role("rising", priors, local_rng, max_targets=max_t, exclude=used_chaos)
+            new_chao = _sample_chao_for_role(
+                "rising", priors, local_rng, max_targets=max_t, exclude=used_chaos
+            )
             if new_chao == old_chao:
                 new_chao = "⁵¹" if old_chao != "⁵¹" else "³⁵"
         tone_map[target_cat] = new_chao
         mutated_cats = {target_cat}
         details = {"kind": "contour_shift", "category": target_cat, "old_chao": old_chao, "new_chao": new_chao}
 
-    out_forms = []
-    edges = []
+    new_inv = inventory.with_tonal_state(
+        is_tonal=True,
+        tone_categories=tuple(cats),
+        tone_realization_map=tone_map,
+    )
+
+    out_forms: list[WordForm] = []
+    edges: list[DerivationEdge] = []
     affected = 0
     e_idx = 0
 
     for form in forms:
         form_changed = False
-        new_tones = []
+        new_tones: list[ToneAuto] = []
         for tone in form.tones:
             if tone.tone_category in mutated_cats:
                 new_chao = tone_map[tone.tone_category]
@@ -1040,28 +3324,47 @@ def apply_tone_contour_drift(
                     e_idx += 1
                     continue
             new_tones.append(tone)
-        if form_changed:
-            affected += 1
-            updated = form.model_copy(update={"tones": tuple(new_tones)})
-            out_forms.append(
-                syllabify_word(updated, grammar=grammar, stress_system=prosody_cfg.stress_system)
+        candidate = (
+            syllabify_word(
+                form.model_copy(update={"tones": tuple(new_tones)}),
+                grammar=grammar,
+                stress_system=prosody_cfg.stress_system,
             )
-        else:
-            out_forms.append(form)
+            if form_changed
+            else form
+        )
+        constrained, c_edges = apply_intraword_tone_constraints(
+            candidate,
+            new_inv,
+            prosody_cfg,
+            grammar=grammar,
+            emit_edges=True,
+            branch_id=branch_id,
+            event_id=event_id,
+            source_form_id=form.form_id,
+            target_form_id=form.form_id,
+            edge_counter_start=e_idx,
+        )
+        if c_edges:
+            edges.extend(c_edges)
+            e_idx += len(c_edges)
+        if form_changed or constrained.tones != form.tones:
+            affected += 1
+        out_forms.append(constrained)
 
-    new_inv = inventory.with_tonal_state(
-        is_tonal=True,
-        tone_categories=tuple(cats),
-        tone_realization_map=tone_map,
-    )
     return TonogenesisResult(
-        stage=stage_name,
+        stage="contour_drift",
         forms=tuple(out_forms),
         inventory=new_inv,
         edges=tuple(edges),
         affected_form_count=affected,
         details=details,
     )
+
+
+# ---------------------------------------------------------------------------
+# Inter-Syllabic Goldsmith Tonal Stability (REDOCK) with Positional Cap
+# ---------------------------------------------------------------------------
 
 
 def resolve_floating_tones_on_deletion(
@@ -1073,7 +3376,10 @@ def resolve_floating_tones_on_deletion(
     prosody_cfg: ProsodyToneConfig,
     tone_map: Mapping[str, str] | None = None,
     boundaries_before: Sequence[BoundarySlot] = (),
+    morphs_before: Sequence[Morph] = (),
     respect_compound_boundary: bool = True,
+    inventory: PhonemeInventory | None = None,
+    grammar: SyllabificationGrammar | None = None,
     branch_id: str = "branch",
     event_id: str = "ev_redock",
     source_form_id: str = "src",
@@ -1083,10 +3389,10 @@ def resolve_floating_tones_on_deletion(
     """Inter-syllabic Goldsmith Tonal Stability (``EdgeTag.REDOCK``) on TBU vowel deletion.
 
     Any ``ToneAuto`` whose ``docked_nucleus_slot_id`` was deleted becomes floating and
-    redocks onto the adjacent surviving vowel nucleus **within the same ``+``-delimited
-    prosodic-word domain** according to ``prosody_cfg.float_dock_direction``
-    (``"left"`` or ``"right"``), preserving strict left-to-right temporal pitch order,
-    capping at ``prosody_cfg.max_targets_per_tbu``, and emitting ``EdgeTag.REDOCK``.
+    redocks onto the adjacent surviving vowel nucleus within the same ``+``-delimited
+    prosodic-word domain according to ``prosody_cfg.float_dock_direction``, capping merged
+    targets by ``min(prosody_cfg.max_targets_per_tbu, local_max_targets)`` and running
+    ``apply_intraword_tone_constraints`` when ``inventory`` is supplied.
     """
     if not existing_tones:
         return (), ()
@@ -1094,7 +3400,6 @@ def resolve_floating_tones_on_deletion(
     orig_pos: dict[str, int] = {s.slot_id: idx for idx, s in enumerate(slots_before)}
     surviving_ids = {s.slot_id for s in surviving_slots}
 
-    # Map each original slot position to its `+`-delimited prosodic-word domain.
     compound_cuts = (
         {b.after_slot_index for b in boundaries_before if b.symbol == "+"}
         if respect_compound_boundary
@@ -1107,7 +3412,6 @@ def resolve_floating_tones_on_deletion(
         if idx in compound_cuts:
             cur_dom += 1
 
-    # Candidate host TBU slots: strictly surviving vowels (+syllabic) indexed by domain.
     surviving_vowels_by_domain: dict[int, list[tuple[int, str]]] = {}
     for s in surviving_slots:
         if s.slot_id in orig_pos and get_feature_vector(s.symbol)["syllabic"] == "+":
@@ -1135,17 +3439,64 @@ def resolve_floating_tones_on_deletion(
         return tuple(ordered_kept + unattached_kept), ()
 
     floating.sort(key=lambda item: item[0])
-    max_t = prosody_cfg.max_targets_per_tbu
+    max_t = int(prosody_cfg.max_targets_per_tbu)
     tmap = tone_map or {}
 
-    def realize_targets(targets: tuple[ToneLevel, ...]) -> str:
-        seq_key = "".join(targets)
-        if seq_key in tmap and is_chao_tone_token(tmap[seq_key]) and len(tmap[seq_key]) <= max_t:
-            return tmap[seq_key]
-        return realize_tone_autosegment(targets, max_targets=max_t)
+    # Compute local positional target caps for surviving nuclei (preserving true MorphRoles when given).
+    local_cap_by_host: dict[str, int] = {}
+    temp_form_for_constraints: WordForm | None = None
+    if surviving_slots and inventory is not None:
+        kept_old_indices = [orig_pos[s.slot_id] for s in surviving_slots if s.slot_id in orig_pos]
+        surv_bounds = adjust_boundaries_for_kept_indices(
+            boundaries_before, kept_old_indices, kept_slots=surviving_slots
+        )
+        morph_by_id: dict[str, Morph] = {m.morph_id: m for m in morphs_before}
+        morph_ids = tuple(dict.fromkeys(s.morph_id for s in surviving_slots))
+        temp_morphs = tuple(
+            morph_by_id[mid]
+            if mid in morph_by_id
+            else Morph(morph_id=mid, etymon_id=f"ETY_{mid}", role=MorphRole.ROOT)
+            for mid in morph_ids
+        )
+        temp_form_for_constraints = syllabify_word(
+            WordForm(
+                form_id=target_form_id,
+                variety_id="V0",
+                concept_id="C0",
+                slots=tuple(surviving_slots),
+                boundaries=surv_bounds,
+                morphs=temp_morphs,
+                tones=(),
+                etymon_id="ETY_0",
+            ),
+            grammar=grammar,
+            stress_system=prosody_cfg.stress_system,
+        )
+        if prosody_cfg.enforce_contour_crowding_simplification:
+            surv_slot_by_id = {s.slot_id: s for s in temp_form_for_constraints.slots}
+            for dom_syls in _group_syllables_by_compound_domain(temp_form_for_constraints):
+                dlen = len(dom_syls)
+                for spos, syl in enumerate(dom_syls):
+                    local_cap_by_host[syl.nucleus_slot_ids[0]] = local_max_targets_for_syllable(
+                        syl, dlen, spos, surv_slot_by_id
+                    )
+    elif prosody_cfg.enforce_contour_crowding_simplification and surviving_slots:
+        # Legacy inventory=None path: cap non-final short nuclei to 2 targets while allowing
+        # domain-final or long nuclei up to 3 targets.
+        surv_by_id = {s.slot_id: s for s in surviving_slots}
+        for _dom, dom_hosts in surviving_vowels_by_domain.items():
+            dlen = len(dom_hosts)
+            for h_idx, (_pos, sid) in enumerate(dom_hosts):
+                is_final = h_idx == dlen - 1
+                is_long = get_feature_vector(surv_by_id[sid].symbol)["long"] == "+"
+                local_cap_by_host[sid] = 3 if (is_final or is_long) else 2
 
-    # First assign each floating tone to its domain-local host TBU so multiple
-    # floating tones docking onto the same host combine in strict left-to-right order.
+    def realize_targets(targets: tuple[ToneLevel, ...], cap: int) -> str:
+        seq_key = "".join(targets)
+        if seq_key in tmap and is_chao_tone_token(tmap[seq_key]) and len(tmap[seq_key]) <= cap:
+            return tmap[seq_key]
+        return realize_tone_autosegment(targets, max_targets=cap)
+
     assignments_by_host: dict[str, tuple[int, list[tuple[int, ToneAuto]]]] = {}
     for del_idx, fl_tone in floating:
         dom = domain_of_pos.get(del_idx, 0)
@@ -1194,8 +3545,9 @@ def resolve_floating_tones_on_deletion(
         for _, fl in right_floats:
             combined.extend(fl.targets)
 
-        norm_targets = normalize_tone_targets(tuple(combined), max_targets=max_t)
-        new_chao = realize_targets(norm_targets)
+        host_cap = min(max_t, local_cap_by_host.get(host_slot_id, max_t))
+        norm_targets = normalize_tone_targets(tuple(combined), max_targets=host_cap)
+        new_chao = realize_targets(norm_targets, host_cap)
 
         if existing_host_tone is not None:
             contour_changed = (
@@ -1217,7 +3569,11 @@ def resolve_floating_tones_on_deletion(
             target_tone_id = existing_host_tone.tone_id
         else:
             primary_fl = assigned_floats[0][1]
-            if len(assigned_floats) == 1 and primary_fl.surface_chao is not None and len(primary_fl.surface_chao) <= max_t:
+            if (
+                len(assigned_floats) == 1
+                and primary_fl.surface_chao is not None
+                and len(primary_fl.surface_chao) <= host_cap
+            ):
                 chao_out = primary_fl.surface_chao
                 cat_out = primary_fl.tone_category
             else:
@@ -1242,7 +3598,11 @@ def resolve_floating_tones_on_deletion(
                     tag=EdgeTag.REDOCK,
                     source_form_id=source_form_id,
                     target_form_id=target_form_id,
-                    source_slot_ids=(fl_tone.docked_nucleus_slot_id,) if fl_tone.docked_nucleus_slot_id else (),
+                    source_slot_ids=(
+                        (fl_tone.docked_nucleus_slot_id,)
+                        if fl_tone.docked_nucleus_slot_id
+                        else ()
+                    ),
                     target_slot_ids=(host_slot_id,),
                     source_tone_ids=(fl_tone.tone_id,),
                     target_tone_ids=(target_tone_id,),
@@ -1252,7 +3612,19 @@ def resolve_floating_tones_on_deletion(
             edge_idx += 1
 
     ordered_tones = [kept_by_host[s.slot_id] for s in surviving_slots if s.slot_id in kept_by_host]
-    return tuple(ordered_tones + unattached_kept), tuple(edges)
+    final_tones = tuple(ordered_tones + unattached_kept)
+
+    if inventory is not None and temp_form_for_constraints is not None and final_tones:
+        constrained_form, _ = apply_intraword_tone_constraints(
+            temp_form_for_constraints.model_copy(update={"tones": final_tones}),
+            inventory,
+            prosody_cfg,
+            grammar=grammar,
+            emit_edges=False,
+        )
+        final_tones = constrained_form.tones
+
+    return final_tones, tuple(edges)
 
 
 __all__ = [
@@ -1260,16 +3632,30 @@ __all__ = [
     "DEFAULT_STAGE1_TARGETS",
     "DEFAULT_STAGE2_CHAO",
     "DEFAULT_STAGE2_TARGETS",
+    "LexicalTonePreconditions",
     "TonogenesisResult",
     "adjust_boundaries_for_kept_indices",
     "apply_coda_tonogenesis",
     "apply_coda_tonogenesis_to_form",
+    "apply_intraword_tone_constraints",
     "apply_onset_registrogenesis",
     "apply_onset_registrogenesis_to_form",
     "apply_tone_contour_drift",
+    "apply_tone_merger",
+    "apply_tonoexodus",
+    "apply_tonoexodus_to_form",
     "build_stage1_tone_map",
     "build_stage2_tone_map",
     "chao_to_targets",
+    "classify_syllable_role",
+    "compute_lexical_tone_preconditions",
+    "compute_prosody_ctmc_hazards",
+    "enforce_tone_domain_invariants",
     "initialize_system_wide_tones",
+    "is_checked_syllable",
+    "is_reduced_minor_presyllable",
+    "local_max_targets_for_syllable",
+    "resolve_affix_tone",
     "resolve_floating_tones_on_deletion",
+    "select_coda_tonogenesis_target_regime",
 ]

@@ -21,6 +21,12 @@ from conlang_cognate_generation.phonology.features import (
     validate_bipa_token,
 )
 from conlang_cognate_generation.priors.loader import BundledPriors, InventoryQuantiles
+from conlang_cognate_generation.schemas.common import (
+    AffixTonePolicy,
+    SandhiRegime,
+    ToneDomain,
+    ToneRegime,
+)
 from conlang_cognate_generation.schemas.config import SimulationConfig
 from conlang_cognate_generation.schemas.word_state import WordForm
 
@@ -60,6 +66,59 @@ _FALLBACK_CHAO_CONTOURS: Final[tuple[str, ...]] = (
 )
 
 
+# Empirical WALS 13A root regime prior and conditional PHOIBLE complex tone counts.
+_WALS_13A_REGIMES: Final[tuple[ToneRegime, ...]] = (
+    ToneRegime.ATONAL,
+    ToneRegime.SIMPLE,
+    ToneRegime.COMPLEX,
+)
+_WALS_13A_PROBS: Final[tuple[float, ...]] = (0.583, 0.250, 0.167)
+
+_PHOIBLE_COMPLEX_COUNTS: Final[tuple[int, ...]] = (3, 4, 5, 6)
+_PHOIBLE_COMPLEX_COUNT_PROBS: Final[tuple[float, ...]] = (0.45, 0.32, 0.15, 0.08)
+
+_SIMPLE_DOMAIN_CHOICES: Final[tuple[ToneDomain, ...]] = (
+    ToneDomain.WORD_CULMINATIVE,
+    ToneDomain.WORD_MELODY,
+    ToneDomain.SYLLABLE_PRIVATIVE,
+)
+_SIMPLE_DOMAIN_PROBS: Final[tuple[float, ...]] = (0.40, 0.25, 0.35)
+
+_SIMPLE_AFFIX_POLICIES: Final[tuple[AffixTonePolicy, ...]] = (
+    AffixTonePolicy.TONELESS,
+    AffixTonePolicy.STEM_SPREAD,
+    AffixTonePolicy.DEFAULT_LOW,
+    AffixTonePolicy.POLAR,
+)
+_SIMPLE_AFFIX_POLICY_PROBS: Final[tuple[float, ...]] = (0.60, 0.18, 0.12, 0.10)
+
+_COMPLEX_AFFIX_POLICIES: Final[tuple[AffixTonePolicy, ...]] = (
+    AffixTonePolicy.TONELESS,
+    AffixTonePolicy.DEFAULT_LOW,
+    AffixTonePolicy.STEM_SPREAD,
+    AffixTonePolicy.POLAR,
+)
+_COMPLEX_AFFIX_POLICY_PROBS: Final[tuple[float, ...]] = (0.70, 0.15, 0.10, 0.05)
+
+_SIMPLE_SANDHI_CHOICES: Final[tuple[SandhiRegime, ...]] = (
+    SandhiRegime.MEEUSSEN_LEFT,
+    SandhiRegime.MEEUSSEN_RIGHT,
+    SandhiRegime.NONE,
+)
+_SIMPLE_SANDHI_PROBS: Final[tuple[float, ...]] = (0.55, 0.25, 0.20)
+
+_COMPLEX_SANDHI_CHOICES: Final[tuple[SandhiRegime, ...]] = (
+    SandhiRegime.RIGHT_DOMINANT,
+    SandhiRegime.LEFT_DOMINANT,
+    SandhiRegime.NONE,
+)
+_COMPLEX_SANDHI_PROBS: Final[tuple[float, ...]] = (0.65, 0.25, 0.10)
+
+_LEVEL_CHAO_2DIGIT: Final[tuple[str, ...]] = ("³³", "⁵⁵", "⁴⁴", "²²", "¹¹")
+_CHECKED_PREFERRED_CHAO_2DIGIT: Final[tuple[str, ...]] = ("⁴⁴", "⁵⁵", "³³", "²²", "¹¹")
+_CHECKED_PREFERRED_CHAO_1DIGIT: Final[tuple[str, ...]] = ("⁴", "⁵", "³", "²", "¹")
+
+
 @dataclass(frozen=True, slots=True)
 class PhonemeInventory:
     """Immutable canonical BIPA phoneme inventory plus per-lineage tonal realization state."""
@@ -69,6 +128,12 @@ class PhonemeInventory:
     is_tonal: bool = False
     tone_categories: tuple[str, ...] = ()
     tone_realization_map: dict[str, str] = field(default_factory=dict)
+    tone_regime: ToneRegime = ToneRegime.ATONAL
+    tone_domain: ToneDomain = ToneDomain.NONE
+    affix_tone_policy: AffixTonePolicy = AffixTonePolicy.TONELESS
+    sandhi_regime: SandhiRegime = SandhiRegime.NONE
+    checked_tone_categories: tuple[str, ...] = ()
+    checked_opening_map: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         canon_c: list[str] = []
@@ -106,10 +171,63 @@ class PhonemeInventory:
             norm_tone_map[key] = chao
 
         norm_cats = tuple(dict.fromkeys(self.tone_categories))
+        regime = (
+            self.tone_regime
+            if isinstance(self.tone_regime, ToneRegime)
+            else ToneRegime(self.tone_regime)
+        )
+        domain = (
+            self.tone_domain
+            if isinstance(self.tone_domain, ToneDomain)
+            else ToneDomain(self.tone_domain)
+        )
+        affix_policy = (
+            self.affix_tone_policy
+            if isinstance(self.affix_tone_policy, AffixTonePolicy)
+            else AffixTonePolicy(self.affix_tone_policy)
+        )
+        sandhi = (
+            self.sandhi_regime
+            if isinstance(self.sandhi_regime, SandhiRegime)
+            else SandhiRegime(self.sandhi_regime)
+        )
+        checked_cats = tuple(dict.fromkeys(self.checked_tone_categories))
+        checked_map = dict(self.checked_opening_map)
+
+        has_tone_defs = bool(norm_cats) or bool(norm_tone_map)
+        effective_tonal = bool(self.is_tonal) or has_tone_defs or (regime is not ToneRegime.ATONAL)
+        if effective_tonal:
+            if regime is ToneRegime.ATONAL:
+                n_cats = len(norm_cats) if norm_cats else len(norm_tone_map)
+                max_chao_len = max((len(v) for v in norm_tone_map.values()), default=1)
+                if n_cats <= 2 and max_chao_len == 1:
+                    regime = ToneRegime.SIMPLE
+                else:
+                    regime = ToneRegime.COMPLEX
+            if domain is ToneDomain.NONE:
+                domain = (
+                    ToneDomain.SYLLABLE_PRIVATIVE
+                    if regime is ToneRegime.SIMPLE
+                    else ToneDomain.OMNISYLLABIC_CONTOUR
+                )
+        else:
+            regime = ToneRegime.ATONAL
+            domain = ToneDomain.NONE
+            sandhi = SandhiRegime.NONE
+            checked_cats = ()
+            checked_map = {}
+
         object.__setattr__(self, "consonants", tuple(sorted(dict.fromkeys(canon_c))))
         object.__setattr__(self, "vowels", tuple(sorted(dict.fromkeys(canon_v))))
+        object.__setattr__(self, "is_tonal", effective_tonal)
         object.__setattr__(self, "tone_categories", norm_cats)
         object.__setattr__(self, "tone_realization_map", norm_tone_map)
+        object.__setattr__(self, "tone_regime", regime)
+        object.__setattr__(self, "tone_domain", domain)
+        object.__setattr__(self, "affix_tone_policy", affix_policy)
+        object.__setattr__(self, "sandhi_regime", sandhi)
+        object.__setattr__(self, "checked_tone_categories", checked_cats)
+        object.__setattr__(self, "checked_opening_map", checked_map)
 
     @property
     def consonant_set(self) -> frozenset[str]:
@@ -174,6 +292,12 @@ class PhonemeInventory:
             is_tonal=self.is_tonal,
             tone_categories=self.tone_categories,
             tone_realization_map=dict(self.tone_realization_map),
+            tone_regime=self.tone_regime,
+            tone_domain=self.tone_domain,
+            affix_tone_policy=self.affix_tone_policy,
+            sandhi_regime=self.sandhi_regime,
+            checked_tone_categories=self.checked_tone_categories,
+            checked_opening_map=dict(self.checked_opening_map),
         )
 
     def with_tonal_state(
@@ -182,14 +306,54 @@ class PhonemeInventory:
         is_tonal: bool,
         tone_categories: Sequence[str],
         tone_realization_map: Mapping[str, str],
+        tone_regime: ToneRegime | None = None,
+        tone_domain: ToneDomain | None = None,
+        affix_tone_policy: AffixTonePolicy | None = None,
+        sandhi_regime: SandhiRegime | None = None,
+        checked_tone_categories: Sequence[str] | None = None,
+        checked_opening_map: Mapping[str, str] | None = None,
     ) -> PhonemeInventory:
-        """Return a new ``PhonemeInventory`` with updated tonal categories & Chao realizations."""
+        """Return a new ``PhonemeInventory`` with updated tonal categories, regime & Chao realizations."""
+        if not is_tonal:
+            return PhonemeInventory(
+                consonants=self.consonants,
+                vowels=self.vowels,
+                is_tonal=False,
+                tone_categories=(),
+                tone_realization_map={},
+                tone_regime=ToneRegime.ATONAL,
+                tone_domain=ToneDomain.NONE,
+                affix_tone_policy=(
+                    affix_tone_policy
+                    if affix_tone_policy is not None
+                    else AffixTonePolicy.TONELESS
+                ),
+                sandhi_regime=SandhiRegime.NONE,
+                checked_tone_categories=(),
+                checked_opening_map={},
+            )
         return PhonemeInventory(
             consonants=self.consonants,
             vowels=self.vowels,
-            is_tonal=is_tonal,
+            is_tonal=True,
             tone_categories=tuple(tone_categories),
             tone_realization_map=dict(tone_realization_map),
+            tone_regime=tone_regime if tone_regime is not None else self.tone_regime,
+            tone_domain=tone_domain if tone_domain is not None else self.tone_domain,
+            affix_tone_policy=(
+                affix_tone_policy if affix_tone_policy is not None else self.affix_tone_policy
+            ),
+            sandhi_regime=sandhi_regime if sandhi_regime is not None else self.sandhi_regime,
+            checked_tone_categories=(
+                tuple(checked_tone_categories)
+                if checked_tone_categories is not None
+                else self.checked_tone_categories
+            ),
+            checked_opening_map=(
+                dict(checked_opening_map)
+                if checked_opening_map is not None
+                else dict(self.checked_opening_map)
+            ),
         )
 
     @classmethod
@@ -200,6 +364,12 @@ class PhonemeInventory:
         is_tonal: bool | None = None,
         tone_categories: Sequence[str] | None = None,
         tone_realization_map: Mapping[str, str] | None = None,
+        tone_regime: ToneRegime = ToneRegime.ATONAL,
+        tone_domain: ToneDomain = ToneDomain.NONE,
+        affix_tone_policy: AffixTonePolicy = AffixTonePolicy.TONELESS,
+        sandhi_regime: SandhiRegime = SandhiRegime.NONE,
+        checked_tone_categories: Sequence[str] = (),
+        checked_opening_map: Mapping[str, str] | None = None,
     ) -> PhonemeInventory:
         """Derive the live attested ``PhonemeInventory`` from a sequence of ``WordForm``s."""
         cons: set[str] = set()
@@ -234,8 +404,14 @@ class PhonemeInventory:
             consonants=tuple(sorted(cons)),
             vowels=tuple(sorted(vows)),
             is_tonal=final_tonal,
-            tone_categories=final_cats,
-            tone_realization_map=inferred_map,
+            tone_categories=final_cats if final_tonal else (),
+            tone_realization_map=inferred_map if final_tonal else {},
+            tone_regime=tone_regime if final_tonal else ToneRegime.ATONAL,
+            tone_domain=tone_domain if final_tonal else ToneDomain.NONE,
+            affix_tone_policy=affix_tone_policy,
+            sandhi_regime=sandhi_regime if final_tonal else SandhiRegime.NONE,
+            checked_tone_categories=tuple(checked_tone_categories) if final_tonal else (),
+            checked_opening_map=dict(checked_opening_map or {}) if final_tonal else {},
         )
 
 
@@ -296,6 +472,112 @@ def _weighted_sample_without_replacement(
     return [items[int(i)] for i in chosen_idx]
 
 
+def _sample_distinct_chao_contours(
+    priors: BundledPriors,
+    k_tones: int,
+    *,
+    max_t: int,
+    rng: np.random.Generator,
+    allow_3digit: bool,
+) -> list[str]:
+    """Sample ``k_tones`` distinct Chao contours from Lexibank/tonodb priors with typological constraints.
+
+    - Prefers ``priors.phonotactic.positional_bipa_weights['tones']`` (falling back to
+      ``priors.tonogenesis.chao_tone_probs``).
+    - Guarantees at least one level tone (e.g., ``³³``, ``⁵⁵``, or 1-digit level when ``max_t == 1``).
+    - Caps 3-digit complex contours at ``<= 1`` when ``allow_3digit=True`` (and ``0`` otherwise).
+    """
+    raw_weights: Mapping[str, float] = priors.phonotactic.positional_bipa_weights.get("tones", {})
+    if not raw_weights:
+        raw_weights = priors.tonogenesis.chao_tone_probs
+
+    level_candidates: list[tuple[str, float]] = []
+    contour_2_candidates: list[tuple[str, float]] = []
+    contour_3_candidates: list[tuple[str, float]] = []
+
+    for chao, prob in sorted(raw_weights.items()):
+        if not is_chao_tone_token(chao) or len(chao) > max_t:
+            continue
+        w = float(prob)
+        if w <= 0.0:
+            continue
+        if len(set(chao)) == 1:
+            level_candidates.append((chao, w))
+        elif len(chao) == 2:
+            contour_2_candidates.append((chao, w))
+        elif len(chao) == 3 and allow_3digit:
+            contour_3_candidates.append((chao, w))
+
+    # Fallback level candidates if prior table lacks enough 1-digit levels for max_t == 1.
+    if max_t == 1:
+        present_1 = {c for c, _ in level_candidates}
+        for tone in _FALLBACK_LEVEL_CHAO_TONES:
+            if tone not in present_1:
+                level_candidates.append((tone, 0.05))
+    elif not level_candidates:
+        level_candidates = [(c, 1.0) for c in _LEVEL_CHAO_2DIGIT]
+
+    sampled: list[str] = []
+    if k_tones <= 0:
+        return sampled
+
+    # 1. Guarantee at least one level tone (preferring 2-digit levels when max_t >= 2).
+    preferred_levels = (
+        [(c, w) for c, w in level_candidates if len(c) == 2]
+        if max_t >= 2
+        else list(level_candidates)
+    )
+    if not preferred_levels:
+        preferred_levels = list(level_candidates)
+    first_level = _weighted_sample_without_replacement(preferred_levels, 1, rng)
+    sampled.extend(first_level)
+
+    # 2. Sample remaining k_tones - 1 without replacement, allowing at most one 3-digit contour.
+    remaining_needed = k_tones - len(sampled)
+    if remaining_needed > 0:
+        used_set = set(sampled)
+        pool_all = [
+            (c, w)
+            for c, w in (level_candidates + contour_2_candidates + contour_3_candidates)
+            if c not in used_set
+        ]
+        # Draw iteratively so at most one 3-digit contour can enter.
+        three_digit_count = sum(1 for c in sampled if len(c) == 3)
+        while len(sampled) < k_tones and pool_all:
+            if three_digit_count >= 1:
+                pool_all = [(c, w) for c, w in pool_all if len(c) < 3]
+                if not pool_all:
+                    break
+            pick = _weighted_sample_without_replacement(pool_all, 1, rng)
+            if not pick:
+                break
+            chosen = pick[0]
+            sampled.append(chosen)
+            used_set.add(chosen)
+            if len(chosen) == 3:
+                three_digit_count += 1
+            pool_all = [(c, w) for c, w in pool_all if c != chosen]
+
+    # 3. Deterministic fallback pool respecting max_t and <= 1 three-digit cap.
+    three_digit_count = sum(1 for c in sampled if len(c) == 3)
+    for fallback in _FALLBACK_CHAO_CONTOURS:
+        if len(sampled) >= k_tones:
+            break
+        if fallback in sampled or len(fallback) > max_t:
+            continue
+        if len(fallback) == 3 and (not allow_3digit or three_digit_count >= 1):
+            continue
+        sampled.append(fallback)
+        if len(fallback) == 3:
+            three_digit_count += 1
+
+    if len(sampled) < k_tones:
+        raise ValueError(
+            f"Cannot sample {k_tones} distinct Chao tones with max_targets_per_tbu={max_t}"
+        )
+    return sampled
+
+
 def sample_proto_inventory(
     config: SimulationConfig,
     priors: BundledPriors,
@@ -307,10 +589,10 @@ def sample_proto_inventory(
       ``priors.inventory.bdproto`` quantiles.
     - Selects universal core anchors + implicational series (voiced stops, aspirated stops,
       ejectives, uvulars, affricates, palatals, retroflexes, labiovelars, front rounded
-      vowels, long vowels, nasal vowels, and laryngeal codas ``ʔ``/``h`` boosted when
-      ``tonogenesis_probability > 0``) using ``blended_anchor_weights`` and
-      ``series_prevalence``.
-    - Initializes tonal categories & Chao realizations if ``config.prosody_tone.initial_tonal``.
+      vowels, long vowels, nasal vowels) strictly from empirical priors without artificial
+      segment boosting.
+    - Initializes root tonal regime (WALS 13A ``prior`` or explicit ``atonal`` / ``simple`` /
+      ``complex``), ``ToneDomain``, ``AffixTonePolicy``, ``SandhiRegime``, and Chao realizations.
     """
     p_cfg = config.phonology
     t_cfg = config.prosody_tone
@@ -347,34 +629,17 @@ def sample_proto_inventory(
     if rng.random() < c_weights.get("r", 0.56):
         selected_c.add("r")
 
-    # Laryngeal codas (ʔ, h) — strongly boosted when tonogenesis_probability > 0.
-    tono_prob = float(t_cfg.tonogenesis_probability)
-    reg_prob = float(t_cfg.registrogenesis_probability)
-    if tono_prob >= 0.45:
-        selected_c.update(("ʔ", "h"))
-        protected_c.update(("ʔ", "h"))
-    elif tono_prob > 0.0:
-        p_h = min(0.95, c_weights.get("h", 0.54) + 0.65 * tono_prob)
-        p_glot = min(0.95, c_weights.get("ʔ", 0.46) + 0.65 * tono_prob)
-        if rng.random() < p_h:
-            selected_c.add("h")
-            protected_c.add("h")
-        if rng.random() < p_glot:
-            selected_c.add("ʔ")
-            protected_c.add("ʔ")
-    else:
-        if rng.random() < c_weights.get("h", 0.54):
-            selected_c.add("h")
-        if rng.random() < c_weights.get("ʔ", 0.46):
-            selected_c.add("ʔ")
+    # Laryngeal segments (h, ʔ) sampled strictly from empirical priors (no artificial boosting).
+    if rng.random() < c_weights.get("h", 0.54):
+        selected_c.add("h")
+    if rng.random() < c_weights.get("ʔ", 0.46):
+        selected_c.add("ʔ")
 
-    # Voiced stops series (b, d, g) — slightly boosted when tonogenesis/registrogenesis enabled.
-    voiced_rate = min(0.95, _series_rate(priors, "voiced_stop", 0.58) + 0.35 * max(tono_prob, reg_prob))
+    # Voiced stops series (b, d, g) sampled strictly from empirical series prevalence.
+    voiced_rate = _series_rate(priors, "voiced_stop", 0.58)
     has_voiced_stops = bool(rng.random() < voiced_rate)
     if has_voiced_stops:
         selected_c.update(("b", "d", "g"))
-        if tono_prob >= 0.45 or reg_prob >= 0.35:
-            protected_c.update(("b", "d", "g"))
 
     # Velar nasal ŋ (implied by voiced stops / nasal series)
     if rng.random() < c_weights.get("ŋ", 0.57):
@@ -502,47 +767,150 @@ def sample_proto_inventory(
             for sym in rem_all_v[: len(selected_v) - target_v]:
                 selected_v.discard(sym)
 
-    # --- 3. Initial Tonal State ---
-    is_tonal = bool(t_cfg.initial_tonal)
+    # --- 3. Initial Tonal State (WALS 13A prior / explicit atonal, simple, complex) ---
+    mode = t_cfg.initial_tone_mode
+    if mode == "prior":
+        tone_regime = _WALS_13A_REGIMES[int(rng.choice(len(_WALS_13A_REGIMES), p=_WALS_13A_PROBS))]
+    elif mode == "simple":
+        tone_regime = ToneRegime.SIMPLE
+    elif mode == "complex":
+        tone_regime = ToneRegime.COMPLEX
+    else:
+        tone_regime = ToneRegime.ATONAL
+
+    is_tonal = tone_regime is not ToneRegime.ATONAL
+    tone_domain = ToneDomain.NONE
+    affix_tone_policy = AffixTonePolicy.TONELESS
+    sandhi_regime = SandhiRegime.NONE
     tone_categories: tuple[str, ...] = ()
     tone_realization_map: dict[str, str] = {}
-    if is_tonal:
-        k_tones = t_cfg.initial_tone_count
+    checked_tone_categories: tuple[str, ...] = ()
+    checked_opening_map: dict[str, str] = {}
+
+    max_t = int(t_cfg.max_targets_per_tbu)
+    explicit_count = (
+        int(t_cfg.initial_tone_count)
+        if (mode != "prior" and t_cfg.initial_tone_count is not None and t_cfg.initial_tone_count > 0)
+        else None
+    )
+
+    if tone_regime is ToneRegime.SIMPLE:
+        if t_cfg.initial_tone_domain is not None and t_cfg.initial_tone_domain is not ToneDomain.NONE:
+            tone_domain = t_cfg.initial_tone_domain
+        else:
+            tone_domain = _SIMPLE_DOMAIN_CHOICES[
+                int(rng.choice(len(_SIMPLE_DOMAIN_CHOICES), p=_SIMPLE_DOMAIN_PROBS))
+            ]
+        if t_cfg.affix_tone_policy is not None:
+            affix_tone_policy = t_cfg.affix_tone_policy
+        else:
+            affix_tone_policy = _SIMPLE_AFFIX_POLICIES[
+                int(rng.choice(len(_SIMPLE_AFFIX_POLICIES), p=_SIMPLE_AFFIX_POLICY_PROBS))
+            ]
+        if t_cfg.sandhi_regime is not None:
+            sandhi_regime = t_cfg.sandhi_regime
+        else:
+            sandhi_regime = _SIMPLE_SANDHI_CHOICES[
+                int(rng.choice(len(_SIMPLE_SANDHI_CHOICES), p=_SIMPLE_SANDHI_PROBS))
+            ]
+
+        if explicit_count is not None:
+            if explicit_count == 2:
+                tone_categories = ("H", "L")
+                tone_realization_map = {"H": "⁵", "L": "¹"}
+            else:
+                labels = tuple(
+                    _DEFAULT_INITIAL_TONE_LABELS[i]
+                    if i < len(_DEFAULT_INITIAL_TONE_LABELS)
+                    else f"T{i + 1}"
+                    for i in range(explicit_count)
+                )
+                sampled_chaos = _sample_distinct_chao_contours(
+                    priors, explicit_count, max_t=max_t, rng=rng, allow_3digit=False
+                )
+                tone_categories = labels
+                tone_realization_map = {cat: sampled_chaos[idx] for idx, cat in enumerate(labels)}
+        elif tone_domain is ToneDomain.WORD_MELODY:
+            if max_t == 1:
+                tone_categories = ("H", "L")
+                tone_realization_map = {"H": "⁵", "L": "¹"}
+            else:
+                tone_categories = ("H", "L", "HL", "LH")
+                tone_realization_map = {"H": "⁵⁵", "L": "²¹", "HL": "⁵¹", "LH": "¹⁵"}
+        else:
+            # Privative H/Ø (70%) or equipollent H/L (30%) for WORD_CULMINATIVE / SYLLABLE_PRIVATIVE.
+            if float(rng.random()) < 0.70:
+                tone_categories = ("H",)
+                tone_realization_map = {"H": "⁵"}
+            else:
+                tone_categories = ("H", "L")
+                tone_realization_map = {"H": "⁵", "L": "¹"}
+
+    elif tone_regime is ToneRegime.COMPLEX:
+        if t_cfg.initial_tone_domain is not None and t_cfg.initial_tone_domain is not ToneDomain.NONE:
+            tone_domain = t_cfg.initial_tone_domain
+        else:
+            tone_domain = ToneDomain.OMNISYLLABIC_CONTOUR
+        if t_cfg.affix_tone_policy is not None:
+            affix_tone_policy = t_cfg.affix_tone_policy
+        else:
+            affix_tone_policy = _COMPLEX_AFFIX_POLICIES[
+                int(rng.choice(len(_COMPLEX_AFFIX_POLICIES), p=_COMPLEX_AFFIX_POLICY_PROBS))
+            ]
+        if t_cfg.sandhi_regime is not None:
+            sandhi_regime = t_cfg.sandhi_regime
+        else:
+            sandhi_regime = _COMPLEX_SANDHI_CHOICES[
+                int(rng.choice(len(_COMPLEX_SANDHI_CHOICES), p=_COMPLEX_SANDHI_PROBS))
+            ]
+
+        if explicit_count is not None:
+            k_tones = explicit_count
+        else:
+            k_tones = _PHOIBLE_COMPLEX_COUNTS[
+                int(rng.choice(len(_PHOIBLE_COMPLEX_COUNTS), p=_PHOIBLE_COMPLEX_COUNT_PROBS))
+            ]
+            if max_t == 1:
+                k_tones = min(k_tones, 5)
+
         labels = tuple(
-            _DEFAULT_INITIAL_TONE_LABELS[i] if i < len(_DEFAULT_INITIAL_TONE_LABELS) else f"T{i + 1}"
+            _DEFAULT_INITIAL_TONE_LABELS[i]
+            if i < len(_DEFAULT_INITIAL_TONE_LABELS)
+            else f"T{i + 1}"
             for i in range(k_tones)
         )
-        chao_candidates = [
-            (chao, float(prob))
-            for chao, prob in sorted(priors.tonogenesis.chao_tone_probs.items())
-            if is_chao_tone_token(chao) and len(chao) <= t_cfg.max_targets_per_tbu
-        ]
-        # Ensure distinct Chao contours for all initial tone categories.
-        sampled_chaos = _weighted_sample_without_replacement(chao_candidates, k_tones, rng)
-        if len(sampled_chaos) < k_tones and t_cfg.max_targets_per_tbu == 1:
-            remaining_level = [
-                (tone, 1.0)
-                for tone in _FALLBACK_LEVEL_CHAO_TONES
-                if tone not in sampled_chaos
-            ]
-            sampled_chaos.extend(
-                _weighted_sample_without_replacement(
-                    remaining_level, k_tones - len(sampled_chaos), rng
-                )
-            )
-        for fallback in _FALLBACK_CHAO_CONTOURS:
-            if len(sampled_chaos) >= k_tones:
-                break
-            if fallback not in sampled_chaos and len(fallback) <= t_cfg.max_targets_per_tbu:
-                sampled_chaos.append(fallback)
-        if len(sampled_chaos) < k_tones:
-            raise ValueError(
-                f"Cannot sample {k_tones} distinct Chao tones with max_targets_per_tbu={t_cfg.max_targets_per_tbu}"
-            )
+        sampled_chaos = _sample_distinct_chao_contours(
+            priors,
+            k_tones,
+            max_t=max_t,
+            rng=rng,
+            allow_3digit=(k_tones >= 4 and max_t >= 3),
+        )
         tone_categories = labels
-        tone_realization_map = {
-            cat: sampled_chaos[idx] for idx, cat in enumerate(labels)
-        }
+        tone_realization_map = {cat: sampled_chaos[idx] for idx, cat in enumerate(labels)}
+
+        # If obstruent stops exist in the consonant inventory and category "D" is present, reserve
+        # "D" for checked syllables with a short/level Chao tone and deterministic opening target.
+        has_obstruent_stops = any(
+            get_feature_vector(c)["sonorant"] == "-" and get_feature_vector(c)["continuant"] == "-"
+            for c in selected_c
+        )
+        if has_obstruent_stops and "D" in tone_realization_map:
+            cur_d = tone_realization_map["D"]
+            if len(set(cur_d)) > 1 or len(cur_d) > 2:
+                used_other = {v for k, v in tone_realization_map.items() if k != "D"}
+                level_pool = (
+                    _CHECKED_PREFERRED_CHAO_1DIGIT
+                    if max_t == 1
+                    else _CHECKED_PREFERRED_CHAO_2DIGIT + _CHECKED_PREFERRED_CHAO_1DIGIT
+                )
+                for cand in level_pool:
+                    if len(cand) <= max_t and cand not in used_other:
+                        tone_realization_map["D"] = cand
+                        break
+            checked_tone_categories = ("D",)
+            smooth_target = next((c for c in labels if c != "D"), "A")
+            checked_opening_map = {"D": smooth_target}
 
     return PhonemeInventory(
         consonants=tuple(sorted(selected_c)),
@@ -550,6 +918,12 @@ def sample_proto_inventory(
         is_tonal=is_tonal,
         tone_categories=tone_categories,
         tone_realization_map=tone_realization_map,
+        tone_regime=tone_regime,
+        tone_domain=tone_domain,
+        affix_tone_policy=affix_tone_policy,
+        sandhi_regime=sandhi_regime,
+        checked_tone_categories=checked_tone_categories,
+        checked_opening_map=checked_opening_map,
     )
 
 

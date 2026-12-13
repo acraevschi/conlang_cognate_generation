@@ -57,10 +57,12 @@ from conlang_cognate_generation.phonology.inventory import (
 from conlang_cognate_generation.phonology.prosody import (
     adjust_boundaries_for_kept_indices,
     apply_coda_tonogenesis_to_form,
+    apply_intraword_tone_constraints,
     apply_onset_registrogenesis_to_form,
     build_stage1_tone_map,
     build_stage2_tone_map,
-    initialize_system_wide_tones,
+    chao_to_targets,
+    is_reduced_minor_presyllable,
     resolve_floating_tones_on_deletion,
 )
 from conlang_cognate_generation.phonology.syllable import (
@@ -68,8 +70,8 @@ from conlang_cognate_generation.phonology.syllable import (
     slot_syllable_map,
     syllabify_word,
 )
-from conlang_cognate_generation.priors.loader import BundledPriors
-from conlang_cognate_generation.schemas.common import RuleFamily
+from conlang_cognate_generation.priors.loader import BundledPriors, NaturalClassTransitionEntry
+from conlang_cognate_generation.schemas.common import RuleFamily, ToneDomain
 from conlang_cognate_generation.schemas.config import ProsodyToneConfig, SimulationConfig
 from conlang_cognate_generation.schemas.sidecars import (
     ChronologicalRuleTruth,
@@ -125,6 +127,14 @@ _MORPH_HEAD_PRIORITY: Final[dict[MorphRole, int]] = {
     MorphRole.REDUPLICANT: 0,
 }
 
+_AFFIX_MORPH_ROLES: Final[frozenset[MorphRole]] = frozenset(
+    {MorphRole.PREFIX, MorphRole.SUFFIX, MorphRole.INFIX}
+)
+
+_VOWEL_DELTA_FEATURES: Final[frozenset[str]] = frozenset(
+    {"high", "low", "back", "round", "tense", "long", "nasal"}
+)
+
 
 class RuleOperation(StrEnum):
     """Exact mechanical operation executed by an ``ExecutableSoundRule``."""
@@ -165,11 +175,20 @@ class ExecutableSoundRule:
     aspirate_devoiced: bool = False
     allow_nearest_fallback: bool = True
     respect_compound_boundary: bool = True
+    min_domain_slots_after: int = 1
+    min_domain_syllables_before: int = 1
+    max_domain_slots_before: int | None = None
     description: str | None = None
 
     def __post_init__(self) -> None:
         if not self.rule_id or not self.rule_id.strip():
             raise ValueError("rule_id must be non-empty")
+        if self.min_domain_slots_after < 1:
+            raise ValueError("min_domain_slots_after must be >= 1")
+        if self.min_domain_syllables_before < 1:
+            raise ValueError("min_domain_syllables_before must be >= 1")
+        if self.max_domain_slots_before is not None and self.max_domain_slots_before < 1:
+            raise ValueError("max_domain_slots_before must be >= 1")
         for pred_name, pred in (
             ("target_predicate", self.target_predicate),
             ("feature_delta", self.feature_delta),
@@ -432,6 +451,140 @@ def _rebuild_boundaries_from_slot_mapping(
     return tuple(rebuilt)
 
 
+def _is_omnisyllabic_tone_system(
+    inventory: PhonemeInventory | None,
+    tone_map: Mapping[str, str],
+    base_tones: Sequence[ToneAuto],
+) -> bool:
+    """Return True iff the tonal system uses ``ToneDomain.OMNISYLLABIC_CONTOUR``."""
+    if inventory is not None:
+        return bool(inventory.is_tonal and inventory.tone_domain is ToneDomain.OMNISYLLABIC_CONTOUR)
+    if not base_tones:
+        return False
+    if tone_map:
+        n_cats = len(tone_map)
+        max_chao_len = max((len(v) for v in tone_map.values() if is_chao_tone_token(v)), default=1)
+        if n_cats <= 2 and max_chao_len == 1:
+            return False
+        return True
+    return any(t.surface_chao is not None and len(t.surface_chao) >= 2 for t in base_tones)
+
+
+def _dock_tones_on_new_nuclei(
+    form: WordForm,
+    new_vowel_slot_ids: set[str],
+    *,
+    base_tones: Sequence[ToneAuto],
+    tone_map: Mapping[str, str],
+    prosody_cfg: ProsodyToneConfig,
+    grammar: SyllabificationGrammar,
+    inventory: PhonemeInventory | None = None,
+) -> WordForm:
+    """Domain-aware docking of a default lexical tone ONLY on newly created vowel nuclei.
+
+    Never overwrites or stamps pre-existing untoned syllables (fixing S2):
+    - Docks a tone only when ``ToneDomain.OMNISYLLABIC_CONTOUR`` is active.
+    - Respects ``keep_reduced_presyllables_toneless`` and skips affix morphs (leaving affix
+      tones to ``AffixTonePolicy`` inside ``apply_intraword_tone_constraints``).
+    - Runs ``apply_intraword_tone_constraints`` when ``inventory`` is provided and tonal.
+    """
+    if not new_vowel_slot_ids:
+        return form
+
+    eff_tmap: Mapping[str, str] = (
+        inventory.tone_realization_map if (inventory is not None and inventory.tone_realization_map) else tone_map
+    )
+    if not _is_omnisyllabic_tone_system(inventory, eff_tmap, base_tones):
+        if inventory is not None and inventory.is_tonal:
+            constrained, _ = apply_intraword_tone_constraints(
+                form, inventory, prosody_cfg, grammar=grammar, emit_edges=False
+            )
+            return constrained
+        return form
+
+    if not form.syllables:
+        return form
+
+    slot_by_id: dict[str, SegSlot] = {s.slot_id: s for s in form.slots}
+    morph_role_by_id: dict[str, MorphRole] = {m.morph_id: m.role for m in form.morphs}
+    existing_by_nuc: dict[str, ToneAuto] = {
+        t.docked_nucleus_slot_id: t
+        for t in form.tones
+        if t.docked_nucleus_slot_id is not None
+    }
+    used_tone_ids: set[str] = {t.tone_id for t in form.tones}
+
+    checked_cats = set(inventory.checked_tone_categories) if inventory is not None else set()
+    active_default_cat = "A"
+    if eff_tmap:
+        for cand in ("A", "A1", "A2", "R1"):
+            if cand in eff_tmap and cand not in checked_cats:
+                active_default_cat = cand
+                break
+        else:
+            smooth_keys = [k for k in eff_tmap if k not in checked_cats]
+            active_default_cat = smooth_keys[0] if smooth_keys else next(iter(eff_tmap))
+
+    max_t = int(prosody_cfg.max_targets_per_tbu)
+    default_chao = eff_tmap.get(active_default_cat)
+    if default_chao is None or not is_chao_tone_token(default_chao):
+        default_chao = "³" if max_t == 1 else "³³"
+    default_targets = chao_to_targets(default_chao, max_targets=max_t)
+
+    # Group syllables by `+`-delimited prosodic-word domain for accurate presyllable detection.
+    slot_idx_by_id = {s.slot_id: i for i, s in enumerate(form.slots)}
+    plus_cuts = sorted(b.after_slot_index for b in form.boundaries if b.symbol == "+")
+    dom_by_syl: dict[int, list] = {}
+    for syl in form.syllables:
+        nuc_pos = slot_idx_by_id.get(syl.nucleus_slot_ids[0], 0)
+        dom_id = sum(1 for cut in plus_cuts if nuc_pos > cut)
+        dom_by_syl.setdefault(dom_id, []).append(syl)
+
+    added_tones: dict[str, ToneAuto] = {}
+    for dom_id in sorted(dom_by_syl):
+        dom_syls = dom_by_syl[dom_id]
+        dom_len = len(dom_syls)
+        for syl_pos, syl in enumerate(dom_syls):
+            nuc_id = syl.nucleus_slot_ids[0]
+            if nuc_id not in new_vowel_slot_ids or nuc_id in existing_by_nuc:
+                continue
+            if prosody_cfg.keep_reduced_presyllables_toneless and is_reduced_minor_presyllable(
+                syl, dom_len, syl_pos, slot_by_id, prosody_cfg
+            ):
+                continue
+            role = morph_role_by_id.get(slot_by_id[nuc_id].morph_id, MorphRole.ROOT)
+            if role in _AFFIX_MORPH_ROLES:
+                continue
+            tid = f"t_{nuc_id}"
+            suffix = 1
+            while tid in used_tone_ids:
+                tid = f"t_{nuc_id}_{suffix}"
+                suffix += 1
+            used_tone_ids.add(tid)
+            added_tones[nuc_id] = ToneAuto(
+                tone_id=tid,
+                targets=default_targets,
+                docked_nucleus_slot_id=nuc_id,
+                surface_chao=default_chao,
+                tone_category=active_default_cat,
+            )
+
+    updated = form
+    if added_tones:
+        merged_by_nuc = {**existing_by_nuc, **added_tones}
+        unattached = [t for t in form.tones if t.docked_nucleus_slot_id is None]
+        ordered = [merged_by_nuc[s.slot_id] for s in form.slots if s.slot_id in merged_by_nuc]
+        ordered.extend(unattached)
+        updated = form.model_copy(update={"tones": tuple(ordered)})
+        updated = syllabify_word(updated, grammar=grammar, stress_system=prosody_cfg.stress_system)
+
+    if inventory is not None and inventory.is_tonal:
+        updated, _ = apply_intraword_tone_constraints(
+            updated, inventory, prosody_cfg, grammar=grammar, emit_edges=False
+        )
+    return updated
+
+
 # ---------------------------------------------------------------------------
 # Pure Deterministic Rule Execution (`apply_rule_to_form`)
 # ---------------------------------------------------------------------------
@@ -444,6 +597,7 @@ def apply_rule_to_form(
     grammar: SyllabificationGrammar | None = None,
     prosody_cfg: ProsodyToneConfig | None = None,
     tone_map: dict[str, str] | None = None,
+    inventory: PhonemeInventory | None = None,
     skip_exception: bool = False,
     branch_id: str = "branch",
     event_id: str | None = None,
@@ -530,7 +684,7 @@ def apply_rule_to_form(
                 1 if _fast_fv(s.symbol)["syllabic"] == "+" else 0
             )
         devocalized_ids: set[str] = set()
-        vocalized_any = False
+        vocalized_ids: set[str] = set()
         changed = False
         for idx, slot in enumerate(slots):
             if not _matches_target(slot.symbol, rule.target_predicate, rule.target_symbols):
@@ -551,7 +705,7 @@ def apply_rule_to_form(
                 devocalized_ids.add(slot.slot_id)
             elif not old_is_v and new_is_v:
                 domain_vowels[dom] = domain_vowels.get(dom, 0) + 1
-                vocalized_any = True
+                vocalized_ids.add(slot.slot_id)
             new_slots[idx] = slot.model_copy(update={"symbol": new_sym})
             changed = True
             edges.append(
@@ -581,7 +735,10 @@ def apply_rule_to_form(
                 prosody_cfg=p_cfg,
                 tone_map=tmap,
                 boundaries_before=base_form.boundaries,
+                morphs_before=base_form.morphs,
                 respect_compound_boundary=True,
+                inventory=inventory,
+                grammar=gram,
                 branch_id=branch_id,
                 event_id=ev_id,
                 source_form_id=form.form_id,
@@ -594,12 +751,15 @@ def apply_rule_to_form(
         )
         if not _skip_post_syllabify:
             updated = syllabify_word(updated, grammar=gram, stress_system=p_cfg.stress_system)
-            if vocalized_any and base_form.tones:
-                updated = initialize_system_wide_tones(
+            if vocalized_ids and (base_form.tones or (inventory is not None and inventory.is_tonal)):
+                updated = _dock_tones_on_new_nuclei(
                     updated,
+                    vocalized_ids,
+                    base_tones=base_form.tones,
                     tone_map=tmap,
                     prosody_cfg=p_cfg,
                     grammar=gram,
+                    inventory=inventory,
                 )
         return updated, tuple(edges), True
 
@@ -671,14 +831,33 @@ def apply_rule_to_form(
     # --- 3. DELETE (1-to-0 + Goldsmith REDOCK if a toned vowel is deleted) ---
     if rule.operation is RuleOperation.DELETE:
         dom_ids = _prosodic_domain_ids(base_form)
-        domain_slots: dict[int, int] = {}
+        live_domain_slots: dict[int, int] = {}
         domain_vowels: dict[int, int] = {}
+        slot_idx_by_id: dict[str, int] = {}
         for i, s in enumerate(slots):
             d = dom_ids[i]
-            domain_slots[d] = domain_slots.get(d, 0) + 1
+            live_domain_slots[d] = live_domain_slots.get(d, 0) + 1
             domain_vowels[d] = domain_vowels.get(d, 0) + (
                 1 if _fast_fv(s.symbol)["syllabic"] == "+" else 0
             )
+            slot_idx_by_id[s.slot_id] = i
+
+        domain_syllables_before: dict[int, int] = {}
+        if base_form.syllables:
+            for syl in base_form.syllables:
+                anchor_ids = syl.nucleus_slot_ids or syl.onset_slot_ids or syl.coda_slot_ids
+                for sid in anchor_ids:
+                    s_idx = slot_idx_by_id.get(sid)
+                    if s_idx is not None:
+                        d_syl = dom_ids[s_idx]
+                        domain_syllables_before[d_syl] = domain_syllables_before.get(d_syl, 0) + 1
+                        break
+        for d_key, v_cnt in domain_vowels.items():
+            if d_key not in domain_syllables_before:
+                domain_syllables_before[d_key] = v_cnt
+
+        min_slots_after = max(1, int(rule.min_domain_slots_after))
+        min_syls_before = max(1, int(rule.min_domain_syllables_before))
         deleted_ids: set[str] = set()
 
         for idx, slot in enumerate(slots):
@@ -688,13 +867,15 @@ def apply_rule_to_form(
                 continue
             is_vowel = _fast_fv(slot.symbol)["syllabic"] == "+"
             dom = dom_ids[idx]
-            # Never delete the sole segment or sole vowel of any `+`-delimited prosodic-word domain.
-            if domain_slots.get(dom, 0) <= 1:
+            if domain_syllables_before.get(dom, 0) < min_syls_before:
+                continue
+            # Never delete below min_domain_slots_after (at least 1) or delete sole vowel of any `+`-delimited domain.
+            if live_domain_slots.get(dom, 0) - 1 < min_slots_after:
                 continue
             if is_vowel and domain_vowels.get(dom, 0) <= 1:
                 continue
             deleted_ids.add(slot.slot_id)
-            domain_slots[dom] -= 1
+            live_domain_slots[dom] -= 1
             if is_vowel:
                 domain_vowels[dom] -= 1
             edges.append(
@@ -728,7 +909,10 @@ def apply_rule_to_form(
             prosody_cfg=p_cfg,
             tone_map=tmap,
             boundaries_before=base_form.boundaries,
+            morphs_before=base_form.morphs,
             respect_compound_boundary=True,
+            inventory=inventory,
+            grammar=gram,
             branch_id=branch_id,
             event_id=ev_id,
             source_form_id=form.form_id,
@@ -754,13 +938,27 @@ def apply_rule_to_form(
         if rule.insert_symbol is None:
             return base_form, (), False
         ins_sym = rule.insert_symbol
+        dom_ids = _prosodic_domain_ids(base_form)
+        live_domain_slots = {}
+        for i in range(n_slots):
+            d = dom_ids[i]
+            live_domain_slots[d] = live_domain_slots.get(d, 0) + 1
+        max_slots_before = rule.max_domain_slots_before
         new_slots_list: list[SegSlot] = []
         old_to_new: dict[int, list[int]] = {}
+        inserted_vowel_ids: set[str] = set()
+        ins_is_vowel = _fast_fv(ins_sym)["syllabic"] == "+"
         changed = False
 
         for idx, slot in enumerate(slots):
+            dom = dom_ids[idx]
+            within_cap = (
+                max_slots_before is None
+                or live_domain_slots.get(dom, 0) <= max_slots_before
+            )
             matched = (
-                _matches_target(slot.symbol, rule.target_predicate, rule.target_symbols)
+                within_cap
+                and _matches_target(slot.symbol, rule.target_predicate, rule.target_symbols)
                 and _matches_context_and_position(base_form, idx, rule, syl_map, cuts)
             )
             if matched and rule.insert_side == "before":
@@ -777,6 +975,9 @@ def apply_rule_to_form(
                 orig_pos = len(new_slots_list)
                 new_slots_list.append(slot)
                 old_to_new[idx] = [ins_pos, orig_pos]
+                live_domain_slots[dom] = live_domain_slots.get(dom, 0) + 1
+                if ins_is_vowel:
+                    inserted_vowel_ids.add(ins_id)
                 changed = True
                 edges.append(
                     DerivationEdge(
@@ -805,6 +1006,9 @@ def apply_rule_to_form(
                 ins_pos = len(new_slots_list)
                 new_slots_list.append(ins_slot)
                 old_to_new[idx] = [orig_pos, ins_pos]
+                live_domain_slots[dom] = live_domain_slots.get(dom, 0) + 1
+                if ins_is_vowel:
+                    inserted_vowel_ids.add(ins_id)
                 changed = True
                 edges.append(
                     DerivationEdge(
@@ -837,13 +1041,16 @@ def apply_rule_to_form(
             }
         )
         updated = syllabify_word(updated, grammar=gram, stress_system=p_cfg.stress_system)
-        # Preserve Patch P3.4 if epenthesis introduced a new syllable in a tonal word.
-        if base_form.tones and get_feature_vector(ins_sym)["syllabic"] == "+":
-            updated = initialize_system_wide_tones(
+        # Domain-aware tone docking ONLY on newly epenthesized vowel nuclei (S2).
+        if inserted_vowel_ids and (base_form.tones or (inventory is not None and inventory.is_tonal)):
+            updated = _dock_tones_on_new_nuclei(
                 updated,
+                inserted_vowel_ids,
+                base_tones=base_form.tones,
                 tone_map=tmap,
                 prosody_cfg=p_cfg,
                 grammar=gram,
+                inventory=inventory,
             )
         return updated, tuple(edges), True
 
@@ -852,12 +1059,15 @@ def apply_rule_to_form(
         new_slots_list = []
         old_to_new = {}
         dom_ids = _prosodic_domain_ids(base_form)
+        live_domain_slots = {}
         domain_vowels = {}
         for i, s in enumerate(slots):
             d = dom_ids[i]
+            live_domain_slots[d] = live_domain_slots.get(d, 0) + 1
             domain_vowels[d] = domain_vowels.get(d, 0) + (
                 1 if _fast_fv(s.symbol)["syllabic"] == "+" else 0
             )
+        min_slots_after = max(1, int(rule.min_domain_slots_after))
         coalesced_pairs: list[tuple[int, str, str, SegSlot, bool]] = []
         changed = False
         idx = 0
@@ -893,22 +1103,33 @@ def apply_rule_to_form(
                     d_right = dom_ids[idx + 1]
                     if d_left == d_right:
                         dom_v_before = domain_vowels.get(d_left, 0)
+                        slots_after = live_domain_slots.get(d_left, 0) - 1
                         dom_ok = (
-                            (dom_v_before - removed_v + added_v >= 1)
-                            if dom_v_before >= 1
-                            else (removed_v == 0)
+                            slots_after >= min_slots_after
+                            and (
+                                (dom_v_before - removed_v + added_v >= 1)
+                                if dom_v_before >= 1
+                                else (removed_v == 0)
+                            )
                         )
                     else:
                         dom_v_before = domain_vowels.get(d_left, 0) + domain_vowels.get(d_right, 0)
+                        slots_after = live_domain_slots.get(d_left, 0) + live_domain_slots.get(d_right, 0) - 1
                         dom_ok = (
-                            (dom_v_before - removed_v + added_v >= 1)
-                            if dom_v_before >= 1
-                            else (removed_v == 0)
+                            slots_after >= min_slots_after
+                            and (
+                                (dom_v_before - removed_v + added_v >= 1)
+                                if dom_v_before >= 1
+                                else (removed_v == 0)
+                            )
                         )
                     if dom_ok:
                         if d_left == d_right:
+                            live_domain_slots[d_left] = slots_after
                             domain_vowels[d_left] = domain_vowels.get(d_left, 0) - removed_v + added_v
                         else:
+                            live_domain_slots[d_left] = slots_after
+                            live_domain_slots[d_right] = 0
                             domain_vowels[d_left] = (
                                 domain_vowels.get(d_left, 0)
                                 + domain_vowels.get(d_right, 0)
@@ -1038,7 +1259,10 @@ def apply_rule_to_form(
                 prosody_cfg=p_cfg,
                 tone_map=tmap,
                 boundaries_before=base_form.boundaries,
+                morphs_before=base_form.morphs,
                 respect_compound_boundary=True,
+                inventory=inventory,
+                grammar=gram,
                 branch_id=branch_id,
                 event_id=ev_id,
                 source_form_id=form.form_id,
@@ -1068,6 +1292,7 @@ def apply_rule_to_form(
         new_slots_list = []
         old_to_new = {}
         tone_rebind: dict[str, str] = {}
+        split_new_vowel_ids: set[str] = set()
         changed = False
 
         for idx, slot in enumerate(slots):
@@ -1113,11 +1338,20 @@ def apply_rule_to_form(
                     p2 = len(new_slots_list)
                     new_slots_list.append(s2)
                     old_to_new[idx] = [p1, p2]
-                    # Keep any docked tone on the primary syllabic output.
-                    if get_feature_vector(out_pair[0])["syllabic"] == "+":
+                    old_is_v = _fast_fv(slot.symbol)["syllabic"] == "+"
+                    v1 = _fast_fv(out_pair[0])["syllabic"] == "+"
+                    v2 = _fast_fv(out_pair[1])["syllabic"] == "+"
+                    # Keep any docked tone on the primary syllabic output; track newly created vowels.
+                    if v1:
                         tone_rebind[slot.slot_id] = id1
-                    elif get_feature_vector(out_pair[1])["syllabic"] == "+":
+                        if v2:
+                            split_new_vowel_ids.add(id2)
+                        if not old_is_v:
+                            split_new_vowel_ids.add(id1)
+                    elif v2:
                         tone_rebind[slot.slot_id] = id2
+                        if not old_is_v:
+                            split_new_vowel_ids.add(id2)
                     else:
                         tone_rebind[slot.slot_id] = id1
                     changed = True
@@ -1160,12 +1394,15 @@ def apply_rule_to_form(
             }
         )
         updated = syllabify_word(updated, grammar=gram, stress_system=p_cfg.stress_system)
-        if base_form.tones:
-            updated = initialize_system_wide_tones(
+        if split_new_vowel_ids and (base_form.tones or (inventory is not None and inventory.is_tonal)):
+            updated = _dock_tones_on_new_nuclei(
                 updated,
+                split_new_vowel_ids,
+                base_tones=base_form.tones,
                 tone_map=tmap,
                 prosody_cfg=p_cfg,
                 grammar=gram,
+                inventory=inventory,
             )
         return updated, tuple(edges), True
 
@@ -1216,6 +1453,12 @@ def apply_rule_to_form(
 
     # --- 8. COMPENSATORY_LENGTHENING (V C > Vː Ø, emitting COMP_LEN + DEL) ---
     if rule.operation is RuleOperation.COMPENSATORY_LENGTHENING:
+        dom_ids = _prosodic_domain_ids(base_form)
+        live_domain_slots = {}
+        for i in range(n_slots):
+            d = dom_ids[i]
+            live_domain_slots[d] = live_domain_slots.get(d, 0) + 1
+        min_slots_after = max(1, int(rule.min_domain_slots_after))
         new_slots_list = []
         old_to_new = {}
         changed = False
@@ -1232,13 +1475,14 @@ def apply_rule_to_form(
                     rule.second_target_symbols,
                 )
             ):
+                dom = dom_ids[idx]
                 v_slot = slots[idx]
                 c_slot = slots[idx + 1]
                 # Ensure C is in coda (or word-final / pre-consonantal) if syllable_position asks for coda.
-                c_ok = True
-                if rule.syllable_position != "any":
+                c_ok = live_domain_slots.get(dom, 0) - 1 >= min_slots_after
+                if c_ok and rule.syllable_position != "any":
                     c_ok = _matches_context_and_position(base_form, idx + 1, rule, syl_map, cuts)
-                else:
+                elif c_ok:
                     # Default compensatory lengthening triggers on coda C (final or followed by C).
                     _, d_end = _domain_bounds_for_index(idx + 1, n_slots, cuts)
                     c_ok = (idx + 2 == d_end) or (
@@ -1257,6 +1501,7 @@ def apply_rule_to_form(
                         new_slots_list.append(new_v_slot)
                         old_to_new[idx] = [pos]
                         old_to_new[idx + 1] = []
+                        live_domain_slots[dom] -= 1
                         changed = True
                         edges.append(
                             DerivationEdge(
@@ -1328,15 +1573,34 @@ def sample_family_rule_propensities(
         [max(1e-3, scale * float(base_alpha.get(fam, 1.0))) for fam in _ORDERED_RULE_FAMILIES],
         dtype=float,
     )
-    # Boost prosody_tonogenesis alpha proportionally if preset strongly favors tonogenesis.
-    if config.phonology.rule_family_alpha is None:
-        tono_boost = max(
-            float(config.prosody_tone.tonogenesis_probability),
-            float(config.prosody_tone.registrogenesis_probability),
-        )
-        t_idx = _ORDERED_RULE_FAMILIES.index(RuleFamily.PROSODY_TONOGENESIS)
-        alpha_vec[t_idx] = max(0.05, alpha_vec[t_idx] * (0.3 + 4.5 * tono_boost))
+    drawn = rng.dirichlet(alpha_vec)
+    return {fam: float(prob) for fam, prob in zip(_ORDERED_RULE_FAMILIES, drawn, strict=True)}
 
+
+def drift_clade_rule_propensities(
+    parent_propensities: Mapping[RuleFamily, float],
+    branch_duration_ky: float,
+    kappa_base: float,
+    rng: np.random.Generator,
+) -> dict[RuleFamily, float]:
+    """Apply clade-level Dirichlet drift to inherited rule-family propensities on deep splits.
+
+    When ``branch_duration_ky >= 0.8`` and ``kappa_base > 0``, draws
+    ``theta_child ~ Dirichlet(kappa_inh * theta_parent)`` with
+    ``kappa_inh = kappa_base / max(0.5, branch_duration_ky)``. On shorter splits or
+    zero ``kappa_base``, returns a normalized copy of ``parent_propensities``.
+    """
+    n_fams = len(_ORDERED_RULE_FAMILIES)
+    raw = np.array(
+        [max(0.0, float(parent_propensities.get(fam, 1.0 / n_fams))) for fam in _ORDERED_RULE_FAMILIES],
+        dtype=float,
+    )
+    total = float(raw.sum())
+    norm = raw / total if total > 0.0 else np.full(n_fams, 1.0 / n_fams, dtype=float)
+    if float(kappa_base) <= 0.0 or float(branch_duration_ky) < 0.8:
+        return {fam: float(prob) for fam, prob in zip(_ORDERED_RULE_FAMILIES, norm, strict=True)}
+    kappa_inh = float(kappa_base) / max(0.5, float(branch_duration_ky))
+    alpha_vec = np.maximum(1e-3, kappa_inh * norm)
     drawn = rng.dirichlet(alpha_vec)
     return {fam: float(prob) for fam, prob in zip(_ORDERED_RULE_FAMILIES, drawn, strict=True)}
 
@@ -1454,12 +1718,383 @@ def _template_to_context(
     return ({}, {}, "any")
 
 
+# Specificity-ordered natural classes for runtime Empirical Feature-Lift & series push-chains.
+_LIFT_CLASS_ORDER: Final[tuple[str, ...]] = (
+    "VOICELESS_STOP",
+    "VOICED_STOP",
+    "ASPIRATED",
+    "EJECTIVE",
+    "IMPLOSIVE",
+    "CLICK",
+    "AFFRICATE",
+    "SIBILANT",
+    "FRICATIVE",
+    "NASAL",
+    "LIQUID",
+    "GLIDE",
+    "LARYNGEAL",
+    "STOP",
+    "VOICELESS_OBSTRUENT",
+    "VOICED_OBSTRUENT",
+    "DORSAL",
+    "LABIAL",
+    "CORONAL",
+    "NASAL_VOWEL",
+    "LONG_VOWEL",
+    "HIGH_VOWEL",
+    "MID_VOWEL",
+    "LOW_VOWEL",
+    "FRONT_VOWEL",
+    "BACK_VOWEL",
+    "CENTRAL_VOWEL",
+    "ROUND_VOWEL",
+    "VOWEL",
+)
+
+_MAJOR_PLACE_FEATURES: Final[tuple[str, ...]] = ("labial", "coronal", "dorsal", "pharyngeal")
+_POSTALVEOLAR_AFFRICATES: Final[frozenset[str]] = frozenset({"tʃ", "dʒ", "tɕ", "dʑ"})
+_WEAK_LARYNGEAL_GLIDES: Final[frozenset[str]] = frozenset({"h", "ʔ", "ɦ", "j", "w", "ɥ", "ɰ"})
+
+# Canonical phonological series used for feature-economy asymmetric gap detection.
+_SYMMETRY_SERIES: Final[tuple[frozenset[str], ...]] = (
+    frozenset({"p", "t", "k"}),
+    frozenset({"b", "d", "g"}),
+    frozenset({"pʰ", "tʰ", "kʰ"}),
+    frozenset({"pʼ", "tʼ", "kʼ"}),
+    frozenset({"f", "s", "x"}),
+    frozenset({"ɸ", "θ", "x"}),
+    frozenset({"v", "z", "ɣ"}),
+    frozenset({"β", "ð", "ɣ"}),
+    frozenset({"m", "n", "ŋ"}),
+    frozenset({"ts", "tʃ"}),
+    frozenset({"dz", "dʒ"}),
+    frozenset({"i", "u"}),
+    frozenset({"e", "o"}),
+    frozenset({"iː", "uː"}),
+    frozenset({"eː", "oː"}),
+)
+
+_NCT_BY_FAMILY_CACHE: dict[tuple[object, ...], dict[RuleFamily, tuple[NaturalClassTransitionEntry, ...]]] = {}
+
+
+def _nct_entry_signature(entry: NaturalClassTransitionEntry) -> tuple[object, ...]:
+    """Return a deterministic hashable content signature for cache keying without ``id()``."""
+    return (
+        entry.rule_family.value,
+        entry.source_class_id,
+        entry.operation,
+        tuple(sorted(entry.feature_delta.items())),
+        entry.left_class_id,
+        entry.right_class_id,
+        entry.syllable_position,
+        entry.weight,
+    )
+
+
+def _natural_class_transitions_by_family(
+    priors: BundledPriors,
+) -> dict[RuleFamily, tuple[NaturalClassTransitionEntry, ...]]:
+    """Return cached ``RuleFamily -> tuple[NaturalClassTransitionEntry, ...]`` index."""
+    nct = priors.diachronica.natural_class_transitions
+    if nct:
+        key: tuple[object, ...] = (
+            len(nct),
+            _nct_entry_signature(nct[0]),
+            _nct_entry_signature(nct[len(nct) // 2]),
+            _nct_entry_signature(nct[-1]),
+        )
+    else:
+        key = (0,)
+    cached = _NCT_BY_FAMILY_CACHE.get(key)
+    if cached is not None:
+        return cached
+    grouped: dict[RuleFamily, list[NaturalClassTransitionEntry]] = {fam: [] for fam in _ORDERED_RULE_FAMILIES}
+    for entry in nct:
+        grouped[entry.rule_family].append(entry)
+    result = {fam: tuple(items) for fam, items in grouped.items()}
+    if len(_NCT_BY_FAMILY_CACHE) > 8:
+        _NCT_BY_FAMILY_CACHE.clear()
+    _NCT_BY_FAMILY_CACHE[key] = result
+    return result
+
+
+def _compute_uniqueness_point_tails(
+    unique_words: Sequence[tuple[str, ...]],
+) -> dict[tuple[str, ...], int]:
+    """Compute post-uniqueness-point redundant tail ``r_UP(w) = max(0, L(w) - u(w))`` via prefix trie."""
+    if not unique_words:
+        return {}
+    root: dict[str, list[object]] = {}
+    for w in unique_words:
+        node = root
+        for sym in w:
+            entry = node.get(sym)
+            if entry is None:
+                child: dict[str, list[object]] = {}
+                node[sym] = [1, child]
+                node = child
+            else:
+                entry[0] = int(entry[0]) + 1
+                node = entry[1]  # type: ignore[assignment]
+
+    tails: dict[tuple[str, ...], int] = {}
+    for w in unique_words:
+        length = len(w)
+        u_w = length + 1
+        node = root
+        for idx, sym in enumerate(w, start=1):
+            entry = node[sym]
+            if int(entry[0]) == 1:
+                u_w = idx
+                break
+            node = entry[1]  # type: ignore[assignment]
+        tails[w] = max(0, length - u_w)
+    return tails
+
+
+def _compute_deletion_info_multiplier(
+    homophony_collisions: int,
+    affected_forms: int,
+    mean_r_up: float,
+    wedel_k: float,
+) -> float:
+    """Compute information-theoretic deletion weight ``W_info(r)`` from UP tail & homophony collisions."""
+    k_del = 2.5 * max(0.0, float(wedel_k))
+    n_aff = max(1, int(affected_forms))
+    c_hom = max(0, int(homophony_collisions))
+    hom_factor = math.exp(-k_del * (c_hom / n_aff) * math.sqrt(n_aff))
+    up_factor = 0.60 + 0.40 * math.tanh(max(0.0, float(mean_r_up)) / 1.5)
+    return hom_factor * up_factor
+
+
+def _sigma_long(mean_word_len: float, target_len: float = 5.0, tau_len: float = 0.75) -> float:
+    """Smooth logistic length-excess signal centered at ``target_len``."""
+    z = max(-20.0, min(20.0, (float(mean_word_len) - float(target_len)) / float(tau_len)))
+    return 1.0 / (1.0 + math.exp(-z))
+
+
+def _deletion_epenthesis_family_multiplier(mean_word_len: float, target_len: float = 5.0) -> float:
+    """Smooth family propensity multiplier ``m_DE(L_bar)`` clipped to ``[0.55, 2.50]``."""
+    raw = math.exp(0.50 * (float(mean_word_len) - float(target_len)))
+    return max(0.55, min(2.50, raw))
+
+
+def _deletion_epenthesis_submechanism_weights(
+    mean_word_len: float,
+    target_len: float = 5.0,
+) -> dict[str, float]:
+    """Return unnormalized ``(delete, comp_len, coalesce, epenthesis)`` mixture weights."""
+    sig = _sigma_long(mean_word_len, target_len=target_len)
+    return {
+        "delete": 0.68 * (0.20 + 1.60 * sig),
+        "comp_len": 0.12 * (0.40 + 1.00 * sig),
+        "coalesce": 0.10 * (0.40 + 1.20 * sig),
+        "epenthesis": 0.20 * (1.80 - 1.50 * sig),
+    }
+
+
+def _calibrate_delete_minimality_gates(
+    target_predicate: Mapping[str, FeatureValue],
+    target_symbols: tuple[str, ...],
+    syllable_position: SyllablePosition,
+    rng: np.random.Generator,
+) -> tuple[int, int]:
+    """Return calibrated ``(min_domain_slots_after, min_domain_syllables_before)`` for a DELETE rule."""
+    is_vowel_target = target_predicate.get("syllabic") == "+" or (
+        bool(target_symbols) and all(_fast_fv(s)["syllabic"] == "+" for s in target_symbols)
+    )
+    if is_vowel_target:
+        return (3, 2)
+    if syllable_position == "word_initial":
+        return (4, 1)
+    is_weak_laryngeal_glide = (
+        (bool(target_symbols) and all(s in _WEAK_LARYNGEAL_GLIDES for s in target_symbols))
+        or target_predicate == STANDARD_NATURAL_CLASSES["LARYNGEAL"]
+        or target_predicate == STANDARD_NATURAL_CLASSES["GLIDE"]
+    )
+    if is_weak_laryngeal_glide:
+        return (2, 1)
+    min_slots = 3 if float(rng.random()) < 0.85 else 2
+    return (min_slots, 1)
+
+
+def _compute_series_gap_segments(live_segments: Iterable[str]) -> frozenset[str]:
+    """Return missing segments from near-complete canonical series for feature-economy boosting."""
+    live_set = set(live_segments)
+    gaps: set[str] = set()
+    for series in _SYMMETRY_SERIES:
+        missing = series - live_set
+        if len(missing) == 1 and len(series & live_set) >= max(1, len(series) - 1):
+            gaps.update(missing)
+    return frozenset(gaps)
+
+
+def _state_conditioning_multiplier(
+    rule: ExecutableSoundRule,
+    inventory: PhonemeInventory,
+    forms: Sequence[WordForm],
+    config: SimulationConfig,
+    *,
+    live_c: Sequence[str] | None = None,
+    live_v: Sequence[str] | None = None,
+    gap_segments: frozenset[str] | None = None,
+    has_palatal_no_affricate: bool | None = None,
+) -> float:
+    """Compute Layer-2 live phonological & prosodic state-conditioning multiplier ``Phi_state(r; S_t)``."""
+    mult = 1.0
+    stress = config.prosody_tone.stress_system
+
+    # 1. Prosodic-Stress Gate
+    if stress == "none":
+        if rule.syllable_position in ("stressed", "unstressed"):
+            return 0.0
+        if rule.syllable_position in ("word_final", "coda"):
+            mult *= 1.4
+    else:
+        if rule.syllable_position == "unstressed" and (
+            rule.operation is RuleOperation.DELETE
+            or rule.rule_family
+            in (RuleFamily.VOWEL_SHIFT, RuleFamily.DELETION_EPENTHESIS, RuleFamily.LENITION)
+        ):
+            mult *= 2.0
+        elif rule.syllable_position == "stressed" and (
+            rule.operation is RuleOperation.SPLIT
+            or rule.feature_delta.get("long") == "+"
+            or rule.rule_family is RuleFamily.VOWEL_SHIFT
+        ):
+            mult *= 1.8
+
+    # 2. Palatalization -> Affrication Boost (2.0x)
+    if has_palatal_no_affricate is None:
+        c_set = set(live_c) if live_c is not None else inventory.consonant_set
+        has_palatal_no_affricate = (
+            any(("ʲ" in sym or sym in ("c", "ɟ")) for sym in c_set)
+            and not bool(c_set & _POSTALVEOLAR_AFFRICATES)
+        )
+    if has_palatal_no_affricate:
+        produces_affricate = (
+            rule.feature_delta.get("delayed_release") == "+"
+            or any(dst in _POSTALVEOLAR_AFFRICATES for dst in rule.explicit_mapping.values())
+        )
+        if rule.rule_family is RuleFamily.PALATALIZATION or produces_affricate:
+            mult *= 2.0
+
+    # 3. Feature-Economy Series-Gap Boost (1.5x)
+    if rule.operation is RuleOperation.SUBSTITUTE:
+        if gap_segments is None:
+            if live_c is not None and live_v is not None:
+                live_all: Iterable[str] = (*live_c, *live_v)
+            else:
+                live_all = inventory.all_segments
+            gap_segments = _compute_series_gap_segments(live_all)
+        if gap_segments and any(dst in gap_segments for dst in rule.explicit_mapping.values()):
+            mult *= 1.5
+
+    return mult
+
+
+_SERIES_DELTA_CACHE: dict[tuple[str, tuple[tuple[str, FeatureValue], ...], bool], str | None] = {}
+
+
+def _resolve_series_delta_mapping(
+    members: Sequence[str],
+    delta: Mapping[str, FeatureValue],
+    *,
+    allow_place_preserving_fallback: bool = True,
+) -> dict[str, str]:
+    """Apply ``delta`` to live class ``members``, keeping only clean same-syllabic shifts."""
+    if not delta or not members:
+        return {}
+    delta_key = tuple(sorted(delta.items()))
+    preserves_major_place = all(feat not in delta for feat in _MAJOR_PLACE_FEATURES)
+    mapping: dict[str, str] = {}
+    for sym in members:
+        ckey = (sym, delta_key, allow_place_preserving_fallback)
+        if ckey in _SERIES_DELTA_CACHE:
+            out = _SERIES_DELTA_CACHE[ckey]
+        else:
+            fv_s = _fast_fv(sym)
+            src_syl = fv_s["syllabic"]
+            # (a) Skip sym immediately if it already satisfies every feature in delta.
+            if all(fv_s[k] == v for k, v in delta.items()):
+                out = None
+            # (c) Exclude +syllabic segments from consonant-manner rules unless delta targets vowel features.
+            elif src_syl == "+" and not any(k in _VOWEL_DELTA_FEATURES for k in delta):
+                out = None
+            else:
+                out = apply_feature_delta(sym, delta, allow_nearest_fallback=False)
+                if out is None and allow_place_preserving_fallback and preserves_major_place:
+                    target_fv = fv_s.with_updates(delta)
+                    pool = _ALL_VOWELS if src_syl == "+" else _ALL_CONSONANTS
+                    best_sym: str | None = None
+                    best_dist = 0.055
+                    for cand in pool:
+                        if cand == sym:
+                            continue
+                        fv_c = BIPA_INVENTORY[cand]
+                        # (b) Require fallback candidate to strictly match delta (no bogus a>æ / p>pː / ʔ>ʔː).
+                        if not fv_c.matches(delta):
+                            continue
+                        if any(fv_c[pf] != fv_s[pf] for pf in _MAJOR_PLACE_FEATURES):
+                            continue
+                        d = feature_vector_distance(target_fv, fv_c)
+                        if d < best_dist or (d == best_dist and best_sym is not None and cand < best_sym):
+                            best_dist = d
+                            best_sym = cand
+                    out = best_sym
+                if out is not None and (out == sym or _fast_fv(out)["syllabic"] != src_syl):
+                    out = None
+            _SERIES_DELTA_CACHE[ckey] = out
+        if out is not None:
+            mapping[sym] = out
+    return mapping
+
+
+def _lift_transition_to_natural_class(
+    src: str,
+    dst: str,
+    live_segments: Sequence[str],
+) -> tuple[str, dict[str, FeatureValue], dict[str, str]] | None:
+    """Promote a single transition ``src -> dst`` to the tightest natural class shifting >= 2 live segments."""
+    full_delta = _feature_delta_between(src, dst)
+    if not full_delta:
+        return None
+    # Also test a stripped manner-only delta when secondary place/stridency co-varies (e.g. p > f -> continuant=+).
+    candidate_deltas: list[dict[str, FeatureValue]] = [full_delta]
+    stripped_delta = {
+        k: v
+        for k, v in full_delta.items()
+        if k not in ("labiodental", "strident", "distributed")
+    }
+    if stripped_delta and stripped_delta != full_delta:
+        candidate_deltas.append(stripped_delta)
+
+    src_fv = _fast_fv(src)
+    for cls_id in _LIFT_CLASS_ORDER:
+        bundle = STANDARD_NATURAL_CLASSES[cls_id]
+        if not src_fv.matches(bundle):
+            continue
+        live_members = [s for s in live_segments if _fast_matches(s, bundle)]
+        if len(live_members) < 2:
+            continue
+        for delta in candidate_deltas:
+            shifted = _resolve_series_delta_mapping(live_members, delta)
+            if len(shifted) < 2 or src not in shifted:
+                continue
+            # Require at least 2 distinct output segments so series lifts stay parallel rather than collapsing to 1 segment.
+            if len(set(shifted.values())) < 2:
+                continue
+            return cls_id, dict(delta), shifted
+    return None
+
+
 def _sample_conditioning_template(
     family: RuleFamily,
     priors: BundledPriors,
     rng: np.random.Generator,
     *,
     force_conditioned: bool = False,
+    allow_stress_templates: bool = True,
 ) -> str:
     """Sample a conditioning template from ``priors.diachronica.conditioning_template_by_family``."""
     fam_templates = priors.diachronica.conditioning_template_by_family.get(family.value, {})
@@ -1486,6 +2121,8 @@ def _sample_conditioning_template(
             continue
         if force_conditioned and tmpl == "unconditioned":
             continue
+        if not allow_stress_templates and tmpl in ("stressed", "unstressed"):
+            continue
         items.append((tmpl, float(prob)))
     if not items:
         return "V_V" if force_conditioned else "unconditioned"
@@ -1494,7 +2131,7 @@ def _sample_conditioning_template(
     return items[int(rng.choice(len(items), p=probs))][0]
 
 
-def _check_homeostasis_and_activity(
+def _evaluate_candidate_homeostasis_and_info(
     rule: ExecutableSoundRule,
     inventory: PhonemeInventory,
     forms: Sequence[WordForm],
@@ -1503,10 +2140,12 @@ def _check_homeostasis_and_activity(
     *,
     pre_c: frozenset[str] | None = None,
     pre_v: frozenset[str] | None = None,
-) -> tuple[bool, int, int, int]:
-    """Simulate ``rule`` on ``forms`` to verify PHOIBLE homeostasis and count affected forms.
+    pre_unique_count: int | None = None,
+    up_tails: Mapping[tuple[str, ...], int] | None = None,
+) -> tuple[bool, int, int, int, float]:
+    """Simulate ``rule`` on ``forms`` to verify homeostasis, count activity, and compute ``W_info(r)``.
 
-    Returns ``(passes_homeostasis, affected_forms, new_c_count, new_v_count)``.
+    Returns ``(passes_homeostasis, affected_forms, new_c_count, new_v_count, info_weight)``.
     """
     p_cfg = config.phonology
     min_c = p_cfg.homeostasis_min_consonants
@@ -1519,10 +2158,10 @@ def _check_homeostasis_and_activity(
         if rule.operation is RuleOperation.DELETE:
             is_v = rule.target_predicate.get("syllabic") == "+"
             if is_v and cur_v <= min_v:
-                return False, 0, cur_c, cur_v
+                return False, 0, cur_c, cur_v, 1.0
             if not is_v and cur_c <= min_c:
-                return False, 0, cur_c, cur_v
-        return True, 1, cur_c, cur_v
+                return False, 0, cur_c, cur_v, 1.0
+        return True, 1, cur_c, cur_v, 1.0
 
     if pre_c is None or pre_v is None:
         p_c: set[str] = set()
@@ -1539,6 +2178,17 @@ def _check_homeostasis_and_activity(
     else:
         pre_c_set = pre_c
         pre_v_set = pre_v
+
+    track_info = rule.operation in (
+        RuleOperation.DELETE,
+        RuleOperation.COALESCE,
+        RuleOperation.COMPENSATORY_LENGTHENING,
+    )
+    post_surfaces: set[tuple[str, ...]] = set()
+    affected_tails: list[int] = []
+    pre_surfaces_for_fallback: set[tuple[str, ...]] | None = (
+        set() if (track_info and pre_unique_count is None) else None
+    )
 
     affected = 0
     post_c: set[str] = set()
@@ -1557,6 +2207,17 @@ def _check_homeostasis_and_activity(
         )
         if changed:
             affected += 1
+        if track_info:
+            if pre_surfaces_for_fallback is not None:
+                pre_tup = tuple(_fast_canon(s.symbol) for s in form.slots)
+                pre_surfaces_for_fallback.add(pre_tup)
+            elif changed and up_tails is not None:
+                pre_tup = tuple(_fast_canon(s.symbol) for s in form.slots)
+            else:
+                pre_tup = ()
+            if changed and up_tails is not None:
+                affected_tails.append(up_tails.get(pre_tup, 0))
+            post_surfaces.add(tuple(_fast_canon(s.symbol) for s in new_form.slots))
         for slot in new_form.slots:
             sym = _fast_canon(slot.symbol)
             if _fast_fv(sym)["syllabic"] == "+":
@@ -1571,13 +2232,59 @@ def _check_homeostasis_and_activity(
     eff_tot = eff_c + eff_v
 
     if eff_c < min_c or (len(post_c) < len(pre_c_set) and len(post_c) < min_c):
-        return False, affected, eff_c, eff_v
+        return False, affected, eff_c, eff_v, 0.0
     if eff_v < min_v or (len(post_v) < len(pre_v_set) and len(post_v) < min_v):
-        return False, affected, eff_c, eff_v
+        return False, affected, eff_c, eff_v, 0.0
     if eff_tot > max_inv and eff_tot > inventory.size:
-        return False, affected, eff_c, eff_v
+        return False, affected, eff_c, eff_v, 0.0
 
-    return True, affected, eff_c, eff_v
+    info_w = 1.0
+    if track_info and affected > 0:
+        n_pre_unique = (
+            pre_unique_count
+            if pre_unique_count is not None
+            else len(pre_surfaces_for_fallback or ())
+        )
+        c_hom = max(0, n_pre_unique - len(post_surfaces))
+        mean_r_up = (
+            float(sum(affected_tails)) / len(affected_tails)
+            if affected_tails
+            else 0.0
+        )
+        info_w = _compute_deletion_info_multiplier(
+            c_hom,
+            affected,
+            mean_r_up,
+            float(p_cfg.wedel_functional_load_strength),
+        )
+
+    return True, affected, eff_c, eff_v, info_w
+
+
+def _check_homeostasis_and_activity(
+    rule: ExecutableSoundRule,
+    inventory: PhonemeInventory,
+    forms: Sequence[WordForm],
+    config: SimulationConfig,
+    grammar: SyllabificationGrammar,
+    *,
+    pre_c: frozenset[str] | None = None,
+    pre_v: frozenset[str] | None = None,
+) -> tuple[bool, int, int, int]:
+    """Simulate ``rule`` on ``forms`` to verify PHOIBLE homeostasis and count affected forms.
+
+    Returns ``(passes_homeostasis, affected_forms, new_c_count, new_v_count)``.
+    """
+    ok, affected, eff_c, eff_v, _ = _evaluate_candidate_homeostasis_and_info(
+        rule,
+        inventory,
+        forms,
+        config,
+        grammar,
+        pre_c=pre_c,
+        pre_v=pre_v,
+    )
+    return ok, affected, eff_c, eff_v
 
 
 def _build_candidates_for_family(
@@ -1593,14 +2300,29 @@ def _build_candidates_for_family(
     need_v_expansion: bool,
     near_max_inv: bool,
     mean_word_len: float,
+    granularity: Literal["all", "natural_class", "single"] = "all",
+    de_submechanism: Literal["all", "delete", "comp_len", "coalesce", "epenthesis"] = "all",
+    unique_words: Sequence[tuple[str, ...]] | None = None,
+    live_c_pre: Sequence[str] | None = None,
+    live_v_pre: Sequence[str] | None = None,
+    gap_segments: frozenset[str] | None = None,
+    has_palatal_no_affricate: bool | None = None,
 ) -> list[tuple[ExecutableSoundRule, float]]:
     """Build weighted candidate ``ExecutableSoundRule``s for ``family``."""
     candidates: list[tuple[ExecutableSoundRule, float]] = []
-    attested = {_fast_canon(s.symbol) for f in forms for s in f.slots} if forms else inventory.segment_set
-    live_c = sorted(inventory.consonant_set & attested) or list(inventory.consonants)
-    live_v = sorted(inventory.vowel_set & attested) or list(inventory.vowels)
+    if live_c_pre is not None and live_v_pre is not None:
+        live_c = list(live_c_pre)
+        live_v = list(live_v_pre)
+    else:
+        attested = {_fast_canon(s.symbol) for f in forms for s in f.slots} if forms else inventory.segment_set
+        live_c = sorted(inventory.consonant_set & attested) or list(inventory.consonants)
+        live_v = sorted(inventory.vowel_set & attested) or list(inventory.vowels)
+    live_all = live_c + live_v
     transitions = priors.diachronica.segment_transitions
+    nct_by_fam = _natural_class_transitions_by_family(priors)
     wedel_k = float(config.phonology.wedel_functional_load_strength)
+    stress_sys = config.prosody_tone.stress_system
+    allow_stress_tmpls = stress_sys != "none"
     cand_seq = 0
 
     def next_rid() -> str:
@@ -1610,21 +2332,33 @@ def _build_candidates_for_family(
         return rid
 
     # Cache functional-load queries within this sampling step using pre-extracted unique word tuples.
-    unique_words: list[tuple[str, ...]] = list(
-        dict.fromkeys(tuple(_fast_canon(s.symbol) for s in f.slots) for f in forms)
+    u_words: Sequence[tuple[str, ...]] = (
+        unique_words
+        if unique_words is not None
+        else list(dict.fromkeys(tuple(_fast_canon(s.symbol) for s in f.slots) for f in forms))
     )
     fl_cache: dict[tuple[str, str], float] = {}
 
+    if gap_segments is None:
+        gap_segments = _compute_series_gap_segments(live_all)
+    if has_palatal_no_affricate is None:
+        c_set = set(live_c)
+        has_palatal_no_affricate = (
+            any(("ʲ" in sym or sym in ("c", "ɟ")) for sym in c_set)
+            and not bool(c_set & _POSTALVEOLAR_AFFRICATES)
+        )
+
     def merger_weight_multiplier(src: str, dst: str, is_conditioned: bool) -> float:
         if dst not in inventory.segment_set:
-            # Novel phoneme creation (split or shift into empty slot).
             if near_max_inv:
                 return 0.15
-            return 1.6 if (need_c_expansion or need_v_expansion) else 1.25
-        # Merger into existing phoneme: apply Wedel functional-load damping.
+            if need_c_expansion or need_v_expansion:
+                return 1.6
+            # PHOIBLE upper-quantile homeostasis (B2): smoothly damp novel segments above median (28).
+            return 1.25 * math.exp(-0.22 * max(0, inventory.size - 28))
         pair_key = (src, dst) if src <= dst else (dst, src)
         if pair_key not in fl_cache:
-            fl_cache[pair_key] = compute_functional_load_from_words(pair_key, unique_words)
+            fl_cache[pair_key] = compute_functional_load_from_words(pair_key, u_words)
         fl = fl_cache[pair_key]
         if is_conditioned:
             return math.exp(-wedel_k * 2.2 * fl)
@@ -1632,86 +2366,156 @@ def _build_candidates_for_family(
             return 0.0
         if need_v_expansion and _fast_fv(src)["syllabic"] == "+":
             return 0.0
-        return math.exp(-wedel_k * 4.0 * fl)
+        # Gently soften unconditioned merger suppression when inventory exceeds 30 segments.
+        excess_merge = max(0, inventory.size - 30)
+        eff_uncond_k = 4.0 / (1.0 + 0.15 * excess_merge)
+        merge_boost = min(1.5, 1.0 + 0.05 * excess_merge)
+        return merge_boost * math.exp(-wedel_k * eff_uncond_k * fl)
 
-    # --- Special Family: PROSODY_TONOGENESIS ---
+    def series_merger_multiplier(mapping: Mapping[str, str], is_conditioned: bool) -> float:
+        """Geometric mean Wedel merger multiplier across all shifted pairs in a class rule,
+        with smooth upper-quantile restraint on conditioned splits adding > 2 novel segments."""
+        if not mapping:
+            return 0.0
+        log_sum = 0.0
+        count = 0
+        for s_src, s_dst in mapping.items():
+            m = merger_weight_multiplier(s_src, s_dst, is_conditioned)
+            if m <= 0.0:
+                return 0.0
+            log_sum += math.log(m)
+            count += 1
+        base_mult = math.exp(log_sum / max(1, count))
+        if is_conditioned:
+            n_novel = len(set(mapping.values()) - inventory.segment_set)
+            if n_novel > 2:
+                base_mult *= math.exp(-0.30 * (n_novel - 2))
+        return base_mult
+
+    def append_cand(rule: ExecutableSoundRule, raw_weight: float) -> None:
+        if raw_weight <= 0.0:
+            return
+        state_mult = _state_conditioning_multiplier(
+            rule,
+            inventory,
+            forms,
+            config,
+            live_c=live_c,
+            live_v=live_v,
+            gap_segments=gap_segments,
+            has_palatal_no_affricate=has_palatal_no_affricate,
+        )
+        if state_mult <= 0.0:
+            return
+        candidates.append((rule, raw_weight * state_mult))
+
+    # --- Decommissioned Family: PROSODY_TONOGENESIS (handled by unified prosody CTMC) ---
     if family is RuleFamily.PROSODY_TONOGENESIS:
-        if not inventory.is_tonal and inventory.has_laryngeal_codas:
-            candidates.append(
-                (
-                    ExecutableSoundRule(
-                        rule_id=next_rid(),
-                        rule_family=RuleFamily.PROSODY_TONOGENESIS,
-                        operation=RuleOperation.TONOGENESIS_CODA,
-                        target_predicate={"syllabic": "-", "consonantal": "-", "sonorant": "-"},
-                        syllable_position="coda",
-                        description="Stage-1 Haudricourt coda laryngeal tonogenesis",
-                    ),
-                    3.0,
-                )
-            )
-        if inventory.has_voiced_stops:
-            asp = bool(rng.random() < 0.35)
-            candidates.append(
-                (
-                    ExecutableSoundRule(
-                        rule_id=next_rid(),
-                        rule_family=RuleFamily.PROSODY_TONOGENESIS,
-                        operation=RuleOperation.REGISTROGENESIS_ONSET,
-                        target_predicate={"syllabic": "-", "sonorant": "-", "voice": "+"},
-                        feature_delta={"voice": "-", "spread_glottis": "+"} if asp else {"voice": "-"},
-                        syllable_position="onset",
-                        aspirate_devoiced=asp,
-                        description="Stage-2 Gedney onset voicing register split",
-                    ),
-                    2.5 if inventory.is_tonal else 1.8,
-                )
-            )
-        if candidates:
-            return candidates
-        # Fallback if neither laryngeals nor voiced stops remain.
         family = RuleFamily.VOWEL_SHIFT
 
-    # --- Special Family: DELETION_EPENTHESIS ---
+    # --- Special Family: DELETION_EPENTHESIS (Two-stage stratified sub-mechanisms) ---
     if family is RuleFamily.DELETION_EPENTHESIS:
-        # 1. Compensatory lengthening V C > Vː Ø (preserves/expands vowel inventory!).
-        coda_triggers = [c for c in ("h", "ʔ", "s", "n", "r", "l") if c in live_c]
-        if coda_triggers and not near_max_inv:
-            trig = coda_triggers[int(rng.integers(0, len(coda_triggers)))]
-            candidates.append(
-                (
+        want_comp_len = de_submechanism in ("all", "comp_len")
+        want_coal = de_submechanism in ("all", "coalesce")
+        want_ep = de_submechanism in ("all", "epenthesis")
+        want_del = de_submechanism in ("all", "delete")
+
+        # 1. Compensatory lengthening V C > Vː Ø (min_domain_slots_after=2 preserves bimoraic foot!).
+        if want_comp_len and not near_max_inv:
+            coda_triggers = [c for c in ("h", "ʔ", "s", "n", "r", "l") if c in live_c]
+            short_vs_cl = [v for v in live_v if _fast_fv(v)["long"] == "-"]
+            cl_map = _resolve_series_delta_mapping(short_vs_cl, {"long": "+"})
+            cl_mult = series_merger_multiplier(cl_map, True) if cl_map else 1.0
+            if coda_triggers and cl_mult > 0.0:
+                for trig in coda_triggers:
+                    append_cand(
+                        ExecutableSoundRule(
+                            rule_id=next_rid(),
+                            rule_family=RuleFamily.DELETION_EPENTHESIS,
+                            operation=RuleOperation.COMPENSATORY_LENGTHENING,
+                            target_predicate={"syllabic": "+", "long": "-"},
+                            feature_delta={"long": "+"},
+                            second_target_predicate=_minimal_predicate_for_symbol(trig),
+                            second_target_symbols=(trig,),
+                            syllable_position="coda",
+                            min_domain_slots_after=2,
+                            description=f"Compensatory lengthening before lost coda {trig}",
+                        ),
+                        (2.0 if need_v_expansion else 1.2) * cl_mult,
+                    )
+
+        # 2. Coalescence (2-to-1 contraction: V + N > Ṽ, V + V > Vː; min_domain_slots_after=2).
+        if want_coal and not near_max_inv:
+            nasal_live = [c for c in live_c if _fast_fv(c)["nasal"] == "+"]
+            if nasal_live:
+                oral_vs_coal = [v for v in live_v if _fast_fv(v)["nasal"] == "-"]
+                vn_map = _resolve_series_delta_mapping(oral_vs_coal, {"nasal": "+"})
+                vn_mult = series_merger_multiplier(vn_map, True) if vn_map else 1.0
+                if vn_mult > 0.0:
+                    append_cand(
+                        ExecutableSoundRule(
+                            rule_id=next_rid(),
+                            rule_family=RuleFamily.DELETION_EPENTHESIS,
+                            operation=RuleOperation.COALESCE,
+                            target_predicate={"syllabic": "+", "nasal": "-"},
+                            feature_delta={"nasal": "+"},
+                            second_target_predicate=dict(STANDARD_NATURAL_CLASSES["NASAL"]),
+                            right_context_predicate={"syllabic": "-"},
+                            allow_nearest_fallback=False,
+                            min_domain_slots_after=2,
+                            description="Pre-consonantal vowel-nasal coalescence V N > Ṽ / _ C",
+                        ),
+                        1.4 * vn_mult,
+                    )
+                    append_cand(
+                        ExecutableSoundRule(
+                            rule_id=next_rid(),
+                            rule_family=RuleFamily.DELETION_EPENTHESIS,
+                            operation=RuleOperation.COALESCE,
+                            target_predicate={"syllabic": "+", "nasal": "-"},
+                            feature_delta={"nasal": "+"},
+                            second_target_predicate=dict(STANDARD_NATURAL_CLASSES["NASAL"]),
+                            syllable_position="word_final",
+                            allow_nearest_fallback=False,
+                            min_domain_slots_after=2,
+                            description="Word-final vowel-nasal coalescence V N > Ṽ / _ #",
+                        ),
+                        1.2 * vn_mult,
+                    )
+            short_vs_hiatus = [v for v in live_v if _fast_fv(v)["long"] == "-"]
+            vv_map = _resolve_series_delta_mapping(short_vs_hiatus, {"long": "+"})
+            vv_mult = series_merger_multiplier(vv_map, True) if vv_map else 1.0
+            if vv_mult > 0.0:
+                append_cand(
                     ExecutableSoundRule(
                         rule_id=next_rid(),
                         rule_family=RuleFamily.DELETION_EPENTHESIS,
-                        operation=RuleOperation.COMPENSATORY_LENGTHENING,
+                        operation=RuleOperation.COALESCE,
                         target_predicate={"syllabic": "+", "long": "-"},
                         feature_delta={"long": "+"},
-                        second_target_predicate=_minimal_predicate_for_symbol(trig),
-                        second_target_symbols=(trig,),
-                        syllable_position="coda",
-                        description=f"Compensatory lengthening before lost coda {trig}",
+                        second_target_predicate=dict(STANDARD_NATURAL_CLASSES["VOWEL"]),
+                        allow_nearest_fallback=False,
+                        min_domain_slots_after=2,
+                        description="Hiatus vowel coalescence V V > Vː",
                     ),
-                    2.2 if need_v_expansion else 1.4,
+                    1.0 * vv_mult,
                 )
-            )
 
-        # 2. Epenthesis (favored when words are short or inventory needs expansion).
-        ep_pool = [
-            (canonicalize_bipa_token(sym), float(info.get("prob", 0.05)))
-            for sym, info in sorted(priors.diachronica.epenthesis_segments.items())
-            if is_known_bipa_segment(sym)
-        ]
-        if ep_pool:
-            # Pick 2 candidate epenthesis rules (prothesis or cluster/hiatus breaking).
-            ep_w = np.array([w for _, w in ep_pool], dtype=float)
-            ep_p = ep_w / ep_w.sum()
-            for _ in range(2):
-                ins_sym = ep_pool[int(rng.choice(len(ep_pool), p=ep_p))][0]
-                is_ins_v = get_feature_vector(ins_sym)["syllabic"] == "+"
-                if is_ins_v:
-                    # Break CC cluster with vowel epenthesis
-                    candidates.append(
-                        (
+        # 3. Epenthesis (gated by max_domain_slots_before=6).
+        if want_ep:
+            ep_pool = [
+                (canonicalize_bipa_token(sym), float(info.get("prob", 0.05)))
+                for sym, info in sorted(priors.diachronica.epenthesis_segments.items())
+                if is_known_bipa_segment(sym)
+            ]
+            if ep_pool:
+                ep_w = np.array([w for _, w in ep_pool], dtype=float)
+                ep_p = ep_w / ep_w.sum()
+                for _ in range(3):
+                    ins_sym = ep_pool[int(rng.choice(len(ep_pool), p=ep_p))][0]
+                    is_ins_v = _fast_fv(ins_sym)["syllabic"] == "+"
+                    if is_ins_v:
+                        append_cand(
                             ExecutableSoundRule(
                                 rule_id=next_rid(),
                                 rule_family=RuleFamily.DELETION_EPENTHESIS,
@@ -1720,15 +2524,28 @@ def _build_candidates_for_family(
                                 right_context_predicate={"syllabic": "-"},
                                 insert_symbol=ins_sym,
                                 insert_side="after",
+                                max_domain_slots_before=6,
                                 description=f"Anaptyctic vowel {ins_sym} breaking CC cluster",
                             ),
-                            2.5 if mean_word_len < 3.2 else 1.1,
+                            1.5,
                         )
-                    )
-                else:
-                    # Glide/glottal hiatus breaker V _ V or word-initial prothesis
-                    candidates.append(
-                        (
+                        # Word-final coda-repair paragoge (C # > C V #), active even in cluster-free CVC lexicons.
+                        append_cand(
+                            ExecutableSoundRule(
+                                rule_id=next_rid(),
+                                rule_family=RuleFamily.DELETION_EPENTHESIS,
+                                operation=RuleOperation.EPENTHESIS,
+                                target_predicate={"syllabic": "-"},
+                                syllable_position="word_final",
+                                insert_symbol=ins_sym,
+                                insert_side="after",
+                                max_domain_slots_before=6,
+                                description=f"Paragogic vowel {ins_sym} repairing word-final coda",
+                            ),
+                            1.2 if mean_word_len < float(config.phonology.target_word_length_segments) else 0.7,
+                        )
+                    else:
+                        append_cand(
                             ExecutableSoundRule(
                                 rule_id=next_rid(),
                                 rule_family=RuleFamily.DELETION_EPENTHESIS,
@@ -1737,79 +2554,305 @@ def _build_candidates_for_family(
                                 right_context_predicate={"syllabic": "+"},
                                 insert_symbol=ins_sym,
                                 insert_side="after",
+                                max_domain_slots_before=6,
                                 description=f"Hiatus-breaking epenthesis of {ins_sym}",
                             ),
-                            1.4 if mean_word_len < 3.2 else 0.9,
+                            1.0,
                         )
-                    )
+                        append_cand(
+                            ExecutableSoundRule(
+                                rule_id=next_rid(),
+                                rule_family=RuleFamily.DELETION_EPENTHESIS,
+                                operation=RuleOperation.EPENTHESIS,
+                                target_predicate={"syllabic": "+"},
+                                syllable_position="word_initial",
+                                insert_symbol=ins_sym,
+                                insert_side="before",
+                                max_domain_slots_before=6,
+                                description=f"Word-initial prothetic {ins_sym} before vowel",
+                            ),
+                            0.8 if mean_word_len < float(config.phonology.target_word_length_segments) else 0.4,
+                        )
 
-        # 3. Conditioned deletion (only when words are long enough and inventory above floor).
-        if mean_word_len >= 2.8:
-            del_probs = priors.diachronica.deletion_segments
-            for seg in live_c:
-                if need_c_expansion:
-                    continue
-                d_entry = del_probs.get(seg)
-                w = float(d_entry["prob"]) if d_entry is not None else 0.005
-                pos: SyllablePosition = "word_final" if rng.random() < 0.65 else "coda"
-                candidates.append(
-                    (
+        # 4. Conditioned deletion (natural-class + single-segment, protected by per-word minimality gates).
+        if want_del:
+            include_class_del = granularity in ("all", "natural_class")
+            include_single_del = granularity in ("all", "single")
+
+            if include_class_del:
+                # 4a. Compiled Diachronica natural-class deletion priors
+                for entry in nct_by_fam.get(RuleFamily.DELETION_EPENTHESIS, ()):
+                    if entry.operation != "delete":
+                        continue
+                    cls_id = entry.source_class_id
+                    bundle = STANDARD_NATURAL_CLASSES[cls_id]
+                    live_members = [s for s in live_all if _fast_matches(s, bundle)]
+                    if len(live_members) < 2:
+                        continue
+                    is_v_cls = bundle.get("syllabic") == "+"
+                    if is_v_cls and need_v_expansion:
+                        continue
+                    if not is_v_cls and need_c_expansion:
+                        continue
+                    left_p = dict(STANDARD_NATURAL_CLASSES[entry.left_class_id]) if entry.left_class_id else {}
+                    right_p = dict(STANDARD_NATURAL_CLASSES[entry.right_class_id]) if entry.right_class_id else {}
+                    syl_pos: SyllablePosition = entry.syllable_position
+                    # Skip unconditioned broad-class deletions (except LARYNGEAL).
+                    if syl_pos == "any" and not left_p and not right_p and cls_id != "LARYNGEAL":
+                        continue
+                    # Protect word-initial onsets: only allow initial deletion with a cluster context.
+                    if syl_pos == "word_initial" and not right_p:
+                        continue
+                    min_slots, min_syls = _calibrate_delete_minimality_gates(bundle, (), syl_pos, rng)
+                    append_cand(
                         ExecutableSoundRule(
                             rule_id=next_rid(),
                             rule_family=RuleFamily.DELETION_EPENTHESIS,
                             operation=RuleOperation.DELETE,
-                            target_predicate=_minimal_predicate_for_symbol(seg),
-                            target_symbols=(seg,),
-                            syllable_position=pos,
-                            description=f"Loss of {seg} in {pos} position",
+                            target_predicate=dict(bundle),
+                            left_context_predicate=left_p,
+                            right_context_predicate=right_p,
+                            syllable_position=syl_pos,
+                            min_domain_slots_after=min_slots,
+                            min_domain_syllables_before=min_syls,
+                            description=f"Natural-class deletion ${cls_id} > Ø ({syl_pos})",
                         ),
-                        w * 8.0,
+                        max(1e-4, float(entry.weight)) * 12.0,
                     )
-                )
-            if not need_v_expansion:
-                for v_seg in live_v:
-                    d_entry = del_probs.get(v_seg)
-                    w = float(d_entry["prob"]) if d_entry is not None else 0.004
-                    candidates.append(
-                        (
+
+                # 4b. Calibrated natural-class erosion templates (syncope, apocope, coda/cluster reduction)
+                if not need_v_expansion:
+                    if allow_stress_tmpls:
+                        append_cand(
                             ExecutableSoundRule(
                                 rule_id=next_rid(),
                                 rule_family=RuleFamily.DELETION_EPENTHESIS,
                                 operation=RuleOperation.DELETE,
-                                target_predicate=_minimal_predicate_for_symbol(v_seg),
-                                target_symbols=(v_seg,),
+                                target_predicate=dict(STANDARD_NATURAL_CLASSES["VOWEL"]),
                                 syllable_position="unstressed",
-                                description=f"Unstressed syncope/apocope of {v_seg}",
+                                min_domain_slots_after=3,
+                                min_domain_syllables_before=2,
+                                description="Unstressed vowel syncope ($VOWEL > Ø / unstressed)",
                             ),
-                            w * 4.0,
+                            0.32,
                         )
+                        if len([v for v in live_v if _fast_matches(v, STANDARD_NATURAL_CLASSES["HIGH_VOWEL"])]) >= 2:
+                            append_cand(
+                                ExecutableSoundRule(
+                                    rule_id=next_rid(),
+                                    rule_family=RuleFamily.DELETION_EPENTHESIS,
+                                    operation=RuleOperation.DELETE,
+                                    target_predicate=dict(STANDARD_NATURAL_CLASSES["HIGH_VOWEL"]),
+                                    syllable_position="unstressed",
+                                    min_domain_slots_after=3,
+                                    min_domain_syllables_before=2,
+                                    description="Unstressed high-vowel syncope ($HIGH_VOWEL > Ø)",
+                                ),
+                                0.28,
+                            )
+                    append_cand(
+                        ExecutableSoundRule(
+                            rule_id=next_rid(),
+                            rule_family=RuleFamily.DELETION_EPENTHESIS,
+                            operation=RuleOperation.DELETE,
+                            target_predicate=dict(STANDARD_NATURAL_CLASSES["VOWEL"]),
+                            syllable_position="word_final",
+                            min_domain_slots_after=3,
+                            min_domain_syllables_before=2,
+                            description="Word-final vowel apocope ($VOWEL > Ø / _ #)",
+                        ),
+                        0.30,
                     )
-        if candidates:
-            return candidates
 
-    # --- Empirical Diachronica Segment Transitions matched to `family` ---
-    pool_segs = live_v if family is RuleFamily.VOWEL_SHIFT else (live_c + live_v if family is RuleFamily.MERGER_SPLIT else live_c)
+                if not need_c_expansion:
+                    for cls_id, pos_choice, base_w in (
+                        ("LARYNGEAL", "coda", 0.36),
+                        ("GLIDE", "coda", 0.24),
+                        ("VOICELESS_STOP", "word_final", 0.26),
+                        ("FRICATIVE", "word_final", 0.24),
+                        ("NASAL", "word_final", 0.24),
+                    ):
+                        bundle = STANDARD_NATURAL_CLASSES[cls_id]
+                        if len([c for c in live_c if _fast_matches(c, bundle)]) < 2:
+                            continue
+                        pos_val: SyllablePosition = pos_choice  # type: ignore[assignment]
+                        min_slots, min_syls = _calibrate_delete_minimality_gates(bundle, (), pos_val, rng)
+                        append_cand(
+                            ExecutableSoundRule(
+                                rule_id=next_rid(),
+                                rule_family=RuleFamily.DELETION_EPENTHESIS,
+                                operation=RuleOperation.DELETE,
+                                target_predicate=dict(bundle),
+                                syllable_position=pos_val,
+                                min_domain_slots_after=min_slots,
+                                min_domain_syllables_before=min_syls,
+                                description=f"Class coda/final loss ${cls_id} > Ø ({pos_val})",
+                            ),
+                            base_w,
+                        )
+                    # Post-consonantal cluster reduction: CC > C
+                    min_slots_cl, min_syls_cl = _calibrate_delete_minimality_gates(
+                        STANDARD_NATURAL_CLASSES["CONSONANT"], (), "any", rng
+                    )
+                    append_cand(
+                        ExecutableSoundRule(
+                            rule_id=next_rid(),
+                            rule_family=RuleFamily.DELETION_EPENTHESIS,
+                            operation=RuleOperation.DELETE,
+                            target_predicate=dict(STANDARD_NATURAL_CLASSES["CONSONANT"]),
+                            left_context_predicate={"syllabic": "-"},
+                            min_domain_slots_after=min_slots_cl,
+                            min_domain_syllables_before=min_syls_cl,
+                            description="Post-consonantal cluster reduction ($CONSONANT > Ø / C _)",
+                        ),
+                        0.28,
+                    )
+
+            if include_single_del:
+                del_probs = priors.diachronica.deletion_segments
+                if not need_c_expansion:
+                    for seg in live_c:
+                        d_entry = del_probs.get(seg)
+                        w = float(d_entry["prob"]) if d_entry is not None else 0.005
+                        pos_c: SyllablePosition = "word_final" if rng.random() < 0.65 else "coda"
+                        pred_c = _minimal_predicate_for_symbol(seg)
+                        min_slots, min_syls = _calibrate_delete_minimality_gates(pred_c, (seg,), pos_c, rng)
+                        append_cand(
+                            ExecutableSoundRule(
+                                rule_id=next_rid(),
+                                rule_family=RuleFamily.DELETION_EPENTHESIS,
+                                operation=RuleOperation.DELETE,
+                                target_predicate=pred_c,
+                                target_symbols=(seg,),
+                                syllable_position=pos_c,
+                                min_domain_slots_after=min_slots,
+                                min_domain_syllables_before=min_syls,
+                                description=f"Loss of {seg} in {pos_c} position",
+                            ),
+                            w * 8.0,
+                        )
+                if not need_v_expansion:
+                    for v_seg in live_v:
+                        d_entry = del_probs.get(v_seg)
+                        w = float(d_entry["prob"]) if d_entry is not None else 0.004
+                        pos_v: SyllablePosition = (
+                            "unstressed" if (allow_stress_tmpls and rng.random() < 0.65) else "word_final"
+                        )
+                        pred_v = _minimal_predicate_for_symbol(v_seg)
+                        append_cand(
+                            ExecutableSoundRule(
+                                rule_id=next_rid(),
+                                rule_family=RuleFamily.DELETION_EPENTHESIS,
+                                operation=RuleOperation.DELETE,
+                                target_predicate=pred_v,
+                                target_symbols=(v_seg,),
+                                syllable_position=pos_v,
+                                min_domain_slots_after=3,
+                                min_domain_syllables_before=2,
+                                description=f"Syncope/apocope of {v_seg} ({pos_v})",
+                            ),
+                            w * 4.5,
+                        )
+
+        return candidates
+
+    include_natural_class = granularity in ("all", "natural_class")
+    include_single = granularity in ("all", "single")
+
+    # --- Natural-Class Prior Candidates (`priors.diachronica.natural_class_transitions`) ---
+    if include_natural_class:
+        for entry in nct_by_fam.get(family, ()):
+            if entry.operation != "substitute" or not entry.feature_delta:
+                continue
+            cls_id = entry.source_class_id
+            bundle = STANDARD_NATURAL_CLASSES[cls_id]
+            live_members = [s for s in live_all if _fast_matches(s, bundle)]
+            if len(live_members) < 2:
+                continue
+            shifted = _resolve_series_delta_mapping(live_members, entry.feature_delta)
+            if len(shifted) < 2:
+                continue
+            # Avoid degenerate all-to-1 collapses unless backed by explicit sample_pairs.
+            if len(set(shifted.values())) < 2 and not entry.sample_pairs:
+                continue
+            left_p = dict(STANDARD_NATURAL_CLASSES[entry.left_class_id]) if entry.left_class_id else {}
+            right_p = dict(STANDARD_NATURAL_CLASSES[entry.right_class_id]) if entry.right_class_id else {}
+            syl_pos_nct: SyllablePosition = entry.syllable_position
+            if not allow_stress_tmpls and syl_pos_nct in ("stressed", "unstressed"):
+                continue
+            is_cond_nct = bool(left_p or right_p or syl_pos_nct != "any")
+            is_v_shift = bundle.get("syllabic") == "+"
+            force_cond_nct = (need_c_expansion and not is_v_shift) or (need_v_expansion and is_v_shift)
+            if force_cond_nct and not is_cond_nct:
+                tmpl_nct = _sample_conditioning_template(
+                    family,
+                    priors,
+                    rng,
+                    force_conditioned=True,
+                    allow_stress_templates=allow_stress_tmpls,
+                )
+                left_p, right_p, syl_pos_nct = _template_to_context(tmpl_nct)
+                is_cond_nct = bool(left_p or right_p or syl_pos_nct != "any")
+            s_mult = series_merger_multiplier(shifted, is_cond_nct)
+            if s_mult <= 0.0:
+                continue
+            preview = ", ".join(f"{k}>{v}" for k, v in list(shifted.items())[:4])
+            append_cand(
+                ExecutableSoundRule(
+                    rule_id=next_rid(),
+                    rule_family=family,
+                    operation=RuleOperation.SUBSTITUTE,
+                    target_predicate=dict(bundle),
+                    feature_delta=dict(entry.feature_delta),
+                    left_context_predicate=left_p,
+                    right_context_predicate=right_p,
+                    syllable_position=syl_pos_nct,
+                    target_symbols=(),
+                    explicit_mapping=shifted,
+                    allow_nearest_fallback=False,
+                    description=f"Prior class shift ${cls_id} ({preview})",
+                ),
+                max(1e-4, float(entry.weight)) * 18.0 * s_mult,
+            )
+
+    # --- Empirical Diachronica Segment Transitions (Single-Phoneme AND Runtime Empirical Feature-Lift) ---
+    pool_segs = (
+        live_v
+        if family is RuleFamily.VOWEL_SHIFT
+        else (live_all if family is RuleFamily.MERGER_SPLIT else live_c)
+    )
+    empirical_pairs: list[tuple[str, str, float]] = []
     for src in pool_segs:
         seg_trans = transitions.get(src, {})
         src_syl = _fast_fv(src)["syllabic"]
         for dst, entry in seg_trans.items():
             if dst == src or dst not in BIPA_INVENTORY:
                 continue
-            # Keep vowel<->consonant glide shifts gated to hiatus/vowel-adjacent rules rather than unconditioned.
             if BIPA_INVENTORY[dst]["syllabic"] != src_syl:
                 continue
             trans_fam = _classify_transition_family(src, dst)
             if family not in (trans_fam, RuleFamily.MERGER_SPLIT):
-                # Allow ASSIMILATION to accept place/voicing/nasal transitions.
-                if not (family is RuleFamily.ASSIMILATION and trans_fam in (RuleFamily.LENITION, RuleFamily.FORTITION, RuleFamily.ASSIMILATION)):
+                if not (
+                    family is RuleFamily.ASSIMILATION
+                    and trans_fam in (RuleFamily.LENITION, RuleFamily.FORTITION, RuleFamily.ASSIMILATION)
+                ):
                     continue
+            empirical_pairs.append((src, dst, max(1e-4, float(entry.exposure_normalized_weight))))
 
+    if include_single:
+        for src, dst, raw_w in empirical_pairs:
             force_cond = (
-                (need_c_expansion and get_feature_vector(src)["syllabic"] == "-")
-                or (need_v_expansion and get_feature_vector(src)["syllabic"] == "+")
+                (need_c_expansion and _fast_fv(src)["syllabic"] == "-")
+                or (need_v_expansion and _fast_fv(src)["syllabic"] == "+")
                 or (family is RuleFamily.MERGER_SPLIT and dst not in inventory.segment_set)
             )
-            tmpl = _sample_conditioning_template(family, priors, rng, force_conditioned=force_cond)
+            tmpl = _sample_conditioning_template(
+                family,
+                priors,
+                rng,
+                force_conditioned=force_cond,
+                allow_stress_templates=allow_stress_tmpls,
+            )
             left_p, right_p, syl_pos = _template_to_context(tmpl)
             is_cond = bool(left_p or right_p or syl_pos != "any")
 
@@ -1817,161 +2860,307 @@ def _build_candidates_for_family(
             if mult <= 0.0:
                 continue
 
-            base_w = max(1e-4, float(entry.exposure_normalized_weight)) * mult
-            candidates.append(
-                (
-                    ExecutableSoundRule(
-                        rule_id=next_rid(),
-                        rule_family=family,
-                        operation=RuleOperation.SUBSTITUTE,
-                        target_predicate=_minimal_predicate_for_symbol(src),
-                        feature_delta=_feature_delta_between(src, dst),
-                        left_context_predicate=left_p,
-                        right_context_predicate=right_p,
-                        syllable_position=syl_pos,
-                        target_symbols=(src,),
-                        explicit_mapping={src: dst},
-                        description=f"{src} > {dst} ({tmpl})",
-                    ),
-                    base_w,
-                )
+            append_cand(
+                ExecutableSoundRule(
+                    rule_id=next_rid(),
+                    rule_family=family,
+                    operation=RuleOperation.SUBSTITUTE,
+                    target_predicate=_minimal_predicate_for_symbol(src),
+                    feature_delta=_feature_delta_between(src, dst),
+                    left_context_predicate=left_p,
+                    right_context_predicate=right_p,
+                    syllable_position=syl_pos,
+                    target_symbols=(src,),
+                    explicit_mapping={src: dst},
+                    description=f"{src} > {dst} ({tmpl})",
+                ),
+                raw_w * mult,
+            )
+
+    if include_natural_class and empirical_pairs:
+        # Runtime Empirical Feature-Lift on a weighted sample of empirical transitions (fast & diverse).
+        if len(empirical_pairs) > 24:
+            pair_w = np.array([w for _, _, w in empirical_pairs], dtype=float)
+            pair_p = pair_w / pair_w.sum()
+            lift_indices = rng.choice(len(empirical_pairs), size=24, replace=False, p=pair_p)
+            lift_source_pairs = [empirical_pairs[int(i)] for i in lift_indices]
+        else:
+            lift_source_pairs = empirical_pairs
+
+        seen_lifted: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
+        for src, dst, raw_w in lift_source_pairs:
+            lifted = _lift_transition_to_natural_class(src, dst, live_all)
+            if lifted is None:
+                continue
+            cls_id, lift_delta, lift_map = lifted
+            dedup_key = (cls_id, tuple(sorted(lift_map.items())))
+            if dedup_key in seen_lifted:
+                continue
+            seen_lifted.add(dedup_key)
+
+            src_is_v = _fast_fv(src)["syllabic"] == "+"
+            force_cond = (
+                (need_c_expansion and not src_is_v)
+                or (need_v_expansion and src_is_v)
+                or (family is RuleFamily.MERGER_SPLIT and any(d not in inventory.segment_set for d in lift_map.values()))
+            )
+            tmpl = _sample_conditioning_template(
+                family,
+                priors,
+                rng,
+                force_conditioned=force_cond,
+                allow_stress_templates=allow_stress_tmpls,
+            )
+            left_p, right_p, syl_pos = _template_to_context(tmpl)
+            is_cond = bool(left_p or right_p or syl_pos != "any")
+            s_mult = series_merger_multiplier(lift_map, is_cond)
+            if s_mult <= 0.0:
+                continue
+            preview = ", ".join(f"{k}>{v}" for k, v in list(lift_map.items())[:4])
+            append_cand(
+                ExecutableSoundRule(
+                    rule_id=next_rid(),
+                    rule_family=family,
+                    operation=RuleOperation.SUBSTITUTE,
+                    target_predicate=dict(STANDARD_NATURAL_CLASSES[cls_id]),
+                    feature_delta=lift_delta,
+                    left_context_predicate=left_p,
+                    right_context_predicate=right_p,
+                    syllable_position=syl_pos,
+                    target_symbols=(),
+                    explicit_mapping=lift_map,
+                    allow_nearest_fallback=False,
+                    description=f"Lifted class shift ${cls_id} ({preview}) ({tmpl})",
+                ),
+                raw_w * s_mult * 1.4,
             )
 
     # --- Feature-Algebraic & Structural Rules per Family ---
-    if family is RuleFamily.LENITION:
-        # Intervocalic voiceless stop voicing & voiced stop spirantization
-        candidates.append(
-            (
-                ExecutableSoundRule(
-                    rule_id=next_rid(),
-                    rule_family=RuleFamily.LENITION,
-                    operation=RuleOperation.SUBSTITUTE,
-                    target_predicate=dict(STANDARD_NATURAL_CLASSES["VOICELESS_STOP"]),
-                    feature_delta={"voice": "+"},
-                    left_context_predicate={"syllabic": "+"},
-                    right_context_predicate={"syllabic": "+"},
-                    syllable_position="intervocalic",
-                    description="Intervocalic voicing of voiceless stops",
-                ),
-                0.35 if need_c_expansion else 0.18,
+    if family is RuleFamily.LENITION and include_natural_class:
+        vless_stops = [c for c in live_c if _fast_matches(c, STANDARD_NATURAL_CLASSES["VOICELESS_STOP"])]
+        if len(vless_stops) >= 2:
+            voicing_map = _resolve_series_delta_mapping(vless_stops, {"voice": "+"})
+            if len(voicing_map) >= 2:
+                s_mult_v = series_merger_multiplier(voicing_map, True)
+                if s_mult_v > 0.0:
+                    append_cand(
+                        ExecutableSoundRule(
+                            rule_id=next_rid(),
+                            rule_family=RuleFamily.LENITION,
+                            operation=RuleOperation.SUBSTITUTE,
+                            target_predicate=dict(STANDARD_NATURAL_CLASSES["VOICELESS_STOP"]),
+                            feature_delta={"voice": "+"},
+                            left_context_predicate={"syllabic": "+"},
+                            right_context_predicate={"syllabic": "+"},
+                            syllable_position="intervocalic",
+                            target_symbols=(),
+                            explicit_mapping=voicing_map,
+                            allow_nearest_fallback=False,
+                            description="Intervocalic voicing of voiceless stops",
+                        ),
+                        (0.35 if need_c_expansion else 0.18) * s_mult_v,
+                    )
+        voiced_stops = [c for c in live_c if _fast_matches(c, STANDARD_NATURAL_CLASSES["VOICED_STOP"])]
+        if len(voiced_stops) >= 2:
+            spir_map = _resolve_series_delta_mapping(
+                voiced_stops, {"continuant": "+", "delayed_release": "0"}
             )
-        )
-        candidates.append(
-            (
-                ExecutableSoundRule(
-                    rule_id=next_rid(),
-                    rule_family=RuleFamily.LENITION,
-                    operation=RuleOperation.SUBSTITUTE,
-                    target_predicate=dict(STANDARD_NATURAL_CLASSES["VOICED_STOP"]),
-                    feature_delta={"continuant": "+", "delayed_release": "0"},
-                    left_context_predicate={"syllabic": "+"},
-                    right_context_predicate={"syllabic": "+"},
-                    syllable_position="intervocalic",
-                    description="Intervocalic spirantization of voiced stops",
-                ),
-                0.30 if need_c_expansion else 0.16,
-            )
+            if len(spir_map) >= 2:
+                s_mult_sp = series_merger_multiplier(spir_map, True)
+                if s_mult_sp > 0.0:
+                    append_cand(
+                        ExecutableSoundRule(
+                            rule_id=next_rid(),
+                            rule_family=RuleFamily.LENITION,
+                            operation=RuleOperation.SUBSTITUTE,
+                            target_predicate=dict(STANDARD_NATURAL_CLASSES["VOICED_STOP"]),
+                            feature_delta={"continuant": "+", "delayed_release": "0"},
+                            left_context_predicate={"syllabic": "+"},
+                            right_context_predicate={"syllabic": "+"},
+                            syllable_position="intervocalic",
+                            target_symbols=(),
+                            explicit_mapping=spir_map,
+                            allow_nearest_fallback=False,
+                            description="Intervocalic spirantization of voiced stops",
+                        ),
+                        (0.30 if need_c_expansion else 0.16) * s_mult_sp,
+                    )
+
+    elif family is RuleFamily.PALATALIZATION and include_natural_class:
+        dorsal_pred: dict[str, FeatureValue] = {"syllabic": "-", "sonorant": "-", "dorsal": "+", "back": "+"}
+        dorsal_live = [c for c in live_c if _fast_matches(c, dorsal_pred)]
+        dorsal_map = _resolve_series_delta_mapping(dorsal_live, {"back": "0"})
+        if len(dorsal_map) >= 2:
+            s_mult_d = series_merger_multiplier(dorsal_map, True)
+            if s_mult_d > 0.0:
+                append_cand(
+                    ExecutableSoundRule(
+                        rule_id=next_rid(),
+                        rule_family=RuleFamily.PALATALIZATION,
+                        operation=RuleOperation.SUBSTITUTE,
+                        target_predicate=dict(STANDARD_NATURAL_CLASSES["DORSAL"]),
+                        feature_delta={"back": "0"},
+                        right_context_predicate={"syllabic": "+", "back": "-"},
+                        target_symbols=(),
+                        explicit_mapping=dorsal_map,
+                        allow_nearest_fallback=False,
+                        description="Velar palatalization before front vowels",
+                    ),
+                    0.35 * s_mult_d,
+                )
+        if has_palatal_no_affricate:
+            pal_stops = [c for c in live_c if c in ("tʲ", "dʲ", "kʲ", "gʲ", "c", "ɟ")]
+            aff_map: dict[str, str] = {}
+            for ps in pal_stops:
+                fv_ps = _fast_fv(ps)
+                aff_map[ps] = "dʒ" if fv_ps["voice"] == "+" else "tʃ"
+            if len(aff_map) >= 2:
+                s_mult_a = series_merger_multiplier(aff_map, False)
+                if s_mult_a > 0.0:
+                    append_cand(
+                        ExecutableSoundRule(
+                            rule_id=next_rid(),
+                            rule_family=RuleFamily.PALATALIZATION,
+                            operation=RuleOperation.SUBSTITUTE,
+                            target_predicate=dict(STANDARD_NATURAL_CLASSES["STOP"]),
+                            feature_delta={"delayed_release": "+", "strident": "+", "anterior": "-", "distributed": "+"},
+                            target_symbols=(),
+                            explicit_mapping=aff_map,
+                            allow_nearest_fallback=False,
+                            description="Palatalized stop affrication to postalveolar affricates",
+                        ),
+                        0.40 * s_mult_a,
+                    )
+        append_cand(
+            ExecutableSoundRule(
+                rule_id=next_rid(),
+                rule_family=RuleFamily.PALATALIZATION,
+                operation=RuleOperation.COALESCE,
+                target_predicate={"syllabic": "-", "coronal": "+", "anterior": "+"},
+                feature_delta={"high": "+", "back": "-"},
+                second_target_predicate={"syllabic": "-", "consonantal": "-", "sonorant": "+", "back": "-"},
+                second_target_symbols=("j",),
+                min_domain_slots_after=2,
+                description="Coronal + j palatal coalescence",
+            ),
+            0.25,
         )
 
-    elif family is RuleFamily.PALATALIZATION:
-        # Dorsal/coronal palatalization before front vowels + C + j > Cʲ coalescence
-        candidates.append(
-            (
-                ExecutableSoundRule(
-                    rule_id=next_rid(),
-                    rule_family=RuleFamily.PALATALIZATION,
-                    operation=RuleOperation.SUBSTITUTE,
-                    target_predicate={"syllabic": "-", "sonorant": "-", "dorsal": "+", "back": "+"},
-                    feature_delta={"back": "0"},
-                    right_context_predicate={"syllabic": "+", "back": "-"},
-                    description="Velar palatalization before front vowels",
-                ),
-                0.35,
-            )
-        )
-        candidates.append(
-            (
-                ExecutableSoundRule(
-                    rule_id=next_rid(),
-                    rule_family=RuleFamily.PALATALIZATION,
-                    operation=RuleOperation.COALESCE,
-                    target_predicate={"syllabic": "-", "coronal": "+", "anterior": "+"},
-                    feature_delta={"high": "+", "back": "-"},
-                    second_target_predicate={"syllabic": "-", "consonantal": "-", "sonorant": "+", "back": "-"},
-                    second_target_symbols=("j",),
-                    description="Coronal + j palatal coalescence",
-                ),
-                0.28,
-            )
-        )
-
-    elif family is RuleFamily.ASSIMILATION:
-        # Vowel harmony ([±back] or [±round]), vowel nasalization before N, or cluster metathesis
+    elif family is RuleFamily.ASSIMILATION and include_natural_class:
         h_feat: Literal["back", "round", "tense"] = "back" if rng.random() < 0.65 else "round"
         h_dir: Literal["progressive", "regressive"] = "progressive" if rng.random() < 0.7 else "regressive"
-        candidates.append(
-            (
-                ExecutableSoundRule(
-                    rule_id=next_rid(),
-                    rule_family=RuleFamily.ASSIMILATION,
-                    operation=RuleOperation.VOWEL_HARMONY,
-                    target_predicate={"syllabic": "+"},
-                    harmony_feature=h_feat,
-                    harmony_direction=h_dir,
-                    description=f"{h_dir.capitalize()} [{h_feat}] vowel harmony",
-                ),
-                0.35,
-            )
+        append_cand(
+            ExecutableSoundRule(
+                rule_id=next_rid(),
+                rule_family=RuleFamily.ASSIMILATION,
+                operation=RuleOperation.VOWEL_HARMONY,
+                target_predicate={"syllabic": "+"},
+                harmony_feature=h_feat,
+                harmony_direction=h_dir,
+                description=f"{h_dir.capitalize()} [{h_feat}] vowel harmony",
+            ),
+            0.30,
         )
-        candidates.append(
-            (
-                ExecutableSoundRule(
-                    rule_id=next_rid(),
-                    rule_family=RuleFamily.ASSIMILATION,
-                    operation=RuleOperation.SUBSTITUTE,
-                    target_predicate={"syllabic": "+", "nasal": "-"},
-                    feature_delta={"nasal": "+"},
-                    right_context_predicate={"syllabic": "-", "nasal": "+"},
-                    description="Regressive vowel nasalization before nasal consonant",
-                ),
-                0.35 if need_v_expansion else 0.18,
-            )
-        )
-        candidates.append(
-            (
-                ExecutableSoundRule(
-                    rule_id=next_rid(),
-                    rule_family=RuleFamily.ASSIMILATION,
-                    operation=RuleOperation.METATHESIS,
-                    target_predicate={"syllabic": "-", "sonorant": "-", "continuant": "-"},
-                    second_target_predicate={"syllabic": "-", "sonorant": "+", "consonantal": "+", "nasal": "-"},
-                    description="Stop-liquid adjacent metathesis",
-                ),
-                0.12,
-            )
+        oral_v = [v for v in live_v if _fast_fv(v)["nasal"] == "-"]
+        nas_map = _resolve_series_delta_mapping(oral_v, {"nasal": "+"})
+        if len(nas_map) >= 2:
+            s_mult_n = series_merger_multiplier(nas_map, True)
+            if s_mult_n > 0.0:
+                append_cand(
+                    ExecutableSoundRule(
+                        rule_id=next_rid(),
+                        rule_family=RuleFamily.ASSIMILATION,
+                        operation=RuleOperation.SUBSTITUTE,
+                        target_predicate=dict(STANDARD_NATURAL_CLASSES["VOWEL"]),
+                        feature_delta={"nasal": "+"},
+                        right_context_predicate={"syllabic": "-", "nasal": "+"},
+                        target_symbols=(),
+                        explicit_mapping=nas_map,
+                        allow_nearest_fallback=False,
+                        description="Regressive vowel nasalization before nasal consonant",
+                    ),
+                    (0.35 if need_v_expansion else 0.18) * s_mult_n,
+                )
+        append_cand(
+            ExecutableSoundRule(
+                rule_id=next_rid(),
+                rule_family=RuleFamily.ASSIMILATION,
+                operation=RuleOperation.METATHESIS,
+                target_predicate={"syllabic": "-", "sonorant": "-", "continuant": "-"},
+                second_target_predicate={"syllabic": "-", "sonorant": "+", "consonantal": "+", "nasal": "-"},
+                description="Stop-liquid adjacent metathesis",
+            ),
+            0.12,
         )
 
     elif family is RuleFamily.VOWEL_SHIFT:
-        # Vowel umlaut / fronting before front vowel, unstressed raising, or long-vowel breaking (SPLIT)
-        candidates.append(
-            (
-                ExecutableSoundRule(
-                    rule_id=next_rid(),
-                    rule_family=RuleFamily.VOWEL_SHIFT,
-                    operation=RuleOperation.SUBSTITUTE,
-                    target_predicate={"syllabic": "+", "back": "+", "low": "-"},
-                    feature_delta={"back": "-"},
-                    right_context_predicate={"syllabic": "-"},
-                    description="Back-vowel fronting",
-                ),
-                0.22 if need_v_expansion else 0.10,
-            )
-        )
-        long_vs = [v for v in live_v if get_feature_vector(v)["long"] == "+"]
-        if long_vs:
-            lv = long_vs[int(rng.integers(0, len(long_vs)))]
-            candidates.append(
-                (
+        if include_natural_class:
+            back_nonlow = [v for v in live_v if _fast_fv(v)["back"] == "+" and _fast_fv(v)["low"] == "-"]
+            front_map = _resolve_series_delta_mapping(back_nonlow, {"back": "-"})
+            if len(front_map) >= 2:
+                s_mult_f = series_merger_multiplier(front_map, True)
+                if s_mult_f > 0.0:
+                    append_cand(
+                        ExecutableSoundRule(
+                            rule_id=next_rid(),
+                            rule_family=RuleFamily.VOWEL_SHIFT,
+                            operation=RuleOperation.SUBSTITUTE,
+                            target_predicate=dict(STANDARD_NATURAL_CLASSES["BACK_VOWEL"]),
+                            feature_delta={"back": "-"},
+                            right_context_predicate={"syllabic": "-"},
+                            target_symbols=(),
+                            explicit_mapping=front_map,
+                            allow_nearest_fallback=False,
+                            description="Back-vowel fronting",
+                        ),
+                        (0.24 if need_v_expansion else 0.12) * s_mult_f,
+                    )
+            short_vs_nc = [v for v in live_v if _fast_fv(v)["long"] == "-"]
+            long_map = _resolve_series_delta_mapping(short_vs_nc, {"long": "+"})
+            if len(long_map) >= 2 and not near_max_inv:
+                s_mult_l = series_merger_multiplier(long_map, True)
+                if s_mult_l > 0.0:
+                    len_pos: SyllablePosition = "stressed" if allow_stress_tmpls else "word_final"
+                    append_cand(
+                        ExecutableSoundRule(
+                            rule_id=next_rid(),
+                            rule_family=RuleFamily.VOWEL_SHIFT,
+                            operation=RuleOperation.SUBSTITUTE,
+                            target_predicate=dict(STANDARD_NATURAL_CLASSES["VOWEL"]),
+                            feature_delta={"long": "+"},
+                            syllable_position=len_pos,
+                            target_symbols=(),
+                            explicit_mapping=long_map,
+                            allow_nearest_fallback=False,
+                            description=f"Conditioned natural-class vowel lengthening ({len_pos})",
+                        ),
+                        (0.35 if need_v_expansion else 0.14) * s_mult_l,
+                    )
+            mid_vs = [v for v in live_v if _fast_matches(v, STANDARD_NATURAL_CLASSES["MID_VOWEL"])]
+            raise_map = _resolve_series_delta_mapping(mid_vs, {"high": "+"})
+            if len(raise_map) >= 2:
+                s_mult_r = series_merger_multiplier(raise_map, True)
+                if s_mult_r > 0.0:
+                    append_cand(
+                        ExecutableSoundRule(
+                            rule_id=next_rid(),
+                            rule_family=RuleFamily.VOWEL_SHIFT,
+                            operation=RuleOperation.SUBSTITUTE,
+                            target_predicate=dict(STANDARD_NATURAL_CLASSES["MID_VOWEL"]),
+                            feature_delta={"high": "+"},
+                            syllable_position="unstressed" if allow_stress_tmpls else "word_final",
+                            target_symbols=(),
+                            explicit_mapping=raise_map,
+                            allow_nearest_fallback=False,
+                            description="Conditioned mid-vowel raising ($MID_VOWEL > [+high])",
+                        ),
+                        0.22 * s_mult_r,
+                    )
+        if include_single:
+            long_vs = [v for v in live_v if _fast_fv(v)["long"] == "+"]
+            if long_vs and allow_stress_tmpls:
+                lv = long_vs[int(rng.integers(0, len(long_vs)))]
+                append_cand(
                     ExecutableSoundRule(
                         rule_id=next_rid(),
                         rule_family=RuleFamily.VOWEL_SHIFT,
@@ -1983,14 +3172,11 @@ def _build_candidates_for_family(
                     ),
                     0.22,
                 )
-            )
-        # Conditioned vowel lengthening in stressed open/general syllable when vowels are low
-        if need_v_expansion:
-            short_vs = [v for v in live_v if get_feature_vector(v)["long"] == "-"]
-            if short_vs:
-                sv = short_vs[int(rng.integers(0, len(short_vs)))]
-                candidates.append(
-                    (
+            if need_v_expansion:
+                short_vs = [v for v in live_v if _fast_fv(v)["long"] == "-"]
+                if short_vs:
+                    sv = short_vs[int(rng.integers(0, len(short_vs)))]
+                    append_cand(
                         ExecutableSoundRule(
                             rule_id=next_rid(),
                             rule_family=RuleFamily.VOWEL_SHIFT,
@@ -1998,74 +3184,139 @@ def _build_candidates_for_family(
                             target_predicate=_minimal_predicate_for_symbol(sv),
                             feature_delta={"long": "+"},
                             target_symbols=(sv,),
-                            syllable_position="stressed",
-                            description=f"Stressed lengthening of {sv}",
+                            syllable_position="stressed" if allow_stress_tmpls else "word_final",
+                            description=f"Conditioned lengthening of {sv}",
                         ),
                         0.45,
                     )
+
+    elif family is RuleFamily.FORTITION and include_natural_class:
+        vless_stops = [c for c in live_c if _fast_matches(c, STANDARD_NATURAL_CLASSES["VOICELESS_STOP"])]
+        asp_map = _resolve_series_delta_mapping(vless_stops, {"spread_glottis": "+"})
+        if len(asp_map) >= 2:
+            s_mult_asp = series_merger_multiplier(asp_map, True)
+            if s_mult_asp > 0.0:
+                append_cand(
+                    ExecutableSoundRule(
+                        rule_id=next_rid(),
+                        rule_family=RuleFamily.FORTITION,
+                        operation=RuleOperation.SUBSTITUTE,
+                        target_predicate=dict(STANDARD_NATURAL_CLASSES["VOICELESS_STOP"]),
+                        feature_delta={"spread_glottis": "+"},
+                        syllable_position="word_initial",
+                        target_symbols=(),
+                        explicit_mapping=asp_map,
+                        allow_nearest_fallback=False,
+                        description="Word-initial aspiration of voiceless stops",
+                    ),
+                    (0.35 if need_c_expansion else 0.16) * s_mult_asp,
+                )
+        frics = [c for c in live_c if _fast_matches(c, STANDARD_NATURAL_CLASSES["FRICATIVE"])]
+        stop_map = _resolve_series_delta_mapping(frics, {"continuant": "-", "delayed_release": "-"})
+        if len(stop_map) >= 2:
+            s_mult_st = series_merger_multiplier(stop_map, True)
+            if s_mult_st > 0.0:
+                append_cand(
+                    ExecutableSoundRule(
+                        rule_id=next_rid(),
+                        rule_family=RuleFamily.FORTITION,
+                        operation=RuleOperation.SUBSTITUTE,
+                        target_predicate=dict(STANDARD_NATURAL_CLASSES["FRICATIVE"]),
+                        feature_delta={"continuant": "-", "delayed_release": "-"},
+                        syllable_position="word_initial",
+                        target_symbols=(),
+                        explicit_mapping=stop_map,
+                        allow_nearest_fallback=False,
+                        description="Word-initial fortition of fricatives to stops",
+                    ),
+                    0.18 * s_mult_st,
                 )
 
-    elif family is RuleFamily.FORTITION:
-        candidates.append(
-            (
-                ExecutableSoundRule(
-                    rule_id=next_rid(),
-                    rule_family=RuleFamily.FORTITION,
-                    operation=RuleOperation.SUBSTITUTE,
-                    target_predicate=dict(STANDARD_NATURAL_CLASSES["VOICELESS_STOP"]),
-                    feature_delta={"spread_glottis": "+"},
-                    syllable_position="word_initial",
-                    description="Word-initial aspiration of voiceless stops",
-                ),
-                0.35 if need_c_expansion else 0.16,
-            )
-        )
-        candidates.append(
-            (
-                ExecutableSoundRule(
-                    rule_id=next_rid(),
-                    rule_family=RuleFamily.FORTITION,
-                    operation=RuleOperation.SUBSTITUTE,
-                    target_predicate=dict(STANDARD_NATURAL_CLASSES["FRICATIVE"]),
-                    feature_delta={"continuant": "-", "delayed_release": "-"},
-                    syllable_position="word_initial",
-                    description="Word-initial fortition of fricatives to stops",
-                ),
-                0.18,
-            )
-        )
-
     elif family is RuleFamily.MERGER_SPLIT:
-        # Conditioned allophonic split (novel phoneme creation) or breaking
-        for seg in live_c[:6]:
-            fv = get_feature_vector(seg)
-            if fv["sonorant"] == "-" and fv["continuant"] == "-" and fv["spread_glottis"] == "-":
-                asp = apply_feature_delta(seg, {"spread_glottis": "+"}, allow_nearest_fallback=False)
-                if asp is not None and asp not in inventory.segment_set:
-                    candidates.append(
-                        (
-                            ExecutableSoundRule(
-                                rule_id=next_rid(),
-                                rule_family=RuleFamily.MERGER_SPLIT,
-                                operation=RuleOperation.SUBSTITUTE,
-                                target_predicate=_minimal_predicate_for_symbol(seg),
-                                feature_delta={"spread_glottis": "+"},
-                                target_symbols=(seg,),
-                                explicit_mapping={seg: asp},
-                                syllable_position="word_initial",
-                                description=f"Conditioned split {seg} > {asp} / #_",
-                            ),
-                            0.35,
-                        )
+        if include_natural_class and not near_max_inv:
+            # Conditioned natural-class allophonic splits (novel series creation).
+            plain_vless_stops = [
+                c
+                for c in live_c
+                if _fast_matches(c, STANDARD_NATURAL_CLASSES["VOICELESS_STOP"])
+                and _fast_fv(c)["spread_glottis"] == "-"
+            ]
+            asp_split_map = {
+                k: v
+                for k, v in _resolve_series_delta_mapping(plain_vless_stops, {"spread_glottis": "+"}).items()
+                if v not in inventory.segment_set
+            }
+            if len(asp_split_map) >= 2:
+                s_mult_as = series_merger_multiplier(asp_split_map, True)
+                if s_mult_as > 0.0:
+                    append_cand(
+                        ExecutableSoundRule(
+                            rule_id=next_rid(),
+                            rule_family=RuleFamily.MERGER_SPLIT,
+                            operation=RuleOperation.SUBSTITUTE,
+                            target_predicate=dict(STANDARD_NATURAL_CLASSES["VOICELESS_STOP"]),
+                            feature_delta={"spread_glottis": "+"},
+                            syllable_position="word_initial",
+                            target_symbols=(),
+                            explicit_mapping=asp_split_map,
+                            allow_nearest_fallback=False,
+                            description="Conditioned series split $VOICELESS_STOP > [+spread_glottis] / # _",
+                        ),
+                        0.35 * s_mult_as,
                     )
-        # 1-to-2 breaking of a palatalized/labialized consonant or vowel
-        mod_c = [c for c in live_c if get_feature_vector(c)["round"] == "+" and c not in ("w", "ɥ")]
-        if mod_c:
-            mc = mod_c[0]
-            base_c = apply_feature_delta(mc, {"round": "-"}, allow_nearest_fallback=False)
-            if base_c is not None:
-                candidates.append(
-                    (
+            short_vs_sp = [v for v in live_v if _fast_fv(v)["long"] == "-"]
+            long_split_map = {
+                k: v
+                for k, v in _resolve_series_delta_mapping(short_vs_sp, {"long": "+"}).items()
+                if v not in inventory.segment_set
+            }
+            if len(long_split_map) >= 2:
+                s_mult_ls = series_merger_multiplier(long_split_map, True)
+                if s_mult_ls > 0.0:
+                    sp_pos: SyllablePosition = "stressed" if allow_stress_tmpls else "word_final"
+                    append_cand(
+                        ExecutableSoundRule(
+                            rule_id=next_rid(),
+                            rule_family=RuleFamily.MERGER_SPLIT,
+                            operation=RuleOperation.SUBSTITUTE,
+                            target_predicate=dict(STANDARD_NATURAL_CLASSES["VOWEL"]),
+                            feature_delta={"long": "+"},
+                            syllable_position=sp_pos,
+                            target_symbols=(),
+                            explicit_mapping=long_split_map,
+                            allow_nearest_fallback=False,
+                            description=f"Conditioned vowel length split $VOWEL > $LONG_VOWEL ({sp_pos})",
+                        ),
+                        0.30 * s_mult_ls,
+                    )
+        if include_single:
+            for seg in live_c[:6]:
+                fv = _fast_fv(seg)
+                if fv["sonorant"] == "-" and fv["continuant"] == "-" and fv["spread_glottis"] == "-":
+                    asp = apply_feature_delta(seg, {"spread_glottis": "+"}, allow_nearest_fallback=False)
+                    if asp is not None and asp not in inventory.segment_set:
+                        m_sp = merger_weight_multiplier(seg, asp, True)
+                        if m_sp > 0.0:
+                            append_cand(
+                                ExecutableSoundRule(
+                                    rule_id=next_rid(),
+                                    rule_family=RuleFamily.MERGER_SPLIT,
+                                    operation=RuleOperation.SUBSTITUTE,
+                                    target_predicate=_minimal_predicate_for_symbol(seg),
+                                    feature_delta={"spread_glottis": "+"},
+                                    target_symbols=(seg,),
+                                    explicit_mapping={seg: asp},
+                                    syllable_position="word_initial",
+                                    description=f"Conditioned split {seg} > {asp} / #_",
+                                ),
+                                0.35 * m_sp,
+                            )
+            mod_c = [c for c in live_c if _fast_fv(c)["round"] == "+" and c not in ("w", "ɥ")]
+            if mod_c:
+                mc = mod_c[0]
+                base_c = apply_feature_delta(mc, {"round": "-"}, allow_nearest_fallback=False)
+                if base_c is not None:
+                    append_cand(
                         ExecutableSoundRule(
                             rule_id=next_rid(),
                             rule_family=RuleFamily.MERGER_SPLIT,
@@ -2077,7 +3328,6 @@ def _build_candidates_for_family(
                         ),
                         0.25,
                     )
-                )
 
     return candidates
 
@@ -2089,53 +3339,181 @@ def _build_martinet_push_chain_escape(
     rng: np.random.Generator,
     rule_id: str,
 ) -> ExecutableSoundRule | None:
-    """If ``incoming_rule`` maps ``X -> Y`` with ``Y`` already in ``inventory``, propose ``Y -> Z`` first."""
+    """Propose an escape rule ``Y -> Z`` (singleton OR multi-segment series) preceding ``X -> Y``."""
     if incoming_rule.operation is not RuleOperation.SUBSTITUTE:
         return None
-    if len(incoming_rule.explicit_mapping) != 1:
-        return None
-    src, dst = next(iter(incoming_rule.explicit_mapping.items()))
-    if dst not in inventory.segment_set:
-        return None
 
-    # Find an escape transition Y -> Z preferring Z NOT already in inventory (avoids merger!).
-    seg_trans = priors.diachronica.segment_transitions.get(dst, {})
-    same_syllabic = get_feature_vector(dst)["syllabic"]
-    escapes: list[tuple[str, float]] = []
-    for cand_z, entry in seg_trans.items():
-        if cand_z in (src, dst) or not is_known_bipa_segment(cand_z):
-            continue
-        if get_feature_vector(cand_z)["syllabic"] != same_syllabic:
-            continue
-        novel_bonus = 3.5 if cand_z not in inventory.segment_set else 0.4
-        escapes.append((cand_z, max(1e-4, float(entry.exposure_normalized_weight)) * novel_bonus))
-
-    chosen_z: str | None = None
-    if escapes:
-        weights = np.array([w for _, w in escapes], dtype=float)
-        probs = weights / weights.sum()
-        chosen_z = escapes[int(rng.choice(len(escapes), p=probs))][0]
+    in_map: dict[str, str]
+    if incoming_rule.explicit_mapping:
+        in_map = dict(incoming_rule.explicit_mapping)
+    elif incoming_rule.feature_delta:
+        in_map = {}
+        for sym in inventory.all_segments:
+            if not _matches_target(sym, incoming_rule.target_predicate, incoming_rule.target_symbols):
+                continue
+            out = _resolve_substitute_symbol(sym, incoming_rule)
+            if out is not None and out != sym:
+                in_map[sym] = out
     else:
-        # Feature-algebraic push in the same direction (e.g. b -> β or p -> f or e -> i).
-        pushed = apply_feature_delta(dst, incoming_rule.feature_delta, allow_nearest_fallback=False)
-        if pushed is not None and pushed not in (src, dst):
-            chosen_z = pushed
-
-    if chosen_z is None:
         return None
+
+    if not in_map:
+        return None
+
+    # --- Case 1: Singleton Martinet Push-Chain (X -> Y preceded by Y -> Z) ---
+    if len(in_map) == 1:
+        src, dst = next(iter(in_map.items()))
+        if dst not in inventory.segment_set:
+            return None
+
+        seg_trans = priors.diachronica.segment_transitions.get(dst, {})
+        same_syllabic = _fast_fv(dst)["syllabic"]
+        escapes: list[tuple[str, float]] = []
+        for cand_z, entry in seg_trans.items():
+            if cand_z in (src, dst) or not is_known_bipa_segment(cand_z):
+                continue
+            if _fast_fv(cand_z)["syllabic"] != same_syllabic:
+                continue
+            novel_bonus = 3.5 if cand_z not in inventory.segment_set else 0.4
+            escapes.append((cand_z, max(1e-4, float(entry.exposure_normalized_weight)) * novel_bonus))
+
+        chosen_z: str | None = None
+        if escapes:
+            weights = np.array([w for _, w in escapes], dtype=float)
+            probs = weights / weights.sum()
+            chosen_z = escapes[int(rng.choice(len(escapes), p=probs))][0]
+        else:
+            pushed = apply_feature_delta(dst, incoming_rule.feature_delta, allow_nearest_fallback=False)
+            if pushed is not None and pushed not in (src, dst):
+                chosen_z = pushed
+
+        if chosen_z is None:
+            return None
+
+        return ExecutableSoundRule(
+            rule_id=rule_id,
+            rule_family=incoming_rule.rule_family,
+            operation=RuleOperation.SUBSTITUTE,
+            target_predicate=_minimal_predicate_for_symbol(dst),
+            feature_delta=_feature_delta_between(dst, chosen_z),
+            left_context_predicate=dict(incoming_rule.left_context_predicate),
+            right_context_predicate=dict(incoming_rule.right_context_predicate),
+            syllable_position=incoming_rule.syllable_position,
+            target_symbols=(dst,),
+            explicit_mapping={dst: chosen_z},
+            description=f"Martinet push-chain escape {dst} > {chosen_z} (preceding {src} > {dst})",
+        )
+
+    # --- Case 2: Concerted Multi-Segment Series Push-Chain (C_1 -> C_2 preceded by C_2 -> C_3) ---
+    colliding_dsts = sorted(
+        {dst for src, dst in in_map.items() if dst != src and dst in inventory.segment_set}
+    )
+    if len(colliding_dsts) < 2:
+        return None
+
+    in_srcs = set(in_map.keys())
+    same_syllabic = _fast_fv(colliding_dsts[0])["syllabic"]
+    colliding_dsts = [y for y in colliding_dsts if _fast_fv(y)["syllabic"] == same_syllabic]
+    if len(colliding_dsts) < 2:
+        return None
+
+    # Find the tightest natural class covering >= 2 colliding destinations.
+    esc_cls_id: str | None = None
+    for cls_id in _LIFT_CLASS_ORDER:
+        bundle = STANDARD_NATURAL_CLASSES[cls_id]
+        covered = [y for y in colliding_dsts if _fast_matches(y, bundle)]
+        if len(covered) >= 2 and len(covered) == len(colliding_dsts):
+            esc_cls_id = cls_id
+            break
+    if esc_cls_id is None:
+        for cls_id in _LIFT_CLASS_ORDER:
+            bundle = STANDARD_NATURAL_CLASSES[cls_id]
+            covered = [y for y in colliding_dsts if _fast_matches(y, bundle)]
+            if len(covered) >= 2:
+                esc_cls_id = cls_id
+                colliding_dsts = covered
+                break
+    if esc_cls_id is None:
+        return None
+
+    # Gather candidate escape feature deltas from natural-class priors, empirical transitions, & chain pushes.
+    candidate_deltas: list[tuple[dict[str, FeatureValue], float]] = []
+    nct_by_fam = _natural_class_transitions_by_family(priors)
+    for fam_entries in nct_by_fam.values():
+        for nct_entry in fam_entries:
+            if (
+                nct_entry.operation == "substitute"
+                and nct_entry.source_class_id == esc_cls_id
+                and nct_entry.feature_delta
+            ):
+                candidate_deltas.append((dict(nct_entry.feature_delta), float(nct_entry.weight) * 10.0))
+
+    anchor_y = colliding_dsts[0]
+    for cand_z, t_entry in priors.diachronica.segment_transitions.get(anchor_y, {}).items():
+        if cand_z in in_srcs or cand_z in colliding_dsts or not is_known_bipa_segment(cand_z):
+            continue
+        if _fast_fv(cand_z)["syllabic"] != same_syllabic:
+            continue
+        d_emp = _feature_delta_between(anchor_y, cand_z)
+        if d_emp:
+            candidate_deltas.append((d_emp, max(1e-4, float(t_entry.exposure_normalized_weight))))
+
+    # Canonical phonetic chain pushes (consonants: spirantization/aspiration; vowels: height/length shift).
+    fallback_deltas: tuple[dict[str, FeatureValue], ...] = (
+        (
+            {"high": "+"},
+            {"long": "+"},
+            {"back": "-"},
+            dict(incoming_rule.feature_delta),
+        )
+        if same_syllabic == "+"
+        else (
+            {"continuant": "+", "delayed_release": "0"},
+            {"spread_glottis": "+"},
+            dict(incoming_rule.feature_delta),
+        )
+    )
+    for fallback_delta in fallback_deltas:
+        if fallback_delta:
+            candidate_deltas.append((fallback_delta, 0.25))
+
+    scored_escapes: list[tuple[dict[str, FeatureValue], dict[str, str], float]] = []
+    seen_maps: set[tuple[tuple[str, str], ...]] = set()
+    for delta, base_w in candidate_deltas:
+        esc_map = _resolve_series_delta_mapping(colliding_dsts, delta)
+        # Filter out escapes that loop back into C_1 sources or fail to move >= 2 colliding targets.
+        esc_map = {y: z for y, z in esc_map.items() if z not in in_srcs and z not in colliding_dsts}
+        if len(esc_map) < 2 or len(set(esc_map.values())) < 2:
+            continue
+        m_key = tuple(sorted(esc_map.items()))
+        if m_key in seen_maps:
+            continue
+        seen_maps.add(m_key)
+        novel_frac = sum(1 for z in esc_map.values() if z not in inventory.segment_set) / len(esc_map)
+        score = max(1e-4, base_w) * (0.5 + 3.0 * novel_frac) * (len(esc_map) / len(colliding_dsts))
+        scored_escapes.append((delta, esc_map, score))
+
+    if not scored_escapes:
+        return None
+
+    w_esc = np.array([s for _, _, s in scored_escapes], dtype=float)
+    p_esc = w_esc / w_esc.sum()
+    chosen_delta, chosen_map, _ = scored_escapes[int(rng.choice(len(scored_escapes), p=p_esc))]
+    preview = ", ".join(f"{k}>{v}" for k, v in list(chosen_map.items())[:4])
 
     return ExecutableSoundRule(
         rule_id=rule_id,
         rule_family=incoming_rule.rule_family,
         operation=RuleOperation.SUBSTITUTE,
-        target_predicate=_minimal_predicate_for_symbol(dst),
-        feature_delta=_feature_delta_between(dst, chosen_z),
+        target_predicate=dict(STANDARD_NATURAL_CLASSES[esc_cls_id]),
+        feature_delta=dict(chosen_delta),
         left_context_predicate=dict(incoming_rule.left_context_predicate),
         right_context_predicate=dict(incoming_rule.right_context_predicate),
         syllable_position=incoming_rule.syllable_position,
-        target_symbols=(dst,),
-        explicit_mapping={dst: chosen_z},
-        description=f"Martinet push-chain escape {dst} > {chosen_z} (preceding {src} > {dst})",
+        target_symbols=(),
+        explicit_mapping=chosen_map,
+        allow_nearest_fallback=False,
+        description=f"Martinet series push-chain escape ${esc_cls_id} ({preview})",
     )
 
 
@@ -2156,16 +3534,19 @@ def sample_next_sound_rule(
 
     Integrates:
     - Per-family Dirichlet propensities + *Index Diachronica* cascade step-ordering matrix,
-    - Exposure-normalized canonical BIPA transition weights + feature-algebraic fallbacks,
-    - Wedel functional-load merger damping,
-    - Hard PHOIBLE inventory homeostasis (zero consonant/vowel collapse), and
-    - Martinet push-chain triggering at ``config.phonology.chain_shift_probability``.
+    - Layer-2 live state-conditioned physics (stress gate, palatalization->affrication, feature-economy gaps),
+    - ~45%/55% concerted natural-class vs. single-phoneme granularity (compiled priors + runtime feature-lift),
+    - Uniqueness-point redundant-tail weighting & stratified logistic length homeostasis around ``L_target``,
+    - Wedel functional-load merger damping, hard PHOIBLE inventory homeostasis, and
+    - Singleton and series-level Martinet push-chain triggering at ``config.phonology.chain_shift_probability``.
     """
     gram = grammar if grammar is not None else SyllabificationGrammar()
     p_cfg = config.phonology
     min_c = p_cfg.homeostasis_min_consonants
     min_v = p_cfg.homeostasis_min_vowels
     max_inv = p_cfg.homeostasis_max_inventory
+    target_len = float(p_cfg.target_word_length_segments)
+    p_natural_class = float(p_cfg.natural_class_rule_probability)
 
     need_c_expansion = len(inventory.consonants) <= min_c + 2
     need_v_expansion = len(inventory.vowels) <= min_v + 1
@@ -2173,7 +3554,7 @@ def sample_next_sound_rule(
     mean_word_len = (
         float(np.mean([len(f.slots) for f in forms]))
         if forms
-        else 5.0
+        else target_len
     )
 
     # 1. Compute rule-family distribution blending Dirichlet theta_fam & Markov cascade transition matrix.
@@ -2183,22 +3564,17 @@ def sample_next_sound_rule(
     else:
         markov_row = cstm.get("transitions", {}).get(prev_rule_family.value, {})
 
+    de_length_mult = _deletion_epenthesis_family_multiplier(mean_word_len, target_len=target_len)
     fam_weights: list[float] = []
     for fam in _ORDERED_RULE_FAMILIES:
         theta_f = max(1e-4, float(family_propensities.get(fam, 0.125)))
         markov_f = max(1e-4, float(markov_row.get(fam.value, 0.125)))
-        w = 0.65 * theta_f + 0.35 * markov_f
+        w = 0.60 * theta_f + 0.40 * markov_f
         if fam is RuleFamily.PROSODY_TONOGENESIS:
-            if (
-                config.prosody_tone.tonogenesis_probability <= 0.0
-                and config.prosody_tone.registrogenesis_probability <= 0.0
-                and not inventory.is_tonal
-            ):
-                w = 0.0
-            elif not inventory.has_laryngeal_codas and not inventory.has_voiced_stops:
-                w = 0.0
-        if fam is RuleFamily.DELETION_EPENTHESIS and (need_c_expansion or need_v_expansion) and mean_word_len < 3.0:
-            w *= 0.5
+            # Decommissioned from rule cascade: unified prosody CTMC governs all tone transitions.
+            w = 0.0
+        elif fam is RuleFamily.DELETION_EPENTHESIS:
+            w *= de_length_mult
         if fam in (RuleFamily.PALATALIZATION, RuleFamily.MERGER_SPLIT, RuleFamily.FORTITION) and need_c_expansion:
             w *= 1.8
         if fam in (RuleFamily.VOWEL_SHIFT, RuleFamily.ASSIMILATION) and need_v_expansion:
@@ -2207,21 +3583,76 @@ def sample_next_sound_rule(
 
     fam_arr = np.array(fam_weights, dtype=float)
     if fam_arr.sum() <= 0.0:
-        fam_arr = np.ones(len(_ORDERED_RULE_FAMILIES), dtype=float)
+        fam_arr = np.array(
+            [0.0 if f is RuleFamily.PROSODY_TONOGENESIS else 1.0 for f in _ORDERED_RULE_FAMILIES],
+            dtype=float,
+        )
     fam_probs = fam_arr / fam_arr.sum()
 
-    # Precompute attested consonants & vowels once for all candidate homeostasis checks in this step.
+    # Precompute attested consonants, vowels, unique surfaces, UP tails, and structural state once per step.
     pre_c_set: set[str] = set()
     pre_v_set: set[str] = set()
+    unique_words_dict: dict[tuple[str, ...], None] = {}
     for f in forms:
+        w_syms: list[str] = []
         for s in f.slots:
             sym = _fast_canon(s.symbol)
+            w_syms.append(sym)
             if _fast_fv(sym)["syllabic"] == "+":
                 pre_v_set.add(sym)
             else:
                 pre_c_set.add(sym)
+        unique_words_dict[tuple(w_syms)] = None
+
     pre_c_frozen = frozenset(pre_c_set)
     pre_v_frozen = frozenset(pre_v_set)
+    unique_words = list(unique_words_dict.keys())
+    pre_unique_count = len(unique_words)
+    up_tails = _compute_uniqueness_point_tails(unique_words)
+    live_c = sorted(inventory.consonant_set & pre_c_frozen) or list(inventory.consonants)
+    live_v = sorted(inventory.vowel_set & pre_v_frozen) or list(inventory.vowels)
+    gap_segments = _compute_series_gap_segments((*live_c, *live_v))
+    live_c_set = set(live_c)
+    has_palatal_no_affricate = (
+        any(("ʲ" in sym or sym in ("c", "ɟ")) for sym in live_c_set)
+        and not bool(live_c_set & _POSTALVEOLAR_AFFRICATES)
+    )
+
+    def _screen_pool(
+        pool_cands: list[tuple[ExecutableSoundRule, float]],
+        max_screen: int = 6,
+    ) -> tuple[list[tuple[ExecutableSoundRule, float]], list[tuple[ExecutableSoundRule, float]]]:
+        if not pool_cands:
+            return [], []
+        if len(pool_cands) > max_screen:
+            w_all = np.array([max(1e-6, w) for _, w in pool_cands], dtype=float)
+            p_all = w_all / w_all.sum()
+            pick_idx = rng.choice(len(pool_cands), size=max_screen, replace=False, p=p_all)
+            screened = [pool_cands[int(i)] for i in pick_idx]
+        else:
+            screened = pool_cands
+
+        v_active: list[tuple[ExecutableSoundRule, float]] = []
+        v_any: list[tuple[ExecutableSoundRule, float]] = []
+        for cand_rule, cand_w in screened:
+            ok, affected, _, _, info_w = _evaluate_candidate_homeostasis_and_info(
+                cand_rule,
+                inventory,
+                forms,
+                config,
+                gram,
+                pre_c=pre_c_frozen,
+                pre_v=pre_v_frozen,
+                pre_unique_count=pre_unique_count,
+                up_tails=up_tails,
+            )
+            if not ok:
+                continue
+            eff_w = max(1e-6, cand_w * info_w)
+            v_any.append((cand_rule, eff_w))
+            if affected > 0:
+                v_active.append((cand_rule, eff_w))
+        return v_active, v_any
 
     # Try up to 5 sampled families in priority order until a homeostasis-safe, active rule is found.
     tried_families: set[RuleFamily] = set()
@@ -2231,54 +3662,120 @@ def sample_next_sound_rule(
         if attempt < 3:
             chosen_fam = _ORDERED_RULE_FAMILIES[int(rng.choice(len(_ORDERED_RULE_FAMILIES), p=fam_probs))]
         else:
-            remaining = [f for f in _ORDERED_RULE_FAMILIES if f not in tried_families]
+            remaining = [
+                f
+                for f in _ORDERED_RULE_FAMILIES
+                if f not in tried_families and f is not RuleFamily.PROSODY_TONOGENESIS
+            ]
             chosen_fam = remaining[0] if remaining else RuleFamily.LENITION
         tried_families.add(chosen_fam)
 
-        raw_cands = _build_candidates_for_family(
-            chosen_fam,
-            inventory,
-            forms,
-            config,
-            priors,
-            rng,
-            f"{rule_id_base}_{attempt}",
-            need_c_expansion=need_c_expansion,
-            need_v_expansion=need_v_expansion,
-            near_max_inv=near_max_inv,
-            mean_word_len=mean_word_len,
-        )
-        if not raw_cands:
-            continue
-
-        # Subsample up to 6 weighted candidates for fast homeostasis + activity screening.
-        if len(raw_cands) > 6:
-            w_all = np.array([max(1e-6, w) for _, w in raw_cands], dtype=float)
-            p_all = w_all / w_all.sum()
-            pick_idx = rng.choice(len(raw_cands), size=6, replace=False, p=p_all)
-            screened_pool = [raw_cands[int(i)] for i in pick_idx]
-        else:
-            screened_pool = raw_cands
-
         valid_active: list[tuple[ExecutableSoundRule, float]] = []
         valid_any: list[tuple[ExecutableSoundRule, float]] = []
-        for cand_rule, cand_w in screened_pool:
-            ok, affected, _, _ = _check_homeostasis_and_activity(
-                cand_rule,
-                inventory,
-                forms,
-                config,
-                gram,
-                pre_c=pre_c_frozen,
-                pre_v=pre_v_frozen,
-            )
-            if not ok:
-                continue
-            valid_any.append((cand_rule, cand_w))
-            if affected > 0:
-                valid_active.append((cand_rule, cand_w))
-                if len(valid_active) >= 3:
+
+        if chosen_fam is RuleFamily.DELETION_EPENTHESIS:
+            # Two-stage stratified sub-mechanism draw driven by sigma_long(mean_word_len).
+            sub_weights = _deletion_epenthesis_submechanism_weights(mean_word_len, target_len=target_len)
+            sub_names: list[Literal["delete", "comp_len", "coalesce", "epenthesis"]] = [
+                "delete",
+                "comp_len",
+                "coalesce",
+                "epenthesis",
+            ]
+            sw_arr = np.array([max(1e-6, sub_weights[n]) for n in sub_names], dtype=float)
+            sw_probs = sw_arr / sw_arr.sum()
+            sub_order_idx = rng.choice(len(sub_names), size=len(sub_names), replace=False, p=sw_probs)
+
+            for sub_idx in sub_order_idx:
+                sub_mech = sub_names[int(sub_idx)]
+                if sub_mech == "delete":
+                    want_cls = bool(rng.random() < p_natural_class)
+                    gran_order: tuple[Literal["natural_class", "single"], ...] = (
+                        ("natural_class", "single") if want_cls else ("single", "natural_class")
+                    )
+                    for g_mode in gran_order:
+                        sub_cands = _build_candidates_for_family(
+                            chosen_fam,
+                            inventory,
+                            forms,
+                            config,
+                            priors,
+                            rng,
+                            f"{rule_id_base}_{attempt}_{sub_mech}_{g_mode}",
+                            need_c_expansion=need_c_expansion,
+                            need_v_expansion=need_v_expansion,
+                            near_max_inv=near_max_inv,
+                            mean_word_len=mean_word_len,
+                            granularity=g_mode,
+                            de_submechanism="delete",
+                            unique_words=unique_words,
+                            live_c_pre=live_c,
+                            live_v_pre=live_v,
+                            gap_segments=gap_segments,
+                            has_palatal_no_affricate=has_palatal_no_affricate,
+                        )
+                        va, vany = _screen_pool(sub_cands, max_screen=6)
+                        if va:
+                            valid_active = va
+                            break
+                        valid_any.extend(vany)
+                else:
+                    sub_cands = _build_candidates_for_family(
+                        chosen_fam,
+                        inventory,
+                        forms,
+                        config,
+                        priors,
+                        rng,
+                        f"{rule_id_base}_{attempt}_{sub_mech}",
+                        need_c_expansion=need_c_expansion,
+                        need_v_expansion=need_v_expansion,
+                        near_max_inv=near_max_inv,
+                        mean_word_len=mean_word_len,
+                        granularity="all",
+                        de_submechanism=sub_mech,
+                        unique_words=unique_words,
+                        live_c_pre=live_c,
+                        live_v_pre=live_v,
+                        gap_segments=gap_segments,
+                        has_palatal_no_affricate=has_palatal_no_affricate,
+                    )
+                    va, vany = _screen_pool(sub_cands, max_screen=4)
+                    if va:
+                        valid_active = va
+                    else:
+                        valid_any.extend(vany)
+                if valid_active:
                     break
+        else:
+            # Two-stage granularity draw targeting config.phonology.natural_class_rule_probability (45%/55%).
+            want_cls = bool(rng.random() < p_natural_class)
+            gran_order = ("natural_class", "single") if want_cls else ("single", "natural_class")
+            for g_mode in gran_order:
+                raw_cands = _build_candidates_for_family(
+                    chosen_fam,
+                    inventory,
+                    forms,
+                    config,
+                    priors,
+                    rng,
+                    f"{rule_id_base}_{attempt}_{g_mode}",
+                    need_c_expansion=need_c_expansion,
+                    need_v_expansion=need_v_expansion,
+                    near_max_inv=near_max_inv,
+                    mean_word_len=mean_word_len,
+                    granularity=g_mode,
+                    unique_words=unique_words,
+                    live_c_pre=live_c,
+                    live_v_pre=live_v,
+                    gap_segments=gap_segments,
+                    has_palatal_no_affricate=has_palatal_no_affricate,
+                )
+                va, vany = _screen_pool(raw_cands, max_screen=6)
+                if va:
+                    valid_active = va
+                    break
+                valid_any.extend(vany)
 
         chosen_pool = valid_active if valid_active else valid_any
         if not chosen_pool:
@@ -2287,7 +3784,7 @@ def sample_next_sound_rule(
         w_valid = np.array([max(1e-6, w) for _, w in chosen_pool], dtype=float)
         p_valid = w_valid / w_valid.sum()
         selected_rule = chosen_pool[int(rng.choice(len(chosen_pool), p=p_valid))][0]
-        # Give clean deterministic rule_id.
+        # Give clean deterministic rule_id, preserving all form-local minimality & length gates.
         selected_rule = ExecutableSoundRule(
             rule_id=rule_id_base,
             rule_family=selected_rule.rule_family,
@@ -2309,10 +3806,13 @@ def sample_next_sound_rule(
             aspirate_devoiced=selected_rule.aspirate_devoiced,
             allow_nearest_fallback=selected_rule.allow_nearest_fallback,
             respect_compound_boundary=selected_rule.respect_compound_boundary,
+            min_domain_slots_after=selected_rule.min_domain_slots_after,
+            min_domain_syllables_before=selected_rule.min_domain_syllables_before,
+            max_domain_slots_before=selected_rule.max_domain_slots_before,
             description=selected_rule.description,
         )
 
-        # Check for Martinet push-chain (Y -> Z ordered BEFORE X -> Y).
+        # Check for Martinet push-chain (Y -> Z ordered BEFORE X -> Y, singleton or series).
         if float(rng.random()) < float(p_cfg.chain_shift_probability):
             escape_rule = _build_martinet_push_chain_escape(
                 selected_rule,
@@ -2364,6 +3864,12 @@ def sample_next_sound_rule(
                             is_tonal=inventory.is_tonal,
                             tone_categories=inventory.tone_categories,
                             tone_realization_map=inventory.copy_tone_map(),
+                            tone_regime=inventory.tone_regime,
+                            tone_domain=inventory.tone_domain,
+                            affix_tone_policy=inventory.affix_tone_policy,
+                            sandhi_regime=inventory.sandhi_regime,
+                            checked_tone_categories=inventory.checked_tone_categories,
+                            checked_opening_map=dict(inventory.checked_opening_map),
                         )
                         ok_seq, _, _, _ = _check_homeostasis_and_activity(
                             selected_rule,
@@ -2381,8 +3887,9 @@ def sample_next_sound_rule(
 
         return (selected_rule,)
 
-    # Guaranteed safe fallback: conditioned non-collapsing allophonic rule (e.g. stressed vowel lengthening).
+    # Guaranteed safe fallback: conditioned non-collapsing allophonic rule.
     fallback_v = inventory.vowels[0]
+    fb_pos: SyllablePosition = "word_final" if config.prosody_tone.stress_system == "none" else "stressed"
     return (
         ExecutableSoundRule(
             rule_id=rule_id_base,
@@ -2391,8 +3898,8 @@ def sample_next_sound_rule(
             target_predicate=_minimal_predicate_for_symbol(fallback_v),
             feature_delta={"long": "+"},
             target_symbols=(fallback_v,),
-            syllable_position="stressed",
-            description=f"Homeostasis-safe stressed lengthening of {fallback_v}",
+            syllable_position=fb_pos,
+            description=f"Homeostasis-safe {fb_pos} lengthening of {fallback_v}",
         ),
     )
 
@@ -2877,6 +4384,7 @@ __all__ = [
     "apply_rule_to_form",
     "compile_phoneme_classes_file",
     "compile_rule_dsl_projection",
+    "drift_clade_rule_propensities",
     "sample_family_rule_propensities",
     "sample_next_sound_rule",
     "to_chronological_rule_truth",

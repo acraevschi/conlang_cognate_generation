@@ -291,12 +291,16 @@ def test_sample_proto_inventory_bounds_priors_and_tonal_configs() -> None:
         assert cfg.phonology.vowel_inventory_min <= len(inv_a.vowels) <= cfg.phonology.vowel_inventory_max
         assert inv_a.is_tonal is False
 
-    # Tonal Sinosphere preset (high tonogenesis_probability=0.85) guarantees laryngeal codas ʔ, h
+    # Tonal Sinosphere preset initializes a complex omnisyllabic-contour tonal system (M9)
+    from conlang_cognate_generation.schemas import ToneDomain, ToneRegime
+
     sino_cfg = SimulationConfig.from_preset(PresetName.TONAL_SINOSPHERE, seed=7)
     sino_inv = sample_proto_inventory(sino_cfg, priors, SeedHierarchy(7).generator("phonology"))
-    assert "ʔ" in sino_inv.consonant_set
-    assert "h" in sino_inv.consonant_set
-    assert sino_inv.has_laryngeal_codas is True
+    assert sino_inv.is_tonal is True
+    assert sino_inv.tone_regime is ToneRegime.COMPLEX
+    assert sino_inv.tone_domain is ToneDomain.OMNISYLLABIC_CONTOUR
+    assert len(sino_inv.tone_categories) >= 3
+    assert len(sino_inv.tone_realization_map) == len(sino_inv.tone_categories)
 
     # Initial tonal system initializes exact count of distinct Chao realizations
     init_tonal_cfg = SimulationConfig(
@@ -376,11 +380,18 @@ def test_three_stage_tonogenesis_registrogenesis_drift_and_slices() -> None:
     res1 = apply_coda_tonogenesis(forms, inv, prosody_cfg, priors=priors, rng=rng)
     assert res1.inventory.is_tonal is True
     assert {"A", "B", "C", "D"} <= set(res1.inventory.tone_categories)
-    # Patch P3.4: EVERY syllable of EVERY word now carries an explicit ToneAuto!
-    for f in res1.forms:
+    # v0.2 ToneDomain / AffixTonePolicy: major lexical root syllables carry ToneAuto,
+    # while `-`-bounded grammatical suffixes stay toneless under default AffixTonePolicy.TONELESS.
+    for f in res1.forms[:4]:
         assert len(f.syllables) == len(f.tones)
         for syl in f.syllables:
             assert syl.tone_id is not None
+    # F5 has root `ba` (toned) + suffix `-taʔ` (laryngeal coda deleted, suffix remains toneless).
+    assert len(res1.forms[4].syllables) == 2
+    assert len(res1.forms[4].tones) == 1
+    assert res1.forms[4].syllables[0].tone_id is not None
+    assert res1.forms[4].syllables[1].tone_id is None
+    assert "ʔ" not in [s.symbol for s in res1.forms[4].slots]
     # Verify category assignment & coda deletion:
     assert res1.forms[0].tones[0].tone_category == "A"
     assert res1.forms[0].tones[0].surface_chao == "³³"
@@ -428,10 +439,11 @@ def test_three_stage_tonogenesis_registrogenesis_drift_and_slices() -> None:
     assert res2.forms[0].tones[0].tone_category == "A1"
     assert res2.forms[3].slots[0].symbol == "p"
     assert res2.forms[3].tones[0].tone_category == "D2"
-    # `ba-ta` -> `pa-ta` with A2 on first syllable and B1 on second syllable!
+    # `ba-ta` -> `pa-ta` with A2 on root syllable and toneless suffix `-ta` under AffixTonePolicy.TONELESS.
     assert res2.forms[4].slots[0].symbol == "p"
+    assert len(res2.forms[4].tones) == 1
     assert res2.forms[4].tones[0].tone_category == "A2"
-    assert res2.forms[4].tones[1].tone_category == "B1"
+    assert res2.forms[4].syllables[1].tone_id is None
     tags2 = {e.tag for e in res2.edges}
     assert EdgeTag.TRANSPHON in tags2
     assert EdgeTag.SUB in tags2
@@ -831,13 +843,13 @@ def test_martinet_push_chain_emits_escape_rule_before_incoming_rule() -> None:
         )
         if len(rules) == 2:
             escape_rule, incoming_rule = rules
-            assert len(incoming_rule.explicit_mapping) == 1
-            assert len(escape_rule.explicit_mapping) == 1
-            _, incoming_dst = next(iter(incoming_rule.explicit_mapping.items()))
-            escape_src, escape_dst = next(iter(escape_rule.explicit_mapping.items()))
-            # Martinet push-chain order: Y -> Z MUST precede X -> Y!
-            assert escape_src == incoming_dst
-            assert escape_dst != escape_src
+            assert len(incoming_rule.explicit_mapping) >= 1
+            assert len(escape_rule.explicit_mapping) >= 1
+            incoming_dsts = set(incoming_rule.explicit_mapping.values())
+            escape_srcs = set(escape_rule.explicit_mapping.keys())
+            # Martinet push-chain order: Y -> Z MUST precede X -> Y (supports both singletons and series)!
+            assert escape_srcs <= incoming_dsts
+            assert all(src != dst for src, dst in escape_rule.explicit_mapping.items())
             saw_push_chain = True
             break
 
@@ -1559,5 +1571,345 @@ def test_minor_remediations_features_prosody_and_rules() -> None:
             if checked_push >= 2:
                 break
     assert checked_push >= 1
+
+
+# ---------------------------------------------------------------------------
+# 8. v0.2 Audit Remediation Regressions (B1, B2, B5, S1-S6, M2)
+# ---------------------------------------------------------------------------
+
+
+def test_v02_b1_series_delta_mapping_zero_delta_violations_and_no_vowel_devoicing() -> None:
+    """B1: _resolve_series_delta_mapping produces 0 delta violations and 0 vowel shifts on consonant devoicing."""
+    from conlang_cognate_generation.phonology.features import BIPA_INVENTORY
+    from conlang_cognate_generation.phonology.rules import _resolve_series_delta_mapping
+
+    priors = load_bundled_priors()
+    all_segs = sorted(BIPA_INVENTORY.keys())
+    delta_violations = 0
+    vowel_devoicing_shifts = 0
+    total_pairs = 0
+
+    for entry in priors.diachronica.natural_class_transitions:
+        if entry.operation != "substitute" or not entry.feature_delta:
+            continue
+        bundle = STANDARD_NATURAL_CLASSES[entry.source_class_id]
+        members = [s for s in all_segs if BIPA_INVENTORY[s].matches(bundle)]
+        mapping = _resolve_series_delta_mapping(members, entry.feature_delta)
+        for src, dst in mapping.items():
+            total_pairs += 1
+            if not BIPA_INVENTORY[dst].matches(entry.feature_delta):
+                delta_violations += 1
+            if (
+                entry.source_class_id == "SONORANT"
+                and entry.feature_delta == {"voice": "-"}
+                and BIPA_INVENTORY[src]["syllabic"] == "+"
+            ):
+                vowel_devoicing_shifts += 1
+
+    assert total_pairs > 1000
+    assert delta_violations == 0
+    assert vowel_devoicing_shifts == 0
+
+    # Glottal stop never geminates under voicing; vowels never shift under consonant sonorant devoicing.
+    m_vcd = _resolve_series_delta_mapping(["p", "t", "k", "ʔ"], {"voice": "+"})
+    assert "ʔ" not in m_vcd
+    m_son = _resolve_series_delta_mapping(["a", "i", "u", "m", "n", "l"], {"voice": "-"})
+    assert not any(v in m_son for v in ("a", "i", "u"))
+
+
+def test_v02_b2_inventory_upper_quantile_homeostasis() -> None:
+    """B2: Smooth PHOIBLE upper-quantile damping prevents pure-phonology inventory ballooning."""
+    priors = load_bundled_priors()
+    # Multi-seed pure rules.py 15-step evolution stays stationary (|leaf - root| <= 2.5).
+    root_sizes: list[int] = []
+    leaf_sizes: list[int] = []
+    for seed in (101, 102, 103, 104, 105):
+        cfg = SimulationConfig.from_preset(PresetName.STANDARD, seed=seed)
+        sh = SeedHierarchy(seed)
+        inv = sample_proto_inventory(cfg, priors, sh.generator("phonology"))
+        rng = sh.generator("b2_check")
+        forms = _build_synthetic_lexicon(inv, rng, n_words=100)
+        cur_inv = PhonemeInventory.from_forms(forms)
+        root_sizes.append(cur_inv.size)
+        fam_props = sample_family_rule_propensities(cfg, priors, rng)
+        prev_fam: RuleFamily | None = None
+        for r_idx in range(15):
+            rules = sample_next_sound_rule(
+                cur_inv, forms, fam_props, cfg, priors, rng, prev_rule_family=prev_fam, rule_index=r_idx
+            )
+            for rule in rules:
+                prev_fam = rule.rule_family
+                forms = [apply_rule_to_form(f, rule, prosody_cfg=cfg.prosody_tone)[0] for f in forms]
+            cur_inv = PhonemeInventory.from_forms(forms)
+        leaf_sizes.append(cur_inv.size)
+
+    drift = float(np.mean(leaf_sizes) - np.mean(root_sizes))
+    assert abs(drift) <= 2.5, f"Pure rules.py inventory drift {drift:+.2f} exceeds ±2.5"
+
+
+def test_v02_b5_tonogenesis_preconditions_live_quantiles_and_target_regime() -> None:
+    """B5: Live-quantile precondition gates activate g_coda/g_ons and COMPLEX target regime cleanly."""
+    from dataclasses import replace
+    from conlang_cognate_generation.phonology.prosody import (
+        compute_lexical_tone_preconditions,
+        select_coda_tonogenesis_target_regime,
+    )
+    from conlang_cognate_generation.schemas import ToneRegime
+
+    p_cfg = ProsodyToneConfig(stress_system="none")
+    # 70 words with 2 laryngeal codas (f_lar_coda >= 0.012, n_lar_stems == 2)
+    # and 6 voiced obstruent onsets (f_vcd_ons >= 0.03, n_vcd_stems == 6).
+    forms: list[WordForm] = [
+        syllabify_word(_make_word(("p", "a", "ʔ"), form_id="F_L0")),
+        syllabify_word(_make_word(("t", "a", "h"), form_id="F_L1")),
+    ]
+    for i in range(6):
+        forms.append(syllabify_word(_make_word(("b", "a"), form_id=f"F_V{i}")))
+    for i in range(62):
+        forms.append(syllabify_word(_make_word(("p", "a", "t", "i"), form_id=f"F_S{i}")))
+
+    pre = compute_lexical_tone_preconditions(forms, prosody_cfg=p_cfg)
+    assert pre.f_lar_coda >= 0.012
+    assert pre.g_coda > 0.0
+    assert pre.f_vcd_ons >= 0.03
+    assert pre.g_ons > 0.0
+
+    # select_coda_tonogenesis_target_regime triggers COMPLEX for p_comp >= 0.42 under stress_system="none"
+    pre_high = replace(pre, p_comp=0.45)
+    pre_low = replace(pre, p_comp=0.30)
+    assert select_coda_tonogenesis_target_regime(pre_high, ProsodyToneConfig(stress_system="none")) is ToneRegime.COMPLEX
+    assert select_coda_tonogenesis_target_regime(pre_low, ProsodyToneConfig(stress_system="none")) is ToneRegime.SIMPLE
+    assert select_coda_tonogenesis_target_regime(pre_high, ProsodyToneConfig(stress_system="penultimate")) is ToneRegime.SIMPLE
+
+
+def test_v02_s1_s2_s3_s4_s5_s6_m2_prosody_and_tone_invariants() -> None:
+    """S1-S6 + M2: sandhi idempotence, privative nucleus docking, LEFT_DOMINANT w/ prefix, DAG integrity, ejectives, standalone merger/drift."""
+    from conlang_cognate_generation.phonology.prosody import (
+        _LARYNGEAL_CODA_SEGMENTS,
+        apply_coda_tonogenesis_to_form,
+        apply_intraword_tone_constraints,
+        apply_onset_registrogenesis_to_form,
+        apply_tone_merger,
+        compute_lexical_tone_preconditions,
+    )
+    from conlang_cognate_generation.schemas import (
+        AffixTonePolicy,
+        SandhiRegime,
+        ToneDomain,
+        ToneRegime,
+    )
+
+    p_cfg = ProsodyToneConfig(stress_system="none", max_targets_per_tbu=3)
+
+    # S1: RIGHT_DOMINANT counterexample ('p','a','²¹⁴','t','a','²¹') is idempotent & OCP-clean.
+    inv_rd = PhonemeInventory(
+        consonants=("p", "t", "k", "m"),
+        vowels=("a", "i", "u", "ə"),
+        is_tonal=True,
+        tone_categories=("A", "B", "C", "D"),
+        tone_realization_map={"A": "³³", "B": "²¹⁴", "C": "²¹", "D": "⁴⁴"},
+        tone_regime=ToneRegime.COMPLEX,
+        tone_domain=ToneDomain.OMNISYLLABIC_CONTOUR,
+        affix_tone_policy=AffixTonePolicy.TONELESS,
+        sandhi_regime=SandhiRegime.RIGHT_DOMINANT,
+        checked_tone_categories=("D",),
+        checked_opening_map={"D": "A"},
+    )
+    w_s1 = syllabify_word(
+        _make_word(
+            ("p", "a", "t", "a"),
+            tones=(
+                ToneAuto(tone_id="t0", targets=("L", "H"), docked_nucleus_slot_id="s1", surface_chao="²¹⁴", tone_category="B"),
+                ToneAuto(tone_id="t1", targets=("L",), docked_nucleus_slot_id="s3", surface_chao="²¹", tone_category="C"),
+            ),
+        )
+    )
+    out_s1_a, _ = apply_intraword_tone_constraints(w_s1, inv_rd, p_cfg)
+    out_s1_b, _ = apply_intraword_tone_constraints(out_s1_a, inv_rd, p_cfg)
+    assert out_s1_a == out_s1_b
+    assert out_s1_a.tones[0].surface_chao != out_s1_a.tones[1].surface_chao
+
+    # S3: LEFT_DOMINANT with TONELESS prefix anchors on first toned root syllable.
+    inv_ld = inv_rd.with_tonal_state(
+        is_tonal=True,
+        tone_categories=inv_rd.tone_categories,
+        tone_realization_map=inv_rd.copy_tone_map(),
+        sandhi_regime=SandhiRegime.LEFT_DOMINANT,
+        affix_tone_policy=AffixTonePolicy.TONELESS,
+    )
+    w_s3 = syllabify_word(
+        _make_word(
+            ("m", "a", "p", "a", "t", "a"),
+            boundaries=((1, "-"),),
+            morph_splits=((0, 2, "m_pfx", MorphRole.PREFIX), (2, 6, "m_root", MorphRole.ROOT)),
+            tones=(
+                ToneAuto(tone_id="t0", targets=("M", "H"), docked_nucleus_slot_id="s3", surface_chao="³⁵", tone_category="B"),
+                ToneAuto(tone_id="t1", targets=("M", "H"), docked_nucleus_slot_id="s5", surface_chao="³⁵", tone_category="B"),
+            ),
+        )
+    )
+    out_ld_a, _ = apply_intraword_tone_constraints(w_s3, inv_ld, p_cfg)
+    out_ld_b, _ = apply_intraword_tone_constraints(out_ld_a, inv_ld, p_cfg)
+    assert out_ld_a == out_ld_b
+    assert [t.surface_chao for t in out_ld_a.tones] == ["³⁵", "⁵"]
+
+    # Combinatorial idempotence across all ToneDomain x AffixTonePolicy x SandhiRegime
+    for domain in (
+        ToneDomain.WORD_CULMINATIVE,
+        ToneDomain.WORD_MELODY,
+        ToneDomain.SYLLABLE_PRIVATIVE,
+        ToneDomain.OMNISYLLABIC_CONTOUR,
+    ):
+        regime = ToneRegime.COMPLEX if domain is ToneDomain.OMNISYLLABIC_CONTOUR else ToneRegime.SIMPLE
+        tmap = {"A": "³³", "B": "²¹⁴", "C": "²¹", "D": "⁴⁴"} if regime is ToneRegime.COMPLEX else {"H": "⁵", "L": "¹"}
+        for policy in AffixTonePolicy:
+            for sandhi in SandhiRegime:
+                inv_c = PhonemeInventory(
+                    consonants=("p", "t", "k", "m"),
+                    vowels=("a", "i", "u", "ə"),
+                    is_tonal=True,
+                    tone_categories=tuple(tmap),
+                    tone_realization_map=tmap,
+                    tone_regime=regime,
+                    tone_domain=domain,
+                    affix_tone_policy=policy,
+                    sandhi_regime=sandhi,
+                    checked_tone_categories=("D",) if regime is ToneRegime.COMPLEX else (),
+                    checked_opening_map={"D": "A"} if regime is ToneRegime.COMPLEX else {},
+                )
+                for wf in (w_s1, w_s3):
+                    f1, _ = apply_intraword_tone_constraints(wf, inv_c, p_cfg)
+                    f2, _ = apply_intraword_tone_constraints(f1, inv_c, p_cfg)
+                    assert f1 == f2
+
+    # S2: SYLLABLE_PRIVATIVE (H/Ø, TONELESS) epenthesis does NOT stamp illegal H on untoned root syllables.
+    inv_priv = PhonemeInventory(
+        consonants=("p", "t", "k", "m"),
+        vowels=("a", "ə"),
+        is_tonal=True,
+        tone_categories=("H",),
+        tone_realization_map={"H": "⁵"},
+        tone_regime=ToneRegime.SIMPLE,
+        tone_domain=ToneDomain.SYLLABLE_PRIVATIVE,
+        affix_tone_policy=AffixTonePolicy.TONELESS,
+        sandhi_regime=SandhiRegime.MEEUSSEN_LEFT,
+    )
+    w_s2 = syllabify_word(
+        _make_word(
+            ("p", "a", "t", "k", "a", "m", "a"),
+            boundaries=((4, "-"),),
+            morph_splits=((0, 5, "m_root", MorphRole.ROOT), (5, 7, "m_sfx", MorphRole.SUFFIX)),
+            tones=(ToneAuto(tone_id="t0", targets=("H",), docked_nucleus_slot_id="s1", surface_chao="⁵", tone_category="H"),),
+        )
+    )
+    ep_rule = ExecutableSoundRule(
+        rule_id="R_EP_SCHWA",
+        rule_family=RuleFamily.DELETION_EPENTHESIS,
+        operation=RuleOperation.EPENTHESIS,
+        target_predicate={"syllabic": "-"},
+        right_context_predicate={"syllabic": "-"},
+        insert_symbol="ə",
+        insert_side="after",
+    )
+    for inv_arg in (inv_priv, None):
+        out_s2, _, ch_s2 = apply_rule_to_form(
+            w_s2, ep_rule, prosody_cfg=p_cfg, tone_map={"H": "⁵"}, inventory=inv_arg
+        )
+        assert ch_s2 is True
+        assert len(out_s2.tones) == 1
+        assert out_s2.tones[0].docked_nucleus_slot_id == "s1"
+
+    # S4: Intact TRANSPHON + sandhi DAG edges in coda tonogenesis & onset registrogenesis.
+    w_s4 = syllabify_word(_make_word(("p", "a", "ʔ", "t", "a", "ʔ")))
+    coda_out, coda_edges, _ = apply_coda_tonogenesis_to_form(
+        w_s4,
+        tone_map={"H": "⁵"},
+        prosody_cfg=p_cfg,
+        target_regime=ToneRegime.SIMPLE,
+        tone_domain=ToneDomain.WORD_CULMINATIVE,
+    )
+    final_tids = {t.tone_id for t in coda_out.tones}
+    deleted_tids = {tid for e in coda_edges if e.tag is EdgeTag.DEL for tid in e.source_tone_ids}
+    created_tids = {tid for e in coda_edges if e.tag in (EdgeTag.TRANSPHON, EdgeTag.INS) for tid in e.target_tone_ids}
+    assert (created_tids - final_tids - deleted_tids) == set()
+    assert final_tids <= created_tids
+
+    w_s4_reg = syllabify_word(
+        _make_word(
+            ("b", "a", "m", "a"),
+            boundaries=((1, "-"),),
+            morph_splits=((0, 2, "m_root", MorphRole.ROOT), (2, 4, "m_sfx", MorphRole.SUFFIX)),
+        )
+    )
+    reg_out, reg_edges, _ = apply_onset_registrogenesis_to_form(
+        w_s4_reg,
+        tone_map={"H": "⁵", "L": "¹"},
+        prosody_cfg=p_cfg,
+        target_regime=ToneRegime.SIMPLE,
+        tone_domain=ToneDomain.SYLLABLE_PRIVATIVE,
+        affix_tone_policy=AffixTonePolicy.STEM_SPREAD,
+    )
+    reg_final = {t.tone_id for t in reg_out.tones}
+    reg_created = {tid for e in reg_edges if e.tag in (EdgeTag.TRANSPHON, EdgeTag.INS) for tid in e.target_tone_ids}
+    assert reg_final <= reg_created
+
+    # S5: Ejective codas do NOT trigger g_coda > 0.
+    assert _LARYNGEAL_CODA_SEGMENTS == frozenset({"ʔ", "h", "ɦ"})
+    ej_forms = [syllabify_word(_make_word(("p", "a", "pʼ"), form_id=f"EJ{i}")) for i in range(10)]
+    pre_ej = compute_lexical_tone_preconditions(ej_forms, prosody_cfg=p_cfg)
+    assert pre_ej.f_lar_coda == 0.0
+    assert pre_ej.g_coda == 0.0
+
+    # S6: Standalone apply_tone_merger and apply_tone_contour_drift return constrained forms.
+    inv_3 = PhonemeInventory(
+        consonants=("p", "t"),
+        vowels=("a",),
+        is_tonal=True,
+        tone_categories=("A", "B", "C"),
+        tone_realization_map={"A": "⁵⁵", "B": "³⁵", "C": "²¹"},
+        tone_regime=ToneRegime.COMPLEX,
+        tone_domain=ToneDomain.OMNISYLLABIC_CONTOUR,
+        affix_tone_policy=AffixTonePolicy.TONELESS,
+        sandhi_regime=SandhiRegime.NONE,
+    )
+    w_s6 = syllabify_word(
+        _make_word(
+            ("p", "a", "t", "a"),
+            tones=(
+                ToneAuto(tone_id="t0", targets=("H",), docked_nucleus_slot_id="s1", surface_chao="⁵⁵", tone_category="A"),
+                ToneAuto(tone_id="t1", targets=("M", "H"), docked_nucleus_slot_id="s3", surface_chao="³⁵", tone_category="B"),
+            ),
+        )
+    )
+    res_m = apply_tone_merger([w_s6], inv_3, p_cfg, rng=np.random.default_rng(1))
+    assert res_m.inventory.tone_regime is ToneRegime.SIMPLE
+    recheck_m, _ = apply_intraword_tone_constraints(res_m.forms[0], res_m.inventory, p_cfg)
+    assert res_m.forms[0] == recheck_m
+    res_d = apply_tone_contour_drift([w_s6], inv_3, p_cfg, rng=np.random.default_rng(2), merge_probability=0.0)
+    recheck_d, _ = apply_intraword_tone_constraints(res_d.forms[0], res_d.inventory, p_cfg)
+    assert res_d.forms[0] == recheck_d
+
+    # M2: resolve_floating_tones_on_deletion preserves MorphRole & strips tone on TONELESS suffix.
+    w_m2 = syllabify_word(
+        _make_word(
+            ("p", "a", "t", "a"),
+            boundaries=((1, "-"),),
+            morph_splits=((0, 2, "m_root", MorphRole.ROOT), (2, 4, "m_sfx", MorphRole.SUFFIX)),
+            tones=(ToneAuto(tone_id="t0", targets=("H",), docked_nucleus_slot_id="s1", surface_chao="⁵", tone_category="H"),),
+        )
+    )
+    surv = tuple(s for s in w_m2.slots if s.slot_id != "s1")
+    tones_m2, _ = resolve_floating_tones_on_deletion(
+        slots_before=w_m2.slots,
+        surviving_slots=surv,
+        deleted_slot_ids={"s1"},
+        existing_tones=w_m2.tones,
+        prosody_cfg=ProsodyToneConfig(float_dock_direction="right", stress_system="none"),
+        boundaries_before=w_m2.boundaries,
+        morphs_before=w_m2.morphs,
+        inventory=inv_priv,
+    )
+    assert tones_m2 == ()
+
 
 
