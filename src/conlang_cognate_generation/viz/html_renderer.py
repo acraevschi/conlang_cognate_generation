@@ -487,29 +487,98 @@ _APP_SCRIPT_JS = r"""
       abs_sg: 'ABS.SG',
       nom_pl: 'NOM.PL',
       acc_pl: 'ACC.PL',
+      obl_pl: 'OBL.PL',
       gen_pl: 'GEN.PL',
       loc_pl: 'LOC.PL',
       dat_pl: 'DAT.PL',
-      obl_pl: 'OBL.PL',
-      prs_1sg: '1SG.PRS',
-      prs_2sg: '2SG.PRS',
-      prs_3sg: '3SG.PRS',
-      prs_1pl: '1PL.PRS',
-      prs_2pl: '2PL.PRS',
-      prs_3pl: '3PL.PRS',
-      pst_1sg: '1SG.PST',
-      pst_2sg: '2SG.PST',
-      pst_3sg: '3SG.PST',
-      pst_1pl: '1PL.PST',
-      pst_2pl: '2PL.PST',
-      pst_3pl: '3PL.PST',
-      fut_3sg: '3SG.FUT',
-      imp_2sg: '2SG.IMP',
+      ins_pl: 'INS.PL',
+      abl_pl: 'ABL.PL',
+      erg_pl: 'ERG.PL',
+      abs_pl: 'ABS.PL',
+      nom_du: 'NOM.DU',
+      obl_du: 'OBL.DU',
+      prs_3sg: 'PRS.3SG',
+      prs_1sg: 'PRS.1SG',
+      prs_2sg: 'PRS.2SG',
+      prs_pl: 'PRS.PL',
+      prs_1pl: 'PRS.1PL',
+      prs_2pl: 'PRS.2PL',
+      prs_3pl: 'PRS.3PL',
+      pst_3sg: 'PST.3SG',
+      pst_1sg: 'PST.1SG',
+      pst_2sg: 'PST.2SG',
+      pst_pl: 'PST.PL',
+      pst_1pl: 'PST.1PL',
+      pst_2pl: 'PST.2PL',
+      pst_3pl: 'PST.3PL',
+      fut_3sg: 'FUT.3SG',
+      fut_1sg: 'FUT.1SG',
+      fut_2sg: 'FUT.2SG',
+      fut_pl: 'FUT.PL',
+      pfv: 'PFV',
+      imp_2sg: 'IMP.2SG',
+      ptcp: 'PTCP',
       inf: 'INF',
-      ptcp: 'PTCP'
+      pred: 'PRED',
+      attr: 'ATTR'
     };
     const key = String(cellId || '').toLowerCase();
     return map[key] || String(cellId || '').replace(/_/g, '.').toUpperCase();
+  }
+
+  function humanCellTooltip(cellId) {
+    const tips = {
+      citation: 'Citation / bare stem form',
+      nom_sg: 'Nominative singular',
+      acc_sg: 'Accusative singular',
+      gen_sg: 'Genitive singular',
+      loc_sg: 'Locative singular',
+      dat_sg: 'Dative singular',
+      ins_sg: 'Instrumental singular',
+      abl_sg: 'Ablative singular',
+      voc_sg: 'Vocative singular',
+      obl_sg: 'Oblique singular',
+      erg_sg: 'Ergative singular',
+      abs_sg: 'Absolutive singular',
+      nom_pl: 'Nominative plural',
+      acc_pl: 'Accusative plural',
+      obl_pl: 'Oblique plural',
+      gen_pl: 'Genitive plural',
+      loc_pl: 'Locative plural',
+      dat_pl: 'Dative plural',
+      ins_pl: 'Instrumental plural',
+      abl_pl: 'Ablative plural',
+      erg_pl: 'Ergative plural',
+      abs_pl: 'Absolutive plural',
+      nom_du: 'Nominative dual',
+      obl_du: 'Oblique dual',
+      prs_3sg: 'Present 3rd singular (3SG.PRS)',
+      prs_1sg: 'Present 1st singular',
+      prs_2sg: 'Present 2nd singular',
+      prs_pl: 'Present plural',
+      prs_1pl: 'Present 1st plural',
+      prs_2pl: 'Present 2nd plural',
+      prs_3pl: 'Present 3rd plural',
+      pst_3sg: 'Past 3rd singular',
+      pst_1sg: 'Past 1st singular',
+      pst_2sg: 'Past 2nd singular',
+      pst_pl: 'Past plural',
+      pst_1pl: 'Past 1st plural',
+      pst_2pl: 'Past 2nd plural',
+      pst_3pl: 'Past 3rd plural',
+      fut_3sg: 'Future 3rd singular',
+      fut_1sg: 'Future 1st singular',
+      fut_2sg: 'Future 2nd singular',
+      fut_pl: 'Future plural',
+      pfv: 'Perfective aspect',
+      imp_2sg: 'Imperative 2nd singular',
+      ptcp: 'Participle (non-finite)',
+      inf: 'Infinitive',
+      pred: 'Predicative adjective',
+      attr: 'Attributive adjective'
+    };
+    const key = String(cellId || '').toLowerCase();
+    return tips[key] || humanCellHeader(cellId);
   }
 
   function humanTag(tag) {
@@ -534,6 +603,9 @@ _APP_SCRIPT_JS = r"""
       REDUP: 'Reduplication',
       ANALOGY: 'Analogical Leveling',
       CITATION_SHIFT: 'Citation Shift',
+      CELL_GAIN: '+CELL',
+      CELL_LOSS: '−CELL',
+      CLASS_SPLIT: 'Class Split',
       SEM_SHIFT: 'Semantic Shift',
       LOAN: 'Borrowing',
       NOISE: 'Transcription Noise',
@@ -758,6 +830,9 @@ _APP_SCRIPT_JS = r"""
       case 'ANALOGY':
       case 'CITATION_SHIFT':
       case 'AFFIX': return 'border-[var(--chart-3)] text-[var(--chart-3)]';
+      case 'CELL_GAIN': return 'border-[var(--success)] text-[var(--success)]';
+      case 'CELL_LOSS': return 'border-[var(--warning)] text-[var(--warning)]';
+      case 'CLASS_SPLIT': return 'border-[var(--chart-5)] text-[var(--chart-5)]';
       case 'TONOGENESIS':
       case 'TRANSPHON':
       case 'TONE_DRIFT':
@@ -917,6 +992,79 @@ _APP_SCRIPT_JS = r"""
     return pills;
   }
 
+  function parseCellListJs(rawVal) {
+    if (!rawVal) return [];
+    const arr = Array.isArray(rawVal)
+      ? rawVal.map(s => String(s || '').trim())
+      : String(rawVal).split(',').map(s => s.trim());
+    return arr.filter(s => s && s.toLowerCase() !== 'none' && s.toLowerCase() !== 'null');
+  }
+
+  function extractCellPressureMultJs(obj) {
+    if (!obj || typeof obj !== 'object') return null;
+    const keys = ['cell_pressure_multiplier', 'cell_count_analogy_multiplier', 'analogy_multiplier', 'cell_count_multiplier'];
+    for (let i = 0; i < keys.length; i++) {
+      const v = obj[keys[i]];
+      if (v !== null && v !== undefined && v !== '' && !Number.isNaN(Number(v))) {
+        return Number(v);
+      }
+    }
+    return null;
+  }
+
+  function collectV04MorphPills(obj, tagHint) {
+    if (!obj || typeof obj !== 'object') return [];
+    const pills = [];
+    const op = String(obj.operation || obj.kind || '').toLowerCase();
+    const t = String(tagHint || obj.tag || '').toUpperCase();
+
+    if (op === 'paradigm_feature_gain' || t === 'CELL_GAIN') {
+      const added = parseCellListJs(obj.added_cells);
+      const delta = (obj.cells_before !== undefined && obj.cells_after !== undefined)
+        ? Math.max(0, Number(obj.cells_after) - Number(obj.cells_before))
+        : added.length;
+      const gainLbl = delta > 0 ? ('+' + delta + (delta === 1 ? ' cell' : ' cells')) : '+cells';
+      pills.push(pillHtml(gainLbl, 'var(--success)', 'Paradigm feature gain (morphosyntactic expansion)'));
+      if (obj.grammaticalized && !obj.grammaticalized_from && !obj.grammaticalized_source_form) {
+        pills.push(pillHtml('grammaticalized', 'var(--chart-3)', 'New inflectional exponent grammaticalized from lexical donor'));
+      }
+      if (obj.e_score !== undefined && obj.e_score !== null && obj.i_score !== undefined && obj.i_score !== null) {
+        pills.push(pillHtml('E=' + fmtNum(obj.e_score, 2) + ' · I=' + fmtNum(obj.i_score, 2), 'var(--chart-6)', 'Post-event Ackerman–Malouf E/I complexity'));
+      }
+    } else if (op === 'paradigm_feature_loss' || t === 'CELL_LOSS') {
+      const removed = parseCellListJs(obj.removed_cells);
+      const delta = (obj.cells_before !== undefined && obj.cells_after !== undefined)
+        ? Math.max(0, Number(obj.cells_before) - Number(obj.cells_after))
+        : removed.length;
+      const lossBase = delta > 0 ? ('−' + delta + (delta === 1 ? ' cell' : ' cells')) : '−cells';
+      const lossLbl = obj.homophonous_triggered ? (lossBase + ' / syncretism') : lossBase;
+      pills.push(pillHtml(lossLbl, 'var(--warning)', obj.homophonous_triggered ? 'Phonologically triggered syncretism / feature loss' : 'Paradigm feature loss / syncretism'));
+      if (Number(obj.citation_shifts_count || 0) > 0) {
+        pills.push(pillHtml('citation shift (' + obj.citation_shifts_count + ')', 'var(--chart-3)', 'Dropped citation cell triggered citation-cell shift'));
+      }
+      if (obj.e_score !== undefined && obj.e_score !== null && obj.i_score !== undefined && obj.i_score !== null) {
+        pills.push(pillHtml('E=' + fmtNum(obj.e_score, 2) + ' · I=' + fmtNum(obj.i_score, 2), 'var(--chart-6)', 'Post-event Ackerman–Malouf E/I complexity'));
+      }
+    } else if (op === 'paradigm_class_split' || t === 'CLASS_SPLIT') {
+      const clsLbl = obj.new_class_id ? ('+' + obj.new_class_id) : 'class split';
+      pills.push(pillHtml(clsLbl, 'var(--chart-5)', 'Compact low-E inflectional class split'));
+      if (obj.condition) {
+        pills.push(pillHtml(String(obj.condition).replace(/_/g, ' '), 'var(--chart-2)', 'Class split conditioning'));
+      }
+      if (obj.e_score !== undefined && obj.e_score !== null && obj.i_score !== undefined && obj.i_score !== null) {
+        pills.push(pillHtml('E=' + fmtNum(obj.e_score, 2) + ' · I=' + fmtNum(obj.i_score, 2), 'var(--chart-6)', 'Post-event Ackerman–Malouf E/I complexity'));
+      }
+    }
+
+    if (op === 'analogical_leveling' || t === 'ANALOGY') {
+      const mult = extractCellPressureMultJs(obj);
+      if (mult !== null) {
+        pills.push(pillHtml('cell pressure ×' + fmtNum(mult, 2), 'var(--chart-3)', 'Cell-count analogical leveling pressure multiplier'));
+      }
+    }
+    return pills;
+  }
+
   function getAncestorPath(fam, targetNodeId) {
     const byId = {};
     (fam.tree.nodes || []).forEach(n => { byId[n.id] = n; });
@@ -985,12 +1133,23 @@ _APP_SCRIPT_JS = r"""
     const tonalVal = s.is_tonal
       ? ('Tonal (' + String(s.tonal_node_count || 0) + ' nodes)')
       : 'Non-tonal';
+    const hasParCellSpan = s.paradigm_cell_min !== null && s.paradigm_cell_min !== undefined && s.paradigm_cell_max !== null && s.paradigm_cell_max !== undefined;
+    const parCellSpanStr = hasParCellSpan
+      ? (Number(s.paradigm_cell_min) === Number(s.paradigm_cell_max)
+          ? String(s.paradigm_cell_min)
+          : (String(s.paradigm_cell_min) + '–' + String(s.paradigm_cell_max)))
+      : '';
+    const morphKpiVal = hasParCellSpan
+      ? (humanMorphology(s.morphology_profile) + ' (' + parCellSpanStr + ' cells)')
+      : humanMorphology(s.morphology_profile);
+    const morphKpiTip = 'Dominant morphological typology (isolating, agglutinative, or fusional).' +
+      (hasParCellSpan ? (' Paradigm cells: ' + parCellSpanStr + ' (+' + String(s.paradigm_feature_gains || 0) + ' gains, −' + String(s.paradigm_feature_losses || 0) + ' losses).') : '');
 
     const kpis = [
       { label: 'Daughter Languages', value: String(s.num_leaves ?? '—'), tip: 'Number of extant leaf languages in this simulated family.' },
       { label: 'Concepts', value: String(s.num_concepts ?? '—'), tip: 'Core vocabulary concepts tracked across the phylogeny.' },
       { label: 'Time Depth', value: fmtNum(s.root_depth_ky, 2) + ' ky', tip: 'Total phylogenetic root-to-tip depth in thousands of years (ky).' },
-      { label: 'Morphology', value: humanMorphology(s.morphology_profile), tip: 'Dominant morphological typology (isolating, agglutinative, or fusional).' },
+      { label: 'Morphology', value: morphKpiVal, tip: morphKpiTip },
       { label: 'Borrowings', value: pct(s.loan_fraction) + ' (' + String(s.loan_count || 0) + ')', tip: 'Share and count of leaf forms introduced via horizontal language contact.' },
       { label: 'Tonal System', value: tonalVal, tip: 'Whether lexical tone is present at the root or emerged via tonogenesis.' },
       { label: 'Reconstructible Proto-Forms', value: pct(s.validated_target_rate), tip: 'Share of ancestral (node × concept) proto-forms uniquely identifiable from daughter languages alone.' }
@@ -1023,6 +1182,7 @@ _APP_SCRIPT_JS = r"""
 
     const subtitleCore =
       esc(fam.family_id) + ' · ' + esc(humanMorphology(s.morphology_profile)) +
+      (hasParCellSpan ? (' · Paradigm cells: ' + esc(parCellSpanStr)) : '') +
       ' · ' + esc(s.num_leaves) + ' daughter languages · ' + esc(s.num_rules) + ' sound laws';
     const seedPill = !state.presentationMode
       ? ' <span class="ml-1 px-1.5 py-0.5 rounded bg-[var(--secondary)] text-[var(--muted-foreground)] font-mono text-[11px]" title="Simulation random seed and total logged events">seed ' + esc(fam.seed) + ' · ' + esc(s.num_events) + ' events</span>'
@@ -1354,7 +1514,11 @@ _APP_SCRIPT_JS = r"""
         ' opacity="' + (selected ? '1' : '0.84') + '" />';
 
       // Wide invisible hit targets for easy clicking and touch tapping (elbow + horizontal line)
-      const branchTitle = esc(b.parent_id + ' → ' + b.child_id + ' | ' + b.rule_count + ' sound laws | sound-change rate rₑ=' + fmtNum(rate, 2) + (isJump ? ' | Island jump dispersal' : (isIslandClade ? ' | Island clade' : '')));
+      const morphTipParts = [];
+      if (Number(b.paradigm_cells_gained || 0) > 0) morphTipParts.push('+' + b.paradigm_cells_gained + ' cells');
+      if (Number(b.paradigm_cells_lost || 0) > 0) morphTipParts.push('−' + b.paradigm_cells_lost + ' cells');
+      if (Number(b.paradigm_class_splits || 0) > 0) morphTipParts.push(b.paradigm_class_splits + ' class split' + (Number(b.paradigm_class_splits) === 1 ? '' : 's'));
+      const branchTitle = esc(b.parent_id + ' → ' + b.child_id + ' | ' + b.rule_count + ' sound laws | sound-change rate rₑ=' + fmtNum(rate, 2) + (morphTipParts.length ? (' | ' + morphTipParts.join(', ')) : '') + (isJump ? ' | Island jump dispersal' : (isIslandClade ? ' | Island clade' : '')));
       svg += '<path data-branch-id="' + esc(b.id) + '" d="' + d + '" fill="none" stroke="transparent" stroke-width="16" class="cursor-pointer">' +
         '<title>' + branchTitle + '</title></path>';
       svg += '<line data-branch-id="' + esc(b.id) + '" x1="' + x1.toFixed(1) + '" y1="' + y2.toFixed(1) + '" x2="' + x2.toFixed(1) + '" y2="' + y2.toFixed(1) + '" stroke="transparent" stroke-width="16" stroke-linecap="round" class="cursor-pointer">' +
@@ -1949,7 +2113,8 @@ _APP_SCRIPT_JS = r"""
           )).join(' ');
           const extraCnt = Number(e.num_concepts) > 5 ? '<span class="text-[11px] font-mono text-[var(--muted-foreground)]">+' + esc(Number(e.num_concepts) - 5) + '</span>' : '';
           const det = e.details || {};
-          const evPills = collectV03ProvenancePills(det);
+          const evOp = String(e.operation || det.operation || det.kind || '').toLowerCase();
+          const evPills = collectV03ProvenancePills(det).concat(collectV04MorphPills(Object.assign({}, det, e.cell_pressure_multiplier !== undefined ? { cell_pressure_multiplier: e.cell_pressure_multiplier } : {}), ''));
           if (det.grammaticalized && (det.grammaticalized_source_form || det.grammaticalized_from_etymon_id)) {
             const gSrc = det.grammaticalized_source_form ? ('*' + det.grammaticalized_source_form) : det.grammaticalized_from_etymon_id;
             evPills.push(pillHtml('grammaticalized < ' + gSrc, 'var(--chart-3)', 'Grammaticalized from lexical root'));
@@ -1963,11 +2128,18 @@ _APP_SCRIPT_JS = r"""
           if (det.mechanism === 'core_colex_shift' && det.source_core_concept_id) {
             evPills.push(pillHtml('colexified/derived ← ' + det.source_core_concept_id, 'var(--warning)', 'Core-to-core colexification/derivation shift'));
           }
-          const evKindHtml = e.kind === 'prosody_shift'
-            ? '<span class="px-1.5 py-0.5 rounded font-semibold border ' + badgeColorClass('PROSODY_SHIFT') + '">' + esc(humanTag('PROSODY_SHIFT')) + '</span>' +
-              (e.summary ? ' <span class="text-[var(--muted-foreground)]">' + esc(e.summary) + '</span>' : '')
-            : '<span class="font-medium text-[var(--foreground)]">' + esc(humanEventKind(e.kind)) +
+          let evKindHtml;
+          if (e.kind === 'prosody_shift') {
+            evKindHtml = '<span class="px-1.5 py-0.5 rounded font-semibold border ' + badgeColorClass('PROSODY_SHIFT') + '">' + esc(humanTag('PROSODY_SHIFT')) + '</span>' +
+              (e.summary ? ' <span class="text-[var(--muted-foreground)]">' + esc(e.summary) + '</span>' : '');
+          } else if (e.kind === 'morphology' && (evOp === 'paradigm_feature_gain' || evOp === 'paradigm_feature_loss' || evOp === 'paradigm_class_split')) {
+            const mTag = evOp === 'paradigm_feature_gain' ? 'CELL_GAIN' : (evOp === 'paradigm_feature_loss' ? 'CELL_LOSS' : 'CLASS_SPLIT');
+            evKindHtml = '<span class="px-1.5 py-0.5 rounded font-semibold border ' + badgeColorClass(mTag) + '">' + esc(humanTag(mTag)) + '</span>' +
+              (e.summary ? ' <span class="text-[var(--muted-foreground)]">' + esc(e.summary) + '</span>' : '');
+          } else {
+            evKindHtml = '<span class="font-medium text-[var(--foreground)]">' + esc(humanEventKind(e.kind)) +
               (e.donor_node_id ? ' <span class="font-mono text-[var(--muted-foreground)]">(from ' + esc(e.donor_node_id) + ')</span>' : '') + '</span>';
+          }
           return (
             '<div class="flex flex-wrap items-center justify-between gap-2 py-1.5 border-b border-[var(--card-border)] last:border-0 text-xs">' +
             '  <div class="flex flex-wrap items-center gap-1.5">' + evKindHtml + (evPills.length ? ' ' + evPills.join(' ') : '') + '</div>' +
@@ -2140,6 +2312,19 @@ _APP_SCRIPT_JS = r"""
         '</div>'
       : '';
 
+    const branchMorphPills = [];
+    if (selBranch) {
+      if (Number(selBranch.paradigm_cells_gained || 0) > 0) {
+        branchMorphPills.push(pillHtml('+' + selBranch.paradigm_cells_gained + (Number(selBranch.paradigm_cells_gained) === 1 ? ' cell' : ' cells'), 'var(--success)', 'Paradigm cells gained on this branch'));
+      }
+      if (Number(selBranch.paradigm_cells_lost || 0) > 0) {
+        branchMorphPills.push(pillHtml('−' + selBranch.paradigm_cells_lost + (Number(selBranch.paradigm_cells_lost) === 1 ? ' cell' : ' cells'), 'var(--warning)', 'Paradigm cells lost on this branch'));
+      }
+      if (Number(selBranch.paradigm_class_splits || 0) > 0) {
+        branchMorphPills.push(pillHtml(selBranch.paradigm_class_splits + (Number(selBranch.paradigm_class_splits) === 1 ? ' class split' : ' class splits'), 'var(--chart-5)', 'Inflectional class splits on this branch'));
+      }
+    }
+
     return (
       '<div class="space-y-3">' +
       '  <div id="sp-phylo-top" class="space-y-2.5">' +
@@ -2166,7 +2351,7 @@ _APP_SCRIPT_JS = r"""
       '    <div class="lg:col-span-7 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-2.5 min-w-0">' +
       '      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--card-border)] pb-2">' +
       '        <h3 class="text-sm font-semibold text-[var(--foreground)]">Ordered Sound Changes on Branch: ' + esc(selBranch ? (selBranch.parent_id + ' → ' + selBranch.child_id) : 'Proto-Root (no incoming branch)') + '</h3>' +
-      '        <span class="text-xs font-mono text-[var(--muted-foreground)]">' + esc(bRules.length) + ' sound laws · ' + esc(nonRuleEvents.length) + ' other events</span>' +
+      '        <div class="flex flex-wrap items-center gap-1.5"><span class="text-xs font-mono text-[var(--muted-foreground)]">' + esc(bRules.length) + ' sound laws · ' + esc(nonRuleEvents.length) + ' other events</span>' + (branchMorphPills.length ? ' ' + branchMorphPills.join(' ') : '') + '</div>' +
       '      </div>' +
       '      <div class="space-y-1.5">' + rulesHtml + '</div>' +
       '      <div class="pt-2 border-t border-[var(--card-border)]"><div class="text-xs font-medium text-[var(--muted-foreground)] mb-1">Branch Events (Contact, Morphology, Shifts — click a concept to trace)</div>' + eventsHtml + '</div>' +
@@ -2689,7 +2874,7 @@ _APP_SCRIPT_JS = r"""
                     '</div>'
                   : '';
 
-                const stepPills = collectV03ProvenancePills(st);
+                const stepPills = collectV03ProvenancePills(st).concat(collectV04MorphPills(st, st.tag));
 
                 return (
                   '<div class="ml-4 pl-3 border-l-2 border-[var(--primary)] py-1.5 text-xs space-y-1 min-w-0 overflow-hidden">' +
@@ -2907,12 +3092,32 @@ _APP_SCRIPT_JS = r"""
     const entry = par.by_concept[cid];
     const cellsOrder = entry.cells_order || [];
     const nodes = fam.tree.nodes || [];
-    const isIsolating = String(par.profile || '').toLowerCase() === 'isolating' || cellsOrder.length <= 1;
+    const rootId = fam.tree.root_id || (nodes[0] && nodes[0].id) || 'N00';
+    const rootPar = (entry.by_node && entry.by_node[rootId]) || null;
+    const rootCellsCount = rootPar
+      ? (typeof rootPar.num_cells === 'number' ? rootPar.num_cells : Object.keys(rootPar.cells || {}).length)
+      : null;
+    const isProfileIsolating = String(par.profile || '').toLowerCase() === 'isolating';
+    const isIsolatingInvariant = cellsOrder.length <= 1;
+    const isIsolatingGrammaticalized = isProfileIsolating && cellsOrder.length > 1;
 
     const optionsHtml = pConcepts.map(c => {
       const e = par.by_concept[c];
-      const hasMorphEv = Object.values(e.by_node || {}).some(v => (v.badges || []).length > 0);
-      return '<option value="' + esc(c) + '"' + (c === cid ? ' selected' : '') + '>' + esc(c + ' (' + e.pos + ', ' + (e.cells_order || []).length + ' cells' + (hasMorphEv ? ', analogical change' : '') + ')') + '</option>';
+      const nodeVals = Object.values(e.by_node || {});
+      const counts = nodeVals.map(v => (typeof v.num_cells === 'number' ? v.num_cells : Object.keys(v.cells || {}).length));
+      const minC = e.cell_count_min !== undefined ? Number(e.cell_count_min) : (counts.length ? Math.min(...counts) : (e.cells_order || []).length);
+      const maxC = e.cell_count_max !== undefined ? Number(e.cell_count_max) : (counts.length ? Math.max(...counts) : (e.cells_order || []).length);
+      const cellSpanText = minC !== maxC
+        ? (minC + '–' + maxC + ' cells across tree')
+        : (maxC + (maxC === 1 ? ' cell' : ' cells'));
+      const allBadges = new Set();
+      nodeVals.forEach(v => (v.badges || []).forEach(b => allBadges.add(b)));
+      const hints = [];
+      if (allBadges.has('CELL_GAIN') || allBadges.has('CELL_LOSS')) hints.push('cell evolution');
+      if (allBadges.has('CLASS_SPLIT')) hints.push('class split');
+      if (allBadges.has('ANALOGY') || allBadges.has('CITATION_SHIFT')) hints.push('analogical change');
+      const hintSuffix = hints.length ? (', ' + hints.join(', ')) : '';
+      return '<option value="' + esc(c) + '"' + (c === cid ? ' selected' : '') + '>' + esc(c + ' (' + e.pos + ', ' + cellSpanText + hintSuffix + ')') + '</option>';
     }).join('');
 
     // Paradigm oracle comparisons for this concept
@@ -2931,9 +3136,11 @@ _APP_SCRIPT_JS = r"""
         )).join('') + '</div>'
       : '';
 
-    const isolatingNotice = isIsolating
+    const isolatingNotice = isIsolatingInvariant
       ? '<div class="bg-[var(--accent)] border border-[var(--border)] rounded-lg px-3 py-2 text-xs text-[var(--foreground)]">This family has an isolating morphology profile (invariant citation forms only — no inflectional affixes).</div>'
-      : '';
+      : (isIsolatingGrammaticalized
+          ? '<div class="bg-[var(--accent)] border border-[var(--border)] rounded-lg px-3 py-2 text-xs text-[var(--foreground)]">Root began with an isolating morphology profile (1 cell) and grammaticalized inflected paradigm cells along daughter lineages.</div>'
+          : '');
 
     const rowsHtml = nodes.map(n => {
       const nodePar = entry.by_node[n.id];
@@ -2961,6 +3168,31 @@ _APP_SCRIPT_JS = r"""
         ? pillHtml(clsId, clsColorMap[clsId] || 'var(--primary)', 'Inflectional class: ' + clsId)
         : '';
 
+      const numCells = typeof nodePar.num_cells === 'number'
+        ? nodePar.num_cells
+        : Object.keys(nodePar.cells || {}).length;
+      const cellDelta = typeof nodePar.cell_delta === 'number'
+        ? nodePar.cell_delta
+        : (rootCellsCount !== null ? (numCells - rootCellsCount) : 0);
+      let cellCntText = numCells + (numCells === 1 ? ' cell' : ' cells');
+      let cellCntCol = 'var(--muted-foreground)';
+      if (!n.is_root && cellDelta !== 0) {
+        const deltaStr = cellDelta > 0 ? ('+' + cellDelta) : ('−' + Math.abs(cellDelta));
+        cellCntText += ' (' + deltaStr + ')';
+        cellCntCol = cellDelta > 0 ? 'var(--success)' : 'var(--warning)';
+      }
+      const cellTipParts = [numCells + ' active paradigm cell' + (numCells === 1 ? '' : 's')];
+      if (rootCellsCount !== null && !n.is_root) {
+        cellTipParts.push('root ' + rootId + ': ' + rootCellsCount);
+      }
+      if (nodePar.e_score !== undefined && nodePar.e_score !== null) {
+        cellTipParts.push('E=' + fmtNum(nodePar.e_score, 2));
+      }
+      if (nodePar.i_score !== undefined && nodePar.i_score !== null) {
+        cellTipParts.push('I=' + fmtNum(nodePar.i_score, 2));
+      }
+      const cellCntPillHtml = pillHtml(cellCntText, cellCntCol, cellTipParts.join(' · '));
+
       const cellTds = cellsOrder.map(cellId => {
         const cell = nodePar.cells[cellId];
         if (!cell) return '<td class="py-2 px-2 text-xs text-[var(--muted-foreground)] whitespace-nowrap">—</td>';
@@ -2978,14 +3210,19 @@ _APP_SCRIPT_JS = r"""
 
       return (
         '<tr>' +
-        '  <td class="py-2 px-2 text-xs font-mono min-w-[110px] max-w-[165px] sm:max-w-none" style="padding-left:' + (8 + indentPx) + 'px">' +
+        '  <td class="py-2 px-2 text-xs font-mono min-w-[130px] max-w-[200px] sm:max-w-none" style="padding-left:' + (8 + indentPx) + 'px">' +
         '    <div class="whitespace-nowrap ' + (n.is_leaf ? 'font-semibold text-[var(--foreground)]' : 'text-[var(--muted-foreground)]') + '">' + esc(n.id) + '</div>' +
-        '    <div class="mt-0.5 flex flex-wrap gap-1">' + clsPillHtml + (clsPillHtml && rowBadges.length ? ' ' : '') + renderBadges(rowBadges) + '</div>' +
+        '    <div class="mt-0.5 flex flex-wrap items-center gap-1">' + clsPillHtml + cellCntPillHtml + renderBadges(rowBadges) + '</div>' +
         '  </td>' +
         cellTds +
         '</tr>'
       );
     }).join('');
+
+    const famSum = fam.summary || {};
+    const famCellSpan = (famSum.paradigm_cell_min !== null && famSum.paradigm_cell_min !== undefined && famSum.paradigm_cell_max !== null && famSum.paradigm_cell_max !== undefined)
+      ? (' · Paradigm cells: <strong class="text-[var(--foreground)] font-mono">' + esc(Number(famSum.paradigm_cell_min) === Number(famSum.paradigm_cell_max) ? String(famSum.paradigm_cell_min) : (String(famSum.paradigm_cell_min) + '–' + String(famSum.paradigm_cell_max))) + '</strong>')
+      : '';
 
     return (
       '<div class="space-y-3">' +
@@ -2995,9 +3232,9 @@ _APP_SCRIPT_JS = r"""
       '        <span class="text-xs font-medium text-[var(--muted-foreground)]">Paradigm Concept</span>' +
       '        <select id="sp-par-concept" aria-label="Select paradigm concept" class="w-full sm:w-auto px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--content)] text-xs font-mono text-[var(--foreground)] max-w-full min-w-0">' + optionsHtml + '</select>' +
       '      </div>' +
-      '      <div class="text-xs text-[var(--muted-foreground)]">Morphology: <strong class="text-[var(--foreground)]">' + esc(humanMorphology(par.profile)) + '</strong> · ★ = citation cell</div>' +
+      '      <div class="text-xs text-[var(--muted-foreground)]">Morphology: <strong class="text-[var(--foreground)]">' + esc(humanMorphology(par.profile)) + '</strong>' + famCellSpan + ' · ★ = citation cell</div>' +
       '    </div>' +
-      '    <p class="text-xs text-[var(--muted-foreground)]">Inflected forms across the phylogeny — showing stem allomorphy (Sturtevant\'s paradox), analogical leveling, and whether oblique forms resolve proto-phoneme ambiguity.</p>' +
+      '    <p class="text-xs text-[var(--muted-foreground)]">Inflected forms across the phylogeny — showing paradigm cell expansion/syncretism, stem allomorphy (Sturtevant\'s paradox), analogical leveling, and whether oblique forms resolve proto-phoneme ambiguity.</p>' +
       '  </div>' +
       isolatingNotice +
       pCompHtml +
@@ -3005,8 +3242,8 @@ _APP_SCRIPT_JS = r"""
       '    <div class="sp-table-scroll" role="region" tabindex="0" aria-label="Inflectional paradigms across varieties">' +
       '      <table class="sp-sticky-table sp-has-sticky-col w-full text-left">' +
       '        <thead><tr class="text-xs text-[var(--muted-foreground)]">' +
-      '          <th class="py-1.5 px-2 whitespace-nowrap" title="Lineage / Variety &amp; Morphological Events">Variety</th>' +
-      cellsOrder.map(cidCell => '<th class="py-1.5 px-2 font-mono whitespace-nowrap" title="' + esc(cidCell) + '">' + esc(humanCellHeader(cidCell)) + '</th>').join('') +
+      '          <th class="py-1.5 px-2 whitespace-nowrap" title="Lineage / Variety, Active Cell Count &amp; Morphological Events">Variety</th>' +
+      cellsOrder.map(cidCell => '<th class="py-1.5 px-2 font-mono whitespace-nowrap" title="' + esc(humanCellTooltip(cidCell) + ' (' + cidCell + ')') + '">' + esc(humanCellHeader(cidCell)) + '</th>').join('') +
       '        </tr></thead>' +
       '        <tbody>' + rowsHtml + '</tbody>' +
       '      </table>' +

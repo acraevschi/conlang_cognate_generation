@@ -3543,5 +3543,866 @@ def test_v03_remediation_b1a_s1_s3_m6_m8_m9() -> None:
     assert all(len(syl.coda_slot_ids) == 0 for syl in redup_f.syllables)
 
 
+# ---------------------------------------------------------------------------
+# v0.4 Diachronic Morphological Feature Evolution, E-I Balance & Cell Pressure
+# ---------------------------------------------------------------------------
+
+
+def test_v04_canonical_1_to_12_feature_catalog_and_paradigm_validation() -> None:
+    """Verify 1..12 Noun/VerbFeatureState bijection, legacy 4-6 prefix parity, and 12-cell validation."""
+    from conlang_cognate_generation.morphology.paradigms import (
+        NOUN_CELL_SPECS,
+        NOUN_FEATURE_CATALOG,
+        VERB_CELL_SPECS,
+        VERB_FEATURE_CATALOG,
+        NounFeatureState,
+        VerbFeatureState,
+    )
+    from conlang_cognate_generation.schemas.word_state import InflectionalParadigm
+
+    # 1. Exact 1..12 bijection for NounFeatureState & VerbFeatureState
+    for k in range(1, 13):
+        ns = NounFeatureState.for_cell_count(k)
+        n_cells = ns.active_cell_ids()
+        assert len(n_cells) == k
+        assert len(set(n_cells)) == k
+        assert all(cid in NOUN_FEATURE_CATALOG for cid in n_cells)
+        assert NounFeatureState.from_cell_ids(n_cells) == ns
+
+        vs = VerbFeatureState.for_cell_count(k)
+        v_cells = vs.active_cell_ids()
+        assert len(v_cells) == k
+        assert len(set(v_cells)) == k
+        assert all(cid in VERB_FEATURE_CATALOG for cid in v_cells)
+        assert VerbFeatureState.from_cell_ids(v_cells) == vs
+
+    # 2. Legacy 4..6 prefix parity with NOUN_CELL_SPECS / VERB_CELL_SPECS
+    for k in (4, 5, 6):
+        assert NounFeatureState.for_cell_count(k).active_cell_ids() == tuple(
+            spec[0] for spec in NOUN_CELL_SPECS[:k]
+        )
+        assert VerbFeatureState.for_cell_count(k).active_cell_ids() == tuple(
+            spec[0] for spec in VERB_CELL_SPECS[:k]
+        )
+
+    # 3. build_paradigm_templates generates 1..12 cells and preserves feature state through adaptation
+    priors = load_bundled_priors()
+    iso_tmpl = build_paradigm_templates(
+        MorphologyConfig(
+            profile=MorphologyProfile.ISOLATING,
+            noun_paradigm_cells=1,
+            verb_paradigm_cells=1,
+        ),
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        np.random.default_rng(101),
+        priors=priors,
+    )
+    assert [c.cell_id for c in iso_tmpl.for_pos(PartOfSpeech.NOUN).cells] == ["citation"]
+    assert [c.cell_id for c in iso_tmpl.for_pos(PartOfSpeech.VERB).cells] == ["citation"]
+    assert iso_tmpl.noun_features == NounFeatureState.for_cell_count(1)
+    assert iso_tmpl.verb_features == VerbFeatureState.for_cell_count(1)
+
+    for k in (2, 4, 6, 8, 10, 12):
+        m_cfg = MorphologyConfig(
+            profile=MorphologyProfile.AGGLUTINATIVE,
+            noun_paradigm_cells=k,
+            verb_paradigm_cells=k,
+            max_paradigm_cells=max(10, k),
+            num_inflectional_classes=2,
+        )
+        tset = build_paradigm_templates(
+            m_cfg,
+            SAMPLE_CONSONANTS,
+            SAMPLE_VOWELS,
+            np.random.default_rng(100 + k),
+            priors=priors,
+        )
+        assert len(tset.for_pos(PartOfSpeech.NOUN).cells) == k
+        assert len(tset.for_pos(PartOfSpeech.VERB).cells) == k
+        assert tuple(c.cell_id for c in tset.for_pos(PartOfSpeech.NOUN).cells) == (
+            NounFeatureState.for_cell_count(k).active_cell_ids()
+        )
+        assert tuple(c.cell_id for c in tset.for_pos(PartOfSpeech.VERB).cells) == (
+            VerbFeatureState.for_cell_count(k).active_cell_ids()
+        )
+
+    # adapt_paradigm_templates_to_inventory preserves noun_features, verb_features & retired_cells
+    t12 = build_paradigm_templates(
+        MorphologyConfig(
+            profile=MorphologyProfile.AGGLUTINATIVE,
+            noun_paradigm_cells=12,
+            verb_paradigm_cells=12,
+            max_paradigm_cells=12,
+        ),
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        np.random.default_rng(212),
+        priors=priors,
+    ).model_copy(update={"retired_cells": {PartOfSpeech.NOUN: ("ins_sg",)}})
+    small_inv = PhonemeInventory(consonants=SAMPLE_CONSONANTS[:8], vowels=SAMPLE_VOWELS[:3])
+    adapted = adapt_paradigm_templates_to_inventory(t12, small_inv)
+    assert adapted.noun_features == t12.noun_features
+    assert adapted.verb_features == t12.verb_features
+    assert adapted.retired_cells == {PartOfSpeech.NOUN: ("ins_sg",)}
+
+    # 4. InflectionalParadigm validates and round-trips JSON at full 12-cell scale
+    cfg12 = SimulationConfig(
+        seed=404,
+        morphology=MorphologyConfig(
+            profile=MorphologyProfile.AGGLUTINATIVE,
+            noun_paradigm_cells=12,
+            verb_paradigm_cells=12,
+            max_paradigm_cells=12,
+            num_inflectional_classes=2,
+        ),
+        lexicon=LexiconConfig(num_core_concepts=20, latent_pool_multiplier=1),
+    )
+    init12 = initialize_proto_lexicon(
+        cfg12, priors, SAMPLE_CONSONANTS, SAMPLE_VOWELS, SeedHierarchy(404).generator("proto_lexicon")
+    )
+    core12, _, _ = initialize_paradigms(
+        init12,
+        cfg12.morphology,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        SeedHierarchy(404).generator("morphology"),
+        priors=priors,
+        syllabify_fn=_dummy_syllabify,
+    )
+    nouns12 = [e for e in core12.values() if e.pos is PartOfSpeech.NOUN]
+    verbs12 = [e for e in core12.values() if e.pos is PartOfSpeech.VERB]
+    assert len(nouns12) >= 2 and len(verbs12) >= 2
+    for ent in nouns12 + verbs12:
+        assert ent.paradigm is not None
+        assert len(ent.paradigm.cells) == 12
+        assert InflectionalParadigm.model_validate_json(ent.paradigm.model_dump_json()) == ent.paradigm
+
+
+def test_v04_ei_complexity_metrics_and_hazard_modulation() -> None:
+    """Verify E-score monotonicity, I-score entropy+allomorphy sensitivity, and E-I hazard coupling."""
+    from conlang_cognate_generation.morphology.paradigms import (
+        apply_paradigm_feature_evolution,
+        compute_pos_ei_complexity,
+    )
+
+    priors = load_bundled_priors()
+    base_cfg = SimulationConfig(
+        seed=501,
+        lexicon=LexiconConfig(num_core_concepts=30, latent_pool_multiplier=1),
+    )
+    init = initialize_proto_lexicon(
+        base_cfg, priors, SAMPLE_CONSONANTS, SAMPLE_VOWELS, SeedHierarchy(501).generator("proto_lexicon")
+    )
+
+    # 1. e_score increases monotonically with cell count across 1..12
+    e_scores: dict[int, float] = {}
+    for k in (1, 2, 4, 6, 8, 10, 12):
+        m_cfg = (
+            MorphologyConfig(
+                profile=MorphologyProfile.ISOLATING,
+                noun_paradigm_cells=1,
+                verb_paradigm_cells=1,
+            )
+            if k == 1
+            else MorphologyConfig(
+                profile=MorphologyProfile.AGGLUTINATIVE,
+                noun_paradigm_cells=k,
+                verb_paradigm_cells=k,
+                max_paradigm_cells=max(10, k),
+                num_inflectional_classes=1,
+            )
+        )
+        core_k, _, tmpl_k = initialize_paradigms(
+            init,
+            m_cfg,
+            SAMPLE_CONSONANTS,
+            SAMPLE_VOWELS,
+            np.random.default_rng(500 + k),
+            priors=priors,
+            syllabify_fn=_dummy_syllabify,
+        )
+        m = compute_pos_ei_complexity(core_k, tmpl_k, PartOfSpeech.NOUN)
+        assert m.num_cells == k
+        e_scores[k] = m.e_score
+
+    assert e_scores[1] == 0.0
+    assert e_scores[2] == 0.0
+    assert e_scores[2] < e_scores[4] < e_scores[6] < e_scores[8] < e_scores[10] < e_scores[12]
+
+    # 2. i_score tracks class Shannon entropy AND stem allomorphy rate
+    m1_cfg = MorphologyConfig(
+        profile=MorphologyProfile.AGGLUTINATIVE,
+        noun_paradigm_cells=4,
+        verb_paradigm_cells=4,
+        num_inflectional_classes=1,
+    )
+    m3_cfg = MorphologyConfig(
+        profile=MorphologyProfile.AGGLUTINATIVE,
+        noun_paradigm_cells=4,
+        verb_paradigm_cells=4,
+        num_inflectional_classes=3,
+    )
+    core_1cls, _, tmpl_1cls = initialize_paradigms(
+        init, m1_cfg, SAMPLE_CONSONANTS, SAMPLE_VOWELS, np.random.default_rng(601), priors=priors
+    )
+    core_3cls, _, tmpl_3cls = initialize_paradigms(
+        init, m3_cfg, SAMPLE_CONSONANTS, SAMPLE_VOWELS, np.random.default_rng(601), priors=priors
+    )
+    # Assign balanced 3-class distribution across nouns for clean entropy contrast
+    noun_cids = sorted(cid for cid, e in core_3cls.items() if e.pos is PartOfSpeech.NOUN and e.paradigm)
+    assert len(noun_cids) >= 6
+    cls_names = ("cls_major", "cls_minor", "cls_archaic")
+    balanced_3cls = dict(core_3cls)
+    for idx, cid in enumerate(noun_cids):
+        ent = balanced_3cls[cid]
+        assert ent.paradigm is not None
+        balanced_3cls[cid] = ent.model_copy(
+            update={"paradigm": ent.paradigm.model_copy(update={"class_id": cls_names[idx % 3]})}
+        )
+
+    met_low_i = compute_pos_ei_complexity(core_1cls, tmpl_1cls, PartOfSpeech.NOUN)
+    met_3cls = compute_pos_ei_complexity(balanced_3cls, tmpl_3cls, PartOfSpeech.NOUN)
+    assert met_low_i.class_entropy == pytest.approx(0.0)
+    assert met_3cls.class_entropy > 1.0
+    assert met_3cls.i_score > met_low_i.i_score + 0.45
+
+    allomorphic_3cls = {
+        cid: (_induce_oblique_stem_allomorphy(ent) if ent.pos is PartOfSpeech.NOUN else ent)
+        for cid, ent in balanced_3cls.items()
+    }
+    met_high_i = compute_pos_ei_complexity(allomorphic_3cls, tmpl_3cls, PartOfSpeech.NOUN)
+    assert met_high_i.stem_allomorphy_rate == pytest.approx(1.0)
+    assert met_high_i.stem_allomorphy_rate > met_3cls.stem_allomorphy_rate
+    assert met_high_i.i_score > met_3cls.i_score + 0.20
+
+    # 3. High i_score suppresses feature gain under E-I coupling
+    gain_only_cfg = MorphologyConfig(
+        profile=MorphologyProfile.AGGLUTINATIVE,
+        noun_paradigm_cells=4,
+        verb_paradigm_cells=4,
+        paradigm_evolution_enabled=True,
+        feature_gain_rate_per_ky=0.80,
+        feature_loss_rate_per_ky=0.0,
+        max_paradigm_cells=10,
+        e_i_coupling_strength=1.4,
+    )
+    low_i_gains = 0
+    high_i_gains = 0
+    n_trials = 40
+    for trial in range(n_trials):
+        r_lo = apply_paradigm_feature_evolution(
+            core_1cls,
+            tmpl_1cls,
+            SAMPLE_CONSONANTS,
+            SAMPLE_VOWELS,
+            branch_id="N00->N01",
+            step_order=trial,
+            time_from_root_ky=1.0,
+            dt_effective_ky=1.0,
+            morphology_config=gain_only_cfg,
+            rng=np.random.default_rng(7000 + trial),
+            target_pos=PartOfSpeech.NOUN,
+        )
+        r_hi = apply_paradigm_feature_evolution(
+            allomorphic_3cls,
+            tmpl_3cls,
+            SAMPLE_CONSONANTS,
+            SAMPLE_VOWELS,
+            branch_id="N00->N01",
+            step_order=trial,
+            time_from_root_ky=1.0,
+            dt_effective_ky=1.0,
+            morphology_config=gain_only_cfg,
+            rng=np.random.default_rng(7000 + trial),
+            target_pos=PartOfSpeech.NOUN,
+        )
+        if any(e.details.get("operation") == "paradigm_feature_gain" for e in r_lo.events):
+            low_i_gains += 1
+        if any(e.details.get("operation") == "paradigm_feature_gain" for e in r_hi.events):
+            high_i_gains += 1
+    assert low_i_gains > high_i_gains + 5, (
+        f"Expected high i_score to suppress feature gain: low_i={low_i_gains}, high_i={high_i_gains}"
+    )
+
+    # 4. Homophonous eroded cells accelerate peripheral-first feature loss
+    eroded_lex = dict(core_1cls)
+    for cid, ent in core_1cls.items():
+        if ent.pos is not PartOfSpeech.NOUN or ent.paradigm is None:
+            continue
+        par = ent.paradigm
+        cit_cell = next(c for c in par.cells if c.cell_id == par.citation_cell_id)
+        new_cells = []
+        for cell in par.cells:
+            if cell.cell_id == "loc_sg":
+                # Make loc_sg surface-identical to citation nom_sg (complete affix erosion)
+                hom_form = cit_cell.form.model_copy(
+                    update={"form_id": cell.form.form_id, "cell_id": "loc_sg"}
+                )
+                new_cells.append(cell.model_copy(update={"form": hom_form}))
+            else:
+                new_cells.append(cell)
+        eroded_lex[cid] = ent.model_copy(
+            update={"paradigm": par.model_copy(update={"cells": tuple(new_cells)})}
+        )
+
+    met_eroded = compute_pos_ei_complexity(eroded_lex, tmpl_1cls, PartOfSpeech.NOUN)
+    assert "loc_sg" in met_eroded.eroded_cell_ids
+    assert met_eroded.homophonous_cell_fraction > 0.0
+
+    loss_only_cfg = MorphologyConfig(
+        profile=MorphologyProfile.AGGLUTINATIVE,
+        noun_paradigm_cells=4,
+        verb_paradigm_cells=4,
+        paradigm_evolution_enabled=True,
+        feature_gain_rate_per_ky=0.0,
+        feature_loss_rate_per_ky=0.35,
+        e_i_coupling_strength=0.9,
+    )
+    clean_losses = 0
+    eroded_losses = 0
+    eroded_dropped_loc = 0
+    for trial in range(n_trials):
+        r_cl = apply_paradigm_feature_evolution(
+            core_1cls,
+            tmpl_1cls,
+            SAMPLE_CONSONANTS,
+            SAMPLE_VOWELS,
+            branch_id="N00->N02",
+            step_order=trial,
+            time_from_root_ky=1.0,
+            dt_effective_ky=1.0,
+            morphology_config=loss_only_cfg,
+            rng=np.random.default_rng(8000 + trial),
+            target_pos=PartOfSpeech.NOUN,
+        )
+        r_er = apply_paradigm_feature_evolution(
+            eroded_lex,
+            tmpl_1cls,
+            SAMPLE_CONSONANTS,
+            SAMPLE_VOWELS,
+            branch_id="N00->N02",
+            step_order=trial,
+            time_from_root_ky=1.0,
+            dt_effective_ky=1.0,
+            morphology_config=loss_only_cfg,
+            rng=np.random.default_rng(8000 + trial),
+            target_pos=PartOfSpeech.NOUN,
+        )
+        if any(e.details.get("operation") == "paradigm_feature_loss" for e in r_cl.events):
+            clean_losses += 1
+        for ev in r_er.events:
+            if ev.details.get("operation") == "paradigm_feature_loss":
+                eroded_losses += 1
+                if "loc_sg" in str(ev.details.get("removed_cells", "")) and ev.details.get(
+                    "homophonous_triggered"
+                ):
+                    eroded_dropped_loc += 1
+
+    assert eroded_losses > clean_losses + 4, (
+        f"Expected homophonous eroded cell to accelerate feature loss: eroded={eroded_losses}, clean={clean_losses}"
+    )
+    assert eroded_dropped_loc >= max(1, eroded_losses // 2)
+
+
+def test_v04_paradigm_feature_evolution_gain_loss_and_compact_split() -> None:
+    """Verify grammaticalized & phonotactic gains, isolating grammaticalization, loss+retired+citation recovery, and compact split."""
+    from conlang_cognate_generation.morphology.paradigms import (
+        apply_paradigm_feature_evolution,
+        synchronize_lexicon_paradigms_to_templates,
+    )
+
+    priors = load_bundled_priors()
+    cfg4 = SimulationConfig(
+        seed=610,
+        morphology=MorphologyConfig(
+            profile=MorphologyProfile.AGGLUTINATIVE,
+            noun_paradigm_cells=4,
+            verb_paradigm_cells=4,
+            num_inflectional_classes=1,
+            grammaticalization_probability=1.0,
+            max_paradigm_cells=12,
+        ),
+        lexicon=LexiconConfig(num_core_concepts=24, latent_pool_multiplier=1),
+    )
+    init4 = initialize_proto_lexicon(
+        cfg4, priors, SAMPLE_CONSONANTS, SAMPLE_VOWELS, SeedHierarchy(610).generator("proto_lexicon")
+    )
+    core4, pool4, tmpl4 = initialize_paradigms(
+        init4,
+        cfg4.morphology,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        SeedHierarchy(610).generator("morphology"),
+        priors=priors,
+        syllabify_fn=_dummy_syllabify,
+    )
+
+    # Induce historical stem allomorphy on existing oblique cells before feature gain
+    allo_core4 = {
+        cid: (_induce_oblique_stem_allomorphy(ent, mutated_vowel="e") if ent.pos is PartOfSpeech.NOUN else ent)
+        for cid, ent in core4.items()
+    }
+    pre_gain_tokens = {
+        (cid, c.cell_id): c.form.serialize_tokens()
+        for cid, ent in allo_core4.items()
+        if ent.pos is PartOfSpeech.NOUN and ent.paradigm is not None
+        for c in ent.paradigm.cells
+    }
+
+    # 1a. Grammaticalized paradigm_feature_gain from donor_lexemes preserves existing allomorphy untouched
+    res_gram = apply_paradigm_feature_evolution(
+        allo_core4,
+        tmpl4,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        branch_id="N00->N01",
+        step_order=1,
+        time_from_root_ky=0.8,
+        dt_effective_ky=0.8,
+        morphology_config=cfg4.morphology,
+        rng=np.random.default_rng(611),
+        priors=priors,
+        donor_lexemes=pool4,
+        syllabify_fn=_dummy_syllabify,
+        target_pos=PartOfSpeech.NOUN,
+        forced_operation="gain",
+    )
+    gain_ev = next(e for e in res_gram.events if e.details.get("operation") == "paradigm_feature_gain")
+    assert gain_ev.details["grammaticalized"] is True
+    assert isinstance(gain_ev.details.get("grammaticalized_from_etymon_id"), str)
+    assert isinstance(gain_ev.details.get("grammaticalized_from_concept_id"), str)
+    assert isinstance(gain_ev.details.get("grammaticalized_source_form"), str)
+    assert int(gain_ev.details["cells_after"]) > int(gain_ev.details["cells_before"])
+    assert all(edge.tag is EdgeTag.AFFIX for edge in res_gram.edges)
+
+    # Every pre-existing cell retains its exact historical tokens (including induced oblique stem allomorphy!)
+    for (cid, cell_id), old_toks in pre_gain_tokens.items():
+        par_after = res_gram.lexemes[cid].paradigm
+        assert par_after is not None
+        cell_after = next(c for c in par_after.cells if c.cell_id == cell_id)
+        assert cell_after.form.serialize_tokens() == old_toks
+
+    # 1b. Phonotactic paradigm_feature_gain (grammaticalization_probability=0.0, donor_lexemes=None)
+    cfg_phon = cfg4.morphology.model_copy(update={"grammaticalization_probability": 0.0})
+    res_phon = apply_paradigm_feature_evolution(
+        res_gram.lexemes,
+        res_gram.templates,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        branch_id="N00->N01",
+        step_order=2,
+        time_from_root_ky=1.4,
+        dt_effective_ky=0.6,
+        morphology_config=cfg_phon,
+        rng=np.random.default_rng(612),
+        priors=priors,
+        donor_lexemes=None,
+        syllabify_fn=_dummy_syllabify,
+        target_pos=PartOfSpeech.NOUN,
+        forced_operation="gain",
+    )
+    phon_ev = next(e for e in res_phon.events if e.details.get("operation") == "paradigm_feature_gain")
+    assert phon_ev.details["grammaticalized"] is False
+    assert "grammaticalized_from_etymon_id" not in phon_ev.details
+    assert int(phon_ev.details["cells_after"]) > int(phon_ev.details["cells_before"])
+
+    # 1c. 1-cell ISOLATING "citation" grammaticalizing into nom_sg/prs_3sg + marked cell
+    cfg_iso = SimulationConfig(
+        seed=613,
+        morphology=MorphologyConfig(
+            profile=MorphologyProfile.ISOLATING,
+            noun_paradigm_cells=1,
+            verb_paradigm_cells=1,
+            paradigm_evolution_enabled=True,
+            allow_isolating_grammaticalization=True,
+            max_paradigm_cells=6,
+        ),
+        lexicon=LexiconConfig(num_core_concepts=20, latent_pool_multiplier=1),
+    )
+    init_iso = initialize_proto_lexicon(
+        cfg_iso, priors, SAMPLE_CONSONANTS, SAMPLE_VOWELS, SeedHierarchy(613).generator("proto_lexicon")
+    )
+    core_iso, pool_iso, tmpl_iso = initialize_paradigms(
+        init_iso,
+        cfg_iso.morphology,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        SeedHierarchy(613).generator("morphology"),
+        priors=priors,
+        syllabify_fn=_dummy_syllabify,
+    )
+    res_iso = apply_paradigm_feature_evolution(
+        core_iso,
+        tmpl_iso,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        branch_id="N00->N01",
+        step_order=1,
+        time_from_root_ky=1.0,
+        dt_effective_ky=1.0,
+        morphology_config=cfg_iso.morphology,
+        rng=np.random.default_rng(614),
+        priors=priors,
+        donor_lexemes=pool_iso,
+        syllabify_fn=_dummy_syllabify,
+        forced_operation="gain",
+    )
+    iso_noun_cells = [c.cell_id for c in res_iso.templates.for_pos(PartOfSpeech.NOUN).cells]
+    iso_verb_cells = [c.cell_id for c in res_iso.templates.for_pos(PartOfSpeech.VERB).cells]
+    assert iso_noun_cells[0] == "nom_sg" and len(iso_noun_cells) >= 2 and "citation" not in iso_noun_cells
+    assert iso_verb_cells[0] == "prs_3sg" and len(iso_verb_cells) >= 2 and "citation" not in iso_verb_cells
+    for ent in res_iso.lexemes.values():
+        if ent.pos is PartOfSpeech.NOUN and ent.paradigm is not None:
+            assert ent.paradigm.citation_cell_id == "nom_sg"
+            assert [c.cell_id for c in ent.paradigm.cells] == iso_noun_cells
+        elif ent.pos is PartOfSpeech.VERB and ent.paradigm is not None:
+            assert ent.paradigm.citation_cell_id == "prs_3sg"
+            assert [c.cell_id for c in ent.paradigm.cells] == iso_verb_cells
+
+    synced_pool = synchronize_lexicon_paradigms_to_templates(
+        pool_iso,
+        res_iso.templates,
+        available_vowels=SAMPLE_VOWELS,
+        syllabify_fn=_dummy_syllabify,
+    )
+    for ent in synced_pool.values():
+        if ent.pos is PartOfSpeech.NOUN and ent.paradigm is not None:
+            assert [c.cell_id for c in ent.paradigm.cells] == iso_noun_cells
+
+    # 2a. paradigm_feature_loss: retired_cells anti-collision prevents re-gaining dropped cells on same lineage
+    res_loss = apply_paradigm_feature_evolution(
+        core4,
+        tmpl4,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        branch_id="N00->N02",
+        step_order=1,
+        time_from_root_ky=1.0,
+        dt_effective_ky=1.0,
+        morphology_config=cfg4.morphology,
+        rng=np.random.default_rng(615),
+        priors=priors,
+        syllabify_fn=_dummy_syllabify,
+        target_pos=PartOfSpeech.NOUN,
+        forced_operation="loss",
+    )
+    loss_ev = next(e for e in res_loss.events if e.details.get("operation") == "paradigm_feature_loss")
+    dropped_ids = set(str(loss_ev.details["removed_cells"]).split(","))
+    assert dropped_ids <= set(res_loss.templates.retired_cells.get(PartOfSpeech.NOUN, ()))
+
+    cur_lex, cur_tmpl = res_loss.lexemes, res_loss.templates
+    for step_i in range(2, 8):
+        r_next = apply_paradigm_feature_evolution(
+            cur_lex,
+            cur_tmpl,
+            SAMPLE_CONSONANTS,
+            SAMPLE_VOWELS,
+            branch_id="N00->N02",
+            step_order=step_i,
+            time_from_root_ky=1.0 + 0.3 * step_i,
+            dt_effective_ky=0.5,
+            morphology_config=cfg4.morphology,
+            rng=np.random.default_rng(620 + step_i),
+            priors=priors,
+            syllabify_fn=_dummy_syllabify,
+            target_pos=PartOfSpeech.NOUN,
+            forced_operation="gain",
+        )
+        cur_lex, cur_tmpl = r_next.lexemes, r_next.templates
+        active_now = {c.cell_id for c in cur_tmpl.for_pos(PartOfSpeech.NOUN).cells}
+        assert not (active_now & dropped_ids), (
+            f"Anti-collision violated: retired cells {dropped_ids} re-gained in {active_now}"
+        )
+
+    # 2b. Peripheral-first drop hierarchy on 12-cell nouns
+    cfg12_loss = MorphologyConfig(
+        profile=MorphologyProfile.AGGLUTINATIVE,
+        noun_paradigm_cells=12,
+        verb_paradigm_cells=4,
+        max_paradigm_cells=12,
+        num_inflectional_classes=1,
+    )
+    core12, _, tmpl12 = initialize_paradigms(
+        init4, cfg12_loss, SAMPLE_CONSONANTS, SAMPLE_VOWELS, np.random.default_rng(630), priors=priors
+    )
+    peripheral_drops = 0
+    core_acc_drops = 0
+    peripheral_set = {"nom_du", "obl_du", "ins_sg", "loc_pl"}
+    for trial in range(40):
+        r_p = apply_paradigm_feature_evolution(
+            core12,
+            tmpl12,
+            SAMPLE_CONSONANTS,
+            SAMPLE_VOWELS,
+            branch_id="N00->N02",
+            step_order=trial,
+            time_from_root_ky=1.0,
+            dt_effective_ky=1.0,
+            morphology_config=cfg12_loss,
+            rng=np.random.default_rng(640 + trial),
+            target_pos=PartOfSpeech.NOUN,
+            forced_operation="loss",
+        )
+        ev_p = next(e for e in r_p.events if e.details.get("operation") == "paradigm_feature_loss")
+        rem = set(str(ev_p.details["removed_cells"]).split(","))
+        if rem & peripheral_set:
+            peripheral_drops += 1
+        if "acc_sg" in rem:
+            core_acc_drops += 1
+    assert peripheral_drops >= 30 and peripheral_drops > 4 * core_acc_drops
+
+    # 2c. Automatic EdgeTag.CITATION_SHIFT recovery when the dropped cell was citation_cell_id
+    # Shift all nouns' citation_cell_id to loc_sg, then build a 2-cell state {nom_sg, acc_sg} or erode loc_sg
+    # so forced loss drops loc_sg!
+    shifted = apply_citation_cell_shift(
+        core4,
+        branch_id="N00->N02",
+        step_order=1,
+        time_from_root_ky=0.5,
+        rng=np.random.default_rng(690),
+        target_pos=PartOfSpeech.NOUN,
+        target_cell_id="loc_sg",
+        subset_fraction=1.0,
+    )
+    # Use a 2-cell noun template {nom_sg, acc_sg} where citation is shifted to acc_sg so the ONLY
+    # valid loss transition drops acc_sg (guaranteed deterministic citation recovery!).
+    cfg2 = MorphologyConfig(
+        profile=MorphologyProfile.AGGLUTINATIVE,
+        noun_paradigm_cells=2,
+        verb_paradigm_cells=2,
+        num_inflectional_classes=1,
+    )
+    core2, _, tmpl2 = initialize_paradigms(
+        init4, cfg2, SAMPLE_CONSONANTS, SAMPLE_VOWELS, np.random.default_rng(691), priors=priors
+    )
+    shifted2 = apply_citation_cell_shift(
+        core2,
+        branch_id="N00->N02",
+        step_order=1,
+        time_from_root_ky=0.5,
+        rng=np.random.default_rng(692),
+        target_pos=PartOfSpeech.NOUN,
+        target_cell_id="acc_sg",
+        subset_fraction=1.0,
+    )
+    assert all(
+        e.paradigm.citation_cell_id == "acc_sg"
+        for e in shifted2.lexemes.values()
+        if e.pos is PartOfSpeech.NOUN and e.paradigm is not None
+    )
+    res_cit_rec = apply_paradigm_feature_evolution(
+        shifted2.lexemes,
+        tmpl2,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        branch_id="N00->N02",
+        step_order=2,
+        time_from_root_ky=1.0,
+        dt_effective_ky=1.0,
+        morphology_config=cfg2,
+        rng=np.random.default_rng(693),
+        target_pos=PartOfSpeech.NOUN,
+        forced_operation="loss",
+    )
+    cit_loss_ev = next(e for e in res_cit_rec.events if e.details.get("operation") == "paradigm_feature_loss")
+    assert "acc_sg" in str(cit_loss_ev.details["removed_cells"])
+    assert int(cit_loss_ev.details["citation_shifts_count"]) > 0
+    assert res_cit_rec.edges and all(edge.tag is EdgeTag.CITATION_SHIFT for edge in res_cit_rec.edges)
+    for ent in res_cit_rec.lexemes.values():
+        if ent.pos is PartOfSpeech.NOUN and ent.paradigm is not None:
+            assert ent.paradigm.citation_cell_id == "nom_sg"
+            assert [c.cell_id for c in ent.paradigm.cells] == ["nom_sg"]
+            assert ent.citation_forms[0].cell_id == "nom_sg"
+    assert shifted.affected_concept_ids  # keep earlier check live
+
+    # 3. paradigm_class_split on compact 2-4 cell paradigms (and blocked when num_cells > 4)
+    cfg3 = MorphologyConfig(
+        profile=MorphologyProfile.AGGLUTINATIVE,
+        noun_paradigm_cells=3,
+        verb_paradigm_cells=3,
+        num_inflectional_classes=1,
+    )
+    core3, _, tmpl3 = initialize_paradigms(
+        init4, cfg3, SAMPLE_CONSONANTS, SAMPLE_VOWELS, np.random.default_rng(701), priors=priors
+    )
+    res_split = apply_paradigm_feature_evolution(
+        core3,
+        tmpl3,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        branch_id="N00->N01",
+        step_order=3,
+        time_from_root_ky=1.5,
+        dt_effective_ky=1.0,
+        morphology_config=cfg3,
+        rng=np.random.default_rng(702),
+        priors=priors,
+        concept_profiles=init4.concept_profiles_by_id(),
+        syllabify_fn=_dummy_syllabify,
+        target_pos=PartOfSpeech.NOUN,
+        forced_operation="split",
+    )
+    split_ev = next(e for e in res_split.events if e.details.get("operation") == "paradigm_class_split")
+    assert split_ev.details["new_class_id"] == "cls_minor"
+    assert len(res_split.templates.classes_for_pos(PartOfSpeech.NOUN)) == 2
+    assert any(
+        e.paradigm is not None and e.paradigm.class_id == "cls_minor"
+        for e in res_split.lexemes.values()
+        if e.pos is PartOfSpeech.NOUN
+    )
+    assert res_split.edges and all(edge.tag is EdgeTag.ANALOGY for edge in res_split.edges)
+
+    # Large (6-cell) paradigms must NOT undergo compact class split even when forced
+    cfg6 = MorphologyConfig(
+        profile=MorphologyProfile.AGGLUTINATIVE,
+        noun_paradigm_cells=6,
+        verb_paradigm_cells=6,
+        num_inflectional_classes=1,
+    )
+    core6, _, tmpl6 = initialize_paradigms(
+        init4, cfg6, SAMPLE_CONSONANTS, SAMPLE_VOWELS, np.random.default_rng(703), priors=priors
+    )
+    res_no_split = apply_paradigm_feature_evolution(
+        core6,
+        tmpl6,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        branch_id="N00->N01",
+        step_order=4,
+        time_from_root_ky=1.5,
+        dt_effective_ky=1.0,
+        morphology_config=cfg6,
+        rng=np.random.default_rng(704),
+        target_pos=PartOfSpeech.NOUN,
+        forced_operation="split",
+    )
+    assert not any(e.details.get("operation") == "paradigm_class_split" for e in res_no_split.events)
+    assert len(res_no_split.templates.classes_for_pos(PartOfSpeech.NOUN)) == 1
+
+
+def test_v04_cell_count_driven_analogical_pressure() -> None:
+    """Verify M_cells monotonicity and higher leveling (Op A1) & class migration (Op B) on 8-cell vs 2-cell cohorts."""
+    from conlang_cognate_generation.morphology.paradigms import (
+        ParadigmTemplateSet,
+        compute_cell_count_analogy_multiplier,
+    )
+
+    # 1. Exact multiplier boundary & monotonicity checks
+    m1 = compute_cell_count_analogy_multiplier(1)
+    m2 = compute_cell_count_analogy_multiplier(2)
+    m4 = compute_cell_count_analogy_multiplier(4)
+    m8 = compute_cell_count_analogy_multiplier(8)
+    m10 = compute_cell_count_analogy_multiplier(10)
+    assert m1 == 0.0
+    assert m4 == pytest.approx(1.0)
+    assert m2 < m4 < m8 < m10
+    assert m10 == pytest.approx(3.20)
+    assert compute_cell_count_analogy_multiplier(8, exponent=0.0) == pytest.approx(1.0)
+
+    # 2. Matched 2-cell vs 8-cell multi-lexeme cohorts: Op A1 stem leveling + Op B class migration
+    priors = load_bundled_priors()
+    base_cfg = SimulationConfig(
+        seed=801,
+        lexicon=LexiconConfig(num_core_concepts=40, latent_pool_multiplier=1),
+    )
+    init = initialize_proto_lexicon(
+        base_cfg, priors, SAMPLE_CONSONANTS, SAMPLE_VOWELS, SeedHierarchy(801).generator("proto_lexicon")
+    )
+    profiles = {
+        cid: prof.model_copy(update={"stability_gamma": 1.0})
+        for cid, prof in init.concept_profiles_by_id().items()
+    }
+
+    def _build_cohort(n_cells: int) -> tuple[dict[str, LexemeEntry], ParadigmTemplateSet]:
+        m_cfg = MorphologyConfig(
+            profile=MorphologyProfile.AGGLUTINATIVE,
+            noun_paradigm_cells=n_cells,
+            verb_paradigm_cells=n_cells,
+            num_inflectional_classes=2,
+            max_paradigm_cells=10,
+        )
+        core, _, tmpl = initialize_paradigms(
+            init,
+            m_cfg,
+            SAMPLE_CONSONANTS,
+            SAMPLE_VOWELS,
+            np.random.default_rng(810),
+            priors=priors,
+        )
+        # Put every noun/verb in cls_minor (for Op B) AND induce oblique stem allomorphy (for Op A1)
+        out: dict[str, LexemeEntry] = {}
+        for cid, ent in core.items():
+            if ent.pos in (PartOfSpeech.NOUN, PartOfSpeech.VERB) and ent.paradigm is not None:
+                mut = _induce_oblique_stem_allomorphy(ent)
+                assert mut.paradigm is not None
+                out[cid] = mut.model_copy(
+                    update={"paradigm": mut.paradigm.model_copy(update={"class_id": "cls_minor"})}
+                )
+        return out, tmpl
+
+    cohort_2, tmpl_2 = _build_cohort(2)
+    cohort_8, tmpl_8 = _build_cohort(8)
+    assert set(cohort_2) == set(cohort_8) and len(cohort_2) >= 20
+
+    lvl_2 = mig_2 = 0
+    lvl_8 = mig_8 = 0
+    for trial in range(18):
+        r2 = apply_analogical_leveling(
+            cohort_2,
+            profiles,
+            branch_id="N00->N01",
+            step_order=trial,
+            time_from_root_ky=1.0,
+            rng=np.random.default_rng(9000 + trial),
+            leveling_rate_per_ky=0.30,
+            dt_effective_ky=0.75,
+            strategy="citation",
+            include_compound_leveling=False,
+            templates=tmpl_2,
+            class_migration_rate_per_ky=0.20,
+            class_contagion_strength=1.2,
+            cell_count_analogy_exponent=1.15,
+            e_i_coupling_strength=0.90,
+        )
+        r8 = apply_analogical_leveling(
+            cohort_8,
+            profiles,
+            branch_id="N00->N01",
+            step_order=trial,
+            time_from_root_ky=1.0,
+            rng=np.random.default_rng(9000 + trial),
+            leveling_rate_per_ky=0.30,
+            dt_effective_ky=0.75,
+            strategy="citation",
+            include_compound_leveling=False,
+            templates=tmpl_8,
+            class_migration_rate_per_ky=0.20,
+            class_contagion_strength=1.2,
+            cell_count_analogy_exponent=1.15,
+            e_i_coupling_strength=0.90,
+        )
+        lvl_2 += len(
+            {
+                e.target_form_id.split("_CONCEPT_")[1].split("_")[0]
+                for e in r2.edges
+                if (e.note or "").startswith("paradigm_leveling:") and "_CONCEPT_" in e.target_form_id
+            }
+        )
+        lvl_8 += len(
+            {
+                e.target_form_id.split("_CONCEPT_")[1].split("_")[0]
+                for e in r8.edges
+                if (e.note or "").startswith("paradigm_leveling:") and "_CONCEPT_" in e.target_form_id
+            }
+        )
+        mig_2 += sum(int(ev.details.get("class_migrations_count", 0) or 0) for ev in r2.events)
+        mig_8 += sum(int(ev.details.get("class_migrations_count", 0) or 0) for ev in r8.events)
+
+    assert lvl_8 > 2.5 * max(1, lvl_2), f"Expected 8-cell Op A1 leveling >> 2-cell: lvl_8={lvl_8}, lvl_2={lvl_2}"
+    assert mig_8 > 2.5 * max(1, mig_2), f"Expected 8-cell Op B migration >> 2-cell: mig_8={mig_8}, mig_2={mig_2}"
+
+
+
 
 

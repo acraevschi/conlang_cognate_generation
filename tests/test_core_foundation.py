@@ -121,7 +121,7 @@ SRC_ROOT = REPO_ROOT / "src" / "conlang_cognate_generation"
 
 
 def test_package_version_and_cli_placeholder() -> None:
-    assert __version__ == "0.3.0"
+    assert __version__ == "0.4.0"
     assert cli_main([]) == 0
 
 
@@ -1440,4 +1440,163 @@ def test_v03_schemas_config_validators_presets_and_schema_sync(tmp_path: Path) -
         assert json.loads(repo_schema_path.read_text(encoding="utf-8")) == json.loads(
             fresh_path.read_text(encoding="utf-8")
         )
+
+
+def test_v04_morphology_config_validators_and_open_sampler_ei_balance(tmp_path: Path) -> None:
+    """v0.4 MorphologyConfig fields/validators, JSON round-trip, and E-I-balanced open draws."""
+    # 1. Default values of all v0.4 MorphologyConfig fields
+    default_morph = MorphologyConfig()
+    assert default_morph.paradigm_evolution_enabled is True
+    assert default_morph.allow_isolating_grammaticalization is False
+    assert default_morph.feature_gain_rate_per_ky == pytest.approx(0.28)
+    assert default_morph.feature_loss_rate_per_ky == pytest.approx(0.24)
+    assert default_morph.max_paradigm_cells == 10
+    assert default_morph.e_i_coupling_strength == pytest.approx(0.90)
+    assert default_morph.cell_count_analogy_exponent == pytest.approx(1.15)
+    assert MorphologyConfig.model_validate_json(default_morph.model_dump_json()) == default_morph
+
+    # 2. Non-isolating profiles accept 2..12 cells up to max_paradigm_cells and round-trip JSON
+    for profile in (MorphologyProfile.AGGLUTINATIVE, MorphologyProfile.FUSIONAL):
+        for n_cells in (2, 4, 6, 8, 10, 12):
+            cfg_m = MorphologyConfig(
+                profile=profile,
+                noun_paradigm_cells=n_cells,
+                verb_paradigm_cells=n_cells,
+                max_paradigm_cells=max(10, n_cells),
+                e_i_coupling_strength=1.1,
+                cell_count_analogy_exponent=1.25,
+            )
+            assert cfg_m.noun_paradigm_cells == n_cells
+            assert cfg_m.verb_paradigm_cells == n_cells
+            assert MorphologyConfig.model_validate_json(cfg_m.model_dump_json()) == cfg_m
+
+        # Reject 1 cell or >12 cells on non-isolating profiles
+        with pytest.raises(ValidationError):
+            MorphologyConfig(profile=profile, noun_paradigm_cells=1, verb_paradigm_cells=4)
+        with pytest.raises(ValidationError):
+            MorphologyConfig(profile=profile, noun_paradigm_cells=4, verb_paradigm_cells=1)
+        with pytest.raises(ValidationError):
+            MorphologyConfig(
+                profile=profile,
+                noun_paradigm_cells=13,
+                verb_paradigm_cells=4,
+                max_paradigm_cells=16,
+            )
+
+        # Reject noun/verb cells exceeding max_paradigm_cells
+        with pytest.raises(ValidationError):
+            MorphologyConfig(
+                profile=profile,
+                noun_paradigm_cells=11,
+                verb_paradigm_cells=6,
+                max_paradigm_cells=10,
+            )
+        with pytest.raises(ValidationError):
+            MorphologyConfig(
+                profile=profile,
+                noun_paradigm_cells=6,
+                verb_paradigm_cells=9,
+                max_paradigm_cells=8,
+            )
+
+    # 3. ISOLATING still rejects > 1 cell at t = 0 (even when allow_isolating_grammaticalization=True)
+    iso_gram = MorphologyConfig(
+        profile=MorphologyProfile.ISOLATING,
+        noun_paradigm_cells=1,
+        verb_paradigm_cells=1,
+        allow_isolating_grammaticalization=True,
+        max_paradigm_cells=6,
+    )
+    assert iso_gram.num_inflectional_classes == 1
+    assert iso_gram.allow_isolating_grammaticalization is True
+    assert MorphologyConfig.model_validate_json(iso_gram.model_dump_json()) == iso_gram
+
+    with pytest.raises(ValidationError):
+        MorphologyConfig(
+            profile=MorphologyProfile.ISOLATING,
+            noun_paradigm_cells=2,
+            verb_paradigm_cells=1,
+            allow_isolating_grammaticalization=True,
+        )
+    with pytest.raises(ValidationError):
+        MorphologyConfig(
+            profile=MorphologyProfile.ISOLATING,
+            noun_paradigm_cells=1,
+            verb_paradigm_cells=3,
+            allow_isolating_grammaticalization=True,
+        )
+
+    # 4. Preset overrides & SimulationConfig JSON round-trip
+    golden = SimulationConfig.from_preset(PresetName.GOLDEN_FIXTURE)
+    assert golden.morphology.paradigm_evolution_enabled is False
+    assert SimulationConfig.model_validate_json(golden.model_dump_json()) == golden
+
+    sinosphere = SimulationConfig.from_preset(PresetName.TONAL_SINOSPHERE)
+    assert sinosphere.morphology.paradigm_evolution_enabled is False
+    assert sinosphere.morphology.allow_isolating_grammaticalization is False
+    assert SimulationConfig.model_validate_json(sinosphere.model_dump_json()) == sinosphere
+
+    # 5. sample_open_simulation_config v0.4 E-I-balanced initial cells & isolating grammaticalization
+    iso_draws = 0
+    agg_2cls_cells: list[int] = []
+    agg_3cls_cells: list[int] = []
+    fus_2cls_cells: list[int] = []
+    fus_3cls_cells: list[int] = []
+
+    for s in range(1, 61):
+        cfg_open = sample_open_simulation_config(seed=s)
+        m = cfg_open.morphology
+        assert m.paradigm_evolution_enabled is True
+        assert SimulationConfig.model_validate_json(cfg_open.model_dump_json()) == cfg_open
+        if m.profile is MorphologyProfile.ISOLATING:
+            iso_draws += 1
+            assert m.noun_paradigm_cells == 1
+            assert m.verb_paradigm_cells == 1
+            assert m.num_inflectional_classes == 1
+            assert m.allow_isolating_grammaticalization is True
+            assert m.max_paradigm_cells in (4, 5, 6)
+        elif m.profile is MorphologyProfile.AGGLUTINATIVE:
+            assert m.allow_isolating_grammaticalization is False
+            assert m.max_paradigm_cells in (8, 10, 12)
+            assert m.noun_paradigm_cells <= m.max_paradigm_cells
+            assert m.verb_paradigm_cells <= m.max_paradigm_cells
+            if m.num_inflectional_classes == 2:
+                assert 4 <= m.noun_paradigm_cells <= 8
+                assert 4 <= m.verb_paradigm_cells <= 8
+                agg_2cls_cells.extend((m.noun_paradigm_cells, m.verb_paradigm_cells))
+            else:
+                assert m.num_inflectional_classes == 3
+                assert 4 <= m.noun_paradigm_cells <= 6
+                assert 4 <= m.verb_paradigm_cells <= 6
+                agg_3cls_cells.extend((m.noun_paradigm_cells, m.verb_paradigm_cells))
+        else:
+            assert m.profile is MorphologyProfile.FUSIONAL
+            assert m.allow_isolating_grammaticalization is False
+            assert m.max_paradigm_cells in (8, 10, 12)
+            assert m.noun_paradigm_cells <= m.max_paradigm_cells
+            assert m.verb_paradigm_cells <= m.max_paradigm_cells
+            if m.num_inflectional_classes == 3:
+                assert 3 <= m.noun_paradigm_cells <= 5
+                assert 3 <= m.verb_paradigm_cells <= 5
+                fus_3cls_cells.extend((m.noun_paradigm_cells, m.verb_paradigm_cells))
+            else:
+                assert m.num_inflectional_classes == 2
+                assert 3 <= m.noun_paradigm_cells <= 6
+                assert 3 <= m.verb_paradigm_cells <= 6
+                fus_2cls_cells.extend((m.noun_paradigm_cells, m.verb_paradigm_cells))
+
+    assert iso_draws >= 5
+    assert agg_2cls_cells and fus_3cls_cells
+    assert any(c >= 7 for c in agg_2cls_cells), "Expected agglutinative 2-class draws to sample 7-8 cells"
+    assert (sum(agg_2cls_cells) / len(agg_2cls_cells)) > (sum(fus_3cls_cells) / len(fus_3cls_cells))
+
+    # 6. Committed JSON schemas remain in sync with v0.4 models
+    fresh = export_json_schemas(tmp_path / "v04_schemas")
+    for name, fresh_path in fresh.items():
+        repo_schema_path = REPO_ROOT / "schemas" / f"{name}.schema.json"
+        assert repo_schema_path.exists()
+        assert json.loads(repo_schema_path.read_text(encoding="utf-8")) == json.loads(
+            fresh_path.read_text(encoding="utf-8")
+        )
+
 

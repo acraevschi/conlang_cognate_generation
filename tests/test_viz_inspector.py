@@ -2125,3 +2125,448 @@ def test_v03_macro_diachronic_extraction_previews_and_xss_safe_rendering(
         assert "OK_V03_RENDER_XSS" in res.stdout
 
 
+def test_v04_paradigm_evolution_extraction_rendering_12_cells_and_hygiene(
+    golden_bundle_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """Verify v0.4 CELL_GAIN/CELL_LOSS/CLASS_SPLIT badges, 12-cell canonical headers, per-variety cell counts/deltas, selector span text, and dual-mode token hygiene."""
+    import shutil
+    from conlang_cognate_generation.viz.html_renderer import _APP_SCRIPT_JS
+
+    bdir = tmp_path / "v04_bundle"
+    shutil.copytree(golden_bundle_dir, bdir)
+
+    # 1. Patch truth/paradigms.json:
+    #    - CONCEPT_010 (NOUN): N00=4 cells, L01=12 cells (shuffled!), L02=4 cells (cls_minor), L03=3 cells (-1)
+    #    - CONCEPT_013 (VERB): N00=4 cells, L01=12 verb cells (shuffled!)
+    par_path = bdir / "truth" / "paradigms.json"
+    par_data = json.loads(par_path.read_text(encoding="utf-8"))
+
+    def _clone_cell(base_cell: dict[str, Any], cell_id: str, feats: list[str], suffix_tok: str) -> dict[str, Any]:
+        c = json.loads(json.dumps(base_cell))
+        c["cell_id"] = cell_id
+        c["features"] = feats
+        c["is_citation"] = False
+        c["form"]["form_id"] = f"{base_cell['form']['form_id']}_{cell_id}"
+        c["form"]["cell_id"] = cell_id
+        if suffix_tok:
+            root_mid = c["form"]["morphs"][0]["morph_id"]
+            aff_mid = f"M_{cell_id}_aff"
+            c["form"]["morphs"] = [
+                c["form"]["morphs"][0],
+                {"morph_id": aff_mid, "etymon_id": f"ETY_AFFIX_{cell_id}", "role": "suffix"},
+            ]
+            base_root_slots = [s for s in c["form"]["slots"] if s["morph_id"] == root_mid]
+            c["form"]["slots"] = base_root_slots + [
+                {
+                    "slot_id": f"S_{cell_id}_aff_0",
+                    "symbol": suffix_tok,
+                    "morph_id": aff_mid,
+                    "origin_etymon_id": f"ETY_AFFIX_{cell_id}",
+                }
+            ]
+            c["form"]["boundaries"] = [
+                {
+                    "boundary_id": f"B_{cell_id}_0",
+                    "symbol": "-",
+                    "after_slot_index": len(base_root_slots) - 1,
+                    "left_morph_id": root_mid,
+                    "right_morph_id": aff_mid,
+                }
+            ]
+            c["form"]["syllables"] = []
+        return c
+
+    extra_noun_specs = [
+        ("obl_du", ["OBL", "DU"], "u"),
+        ("nom_du", ["NOM", "DU"], "o"),
+        ("loc_pl", ["LOC", "PL"], "i"),
+        ("ins_sg", ["INS", "SG"], "e"),
+        ("gen_pl", ["GEN", "PL"], "a"),
+        ("dat_sg", ["DAT", "SG"], "u"),
+        ("obl_pl", ["OBL", "PL"], "o"),
+        ("nom_pl", ["NOM", "PL"], "i"),
+    ]
+    sample_c10_nom: dict[str, Any] | None = None
+    for p in par_data["paradigms"]:
+        if p["concept_id"] == "CONCEPT_010":
+            if p["variety_id"] == "N00":
+                p["class_id"] = "cls_major"
+                sample_c10_nom = next(c for c in p["cells"] if c["cell_id"] == "nom_sg")
+            elif p["variety_id"] == "L01":
+                p["class_id"] = "cls_major"
+                base_nom = next(c for c in p["cells"] if c["cell_id"] == "nom_sg")
+                added = [_clone_cell(base_nom, cid_n, fts, suf) for cid_n, fts, suf in extra_noun_specs]
+                # Deliberately prepend reversed extra cells to verify canonical sorting
+                p["cells"] = added + list(p["cells"])
+            elif p["variety_id"] == "L02":
+                p["class_id"] = "cls_minor"
+            elif p["variety_id"] == "L03":
+                p["class_id"] = "cls_major"
+                p["cells"] = [c for c in p["cells"] if c["cell_id"] != "loc_sg"]
+
+    assert sample_c10_nom is not None
+    verb_12_specs = [
+        ("fut_pl", ["FUT", "PL"], "u"),
+        ("fut_3sg", ["FUT", "3SG"], "o"),
+        ("pst_pl", ["PST", "PL"], "i"),
+        ("pst_1sg", ["PST", "1SG"], "e"),
+        ("prs_pl", ["PRS", "PL"], "a"),
+        ("prs_2sg", ["PRS", "2SG"], "u"),
+        ("ptcp", ["PTCP"], "o"),
+        ("imp_2sg", ["IMP", "2SG"], "i"),
+        ("pfv", ["PFV"], "e"),
+        ("pst_3sg", ["PST", "3SG"], "a"),
+        ("prs_1sg", ["PRS", "1SG"], "u"),
+    ]
+    verb_base = json.loads(json.dumps(sample_c10_nom))
+    verb_base["cell_id"] = "prs_3sg"
+    verb_base["features"] = ["PRS", "3SG"]
+    verb_base["is_citation"] = True
+    verb_base["form"]["concept_id"] = "CONCEPT_013"
+    verb_base["form"]["cell_id"] = "prs_3sg"
+
+    v_n00_base = json.loads(json.dumps(verb_base))
+    v_n00_base["form"]["variety_id"] = "N00"
+    v_n00_base["form"]["form_id"] = "F_N00_CONCEPT_013_prs_3sg"
+    v_l01_base = json.loads(json.dumps(verb_base))
+    v_l01_base["form"]["variety_id"] = "L01"
+    v_l01_base["form"]["form_id"] = "F_L01_CONCEPT_013_prs_3sg"
+
+    par_data["paradigms"].extend(
+        [
+            {
+                "paradigm_id": "PAR_N00_CONCEPT_013",
+                "variety_id": "N00",
+                "concept_id": "CONCEPT_013",
+                "pos": "verb",
+                "class_id": "cls_major",
+                "stem_etymon_id": v_n00_base["form"]["etymon_id"],
+                "citation_cell_id": "prs_3sg",
+                "cells": [
+                    v_n00_base,
+                    _clone_cell(v_n00_base, "prs_1sg", ["PRS", "1SG"], "u"),
+                    _clone_cell(v_n00_base, "pst_3sg", ["PST", "3SG"], "a"),
+                    _clone_cell(v_n00_base, "pfv", ["PFV"], "e"),
+                ],
+            },
+            {
+                "paradigm_id": "PAR_L01_CONCEPT_013",
+                "variety_id": "L01",
+                "concept_id": "CONCEPT_013",
+                "pos": "verb",
+                "class_id": "cls_major",
+                "stem_etymon_id": v_l01_base["form"]["etymon_id"],
+                "citation_cell_id": "prs_3sg",
+                "cells": [
+                    *(_clone_cell(v_l01_base, cid_v, fts, suf) for cid_v, fts, suf in verb_12_specs),
+                    v_l01_base,
+                ],
+            },
+        ]
+    )
+    par_path.write_text(json.dumps(par_data, ensure_ascii=False), encoding="utf-8")
+
+    # 2. Inject v0.4 morphology events & derivation edges
+    events_path = bdir / "truth" / "events.json"
+    traces_path = bdir / "truth" / "derivation_traces.json"
+    ev_data = json.loads(events_path.read_text(encoding="utf-8"))
+    tr_data = json.loads(traces_path.read_text(encoding="utf-8"))
+
+    ev_data["events"].extend(
+        [
+            {
+                "event_id": "EVT_V04_GAIN",
+                "branch_id": "N01->L01",
+                "step_order": 97,
+                "time_from_root_ky": 1.6,
+                "event_kind": "morphology",
+                "affected_concept_ids": ["CONCEPT_010"],
+                "affected_form_ids": ["F_L01_CONCEPT_010_nom_du"],
+                "details": {
+                    "operation": "paradigm_feature_gain",
+                    "pos": "noun",
+                    "feature_axis": "number",
+                    "new_value": "sg_du_pl",
+                    "added_cells": "nom_pl,obl_pl,dat_sg,gen_pl,ins_sg,loc_pl,nom_du,obl_du",
+                    "cells_before": 4,
+                    "cells_after": 12,
+                    "e_score": 1.667,
+                    "i_score": 0.22,
+                    "grammaticalized": True,
+                    "grammaticalized_from_etymon_id": "ETY_DUAL_SRC",
+                    "grammaticalized_from_concept_id": "CONCEPT_002",
+                    "grammaticalized_source_form": "dwo",
+                },
+            },
+            {
+                "event_id": "EVT_V04_LOSS",
+                "branch_id": "N02->L03",
+                "step_order": 98,
+                "time_from_root_ky": 1.7,
+                "event_kind": "morphology",
+                "affected_concept_ids": ["CONCEPT_010"],
+                "affected_form_ids": ["F_L03_CONCEPT_010_nom_sg"],
+                "details": {
+                    "operation": "paradigm_feature_loss",
+                    "pos": "noun",
+                    "feature_axis": "peripheral_case",
+                    "new_value": "gen",
+                    "removed_cells": "loc_sg",
+                    "cells_before": 4,
+                    "cells_after": 3,
+                    "e_score": 0.167,
+                    "i_score": 0.35,
+                    "homophonous_triggered": True,
+                },
+            },
+            {
+                "event_id": "EVT_V04_SPLIT",
+                "branch_id": "N01->L02",
+                "step_order": 99,
+                "time_from_root_ky": 1.8,
+                "event_kind": "morphology",
+                "affected_concept_ids": ["CONCEPT_010"],
+                "affected_form_ids": ["F_L02_CONCEPT_010_nom_sg"],
+                "details": {
+                    "operation": "paradigm_class_split",
+                    "pos": "noun",
+                    "new_class_id": "cls_minor",
+                    "condition": "vowel_final",
+                    "cells_after": 4,
+                    "e_score": 0.333,
+                    "i_score": 0.42,
+                },
+            },
+            {
+                "event_id": "EVT_V04_ANALOGY_PRESSURE",
+                "branch_id": "N01->L01",
+                "step_order": 100,
+                "time_from_root_ky": 2.0,
+                "event_kind": "morphology",
+                "affected_concept_ids": ["CONCEPT_010"],
+                "affected_form_ids": ["F_L01_CONCEPT_010_nom_sg"],
+                "details": {
+                    "operation": "analogical_leveling",
+                    "cell_pressure_multiplier": 2.65,
+                    "leveled_concept_count": 1,
+                },
+            },
+        ]
+    )
+    tr_data["edges"].extend(
+        [
+            {
+                "edge_id": "EDGE_V04_GAIN",
+                "branch_id": "N01->L01",
+                "event_id": "EVT_V04_GAIN",
+                "tag": "AFFIX",
+                "source_form_id": "F_N01_CONCEPT_010_nom_sg",
+                "target_form_id": "F_L01_CONCEPT_010_nom_du",
+                "source_slot_ids": ["S1"],
+                "target_slot_ids": ["S2"],
+                "note": "paradigm_feature_gain:number:sg_du_pl:nom_du:ETY_DUAL_SRC",
+            },
+            {
+                "edge_id": "EDGE_V04_SPLIT",
+                "branch_id": "N01->L02",
+                "event_id": "EVT_V04_SPLIT",
+                "tag": "ANALOGY",
+                "source_form_id": "F_N01_CONCEPT_010_nom_sg",
+                "target_form_id": "F_L02_CONCEPT_010_nom_sg",
+                "source_slot_ids": ["S1"],
+                "target_slot_ids": ["S2"],
+                "note": "paradigm_class_split:noun:cls_major->cls_minor:vowel_final",
+            },
+        ]
+    )
+    events_path.write_text(json.dumps(ev_data, ensure_ascii=False), encoding="utf-8")
+    traces_path.write_text(json.dumps(tr_data, ensure_ascii=False), encoding="utf-8")
+
+    # 3. Extract payload and verify all v0.4 structured fields
+    payload = extract_family_view_payload(bdir)
+    summary = payload["summary"]
+    assert summary["paradigm_cell_min"] == 3
+    assert summary["paradigm_cell_max"] == 12
+    assert summary["paradigm_feature_gains"] >= 1
+    assert summary["paradigm_feature_losses"] >= 1
+    assert summary["paradigm_class_splits"] >= 1
+
+    branches = {b["id"]: b for b in payload["tree"]["branches"]}
+    assert branches["N01->L01"]["paradigm_feature_gains"] >= 1
+    assert branches["N02->L03"]["paradigm_feature_losses"] >= 1
+    assert branches["N01->L02"]["paradigm_class_splits"] >= 1
+
+    c10_tags = {s["tag"] for s in payload["derivation_steps"]["CONCEPT_010"]}
+    assert {"CELL_GAIN", "CELL_LOSS", "CLASS_SPLIT"} <= c10_tags
+    assert any(
+        s.get("grammaticalized_from") == "*dwo"
+        for s in payload["derivation_steps"]["CONCEPT_010"]
+        if s["tag"] == "CELL_GAIN"
+    )
+
+    c10_par = payload["paradigms"]["by_concept"]["CONCEPT_010"]
+    assert c10_par["cells_order"] == [
+        "nom_sg",
+        "acc_sg",
+        "gen_sg",
+        "loc_sg",
+        "dat_sg",
+        "ins_sg",
+        "nom_pl",
+        "obl_pl",
+        "gen_pl",
+        "loc_pl",
+        "nom_du",
+        "obl_du",
+    ]
+    assert c10_par["cell_count_min"] == 3
+    assert c10_par["cell_count_max"] == 12
+    assert c10_par["by_node"]["L01"]["num_cells"] == 12
+    assert c10_par["by_node"]["L01"]["cell_delta"] == 8
+    assert "CELL_GAIN" in c10_par["by_node"]["L01"]["badges"]
+    assert c10_par["by_node"]["L03"]["num_cells"] == 3
+    assert c10_par["by_node"]["L03"]["cell_delta"] == -1
+    assert "CELL_LOSS" in c10_par["by_node"]["L03"]["badges"]
+    assert "CLASS_SPLIT" in c10_par["by_node"]["L02"]["badges"]
+
+    c13_par = payload["paradigms"]["by_concept"]["CONCEPT_013"]
+    assert c13_par["cells_order"] == [
+        "prs_3sg",
+        "prs_1sg",
+        "prs_2sg",
+        "prs_pl",
+        "pst_3sg",
+        "pst_1sg",
+        "pst_pl",
+        "fut_3sg",
+        "fut_pl",
+        "pfv",
+        "imp_2sg",
+        "ptcp",
+    ]
+    assert c13_par["cell_count_min"] == 4
+    assert c13_par["cell_count_max"] == 12
+
+    # 4. Render HTML in both standalone & Antigravity UI modes and verify token hygiene
+    standalone_html = render_family_inspector_html(payload, antigravity_ui=False)
+    ag_html = render_family_inspector_html(payload, antigravity_ui=True)
+    _assert_antigravity_token_hygiene(standalone_html)
+    _assert_antigravity_token_hygiene(ag_html)
+    assert "applyStandaloneThemeFallback" in standalone_html
+    assert "applyStandaloneThemeFallback" not in ag_html
+    for marker in ("CELL_GAIN", "CELL_LOSS", "CLASS_SPLIT", "DAT.SG", "NOM.DU", "FUT.3SG", "cells across tree"):
+        assert marker in standalone_html
+        assert marker in ag_html
+
+    # 5. Headless JavaScriptCore render check for Tab 1, Tab 2 & Tab 3 (12 noun + 12 verb headers, badges, deltas & selector)
+    jsc = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+    if jsc.is_file():
+        app_p = tmp_path / "app_v04.js"
+        pay_p = tmp_path / "pay_v04.json"
+        app_p.write_text(_APP_SCRIPT_JS, encoding="utf-8")
+        pay_p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+        harness = r"""
+        const appSrc = read(APP_JS_PATH);
+        const fam = JSON.parse(read(PAY_PATH));
+        new Function(appSrc);
+
+        globalThis.window = globalThis;
+        globalThis.addEventListener = function() {};
+        globalThis.getComputedStyle = function() { return { getPropertyValue() { return '#3b82f6'; } }; };
+        globalThis.document = {
+          title: 'SynthPhylo v0.4 Audit',
+          readyState: 'complete',
+          documentElement: { style: { setProperty() {} }, getAttribute() { return 'dark'; } },
+          getElementById() { return null; },
+          querySelectorAll() { return []; },
+          addEventListener() {},
+        };
+        const exposed = appSrc.replace(
+          "  boot();",
+          "  globalThis.__SP_V04__ = { state, initFamilyDefaults, renderPhyloTab, renderConceptTab, renderParadigmTab };"
+        );
+        eval(exposed);
+        const app = globalThis.__SP_V04__;
+
+        app.state.families = [fam];
+        app.state.familyIdx = 0;
+        app.initFamilyDefaults(fam);
+
+        // Tab 1: branch events + cell pressure pill
+        app.state.selectedNodeId = 'L01';
+        app.state.selectedBranchId = 'N01->L01';
+        const tab1L01 = app.renderPhyloTab(fam);
+        for (const m of ['+CELL', 'cell pressure ×2.65']) {
+          if (!tab1L01.includes(m)) throw new Error('Missing Tab 1 L01 v0.4 marker: ' + m);
+        }
+        app.state.selectedNodeId = 'L03';
+        app.state.selectedBranchId = 'N02->L03';
+        const tab1L03 = app.renderPhyloTab(fam);
+        if (!tab1L03.includes('−CELL')) throw new Error('Missing Tab 1 L03 −CELL badge');
+
+        app.state.selectedNodeId = 'L02';
+        app.state.selectedBranchId = 'N01->L02';
+        const tab1L02 = app.renderPhyloTab(fam);
+        if (!tab1L02.includes('Class Split')) throw new Error('Missing Tab 1 L02 Class Split badge');
+
+        // Tab 2: Derivation trace badges
+        app.state.selectedConceptId = 'CONCEPT_010';
+        app.state.traceTargetNodeId = 'L01';
+        const tab2L01 = app.renderConceptTab(fam);
+        if (!tab2L01.includes('+CELL')) throw new Error('Missing Tab 2 CELL_GAIN badge');
+        app.state.traceTargetNodeId = 'L03';
+        const tab2L03 = app.renderConceptTab(fam);
+        if (!tab2L03.includes('−CELL')) throw new Error('Missing Tab 2 CELL_LOSS badge');
+        app.state.traceTargetNodeId = 'L02';
+        const tab2L02 = app.renderConceptTab(fam);
+        if (!tab2L02.includes('Class Split')) throw new Error('Missing Tab 2 CLASS_SPLIT badge');
+
+        // Tab 3 (NOUN 12-cell): headers, per-variety counts/deltas, badges & selector span text
+        app.state.paradigmConceptId = 'CONCEPT_010';
+        const tab3Noun = app.renderParadigmTab(fam);
+        for (const m of [
+          '3–12 cells across tree',
+          '12 cells (+8)',
+          '3 cells (−1)',
+          '+CELL',
+          '−CELL',
+          'Class Split',
+          'DAT.SG',
+          'INS.SG',
+          'GEN.PL',
+          'LOC.PL',
+          'NOM.DU',
+          'OBL.DU',
+        ]) {
+          if (!tab3Noun.includes(m)) throw new Error('Missing Tab 3 NOUN v0.4 marker: ' + m);
+        }
+
+        // Tab 3 (VERB 12-cell): canonical verb headers & selector span text
+        app.state.paradigmConceptId = 'CONCEPT_013';
+        const tab3Verb = app.renderParadigmTab(fam);
+        for (const m of [
+          '4–12 cells across tree',
+          'PRS.2SG',
+          'PRS.PL',
+          'PST.1SG',
+          'PST.PL',
+          'FUT.3SG',
+          'FUT.PL',
+        ]) {
+          if (!tab3Verb.includes(m)) throw new Error('Missing Tab 3 VERB v0.4 marker: ' + m);
+        }
+        print('OK_V04_VIZ_RENDER');
+        """
+        script = (
+            f"const APP_JS_PATH = {str(app_p)!r};\n"
+            f"const PAY_PATH = {str(pay_p)!r};\n"
+            + harness
+        )
+        res = subprocess.run([str(jsc), "-e", script], capture_output=True, text=True)
+        assert res.returncode == 0, f"JSC v0.4 audit failed:\nstdout={res.stdout}\nstderr={res.stderr}"
+        assert "OK_V04_VIZ_RENDER" in res.stdout
+
+
+

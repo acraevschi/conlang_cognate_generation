@@ -2847,4 +2847,469 @@ def test_v03_remediation_b1a_b1b_s2_s4_m3_m6_integration() -> None:
             )
 
 
+# ---------------------------------------------------------------------------
+# v0.4 Diachronic Paradigm Evolution, Variable-Cell Oracle & CRN Tests
+# ---------------------------------------------------------------------------
+
+
+def test_v04_diachronic_paradigm_evolution_end_to_end_borrowing_isolating_and_crn(
+    tmp_path: Path,
+) -> None:
+    """End-to-end v0.4 check: divergent leaf cell counts, loan cell alignment, isolating grammaticalization, replay parity, and CRN invariance."""
+    # 1. Active v0.4 paradigm evolution with borrowing & Oracle enabled
+    cfg_v04 = SimulationConfig(
+        family_id="SYNTH_V04_E2E",
+        seed=4041,
+        tree=TreeConfig(num_leaves=6, root_depth_ky=3.8),
+        morphology=MorphologyConfig(
+            profile=MorphologyProfile.AGGLUTINATIVE,
+            noun_paradigm_cells=5,
+            verb_paradigm_cells=5,
+            num_inflectional_classes=2,
+            paradigm_evolution_enabled=True,
+            feature_gain_rate_per_ky=0.55,
+            feature_loss_rate_per_ky=0.45,
+            max_paradigm_cells=10,
+            e_i_coupling_strength=0.90,
+            cell_count_analogy_exponent=1.15,
+            export_paradigms=True,
+        ),
+        lexicon=LexiconConfig(num_core_concepts=22, latent_pool_multiplier=2),
+        borrowing=BorrowingConfig(enabled=True, lognormal_mu=1.4),
+        noise=NoiseConfig.for_level(NoiseLevel.STERILE),
+        oracle=OracleConfig(enabled=True, compute_level_ii=False, compute_paradigm_comparison=True),
+    )
+    b_sterile = simulate_family(cfg_v04)
+
+    pfe_events = [
+        ev
+        for ev in b_sterile.events.events
+        if ev.event_kind == "morphology"
+        and ev.details.get("operation")
+        in ("paradigm_feature_gain", "paradigm_feature_loss", "paradigm_class_split")
+    ]
+    assert len(pfe_events) >= 2, "Expected active v0.4 paradigm feature evolution events"
+
+    # (a) Daughter leaves diverge in active paradigm cell counts within the same family
+    leaf_cell_sets_by_pos: dict[tuple[str, PartOfSpeech], set[tuple[str, ...]]] = {}
+    for par in b_sterile.leaf_paradigms:
+        if par.pos in (PartOfSpeech.NOUN, PartOfSpeech.VERB):
+            key = (par.variety_id, par.pos)
+            leaf_cell_sets_by_pos.setdefault(key, set()).add(tuple(c.cell_id for c in par.cells))
+
+    # Every leaf must have a single consistent cell-ID set per POS (including borrowed words!)
+    for (lid, pos), cell_sets in leaf_cell_sets_by_pos.items():
+        assert len(cell_sets) == 1, f"Inconsistent cell sets on {lid} ({pos.value}): {cell_sets}"
+
+    noun_counts = [
+        len(next(iter(csets)))
+        for (_, pos), csets in leaf_cell_sets_by_pos.items()
+        if pos is PartOfSpeech.NOUN
+    ]
+    verb_counts = [
+        len(next(iter(csets)))
+        for (_, pos), csets in leaf_cell_sets_by_pos.items()
+        if pos is PartOfSpeech.VERB
+    ]
+    assert (min(noun_counts) < max(noun_counts)) or (min(verb_counts) < max(verb_counts)), (
+        f"Expected divergent leaf cell counts across daughters: nouns={noun_counts}, verbs={verb_counts}"
+    )
+
+    # (b) Borrowed lexemes (is_loan=True) match their recipient leaf's active paradigm cell set (0 mismatches)
+    loan_checked = 0
+    leaf_par_by_key = {(p.variety_id, p.concept_id): p for p in b_sterile.leaf_paradigms}
+    for lf in b_sterile.leaf_forms:
+        if not lf.is_loan:
+            continue
+        par = leaf_par_by_key.get((lf.variety_id, lf.concept_id))
+        if par is None or par.pos not in (PartOfSpeech.NOUN, PartOfSpeech.VERB):
+            continue
+        expected_cells = next(iter(leaf_cell_sets_by_pos[(lf.variety_id, par.pos)]))
+        assert tuple(c.cell_id for c in par.cells) == expected_cells
+        loan_checked += 1
+    assert loan_checked >= 1, "Expected >= 1 borrowed noun/verb paradigm checked for cell-set alignment"
+
+    # (c) Zero regular branch & root-to-leaf Oracle replay mismatches across evolved paradigms
+    engine = _CascadeEngine(
+        phylogeny=b_sterile.phylogeny,
+        prosody_cfg=cfg_v04.prosody_tone,
+        executable_rules_by_branch=b_sterile.executable_rules_by_branch,
+        node_inventories=b_sterile.node_inventories,
+        proto_lexicons=b_sterile.proto_lexicons,
+        events=b_sterile.events,
+    )
+    non_regular_branch_cids: set[tuple[str, str]] = set()
+    for ev in b_sterile.events.events:
+        if ev.event_kind in ("morphology", "semantic_shift", "borrowing", "noise", "sporadic"):
+            for cid in ev.affected_concept_ids:
+                non_regular_branch_cids.add((ev.branch_id, cid))
+    for edge_tr in b_sterile.derivation_traces.edges:
+        if edge_tr.tag in (
+            EdgeTag.ANALOGY,
+            EdgeTag.CITATION_SHIFT,
+            EdgeTag.LOAN,
+            EdgeTag.SEM_SHIFT,
+            EdgeTag.AFFIX,
+            EdgeTag.FUSION,
+            EdgeTag.COMPOUND,
+            EdgeTag.REDUP,
+            EdgeTag.NOISE,
+        ):
+            # Mark concept conservatively via form_id prefix F_<node>_<CONCEPT_NNN>_...
+            parts = edge_tr.target_form_id.split("_")
+            if len(parts) >= 4 and parts[2] == "CONCEPT":
+                non_regular_branch_cids.add((edge_tr.branch_id, f"CONCEPT_{parts[3]}"))
+
+    par_by_node_cid = {(p.variety_id, p.concept_id): p for p in b_sterile.paradigms.paradigms}
+    branch_replays_checked = 0
+    for edge in b_sterile.phylogeny.preorder_edges():
+        for cid in sorted(b_sterile.node_forms_by_node[edge.parent_id]):
+            if (edge.branch_id, cid) in non_regular_branch_cids:
+                continue
+            p_par = par_by_node_cid.get((edge.parent_id, cid))
+            c_par = par_by_node_cid.get((edge.child_id, cid))
+            if p_par is None or c_par is None or p_par.class_id != c_par.class_id:
+                continue
+            c_cells = {c.cell_id: c for c in c_par.cells}
+            for p_cell in p_par.cells:
+                c_cell = c_cells.get(p_cell.cell_id)
+                if c_cell is None or c_cell.form.etymon_id != p_cell.form.etymon_id:
+                    continue
+                if c_cell.form.is_loan or c_cell.form.has_noise:
+                    continue
+                replayed = engine.replay_branch(edge.branch_id, p_cell.form)
+                assert replayed.serialize_tokens() == c_cell.form.serialize_tokens(), (
+                    f"Regular branch replay mismatch on {edge.branch_id} {cid}.{p_cell.cell_id}"
+                )
+                branch_replays_checked += 1
+    assert branch_replays_checked >= 20
+
+    # Export & validate evolved bundle
+    exp_v04 = export_simulation_bundle(
+        b_sterile, tmp_path / "e2e_v04", export_paradigms=True, export_schemas=False
+    )
+    assert exp_v04.cldf_result.has_paradigms_table is True
+    assert validate_bundle(exp_v04.bundle_root, strict_dir_name=True, require_truth=True).ok
+
+    # 2. Isolating-root grammaticalization exports and passes validate_bundle(..., export_paradigms=True)
+    cfg_iso_gram = SimulationConfig(
+        family_id="SYNTH_V04_ISO_GRAM",
+        seed=4042,
+        tree=TreeConfig(num_leaves=6, root_depth_ky=3.5),
+        morphology=MorphologyConfig(
+            profile=MorphologyProfile.ISOLATING,
+            noun_paradigm_cells=1,
+            verb_paradigm_cells=1,
+            paradigm_evolution_enabled=True,
+            allow_isolating_grammaticalization=True,
+            feature_gain_rate_per_ky=1.20,
+            feature_loss_rate_per_ky=0.05,
+            max_paradigm_cells=6,
+            export_paradigms=True,
+        ),
+        lexicon=LexiconConfig(num_core_concepts=16, latent_pool_multiplier=2),
+        noise=NoiseConfig.for_level(NoiseLevel.STERILE),
+        oracle=OracleConfig(enabled=False),
+    )
+    b_iso = simulate_family(cfg_iso_gram)
+    root_iso_pars = [p for p in b_iso.paradigms.paradigms if p.variety_id == "N00"]
+    assert root_iso_pars and all(len(p.cells) == 1 for p in root_iso_pars)
+    max_leaf_iso_cells = max(len(p.cells) for p in b_iso.leaf_paradigms)
+    assert max_leaf_iso_cells >= 2, "Expected isolating root to grammaticalize >= 2-cell daughter paradigms"
+
+    exp_iso = export_simulation_bundle(
+        b_iso, tmp_path / "iso_gram", export_paradigms=True, export_schemas=False
+    )
+    assert exp_iso.cldf_result.has_paradigms_table is True
+    assert exp_iso.cldf_result.num_paradigm_rows > 0
+    assert (exp_iso.bundle_root / "truth" / "paradigms.json").is_file()
+    assert (exp_iso.bundle_root / "cldf" / "paradigms.csv").is_file()
+    iso_report = validate_bundle(exp_iso.bundle_root, strict_dir_name=True, require_truth=True)
+    assert iso_report.ok, f"Isolating grammaticalization validation failed: {iso_report.errors}"
+
+    # 3. CRN noise-ablation invariance (STERILE vs FIELDWORK_NOISY with active paradigm_feature_gain/loss)
+    cfg_v04_noisy = cfg_v04.model_copy(
+        update={
+            "noise": NoiseConfig.for_level(NoiseLevel.FIELDWORK_NOISY),
+            "oracle": OracleConfig(enabled=False),
+        }
+    )
+    b_noisy = simulate_family(cfg_v04_noisy)
+
+    assert b_sterile.phylogeny == b_noisy.phylogeny
+    assert b_sterile.executable_rules_by_branch == b_noisy.executable_rules_by_branch
+    assert b_sterile.branch_rules == b_noisy.branch_rules
+    assert sum(1 for f in b_sterile.leaf_forms if f.has_noise) == 0
+    assert sum(1 for f in b_noisy.leaf_forms if f.has_noise) > 0
+
+    pfe_ops = ("paradigm_feature_gain", "paradigm_feature_loss", "paradigm_class_split")
+    sterile_pfe = [
+        (e.event_id, e.branch_id, e.details.get("operation"), e.details.get("added_cells"), e.details.get("removed_cells"))
+        for e in b_sterile.events.events
+        if e.event_kind == "morphology" and e.details.get("operation") in pfe_ops
+    ]
+    noisy_pfe = [
+        (e.event_id, e.branch_id, e.details.get("operation"), e.details.get("added_cells"), e.details.get("removed_cells"))
+        for e in b_noisy.events.events
+        if e.event_kind == "morphology" and e.details.get("operation") in pfe_ops
+    ]
+    assert sterile_pfe == noisy_pfe and len(sterile_pfe) >= 2
+    assert b_sterile.node_inventories == b_noisy.node_inventories
+
+    sterile_cs = [
+        (e.event_id, e.branch_id, e.affected_concept_ids, e.details.get("to_cell_id"))
+        for e in b_sterile.events.events
+        if e.event_kind == "morphology" and e.details.get("operation") == "citation_cell_shift"
+    ]
+    noisy_cs = [
+        (e.event_id, e.branch_id, e.affected_concept_ids, e.details.get("to_cell_id"))
+        for e in b_noisy.events.events
+        if e.event_kind == "morphology" and e.details.get("operation") == "citation_cell_shift"
+    ]
+    assert sterile_cs == noisy_cs
+
+    sterile_leaf_cell_map = {
+        (p.variety_id, p.concept_id): (p.class_id, tuple(c.cell_id for c in p.cells))
+        for p in b_sterile.leaf_paradigms
+    }
+    noisy_leaf_cell_map = {
+        (p.variety_id, p.concept_id): (p.class_id, tuple(c.cell_id for c in p.cells))
+        for p in b_noisy.leaf_paradigms
+    }
+    assert sterile_leaf_cell_map == noisy_leaf_cell_map
+
+    sterile_by_fid = {f.form_id: f.serialize_tokens() for f in b_sterile.leaf_forms}
+    for f in b_noisy.leaf_forms:
+        if f.has_noise or f.is_loan:
+            continue
+        par = b_noisy.node_paradigms_by_node[f.variety_id].get(f.concept_id)
+        if par is not None and any(c.form.has_noise for c in par.cells):
+            continue
+        assert sterile_by_fid.get(f.form_id) == f.serialize_tokens()
+
+
+def test_v04_oracle_variable_cell_paradigm_comparison_and_replay() -> None:
+    """Variable-cell ParadigmRecoverabilityComparison resolves ambiguity when one sister retains an oblique cell while the other lost it."""
+    phylo = _make_four_leaf_phylogeny()
+    cfg = SimulationConfig(
+        family_id="SYNTH_V04_VARCELL",
+        seed=405,
+        tree=TreeConfig(num_leaves=4, root_depth_ky=2.5),
+        morphology=MorphologyConfig(
+            profile=MorphologyProfile.AGGLUTINATIVE,
+            noun_paradigm_cells=3,
+            verb_paradigm_cells=3,
+            paradigm_evolution_enabled=True,
+        ),
+        lexicon=LexiconConfig(num_core_concepts=10, latent_pool_multiplier=1),
+        noise=NoiseConfig.for_level(NoiseLevel.STERILE),
+        oracle=OracleConfig(enabled=True, compute_level_ii=True, compute_paradigm_comparison=True),
+    )
+
+    root_cit = {
+        "CONCEPT_001": _make_word_form(form_id="F_N00_C1_nom", variety_id="N00", concept_id="CONCEPT_001", etymon_id="ETY_001", segments=("r", "a", "d"), cell_id="nom_sg"),
+        "CONCEPT_002": _make_word_form(form_id="F_N00_C2_nom", variety_id="N00", concept_id="CONCEPT_002", etymon_id="ETY_002", segments=("r", "a", "t"), cell_id="nom_sg"),
+        "CONCEPT_003": _make_word_form(form_id="F_N00_C3_nom", variety_id="N00", concept_id="CONCEPT_003", etymon_id="ETY_003", segments=("d", "a", "m"), cell_id="nom_sg"),
+    }
+    root_gen = {
+        "CONCEPT_001": _make_word_form(form_id="F_N00_C1_gen", variety_id="N00", concept_id="CONCEPT_001", etymon_id="ETY_001", segments=("r", "a", "d"), cell_id="gen_sg", suffix_segments=("a",), suffix_etymon_id="ETY_AFFIX_GEN"),
+        "CONCEPT_002": _make_word_form(form_id="F_N00_C2_gen", variety_id="N00", concept_id="CONCEPT_002", etymon_id="ETY_002", segments=("r", "a", "t"), cell_id="gen_sg", suffix_segments=("a",), suffix_etymon_id="ETY_AFFIX_GEN"),
+        "CONCEPT_003": _make_word_form(form_id="F_N00_C3_gen", variety_id="N00", concept_id="CONCEPT_003", etymon_id="ETY_003", segments=("d", "a", "m"), cell_id="gen_sg", suffix_segments=("a",), suffix_etymon_id="ETY_AFFIX_GEN"),
+    }
+    root_loc = {
+        "CONCEPT_001": _make_word_form(form_id="F_N00_C1_loc", variety_id="N00", concept_id="CONCEPT_001", etymon_id="ETY_001", segments=("r", "a", "d"), cell_id="loc_sg", suffix_segments=("i",), suffix_etymon_id="ETY_AFFIX_LOC"),
+        "CONCEPT_002": _make_word_form(form_id="F_N00_C2_loc", variety_id="N00", concept_id="CONCEPT_002", etymon_id="ETY_002", segments=("r", "a", "t"), cell_id="loc_sg", suffix_segments=("i",), suffix_etymon_id="ETY_AFFIX_LOC"),
+        "CONCEPT_003": _make_word_form(form_id="F_N00_C3_loc", variety_id="N00", concept_id="CONCEPT_003", etymon_id="ETY_003", segments=("d", "a", "m"), cell_id="loc_sg", suffix_segments=("i",), suffix_etymon_id="ETY_AFFIX_LOC"),
+    }
+
+    devoice_w = ExecutableSoundRule(
+        rule_id="R_W_DEV_V04",
+        rule_family=RuleFamily.FORTITION,
+        operation=RuleOperation.SUBSTITUTE,
+        target_predicate={"syllabic": "-", "sonorant": "-", "voice": "+"},
+        feature_delta={"voice": "-"},
+        syllable_position="word_final",
+    )
+    devoice_e = ExecutableSoundRule(
+        rule_id="R_E_DEV_V04",
+        rule_family=RuleFamily.FORTITION,
+        operation=RuleOperation.SUBSTITUTE,
+        target_predicate={"syllabic": "-", "sonorant": "-", "voice": "+"},
+        feature_delta={"voice": "-"},
+        syllable_position="word_final",
+    )
+    rules_by_branch = {
+        "N00->N01": (devoice_w,),
+        "N00->N02": (devoice_e,),
+        "N01->L01": (),
+        "N01->L02": (),
+        "N02->L03": (),
+        "N02->L04": (),
+    }
+    node_cit, leaf_forms = _evolve_along_tree(phylo, root_cit, rules_by_branch)
+    node_gen, _ = _evolve_along_tree(phylo, root_gen, rules_by_branch)
+    node_loc, _ = _evolve_along_tree(phylo, root_loc, rules_by_branch)
+
+    # Clade N01 retains gen_sg & innovates nom_pl (-os) on L01/L02; sister clade N02 loses gen_sg & loc_sg (1 cell!)
+    all_paradigms: list[InflectionalParadigm] = []
+    for node in phylo.preorder_nodes():
+        nid = node.node_id
+        for cid in sorted(node_cit[nid]):
+            f_cit = node_cit[nid][cid].model_copy(update={"form_id": f"F_{nid}_{cid}_nom", "cell_id": "nom_sg"})
+            cells_list: list[ParadigmCell] = [
+                ParadigmCell(cell_id="nom_sg", features=("NOM", "SG"), is_citation=True, form=f_cit)
+            ]
+            if nid in ("N00", "N01", "L01", "L02"):
+                f_gen = node_gen[nid][cid].model_copy(update={"form_id": f"F_{nid}_{cid}_gen", "cell_id": "gen_sg"})
+                cells_list.append(
+                    ParadigmCell(cell_id="gen_sg", features=("GEN", "SG"), is_citation=False, form=f_gen)
+                )
+            if nid == "N00":
+                f_loc = node_loc[nid][cid].model_copy(update={"form_id": f"F_{nid}_{cid}_loc", "cell_id": "loc_sg"})
+                cells_list.append(
+                    ParadigmCell(cell_id="loc_sg", features=("LOC", "SG"), is_citation=False, form=f_loc)
+                )
+            if nid in ("L01", "L02"):
+                # Daughter-innovated nom_pl cell present in >= 2 cognate leaves of N01
+                base_segs = tuple(s.symbol for s in root_cit[cid].slots)
+                f_pl = _make_word_form(
+                    form_id=f"F_{nid}_{cid}_nom_pl_fg1",
+                    variety_id=nid,
+                    concept_id=cid,
+                    etymon_id=f_cit.etymon_id,
+                    segments=base_segs,
+                    cell_id="nom_pl",
+                    suffix_segments=("o", "s"),
+                    suffix_etymon_id="ETY_AFFIX_PL_NEW",
+                )
+                cells_list.append(
+                    ParadigmCell(cell_id="nom_pl", features=("NOM", "PL"), is_citation=False, form=f_pl)
+                )
+            all_paradigms.append(
+                InflectionalParadigm(
+                    paradigm_id=f"PAR_{nid}_{cid}",
+                    variety_id=nid,
+                    concept_id=cid,
+                    pos=PartOfSpeech.NOUN,
+                    class_id="cls_major",
+                    stem_etymon_id=f_cit.etymon_id,
+                    citation_cell_id="nom_sg",
+                    cells=tuple(cells_list),
+                )
+            )
+
+    # Confirm variable cell counts across sisters: L01/L02 have 3 cells, L03/L04 have 1 cell!
+    leaf_cell_counts = {
+        p.variety_id: len(p.cells)
+        for p in all_paradigms
+        if p.concept_id == "CONCEPT_001" and p.variety_id in phylo.leaf_ids
+    }
+    assert leaf_cell_counts == {"L01": 3, "L02": 3, "L03": 1, "L04": 1}
+
+    node_inventories = {
+        nid: PhonemeInventory.from_forms(
+            [c.form for p in all_paradigms if p.variety_id == nid for c in p.cells]
+        )
+        for nid in node_cit
+    }
+    proto_forms = tuple(
+        build_proto_form_truth(node_cit[nid][cid])
+        for nid in phylo.internal_node_ids
+        for cid in sorted(node_cit[nid])
+    )
+    proto_file = ProtoLexiconTruthFile(
+        family_id=cfg.family_id,
+        dataset_id=cfg.family_id,
+        root_node_id="N00",
+        newick=phylo.to_newick(),
+        proto_forms=proto_forms,
+        node_inventories={nid: inv.all_segments for nid, inv in node_inventories.items()},
+    )
+    branch_rules_file = BranchRulesTruthFile(
+        family_id=cfg.family_id,
+        rules=(
+            to_chronological_rule_truth(devoice_w, branch_id="N00->N01", step_order=0, time_from_root_ky=0.5, caused_merger=True),
+            to_chronological_rule_truth(devoice_e, branch_id="N00->N02", step_order=0, time_from_root_ky=0.5, caused_merger=True),
+        ),
+    )
+    events_v04 = EventsTruthFile(
+        family_id=cfg.family_id,
+        events=(
+            SimulationEventTruth(
+                event_id="EVT_LOSS_N02",
+                branch_id="N00->N02",
+                step_order=1,
+                time_from_root_ky=0.8,
+                event_kind="morphology",
+                affected_concept_ids=("CONCEPT_001", "CONCEPT_002", "CONCEPT_003"),
+                details={
+                    "operation": "paradigm_feature_loss",
+                    "pos": "noun",
+                    "removed_cells": "gen_sg,loc_sg",
+                    "cells_before": 3,
+                    "cells_after": 1,
+                },
+            ),
+            SimulationEventTruth(
+                event_id="EVT_GAIN_L01",
+                branch_id="N01->L01",
+                step_order=1,
+                time_from_root_ky=1.6,
+                event_kind="morphology",
+                affected_concept_ids=("CONCEPT_001", "CONCEPT_002", "CONCEPT_003"),
+                details={
+                    "operation": "paradigm_feature_gain",
+                    "pos": "noun",
+                    "added_cells": "nom_pl",
+                    "cells_before": 2,
+                    "cells_after": 3,
+                },
+            ),
+        ),
+    )
+
+    # Regular path replay parity check on surviving retained cells
+    eng = _CascadeEngine(
+        phylogeny=phylo,
+        prosody_cfg=cfg.prosody_tone,
+        executable_rules_by_branch=rules_by_branch,
+        node_inventories=node_inventories,
+        proto_lexicons=proto_file,
+        events=events_v04,
+    )
+    for lid in ("L01", "L02"):
+        assert eng.replay_path("N00", lid, root_gen["CONCEPT_001"]).serialize_tokens() == (
+            "r", "a", "d", "-", "a"
+        )
+    for lid in phylo.leaf_ids:
+        assert eng.replay_path("N00", lid, root_cit["CONCEPT_001"]).serialize_tokens() == ("r", "a", "t")
+
+    oracle_file, _ = compute_identifiability_oracle(
+        config=cfg,
+        phylogeny=phylo,
+        leaf_forms=leaf_forms,
+        proto_lexicons=proto_file,
+        branch_rules=branch_rules_file,
+        events=events_v04,
+        paradigms=ParadigmTableTruth(
+            family_id=cfg.family_id,
+            morphology_profile=MorphologyProfile.AGGLUTINATIVE,
+            paradigms=tuple(all_paradigms),
+        ),
+        executable_rules_by_branch=rules_by_branch,
+        node_inventories=node_inventories,
+    )
+
+    rec_n00 = next(r for r in oracle_file.records if r.node_id == "N00" and r.concept_id == "CONCEPT_001")
+    assert rec_n00.paradigm_comparison is not None
+    assert rec_n00.paradigm_comparison.citation_only_fiber_size >= 2
+    assert rec_n00.paradigm_comparison.with_paradigms_fiber_size == 1
+    assert rec_n00.paradigm_comparison.paradigm_resolves_ambiguity is True
+    assert (
+        rec_n00.paradigm_comparison.with_paradigms_loo_ctmc_posterior
+        >= rec_n00.paradigm_comparison.citation_only_loo_ctmc_posterior
+    )
+
+
+
 

@@ -76,7 +76,7 @@ jobs:
               "inspect",
               *bundle_dirs,
               "--output", str(site_dir / "index.html"),
-              "--title", "SynthPhylo v0.3 — Interactive Language Family Inspector",
+              "--title", "SynthPhylo v0.4 — Interactive Language Family Inspector",
           ]) == 0
           PY
 

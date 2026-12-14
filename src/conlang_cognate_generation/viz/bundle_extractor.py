@@ -374,35 +374,99 @@ _COMMON_PARADIGM_CELL_IDS: tuple[str, ...] = (
     "abs_sg",
     "nom_pl",
     "acc_pl",
+    "obl_pl",
     "gen_pl",
     "loc_pl",
     "dat_pl",
     "ins_pl",
     "abl_pl",
-    "obl_pl",
     "erg_pl",
     "abs_pl",
+    "nom_du",
+    "obl_du",
+    "prs_3sg",
     "prs_1sg",
     "prs_2sg",
-    "prs_3sg",
+    "prs_pl",
     "prs_1pl",
     "prs_2pl",
     "prs_3pl",
+    "pst_3sg",
     "pst_1sg",
     "pst_2sg",
-    "pst_3sg",
+    "pst_pl",
     "pst_1pl",
     "pst_2pl",
     "pst_3pl",
+    "fut_3sg",
     "fut_1sg",
     "fut_2sg",
-    "fut_3sg",
-    "imp_2sg",
-    "inf",
-    "ptcp",
-    "attr",
-    "pred",
+    "fut_pl",
     "pfv",
+    "imp_2sg",
+    "ptcp",
+    "inf",
+    "pred",
+    "attr",
+)
+
+_CANONICAL_NOUN_CELL_ORDER: tuple[str, ...] = (
+    "citation",
+    "nom_sg",
+    "acc_sg",
+    "gen_sg",
+    "loc_sg",
+    "dat_sg",
+    "ins_sg",
+    "abl_sg",
+    "voc_sg",
+    "obl_sg",
+    "erg_sg",
+    "abs_sg",
+    "nom_pl",
+    "acc_pl",
+    "obl_pl",
+    "gen_pl",
+    "loc_pl",
+    "dat_pl",
+    "ins_pl",
+    "abl_pl",
+    "erg_pl",
+    "abs_pl",
+    "nom_du",
+    "obl_du",
+)
+
+_CANONICAL_VERB_CELL_ORDER: tuple[str, ...] = (
+    "citation",
+    "prs_3sg",
+    "prs_1sg",
+    "prs_2sg",
+    "prs_pl",
+    "prs_1pl",
+    "prs_2pl",
+    "prs_3pl",
+    "pst_3sg",
+    "pst_1sg",
+    "pst_2sg",
+    "pst_pl",
+    "pst_1pl",
+    "pst_2pl",
+    "pst_3pl",
+    "fut_3sg",
+    "fut_1sg",
+    "fut_2sg",
+    "fut_pl",
+    "pfv",
+    "imp_2sg",
+    "ptcp",
+    "inf",
+)
+
+_CANONICAL_ADJ_CELL_ORDER: tuple[str, ...] = (
+    "citation",
+    "pred",
+    "attr",
 )
 
 _LEIPZIG_CELL_LABELS: dict[str, str] = {
@@ -428,28 +492,57 @@ _LEIPZIG_CELL_LABELS: dict[str, str] = {
     "obl_pl": "OBL.PL",
     "erg_pl": "ERG.PL",
     "abs_pl": "ABS.PL",
-    "prs_1sg": "1SG.PRS",
-    "prs_2sg": "2SG.PRS",
-    "prs_3sg": "3SG.PRS",
-    "prs_1pl": "1PL.PRS",
-    "prs_2pl": "2PL.PRS",
-    "prs_3pl": "3PL.PRS",
-    "pst_1sg": "1SG.PST",
-    "pst_2sg": "2SG.PST",
-    "pst_3sg": "3SG.PST",
-    "pst_1pl": "1PL.PST",
-    "pst_2pl": "2PL.PST",
-    "pst_3pl": "3PL.PST",
-    "fut_1sg": "1SG.FUT",
-    "fut_2sg": "2SG.FUT",
-    "fut_3sg": "3SG.FUT",
-    "imp_2sg": "2SG.IMP",
+    "nom_du": "NOM.DU",
+    "obl_du": "OBL.DU",
+    "prs_1sg": "PRS.1SG",
+    "prs_2sg": "PRS.2SG",
+    "prs_3sg": "PRS.3SG",
+    "prs_pl": "PRS.PL",
+    "prs_1pl": "PRS.1PL",
+    "prs_2pl": "PRS.2PL",
+    "prs_3pl": "PRS.3PL",
+    "pst_1sg": "PST.1SG",
+    "pst_2sg": "PST.2SG",
+    "pst_3sg": "PST.3SG",
+    "pst_pl": "PST.PL",
+    "pst_1pl": "PST.1PL",
+    "pst_2pl": "PST.2PL",
+    "pst_3pl": "PST.3PL",
+    "fut_1sg": "FUT.1SG",
+    "fut_2sg": "FUT.2SG",
+    "fut_3sg": "FUT.3SG",
+    "fut_pl": "FUT.PL",
+    "imp_2sg": "IMP.2SG",
     "inf": "INF",
     "ptcp": "PTCP",
     "attr": "ATTR",
     "pred": "PRED",
     "pfv": "PFV",
 }
+
+
+def _sort_paradigm_cells_order(cell_ids: Sequence[str], pos: str = "") -> list[str]:
+    """Order paradigm cells in canonical grammatical order (NOUN/VERB/ADJ catalog first, then extras)."""
+    low_pos = (pos or "").strip().lower()
+    if low_pos == "noun":
+        primary = _CANONICAL_NOUN_CELL_ORDER
+    elif low_pos == "verb":
+        primary = _CANONICAL_VERB_CELL_ORDER
+    elif low_pos == "adjective":
+        primary = _CANONICAL_ADJ_CELL_ORDER
+    else:
+        primary = _CANONICAL_NOUN_CELL_ORDER + _CANONICAL_VERB_CELL_ORDER + _CANONICAL_ADJ_CELL_ORDER
+    rank: dict[str, int] = {}
+    for idx, cid in enumerate(primary):
+        rank.setdefault(cid, idx)
+    unique: list[str] = []
+    arrival: dict[str, int] = {}
+    for cid in cell_ids:
+        s = str(cid).strip()
+        if s and s not in arrival:
+            arrival[s] = len(unique)
+            unique.append(s)
+    return sorted(unique, key=lambda c: (rank.get(c, 10_000), arrival[c]))
 
 
 def _leipzig_cell_label(cell_id: str) -> str:
@@ -516,6 +609,9 @@ _COMPOUND_SIDE_RE = re.compile(r"^compound_(left|right):([^:]+)(?::.*)?$")
 _LEVELING_RE = re.compile(r"^paradigm_leveling:([^:]+):from_(.+)$")
 _CLASS_MIGRATION_RE = re.compile(r"^class_migration:([^->:\s]+)->([^:\s]+)$")
 _CIT_SHIFT_RE = re.compile(r"^citation_shift:([^->]+)->(.+)$")
+_PFE_GAIN_NOTE_RE = re.compile(r"^paradigm_feature_gain:([^:]+):([^:]+):([^:]+)(?::.*)?$")
+_PFE_LOSS_CIT_NOTE_RE = re.compile(r"^paradigm_feature_loss:([^:]+):([^:]+):citation_shift:([^->]+)->(.+)$")
+_PFE_SPLIT_NOTE_RE = re.compile(r"^paradigm_class_split:([^:]+):([^->:]+)->([^:]+)(?::(.+))?$")
 _TONE_DRIFT_RE = re.compile(r"^tone_drift:([^->]+)->([^(]+)\(([^)]+)\)$")
 _TONE_LOSS_RE = re.compile(r"^tone_loss(?::\s*(.*))?$", re.IGNORECASE)
 _TONOEXODUS_RE = re.compile(r"^tonoexodus(?::\s*(.*))?$", re.IGNORECASE)
@@ -632,6 +728,78 @@ def _format_prosody_shift_summary(details: Mapping[str, Any]) -> str:
     return "Prosodic / syllable reanalysis"
 
 
+def _parse_cell_id_list(raw_val: Any) -> list[str]:
+    """Parse a comma-separated string or sequence of paradigm cell IDs."""
+    if raw_val is None:
+        return []
+    if isinstance(raw_val, (list, tuple, set)):
+        items = [str(x).strip() for x in raw_val]
+    else:
+        text = str(raw_val).strip()
+        if not text or text.lower() in ("none", "null"):
+            return []
+        items = [x.strip() for x in text.split(",")]
+    out: list[str] = []
+    for item in items:
+        if item and item.lower() not in ("none", "null") and item not in out:
+            out.append(item)
+    return out
+
+
+def _extract_cell_pressure_multiplier(details: Mapping[str, Any]) -> float | None:
+    """Extract optional cell-count analogical pressure multiplier from morphology event details."""
+    for key in (
+        "cell_pressure_multiplier",
+        "cell_count_analogy_multiplier",
+        "analogy_multiplier",
+        "cell_count_multiplier",
+    ):
+        val = details.get(key)
+        if val is not None and val != "":
+            rounded = _round_opt(val, 2)
+            if rounded is not None:
+                return rounded
+    return None
+
+
+def _format_paradigm_evolution_summary(op: str, details: Mapping[str, Any]) -> str:
+    """Format a v0.4 paradigm feature evolution or class split event into a crisp linguistic summary."""
+    op_low = (op or "").strip().lower()
+    pos_raw = str(details.get("pos") or "").strip()
+    pos_lbl = pos_raw.upper() if pos_raw else "PARADIGM"
+    axis = str(details.get("feature_axis") or "").strip()
+    new_val = str(details.get("new_value") or "").strip()
+    c_before = details.get("cells_before")
+    c_after = details.get("cells_after")
+    count_part = (
+        f" ({c_before}→{c_after} cells)"
+        if c_before is not None and c_after is not None
+        else ""
+    )
+
+    if op_low == "paradigm_feature_gain":
+        added = _parse_cell_id_list(details.get("added_cells"))
+        axis_part = f" ({axis}: {new_val})" if (axis and new_val) else (f" ({axis})" if axis else "")
+        cells_part = (" → " + ", ".join(f"+{c}" for c in added)) if added else ""
+        return f"{pos_lbl} +feature{axis_part}{cells_part}{count_part}"
+
+    if op_low == "paradigm_feature_loss":
+        removed = _parse_cell_id_list(details.get("removed_cells"))
+        axis_part = f" ({axis}: {new_val})" if (axis and new_val) else (f" ({axis})" if axis else "")
+        cells_part = (" → " + ", ".join(f"−{c}" for c in removed)) if removed else ""
+        return f"{pos_lbl} −feature{axis_part}{cells_part}{count_part}"
+
+    if op_low == "paradigm_class_split":
+        new_cls = str(details.get("new_class_id") or "").strip()
+        cond = str(details.get("condition") or "").replace("_", " ").strip()
+        base = f"{pos_lbl} class split → +{new_cls}" if new_cls else f"{pos_lbl} class split"
+        if cond:
+            base += f" ({cond})"
+        return base
+
+    return f"{pos_lbl} paradigm change"
+
+
 def _parse_single_note(raw: str, tag: str) -> tuple[str, str | None, str | None]:
     """Parse one raw derivation edge note into ``(human_summary, affix_opt, rule_dsl_opt)``."""
     text = (raw or "").strip()
@@ -741,6 +909,28 @@ def _parse_single_note(raw: str, tag: str) -> tuple[str, str | None, str | None]
         old_lbl = _leipzig_cell_label(m.group(1))
         new_lbl = _leipzig_cell_label(m.group(2))
         return f"Citation form shift: {old_lbl} → {new_lbl}", None, None
+
+    m = _PFE_GAIN_NOTE_RE.match(text)
+    if m:
+        axis, new_val, cell_id = m.group(1), m.group(2), m.group(3)
+        return f"+feature ({axis}: {new_val}) → +{cell_id}", None, None
+
+    m = _PFE_LOSS_CIT_NOTE_RE.match(text)
+    if m:
+        axis, new_val, old_c, new_c = m.group(1), m.group(2), m.group(3), m.group(4)
+        return (
+            f"−feature ({axis}: {new_val}); citation shift: {_leipzig_cell_label(old_c)} → {_leipzig_cell_label(new_c)}",
+            None,
+            None,
+        )
+
+    m = _PFE_SPLIT_NOTE_RE.match(text)
+    if m:
+        pos_s, _old_cls, new_cls, cond = m.group(1), m.group(2), m.group(3), m.group(4)
+        base = f"{pos_s.upper()} class split → +{new_cls}"
+        if cond:
+            base += f" ({cond.replace('_', ' ')})"
+        return base, None, None
 
     if text.startswith("reduplication:"):
         mode = text.split(":", 1)[1].replace("_", " ")
@@ -873,6 +1063,9 @@ def _summarize_derivation_step(
         "REDUP": "Reduplication",
         "ANALOGY": "Analogical leveling",
         "CITATION_SHIFT": "Citation form shift",
+        "CELL_GAIN": "Paradigm feature gain (+cells)",
+        "CELL_LOSS": "Paradigm feature loss (−cells)",
+        "CLASS_SPLIT": "Inflectional class split",
         "SEM_SHIFT": "Semantic shift",
         "LOAN": "Lexical borrowing",
         "NOISE": "Transcription noise",
@@ -1454,6 +1647,15 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
     loans_list: list[dict[str, Any]] = []
     branch_event_counts: dict[str, int] = defaultdict(int)
     branch_loan_counts: dict[str, int] = defaultdict(int)
+    branch_cell_gain_counts: dict[str, int] = defaultdict(int)
+    branch_cell_loss_counts: dict[str, int] = defaultdict(int)
+    branch_class_split_counts: dict[str, int] = defaultdict(int)
+    branch_cells_gained: dict[str, int] = defaultdict(int)
+    branch_cells_lost: dict[str, int] = defaultdict(int)
+    total_feature_gains = 0
+    total_feature_losses = 0
+    total_class_splits = 0
+    node_pos_ei: dict[tuple[str, str], dict[str, float | None]] = {}
     form_badges_by_truth_id: dict[str, set[str]] = defaultdict(set)
     form_loan_meta_by_truth_id: dict[str, dict[str, Any]] = {}
     node_concept_badges: dict[tuple[str, str], set[str]] = defaultdict(set)
@@ -1481,6 +1683,7 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
 
         # Keep core events + all phonological/tonal/prosodic/borrowing/morphology branch events
         kind_lower = kind.lower()
+        op_lower = str(details.get("operation") or details.get("kind") or "").strip().lower()
         keep_event = bool(core_concepts) or kind_lower in (
             "sound_change",
             "tonogenesis",
@@ -1505,6 +1708,14 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
             }
             if kind_lower == "prosody_shift":
                 ev_rec["summary"] = _format_prosody_shift_summary(details)
+            elif kind_lower == "morphology" and op_lower:
+                ev_rec["operation"] = op_lower
+                if op_lower in ("paradigm_feature_gain", "paradigm_feature_loss", "paradigm_class_split"):
+                    ev_rec["summary"] = _format_paradigm_evolution_summary(op_lower, details)
+                elif op_lower == "analogical_leveling":
+                    mult = _extract_cell_pressure_multiplier(details)
+                    if mult is not None:
+                        ev_rec["cell_pressure_multiplier"] = mult
             events_compact.append(ev_rec)
 
         if kind == "borrowing" and core_concepts:
@@ -1554,25 +1765,80 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
                 form_badges_by_truth_id[fid].add("NOISE")
 
         elif kind == "morphology":
-            op = str(details.get("operation") or details.get("kind") or "").lower()
-            for cid in core_concepts:
-                if "analog" in op or "level" in op:
-                    paradigm_node_concept_badges[(recipient, cid)].add("ANALOGY")
-                    node_concept_badges[(recipient, cid)].add("ANALOGY")
-                elif "citation" in op:
-                    paradigm_node_concept_badges[(recipient, cid)].add("CITATION_SHIFT")
-                    node_concept_badges[(recipient, cid)].add("CITATION_SHIFT")
-                elif "compound" in op or "fusion" in op:
-                    concept_meta[cid]["has_compound"] = True
-                    node_concept_badges[(recipient, cid)].add("COMPOUND")
+            pos_ev = str(details.get("pos") or "").strip().lower()
+            if op_lower == "paradigm_feature_gain":
+                branch_cell_gain_counts[bid] += 1
+                total_feature_gains += 1
+                added_list = _parse_cell_id_list(details.get("added_cells"))
+                delta_n = len(added_list)
+                if delta_n == 0 and details.get("cells_before") is not None and details.get("cells_after") is not None:
+                    try:
+                        delta_n = max(0, int(details["cells_after"]) - int(details["cells_before"]))
+                    except (TypeError, ValueError):
+                        delta_n = 0
+                branch_cells_gained[bid] += delta_n
+                if pos_ev and (details.get("e_score") is not None or details.get("i_score") is not None):
+                    node_pos_ei[(recipient, pos_ev)] = {
+                        "e_score": _round_opt(details.get("e_score"), 3),
+                        "i_score": _round_opt(details.get("i_score"), 3),
+                    }
+                for cid in core_concepts:
+                    paradigm_node_concept_badges[(recipient, cid)].add("CELL_GAIN")
+                    node_concept_badges[(recipient, cid)].add("CELL_GAIN")
+            elif op_lower == "paradigm_feature_loss":
+                branch_cell_loss_counts[bid] += 1
+                total_feature_losses += 1
+                removed_list = _parse_cell_id_list(details.get("removed_cells"))
+                delta_n = len(removed_list)
+                if delta_n == 0 and details.get("cells_before") is not None and details.get("cells_after") is not None:
+                    try:
+                        delta_n = max(0, int(details["cells_before"]) - int(details["cells_after"]))
+                    except (TypeError, ValueError):
+                        delta_n = 0
+                branch_cells_lost[bid] += delta_n
+                if pos_ev and (details.get("e_score") is not None or details.get("i_score") is not None):
+                    node_pos_ei[(recipient, pos_ev)] = {
+                        "e_score": _round_opt(details.get("e_score"), 3),
+                        "i_score": _round_opt(details.get("i_score"), 3),
+                    }
+                for cid in core_concepts:
+                    paradigm_node_concept_badges[(recipient, cid)].add("CELL_LOSS")
+                    node_concept_badges[(recipient, cid)].add("CELL_LOSS")
+            elif op_lower == "paradigm_class_split":
+                branch_class_split_counts[bid] += 1
+                total_class_splits += 1
+                if pos_ev and (details.get("e_score") is not None or details.get("i_score") is not None):
+                    node_pos_ei[(recipient, pos_ev)] = {
+                        "e_score": _round_opt(details.get("e_score"), 3),
+                        "i_score": _round_opt(details.get("i_score"), 3),
+                    }
+                for cid in core_concepts:
+                    paradigm_node_concept_badges[(recipient, cid)].add("CLASS_SPLIT")
+                    node_concept_badges[(recipient, cid)].add("CLASS_SPLIT")
+            else:
+                for cid in core_concepts:
+                    if "analog" in op_lower or "level" in op_lower:
+                        paradigm_node_concept_badges[(recipient, cid)].add("ANALOGY")
+                        node_concept_badges[(recipient, cid)].add("ANALOGY")
+                    elif "citation" in op_lower:
+                        paradigm_node_concept_badges[(recipient, cid)].add("CITATION_SHIFT")
+                        node_concept_badges[(recipient, cid)].add("CITATION_SHIFT")
+                    elif "compound" in op_lower or "fusion" in op_lower:
+                        concept_meta[cid]["has_compound"] = True
+                        node_concept_badges[(recipient, cid)].add("COMPOUND")
 
-    # Enrich branches with rule/event/loan counts & geography rate
+    # Enrich branches with rule/event/loan/paradigm-evolution counts & geography rate
     for branch in tree["branches"]:
         bid = branch["id"]
         child_geo = geo_by_node.get(branch["child_id"], {})
         branch["rule_count"] = len(rules_by_branch.get(bid, ()))
         branch["event_count"] = branch_event_counts.get(bid, 0)
         branch["loan_count"] = branch_loan_counts.get(bid, 0)
+        branch["paradigm_feature_gains"] = branch_cell_gain_counts.get(bid, 0)
+        branch["paradigm_feature_losses"] = branch_cell_loss_counts.get(bid, 0)
+        branch["paradigm_class_splits"] = branch_class_split_counts.get(bid, 0)
+        branch["paradigm_cells_gained"] = branch_cells_gained.get(bid, 0)
+        branch["paradigm_cells_lost"] = branch_cells_lost.get(bid, 0)
         branch["rate_mult"] = child_geo.get("rate_mult", 1.0)
         branch["island_jump"] = bool(child_geo.get("island_jump", False))
 
@@ -1691,6 +1957,99 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
                 "badges": sorted(paradigm_node_concept_badges.get((vid, cid), set())),
             }
 
+    # Canonicalize cells_order, attach per-node num_cells / cell_delta / POS-level E & I scores,
+    # and compute per-concept and family-level paradigm cell-count spans.
+    root_id = tree["root_id"]
+    pos_node_classes: dict[tuple[str, str], dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    pos_node_allomorphy: dict[tuple[str, str], list[int]] = defaultdict(list)
+
+    for cid, entry in paradigms_by_concept.items():
+        pos_key = str(entry.get("pos") or "unknown").strip().lower()
+        entry["cells_order"] = _sort_paradigm_cells_order(entry.get("cells_order") or (), pos_key)
+        by_node = entry.get("by_node") or {}
+        for vid, ndata in by_node.items():
+            cells_d = ndata.get("cells") or {}
+            ndata["num_cells"] = len(cells_d)
+            cls_key = str(ndata.get("class_id") or "default")
+            pos_node_classes[(vid, pos_key)][cls_key] += 1
+            if len(cells_d) >= 2:
+                root_stems: set[tuple[str, ...]] = set()
+                for c_obj in cells_d.values():
+                    toks = c_obj.get("tokens") or ()
+                    r_sl = next((sl for sl in (c_obj.get("slices") or ()) if sl.get("role") == "root"), None)
+                    if r_sl and toks:
+                        s_i = max(0, int(r_sl["start"]) - 1)
+                        e_i = min(len(toks), int(r_sl["end"]))
+                        seg = tuple(t for t in toks[s_i:e_i] if not is_chao_tone_token(t) and not is_boundary_token(t))
+                        if seg:
+                            root_stems.add(seg)
+                pos_node_allomorphy[(vid, pos_key)].append(1 if len(root_stems) > 1 else 0)
+
+    computed_pos_i: dict[tuple[str, str], float] = {}
+    for key, cls_counts in pos_node_classes.items():
+        total_n = sum(cls_counts.values())
+        if len(cls_counts) > 1 and total_n > 0:
+            cls_ent = -sum((cnt / float(total_n)) * math.log(cnt / float(total_n)) for cnt in cls_counts.values() if cnt > 0)
+        else:
+            cls_ent = 0.0
+        allo_flags = pos_node_allomorphy.get(key) or []
+        allo_rate = (sum(allo_flags) / float(len(allo_flags))) if allo_flags else 0.0
+        computed_pos_i[key] = round(
+            0.55 * (cls_ent / math.log(3.0)) + 0.45 * min(1.0, allo_rate / 0.40),
+            3,
+        )
+
+    for cid, entry in paradigms_by_concept.items():
+        pos_key = str(entry.get("pos") or "unknown").strip().lower()
+        by_node = entry.get("by_node") or {}
+        root_cells: int | None = None
+        if root_id in by_node:
+            root_cells = int(by_node[root_id]["num_cells"])
+        elif by_node:
+            shallowest = min(
+                (n for n in tree["nodes"] if n["id"] in by_node and not n.get("is_leaf")),
+                key=lambda n: (int(n.get("depth", 999)), str(n["id"])),
+                default=None,
+            )
+            if shallowest is not None:
+                root_cells = int(by_node[shallowest["id"]]["num_cells"])
+
+        node_counts: list[int] = []
+        for vid, ndata in by_node.items():
+            nc = int(ndata["num_cells"])
+            node_counts.append(nc)
+            ndata["cell_delta"] = (nc - root_cells) if root_cells is not None else 0
+            ev_ei = node_pos_ei.get((vid, pos_key))
+            if ev_ei and ev_ei.get("e_score") is not None:
+                ndata["e_score"] = ev_ei["e_score"]
+            else:
+                ndata["e_score"] = round(max(0.0, (nc - 2) / 6.0), 3)
+            if ev_ei and ev_ei.get("i_score") is not None:
+                ndata["i_score"] = ev_ei["i_score"]
+            elif (vid, pos_key) in computed_pos_i:
+                ndata["i_score"] = computed_pos_i[(vid, pos_key)]
+
+        if node_counts:
+            entry["cell_count_min"] = min(node_counts)
+            entry["cell_count_max"] = max(node_counts)
+        else:
+            entry["cell_count_min"] = 0
+            entry["cell_count_max"] = 0
+
+    nv_cell_counts = [
+        int(ndata["num_cells"])
+        for entry in paradigms_by_concept.values()
+        if str(entry.get("pos") or "").strip().lower() in ("noun", "verb")
+        for ndata in (entry.get("by_node") or {}).values()
+    ]
+    all_par_cell_counts = nv_cell_counts or [
+        int(ndata["num_cells"])
+        for entry in paradigms_by_concept.values()
+        for ndata in (entry.get("by_node") or {}).values()
+    ]
+    paradigm_cell_min = min(all_par_cell_counts) if all_par_cell_counts else None
+    paradigm_cell_max = max(all_par_cell_counts) if all_par_cell_counts else None
+
     # Index tie_alternatives from proto_forms.validity_by_view
     tie_alts_by_key: dict[tuple[str, str, str, str], list[str]] = {}
 
@@ -1699,7 +2058,6 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
         cid: defaultdict(list) for cid in concept_order
     }
 
-    root_id = tree["root_id"]
     for pf in proto_lexicons.get("proto_forms") or []:
         cid = str(pf["concept_id"])
         if cid not in known_concepts:
@@ -1884,6 +2242,9 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
         {
             "ANALOGY",
             "CITATION_SHIFT",
+            "CELL_GAIN",
+            "CELL_LOSS",
+            "CLASS_SPLIT",
             "LOAN",
             "SEM_SHIFT",
             "NOISE",
@@ -1952,18 +2313,6 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
         cell_src = _extract_cell_id_from_form_id(src_fid, known_cells)
         edge_cell = cell_dst or cell_src
 
-        # Update paradigm/concept badges from exact derivation tags too
-        if tag in ("ANALOGY", "CITATION_SHIFT"):
-            if cid in paradigms_by_concept and recipient in paradigms_by_concept[cid]["by_node"]:
-                cur_b = set(paradigms_by_concept[cid]["by_node"][recipient]["badges"])
-                cur_b.add(tag)
-                paradigms_by_concept[cid]["by_node"][recipient]["badges"] = sorted(cur_b)
-        if tag in ("LOAN", "NOISE", "SEM_SHIFT", "COMPOUND", "FUSION", "ANALOGY", "CITATION_SHIFT"):
-            for f in forms_by_concept[cid].get(recipient, ()):
-                if f["truth_form_id"] == dst_fid or f["form_id"] == dst_fid:
-                    if tag not in f["badges"]:
-                        f["badges"] = sorted(set(f["badges"]) | {tag})
-
         # Look up time/step_order/event_kind from event_id (note: golden fixture appends _<form_id> to event_id)
         ev_info = event_time_by_id.get(eid)
         matched_eid = eid
@@ -1978,11 +2327,41 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
         if time_ky == 0.0 and bid in branch_by_id:
             time_ky = round(0.5 * (branch_by_id[bid]["t_start_ky"] + branch_by_id[bid]["t_end_ky"]), 4)
 
-        # Promote v0.2 engine tone_drift (SUB) and tone_loss (DEL) edges to dedicated tonal tags
+        # Promote v0.2 tonal edges and v0.4 paradigm-evolution edges to dedicated tags
+        ev_det_edge = event_details_by_id.get(matched_eid) or event_details_by_id.get(eid) or {}
+        ev_op_edge = str(ev_det_edge.get("operation") or ev_det_edge.get("kind") or "").strip().lower()
+        note_str = str(note or "").strip()
         if event_kind == "tone_drift" and tag == "SUB":
             tag = "TONE_DRIFT"
         elif event_kind == "tone_loss" and tag == "DEL":
             tag = "TONE_LOSS"
+        elif tag == "AFFIX" and (
+            ev_op_edge == "paradigm_feature_gain" or note_str.startswith("paradigm_feature_gain:")
+        ):
+            tag = "CELL_GAIN"
+            edge_affects_citation = False
+        elif tag == "ANALOGY" and (
+            ev_op_edge == "paradigm_class_split" or note_str.startswith("paradigm_class_split:")
+        ):
+            tag = "CLASS_SPLIT"
+            edge_affects_citation = bool(is_cit_dst)
+
+        # Update paradigm/concept badges from exact derivation tags too
+        if tag in ("ANALOGY", "CITATION_SHIFT", "CELL_GAIN", "CELL_LOSS", "CLASS_SPLIT"):
+            if cid in paradigms_by_concept and recipient in paradigms_by_concept[cid]["by_node"]:
+                cur_b = set(paradigms_by_concept[cid]["by_node"][recipient]["badges"])
+                cur_b.add(tag)
+                paradigms_by_concept[cid]["by_node"][recipient]["badges"] = sorted(cur_b)
+        if ev_op_edge == "paradigm_feature_loss" or note_str.startswith("paradigm_feature_loss:"):
+            if cid in paradigms_by_concept and recipient in paradigms_by_concept[cid]["by_node"]:
+                cur_b = set(paradigms_by_concept[cid]["by_node"][recipient]["badges"])
+                cur_b.add("CELL_LOSS")
+                paradigms_by_concept[cid]["by_node"][recipient]["badges"] = sorted(cur_b)
+        if tag in ("LOAN", "NOISE", "SEM_SHIFT", "COMPOUND", "FUSION", "ANALOGY", "CITATION_SHIFT", "CELL_GAIN", "CELL_LOSS", "CLASS_SPLIT"):
+            for f in forms_by_concept[cid].get(recipient, ()):
+                if f["truth_form_id"] == dst_fid or f["form_id"] == dst_fid:
+                    if tag not in f["badges"]:
+                        f["badges"] = sorted(set(f["badges"]) | {tag})
 
         # Collapse multi-cell paradigm events sharing (cid, bid, eid, tag) into ONE step
         gkey = (cid, bid, eid, tag)
@@ -2027,6 +2406,7 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
 
     derivation_steps_by_concept: dict[str, list[dict[str, Any]]] = {cid: [] for cid in concept_order}
     covered_event_keys: set[tuple[str, str, str]] = set()
+    covered_event_tag_keys: set[tuple[str, str, str, str]] = set()
     for rec in grouped_steps.values():
         cid = rec.pop("concept_id")
         raw_notes = rec.pop("notes")
@@ -2086,6 +2466,39 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
             src_cid = str(ev_details.get("source_core_concept_id") or "").strip()
             if src_cid and "colexified/derived" not in summary_str:
                 summary_str = f"colexified/derived ← {src_cid}"
+        elif tag in ("CELL_GAIN", "CELL_LOSS", "CLASS_SPLIT"):
+            ev_op = str(ev_details.get("operation") or "").strip().lower()
+            if ev_op in ("paradigm_feature_gain", "paradigm_feature_loss", "paradigm_class_split"):
+                summary_str = _format_paradigm_evolution_summary(ev_op, ev_details)
+                rec["operation"] = ev_op
+            for copy_k in (
+                "cells_before",
+                "cells_after",
+                "added_cells",
+                "removed_cells",
+                "new_class_id",
+                "condition",
+                "homophonous_triggered",
+                "grammaticalized",
+                "grammaticalized_source_form",
+                "grammaticalized_from_etymon_id",
+                "grammaticalized_from_concept_id",
+                "citation_shifts_count",
+                "e_score",
+                "i_score",
+            ):
+                if ev_details.get(copy_k) is not None:
+                    rec[copy_k] = ev_details[copy_k]
+            if tag == "CELL_GAIN" and ev_details.get("grammaticalized"):
+                src_form = str(ev_details.get("grammaticalized_source_form") or "").strip()
+                src_ety = str(ev_details.get("grammaticalized_from_etymon_id") or "").strip()
+                gram_ref = f"*{src_form}" if src_form else src_ety
+                if gram_ref:
+                    rec["grammaticalized_from"] = gram_ref
+        elif tag == "ANALOGY":
+            mult = _extract_cell_pressure_multiplier(ev_details)
+            if mult is not None:
+                rec["cell_pressure_multiplier"] = mult
 
         rec["rule_dsl"] = resolved_dsl
         rec["summary"] = summary_str
@@ -2103,8 +2516,11 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
         derivation_steps_by_concept[cid].append(rec)
         covered_event_keys.add((cid, rec["branch_id"], rec["event_id"]))
         covered_event_keys.add((cid, rec["branch_id"], base_eid))
+        covered_event_tag_keys.add((cid, rec["branch_id"], rec["event_id"], tag))
+        covered_event_tag_keys.add((cid, rec["branch_id"], base_eid, tag))
 
-    # Synthesize missing event-level steps (tonogenesis, tone_drift, tone_loss, prosody_shift, sound_change) from events.json
+    # Synthesize missing event-level steps (tonogenesis, tone_drift, tone_loss, prosody_shift, sound_change,
+    # and v0.4 paradigm_feature_gain / paradigm_feature_loss / paradigm_class_split) from events.json
     _SYNTH_KIND_TO_TAG = {
         "tonogenesis": "TONOGENESIS",
         "tone_drift": "TONE_DRIFT",
@@ -2112,9 +2528,17 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
         "prosody_shift": "PROSODY_SHIFT",
         "sound_change": "SOUND_CHANGE",
     }
+    _MORPH_OP_TO_TAG = {
+        "paradigm_feature_gain": "CELL_GAIN",
+        "paradigm_feature_loss": "CELL_LOSS",
+        "paradigm_class_split": "CLASS_SPLIT",
+    }
     for ev in events_file.get("events") or []:
         kind_lower = str(ev.get("event_kind") or "").lower()
-        if kind_lower not in _SYNTH_KIND_TO_TAG:
+        details = dict(ev.get("details") or {})
+        op_lower = str(details.get("operation") or details.get("kind") or "").strip().lower()
+        is_pfe_morph = kind_lower == "morphology" and op_lower in _MORPH_OP_TO_TAG
+        if kind_lower not in _SYNTH_KIND_TO_TAG and not is_pfe_morph:
             continue
         eid = str(ev["event_id"])
         bid = str(ev["branch_id"])
@@ -2124,7 +2548,6 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
         step_order = int(ev.get("step_order", 0))
         rid = str(ev["rule_id"]) if ev.get("rule_id") else None
         rule_dsl = rule_dsl_by_id.get(rid) if rid else None
-        details = dict(ev.get("details") or {})
         recipient = bid.split("->", 1)[1] if "->" in bid else bid
 
         raw_concepts = [str(c) for c in (ev.get("affected_concept_ids") or [])]
@@ -2147,11 +2570,14 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
                 seen_cids.add(c)
                 target_cids.append(c)
 
-        synth_tag = _SYNTH_KIND_TO_TAG[kind_lower]
+        synth_tag = _MORPH_OP_TO_TAG[op_lower] if is_pfe_morph else _SYNTH_KIND_TO_TAG[kind_lower]
         tr_map = tone_realizations.get(recipient) or {}
 
         for cid in target_cids:
-            if (cid, bid, eid) in covered_event_keys:
+            if is_pfe_morph:
+                if (cid, bid, eid, synth_tag) in covered_event_tag_keys:
+                    continue
+            elif (cid, bid, eid) in covered_event_keys:
                 continue
             cid_forms = forms_by_cid.get(cid, [])
             known_cells = known_cells_by_concept.get(cid, ())
@@ -2171,6 +2597,11 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
                 continue
 
             affected_cells: list[str] = []
+            if is_pfe_morph:
+                if op_lower == "paradigm_feature_gain":
+                    affected_cells = _parse_cell_id_list(details.get("added_cells"))
+                elif op_lower == "paradigm_feature_loss":
+                    affected_cells = _parse_cell_id_list(details.get("removed_cells"))
             for fid in cid_forms:
                 ec = _extract_cell_id_from_form_id(fid, known_cells)
                 if ec and ec not in affected_cells:
@@ -2180,7 +2611,9 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
                 affected_cells.sort(key=lambda c: (rank.get(c, 999), c))
 
             # Build clean linguistic summary
-            if synth_tag == "TONOGENESIS":
+            if is_pfe_morph:
+                summary_str = _format_paradigm_evolution_summary(op_lower, details)
+            elif synth_tag == "TONOGENESIS":
                 mech = str(details.get("mechanism") or details.get("trigger") or "").lower()
                 reg_str = (
                     ", ".join(f"{k} {v}" for k, v in list(tr_map.items())[:4])
@@ -2245,9 +2678,35 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
                 "raw_note": raw_detail_str,
                 "note": summary_str,
                 "affected_cells": affected_cells,
-                "affects_citation": True,
+                "affects_citation": False if is_pfe_morph else True,
                 "synthesized": True,
             }
+            if is_pfe_morph:
+                synth_step["operation"] = op_lower
+                for copy_k in (
+                    "cells_before",
+                    "cells_after",
+                    "added_cells",
+                    "removed_cells",
+                    "new_class_id",
+                    "condition",
+                    "homophonous_triggered",
+                    "grammaticalized",
+                    "grammaticalized_source_form",
+                    "grammaticalized_from_etymon_id",
+                    "grammaticalized_from_concept_id",
+                    "citation_shifts_count",
+                    "e_score",
+                    "i_score",
+                ):
+                    if details.get(copy_k) is not None:
+                        synth_step[copy_k] = details[copy_k]
+                if synth_tag == "CELL_GAIN" and details.get("grammaticalized"):
+                    src_form = str(details.get("grammaticalized_source_form") or "").strip()
+                    src_ety = str(details.get("grammaticalized_from_etymon_id") or "").strip()
+                    gram_ref = f"*{src_form}" if src_form else src_ety
+                    if gram_ref:
+                        synth_step["grammaticalized_from"] = gram_ref
             if rid and rid in rule_by_id:
                 rrec = rule_by_id[rid]
                 if rrec.get("areal_source_branch_id"):
@@ -2260,6 +2719,7 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
                     synth_step["linkage_origin_branch_id"] = rrec["linkage_origin_branch_id"]
             derivation_steps_by_concept[cid].append(synth_step)
             covered_event_keys.add((cid, bid, eid))
+            covered_event_tag_keys.add((cid, bid, eid, synth_tag))
 
     for cid in derivation_steps_by_concept:
         derivation_steps_by_concept[cid].sort(
@@ -2446,6 +2906,11 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
             "validated_target_rate": validated_rate,
             "underdetermined_rate": underdetermined_rate,
             "has_paradigms": bool(paradigms_by_concept) or bool(cldf_paradigms_rows),
+            "paradigm_cell_min": paradigm_cell_min,
+            "paradigm_cell_max": paradigm_cell_max,
+            "paradigm_feature_gains": total_feature_gains,
+            "paradigm_feature_losses": total_feature_losses,
+            "paradigm_class_splits": total_class_splits,
             **({"tone_meta": family_tone_meta} if family_tone_meta else {}),
         },
         "tree": tree,
