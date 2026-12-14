@@ -507,11 +507,14 @@ def _is_citation_form_id(
 
 
 _CLADE_AFFIX_RE = re.compile(r"^clade_(suffix|prefix|infix):([^:]+)(?::added=.*)?$")
+_GRAM_FROM_RE = re.compile(r":gram_from=([^:\s;]+)")
 _RULE_NOTE_RE = re.compile(r"^R_[^:]+:(.+)$")
 _LOAN_NOTE_RE = re.compile(r"^loan:(.+)$")
 _POOL_SHIFT_RE = re.compile(r"^pool_shift:([^->]+)->([^:]+)(?::etymon=.*)?$")
+_CORE_COLEX_RE = re.compile(r"^core_colex_shift:(.+)$")
 _COMPOUND_SIDE_RE = re.compile(r"^compound_(left|right):([^:]+)(?::.*)?$")
 _LEVELING_RE = re.compile(r"^paradigm_leveling:([^:]+):from_(.+)$")
+_CLASS_MIGRATION_RE = re.compile(r"^class_migration:([^->:\s]+)->([^:\s]+)$")
 _CIT_SHIFT_RE = re.compile(r"^citation_shift:([^->]+)->(.+)$")
 _TONE_DRIFT_RE = re.compile(r"^tone_drift:([^->]+)->([^(]+)\(([^)]+)\)$")
 _TONE_LOSS_RE = re.compile(r"^tone_loss(?::\s*(.*))?$", re.IGNORECASE)
@@ -520,6 +523,113 @@ _EPENTHESIS_AFTER_RE = re.compile(r"^Ø\s*>\s*(\S+)\s+after\s+(\S+)$")
 _EPENTHESIS_BEFORE_RE = re.compile(r"^Ø\s*>\s*(\S+)\s+before\s+(\S+)$")
 _GOLDSMITH_REDOCK_RE = re.compile(r"^Goldsmith floating tone \S+ redocked (\S+) onto \S+$")
 _COAL_TONE_RE = re.compile(r"^coalesced tone merge .+ -> (\S+)$")
+
+
+def _parse_marginal_segments(raw_val: Any) -> list[str]:
+    """Parse marginal phoneme list from either a sequence or delimiter-separated string."""
+    if raw_val is None:
+        return []
+    if isinstance(raw_val, (list, tuple, set)):
+        items = [str(s).strip() for s in raw_val]
+    else:
+        text = str(raw_val).strip()
+        if not text or text.lower() in ("none", "null", "false", "0"):
+            return []
+        items = [s.strip() for s in re.split(r"[,;\s]+", text)]
+    out: list[str] = []
+    for item in items:
+        clean = item.strip("/")
+        if clean and clean.lower() != "none" and clean not in out:
+            out.append(clean)
+    return out
+
+
+def _extract_loan_provenance(src: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract normalized v0.3 loan provenance (Wanderwort, repairs, marginal segments)."""
+    ww_chain = src.get("wanderwort_chain_id") or src.get("ww_chain")
+    ww_chain_str = str(ww_chain).strip() if ww_chain not in (None, "", "None") else None
+
+    raw_hop = src.get("wanderwort_hop") if "wanderwort_hop" in src else src.get("ww_hop")
+    try:
+        ww_hop = int(raw_hop) if raw_hop not in (None, "") else 0
+    except (TypeError, ValueError):
+        ww_hop = 0
+
+    raw_rep = src.get("phonotactic_repairs") if "phonotactic_repairs" in src else src.get("repairs")
+    try:
+        repairs = int(raw_rep) if raw_rep not in (None, "") else 0
+    except (TypeError, ValueError):
+        repairs = 0
+
+    strategy_raw = src.get("repair_strategy")
+    strategy = str(strategy_raw).strip() if strategy_raw not in (None, "") else "none"
+    marginal = _parse_marginal_segments(
+        src.get("imported_marginal_segments")
+        if "imported_marginal_segments" in src
+        else src.get("marginal")
+    )
+
+    notes: list[str] = []
+    if ww_hop >= 1:
+        notes.append(f"Wanderwort hop #{ww_hop}")
+    elif ww_chain_str:
+        notes.append("Wanderwort origin")
+    if repairs > 0:
+        if strategy and strategy.lower() != "none":
+            notes.append(f"repaired: {repairs} {strategy}")
+        else:
+            notes.append(f"repaired: {repairs}")
+    if marginal:
+        notes.append("imported " + ", ".join(f"/{seg}/" for seg in marginal))
+
+    return {
+        "wanderwort_chain_id": ww_chain_str,
+        "wanderwort_hop": ww_hop,
+        "phonotactic_repairs": repairs,
+        "repair_strategy": strategy,
+        "imported_marginal_segments": marginal,
+        "notes": notes,
+    }
+
+
+def _format_syllable_template_label(max_onset: int, max_coda: int) -> str:
+    """Format (max_onset, max_coda) into a compact human syllable template like CV or C(C)VC."""
+    onset = "C" if max_onset <= 1 else "C" + "(C)" * (max_onset - 1)
+    if max_coda <= 0:
+        coda = ""
+    elif max_coda == 1:
+        coda = "C"
+    else:
+        coda = "C" + "(C)" * (max_coda - 1)
+    return f"{onset}V{coda}"
+
+
+def _format_prosody_shift_summary(details: Mapping[str, Any]) -> str:
+    """Format a v0.3 prosody_shift event's details into a readable summary string."""
+    parts: list[str] = []
+    prev_stress = details.get("previous_stress_system")
+    new_stress = details.get("reanalyzed_stress_system")
+    if new_stress not in (None, ""):
+        if prev_stress not in (None, "") and str(prev_stress) != str(new_stress):
+            parts.append(f"stress shift: {prev_stress} → {new_stress}")
+        elif prev_stress in (None, ""):
+            parts.append(f"stress shift: → {new_stress}")
+
+    prev_onset = details.get("previous_max_onset")
+    new_onset = details.get("max_onset")
+    prev_coda = details.get("previous_max_coda")
+    new_coda = details.get("max_coda")
+    if prev_coda is not None and new_coda is not None and prev_coda != new_coda:
+        parts.append(f"syllable drift: max_coda {prev_coda} → {new_coda}")
+    if prev_onset is not None and new_onset is not None and prev_onset != new_onset:
+        parts.append(f"syllable drift: max_onset {prev_onset} → {new_onset}")
+
+    if parts:
+        return "; ".join(parts)
+    reason = str(details.get("reason") or "").replace("_", " ").strip()
+    if reason:
+        return f"Prosody shift ({reason})"
+    return "Prosodic / syllable reanalysis"
 
 
 def _parse_single_note(raw: str, tag: str) -> tuple[str, str | None, str | None]:
@@ -531,11 +641,13 @@ def _parse_single_note(raw: str, tag: str) -> tuple[str, str | None, str | None]
     m = _CLADE_AFFIX_RE.match(text)
     if m:
         kind, segs = m.group(1), m.group(2)
+        gram_m = _GRAM_FROM_RE.search(text)
+        gram_hint = f"grammaticalized < {gram_m.group(1)}" if gram_m else "clade innovation"
         if kind == "suffix":
-            return f"Suffixation: + -{segs} (clade innovation)", f"-{segs}", None
+            return f"Suffixation: + -{segs} ({gram_hint})", f"-{segs}", None
         if kind == "prefix":
-            return f"Prefixation: {segs}- + (clade innovation)", f"{segs}-", None
-        return f"Infixation: -{segs}- (clade innovation)", f"-{segs}-", None
+            return f"Prefixation: {segs}- + ({gram_hint})", f"{segs}-", None
+        return f"Infixation: -{segs}- ({gram_hint})", f"-{segs}-", None
 
     m = _RULE_NOTE_RE.match(text)
     if m:
@@ -574,10 +686,27 @@ def _parse_single_note(raw: str, tag: str) -> tuple[str, str | None, str | None]
             desc += f" ({' '.join(qualifiers)} loan)"
         if nativized.isdigit() and int(nativized) > 0:
             desc += f", {nativized} nativization rule(s)"
+        loan_prov = _extract_loan_provenance(kv)
+        if loan_prov["notes"]:
+            desc += " [" + "; ".join(loan_prov["notes"]) + "]"
         return desc, None, None
 
     if _POOL_SHIFT_RE.match(text):
         return "Semantic shift (lexical replacement from latent pool)", None, None
+
+    m = _CORE_COLEX_RE.match(text)
+    if m:
+        kv_colex: dict[str, str] = {}
+        for part in m.group(1).split(":"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                kv_colex[k.strip()] = v.strip()
+        src_cid = kv_colex.get("from", "")
+        mode = kv_colex.get("mode", "")
+        desc = f"colexified/derived ← {src_cid}" if src_cid else "colexified/derived semantic shift"
+        if mode:
+            desc += f" ({mode})"
+        return desc, None, None
 
     m = _COMPOUND_SIDE_RE.match(text)
     if m:
@@ -586,10 +715,23 @@ def _parse_single_note(raw: str, tag: str) -> tuple[str, str | None, str | None]
     if text.startswith("fresh_coinage:"):
         return "Fresh lexical coinage", None, None
 
-    m = _LEVELING_RE.match(text)
+    has_contagion = text.endswith(":contagion")
+    base_text = text[: -len(":contagion")] if has_contagion else text
+
+    m = _CLASS_MIGRATION_RE.match(base_text)
+    if m:
+        desc = f"class shift: {m.group(1)} → {m.group(2)}"
+        if has_contagion:
+            desc += " (class contagion)"
+        return desc, None, None
+
+    m = _LEVELING_RE.match(base_text)
     if m:
         cell_lbl = _leipzig_cell_label(m.group(2))
-        return f"Analogical leveling (modeled on {cell_lbl})", None, None
+        desc = f"Analogical leveling (modeled on {cell_lbl})"
+        if has_contagion:
+            desc += "; class contagion"
+        return desc, None, None
 
     if text.startswith("compound_leveling_from_simplex:"):
         return "Analogical leveling from simplex stem", None, None
@@ -722,6 +864,7 @@ def _summarize_derivation_step(
         "TONOGENESIS": "Tonogenesis",
         "TONE_DRIFT": "Tonal drift",
         "TONE_LOSS": "Tone loss (tonoexodus)",
+        "PROSODY_SHIFT": "Prosody / syllable shift",
         "COMP_LEN": "Compensatory lengthening",
         "REDOCK": "Tone re-docking",
         "FUSION": "Morpheme boundary fusion",
@@ -1131,6 +1274,7 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
             "isolation": _round_opt(g.get("isolation_score"), 4) or 0.0,
             "rate_mult": _round_opt(g.get("branch_rate_multiplier"), 4) or 1.0,
             "island_jump": ij,
+            "prestige_score": _round_opt(g.get("prestige_score"), 4),
         }
 
     inventories: dict[str, list[str]] = {}
@@ -1146,6 +1290,30 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
         for k, v in (proto_lexicons.get("node_tone_realizations") or {}).items()
         if v
     }
+
+    node_stress_systems: dict[str, str] = {
+        str(k): str(v).strip()
+        for k, v in (proto_lexicons.get("node_stress_systems") or {}).items()
+        if v not in (None, "")
+    }
+    node_syllable_grammars: dict[str, dict[str, Any]] = {}
+    for k, raw_sg in (proto_lexicons.get("node_syllable_grammars") or {}).items():
+        if isinstance(raw_sg, Mapping) and ("max_onset" in raw_sg or "max_coda" in raw_sg):
+            try:
+                mo = int(raw_sg.get("max_onset", 2))
+                mc = int(raw_sg.get("max_coda", 2))
+            except (TypeError, ValueError):
+                continue
+            node_syllable_grammars[str(k)] = {
+                "max_onset": mo,
+                "max_coda": mc,
+                "label": _format_syllable_template_label(mo, mc),
+            }
+    node_marginal_inventories: dict[str, list[str]] = {}
+    for k, raw_m in (proto_lexicons.get("node_marginal_inventories") or {}).items():
+        m_list = _parse_marginal_segments(raw_m)
+        if m_list:
+            node_marginal_inventories[str(k)] = m_list
 
     # Propagate island-resident status down the tree while keeping branch["island_jump"]
     # strictly for the jump branch itself.
@@ -1174,6 +1342,12 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
             node["geo"] = geo
         node["is_island"] = _compute_is_island(nid)
         node["inventory"] = inventories.get(nid, [])
+        if nid in node_marginal_inventories:
+            node["marginal_inventory"] = node_marginal_inventories[nid]
+        if nid in node_stress_systems:
+            node["stress_system"] = node_stress_systems[nid]
+        if nid in node_syllable_grammars:
+            node["syllable_grammar"] = node_syllable_grammars[nid]
         node["tones"] = tone_realizations.get(nid, {})
         tmeta = _extract_node_tone_meta(nid, proto_lexicons, manifest)
         if tmeta:
@@ -1202,31 +1376,44 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
     # Branch rules
     rules_by_branch: dict[str, list[dict[str, Any]]] = defaultdict(list)
     rule_dsl_by_id: dict[str, str] = {}
+    rule_by_id: dict[str, dict[str, Any]] = {}
     all_rules_raw = branch_rules_file.get("rules") or []
     for r in all_rules_raw:
         bid = str(r["branch_id"])
         rid = str(r["rule_id"])
         dsl = str(r["dsl_projection"])
         rule_dsl_by_id[rid] = dsl
-        rules_by_branch[bid].append(
-            {
-                "rule_id": rid,
-                "step_order": int(r["step_order"]),
-                "time_ky": _round_opt(r.get("time_from_root_ky"), 4) or 0.0,
-                "family": str(r["rule_family"]),
-                "dsl": dsl,
-                "target": dict(r.get("target_predicate") or {}),
-                "delta": dict(r.get("feature_delta") or {}),
-                "left": dict(r.get("left_context_predicate") or {}),
-                "right": dict(r.get("right_context_predicate") or {}),
-                "pos": str(r.get("syllable_position", "any")),
-                "classes": [str(c) for c in (r.get("referenced_class_ids") or [])],
-                "affected": int(r.get("affected_form_count", 0)),
-                "merger": bool(r.get("caused_merger", False)),
-                "split": bool(r.get("caused_split", False)),
-                "tonogenesis": bool(r.get("caused_tonogenesis", False)),
-            }
-        )
+        areal_src_bid = str(r["areal_source_branch_id"]) if r.get("areal_source_branch_id") else None
+        areal_src_rid = str(r["areal_source_rule_id"]) if r.get("areal_source_rule_id") else None
+        linkage_gid = str(r["linkage_group_id"]) if r.get("linkage_group_id") else None
+        linkage_orig_bid = str(r["linkage_origin_branch_id"]) if r.get("linkage_origin_branch_id") else None
+        rule_rec: dict[str, Any] = {
+            "rule_id": rid,
+            "step_order": int(r["step_order"]),
+            "time_ky": _round_opt(r.get("time_from_root_ky"), 4) or 0.0,
+            "family": str(r["rule_family"]),
+            "dsl": dsl,
+            "target": dict(r.get("target_predicate") or {}),
+            "delta": dict(r.get("feature_delta") or {}),
+            "left": dict(r.get("left_context_predicate") or {}),
+            "right": dict(r.get("right_context_predicate") or {}),
+            "pos": str(r.get("syllable_position", "any")),
+            "classes": [str(c) for c in (r.get("referenced_class_ids") or [])],
+            "affected": int(r.get("affected_form_count", 0)),
+            "merger": bool(r.get("caused_merger", False)),
+            "split": bool(r.get("caused_split", False)),
+            "tonogenesis": bool(r.get("caused_tonogenesis", False)),
+            "areal_source_branch_id": areal_src_bid,
+            "areal_source_rule_id": areal_src_rid,
+            "linkage_group_id": linkage_gid,
+            "linkage_origin_branch_id": linkage_orig_bid,
+        }
+        if areal_src_bid:
+            rule_rec["areal_label"] = f"Sprachbund ← {areal_src_bid}"
+        if linkage_orig_bid or linkage_gid:
+            rule_rec["linkage_label"] = f"Linkage ↔ {linkage_orig_bid or linkage_gid}"
+        rule_by_id[rid] = rule_rec
+        rules_by_branch[bid].append(rule_rec)
     for bid in rules_by_branch:
         rules_by_branch[bid].sort(key=lambda item: (item["step_order"], item["time_ky"], item["rule_id"]))
 
@@ -1263,10 +1450,12 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
     # Events + loans + per-form event badges
     events_compact: list[dict[str, Any]] = []
     event_time_by_id: dict[str, tuple[float, int, str | None, str]] = {}
+    event_details_by_id: dict[str, dict[str, Any]] = {}
     loans_list: list[dict[str, Any]] = []
     branch_event_counts: dict[str, int] = defaultdict(int)
     branch_loan_counts: dict[str, int] = defaultdict(int)
     form_badges_by_truth_id: dict[str, set[str]] = defaultdict(set)
+    form_loan_meta_by_truth_id: dict[str, dict[str, Any]] = {}
     node_concept_badges: dict[tuple[str, str], set[str]] = defaultdict(set)
     paradigm_node_concept_badges: dict[tuple[str, str], set[str]] = defaultdict(set)
 
@@ -1284,36 +1473,39 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
         raw_forms = [str(f) for f in (ev.get("affected_form_ids") or [])]
 
         event_time_by_id[eid] = (time_ky, step_order, str(rid) if rid else None, kind.lower())
+        event_details_by_id[eid] = details
         branch_event_counts[bid] += 1
 
         # Determine recipient node from branch_id
         recipient = bid.split("->", 1)[1] if "->" in bid else bid
 
-        # Keep core events + all phonological/tonal/borrowing/morphology branch events
+        # Keep core events + all phonological/tonal/prosodic/borrowing/morphology branch events
         kind_lower = kind.lower()
         keep_event = bool(core_concepts) or kind_lower in (
             "sound_change",
             "tonogenesis",
             "tone_drift",
             "tone_loss",
+            "prosody_shift",
             "borrowing",
             "morphology",
         )
         if keep_event:
-            events_compact.append(
-                {
-                    "event_id": eid,
-                    "branch_id": bid,
-                    "step_order": step_order,
-                    "time_ky": time_ky,
-                    "kind": kind,
-                    "rule_id": str(rid) if rid else None,
-                    "donor_node_id": str(donor) if donor else None,
-                    "concepts": core_concepts[:12],
-                    "num_concepts": len(core_concepts),
-                    "details": details,
-                }
-            )
+            ev_rec: dict[str, Any] = {
+                "event_id": eid,
+                "branch_id": bid,
+                "step_order": step_order,
+                "time_ky": time_ky,
+                "kind": kind,
+                "rule_id": str(rid) if rid else None,
+                "donor_node_id": str(donor) if donor else None,
+                "concepts": core_concepts[:12],
+                "num_concepts": len(core_concepts),
+                "details": details,
+            }
+            if kind_lower == "prosody_shift":
+                ev_rec["summary"] = _format_prosody_shift_summary(details)
+            events_compact.append(ev_rec)
 
         if kind == "borrowing" and core_concepts:
             branch_loan_counts[bid] += 1
@@ -1328,11 +1520,20 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
                     "details": details,
                 }
             )
+            loan_prov = _extract_loan_provenance(details)
             for cid in core_concepts:
                 concept_meta[cid]["has_loan"] = True
                 node_concept_badges[(recipient, cid)].add("LOAN")
             for fid in raw_forms:
                 form_badges_by_truth_id[fid].add("LOAN")
+                if loan_prov["wanderwort_chain_id"] or loan_prov["wanderwort_hop"] > 0 or loan_prov["imported_marginal_segments"] or loan_prov["phonotactic_repairs"] > 0:
+                    form_loan_meta_by_truth_id[fid] = {
+                        "wanderwort_chain_id": loan_prov["wanderwort_chain_id"],
+                        "wanderwort_hop": loan_prov["wanderwort_hop"],
+                        "phonotactic_repairs": loan_prov["phonotactic_repairs"],
+                        "repair_strategy": loan_prov["repair_strategy"],
+                        "imported_marginal_segments": loan_prov["imported_marginal_segments"],
+                    }
 
         elif kind == "semantic_shift" and core_concepts:
             subtype = str(details.get("mechanism") or details.get("shift_type") or "")
@@ -1418,8 +1619,10 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
                     (s["start"], s["end"]): s["role"] for s in wf_compact["slices"]
                 }
 
+        class_id = str(p.get("class_id") or "default").strip() or "default"
         entry["by_node"][vid] = {
             "citation_cell_id": cit_cell,
+            "class_id": class_id,
             "cells": cells_map,
             "badges": sorted(paradigm_node_concept_badges.get((vid, cid), set())),
         }
@@ -1480,8 +1683,10 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
                     "is_citation": is_cit,
                     "features": [],
                 }
+            class_id = str(cit_row.get("Class_ID") or cit_row.get("class_id") or "default").strip() or "default"
             entry["by_node"][vid] = {
                 "citation_cell_id": cit_cell,
+                "class_id": class_id,
                 "cells": cells_map,
                 "badges": sorted(paradigm_node_concept_badges.get((vid, cid), set())),
             }
@@ -1608,20 +1813,22 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
             loan_leaf_forms += 1
             concept_meta[cid]["has_loan"] = True
 
-        forms_by_concept[cid][nid].append(
-            {
-                "form_id": blind_fid,
-                "truth_form_id": truth_fid,
-                "node_id": nid,
-                "is_leaf": True,
-                "form": surface,
-                "tokens": tokens,
-                "slices": slices,
-                "etymon_id": primary_ety,
-                "blind_cog_id": primary_bcog,
-                "badges": sorted(badges),
-            }
-        )
+        loan_meta = form_loan_meta_by_truth_id.get(truth_fid)
+        form_entry: dict[str, Any] = {
+            "form_id": blind_fid,
+            "truth_form_id": truth_fid,
+            "node_id": nid,
+            "is_leaf": True,
+            "form": surface,
+            "tokens": tokens,
+            "slices": slices,
+            "etymon_id": primary_ety,
+            "blind_cog_id": primary_bcog,
+            "badges": sorted(badges),
+        }
+        if loan_meta:
+            form_entry.update(loan_meta)
+        forms_by_concept[cid][nid].append(form_entry)
 
     # Track citation cell IDs per (node_id, concept_id) and known cells per concept
     citation_cell_by_node_concept: dict[tuple[str, str], str] = {}
@@ -1684,6 +1891,7 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
             "TONOGENESIS",
             "TONE_DRIFT",
             "TONE_LOSS",
+            "PROSODY_SHIFT",
         }
     )
 
@@ -1793,6 +2001,7 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
                 "dst_form": dst_fid,
                 "notes": [str(note)] if note else [],
                 "n_slots": slot_inc,
+                "rule_id": rule_id,
                 "rule_dsl": rule_dsl_by_id.get(rule_id) if rule_id else None,
                 "affected_cells": [edge_cell] if edge_cell else [],
                 "affects_citation": edge_affects_citation,
@@ -1822,6 +2031,7 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
         cid = rec.pop("concept_id")
         raw_notes = rec.pop("notes")
         base_eid = rec.pop("base_event_id")
+        rule_id = rec.pop("rule_id", None)
         rec.pop("_has_cit_pair", None)
         tag = rec["tag"]
 
@@ -1831,6 +2041,52 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
 
         raw_note = "; ".join(raw_notes) if raw_notes else None
         summary_str, affix_val, resolved_dsl = _summarize_derivation_step(tag, raw_notes, rec["rule_dsl"])
+        ev_details = event_details_by_id.get(base_eid) or event_details_by_id.get(rec["event_id"]) or {}
+        rule_rec = rule_by_id.get(rule_id) if rule_id else None
+
+        if rule_rec:
+            if rule_rec.get("areal_source_branch_id"):
+                rec["areal_source_branch_id"] = rule_rec["areal_source_branch_id"]
+            if rule_rec.get("areal_source_rule_id"):
+                rec["areal_source_rule_id"] = rule_rec["areal_source_rule_id"]
+            if rule_rec.get("linkage_group_id"):
+                rec["linkage_group_id"] = rule_rec["linkage_group_id"]
+            if rule_rec.get("linkage_origin_branch_id"):
+                rec["linkage_origin_branch_id"] = rule_rec["linkage_origin_branch_id"]
+
+        if tag == "LOAN":
+            loan_prov = _extract_loan_provenance(ev_details)
+            extra_notes = [n for n in loan_prov["notes"] if n not in summary_str]
+            if extra_notes:
+                summary_str = f"{summary_str} [{'; '.join(extra_notes)}]"
+            if loan_prov["wanderwort_chain_id"]:
+                rec["wanderwort_chain_id"] = loan_prov["wanderwort_chain_id"]
+            if loan_prov["wanderwort_hop"] > 0:
+                rec["wanderwort_hop"] = loan_prov["wanderwort_hop"]
+            if loan_prov["phonotactic_repairs"] > 0:
+                rec["phonotactic_repairs"] = loan_prov["phonotactic_repairs"]
+                rec["repair_strategy"] = loan_prov["repair_strategy"]
+            if loan_prov["imported_marginal_segments"]:
+                rec["imported_marginal_segments"] = loan_prov["imported_marginal_segments"]
+        elif tag == "AFFIX" and ev_details.get("grammaticalized"):
+            src_form = str(ev_details.get("grammaticalized_source_form") or "").strip()
+            src_ety = str(ev_details.get("grammaticalized_from_etymon_id") or "").strip()
+            src_cid = str(ev_details.get("grammaticalized_from_concept_id") or "").strip()
+            gram_ref = f"*{src_form}" if src_form else src_ety
+            if gram_ref:
+                rec["grammaticalized_from"] = gram_ref
+                if src_form and f"*{src_form}" not in summary_str:
+                    if "grammaticalized <" in summary_str:
+                        summary_str = re.sub(r"grammaticalized < [^)]+", f"grammaticalized < *{src_form}", summary_str)
+                    else:
+                        summary_str = f"{summary_str} (grammaticalized < *{src_form})"
+            if src_cid:
+                rec["grammaticalized_from_concept_id"] = src_cid
+        elif tag == "SEM_SHIFT" and ev_details.get("mechanism") == "core_colex_shift":
+            src_cid = str(ev_details.get("source_core_concept_id") or "").strip()
+            if src_cid and "colexified/derived" not in summary_str:
+                summary_str = f"colexified/derived ← {src_cid}"
+
         rec["rule_dsl"] = resolved_dsl
         rec["summary"] = summary_str
         rec["raw_note"] = raw_note
@@ -1848,11 +2104,12 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
         covered_event_keys.add((cid, rec["branch_id"], rec["event_id"]))
         covered_event_keys.add((cid, rec["branch_id"], base_eid))
 
-    # Synthesize missing event-level steps (tonogenesis, tone_drift, tone_loss, sound_change) from events.json
+    # Synthesize missing event-level steps (tonogenesis, tone_drift, tone_loss, prosody_shift, sound_change) from events.json
     _SYNTH_KIND_TO_TAG = {
         "tonogenesis": "TONOGENESIS",
         "tone_drift": "TONE_DRIFT",
         "tone_loss": "TONE_LOSS",
+        "prosody_shift": "PROSODY_SHIFT",
         "sound_change": "SOUND_CHANGE",
     }
     for ev in events_file.get("events") or []:
@@ -1909,8 +2166,8 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
             # For sound_change, only synthesize if a citation form was affected (or no form IDs were logged)
             if kind_lower == "sound_change" and cid_forms and not cit_forms:
                 continue
-            # For tonal events, skip if specific forms were logged for cid and none touch citation
-            if kind_lower in ("tonogenesis", "tone_drift", "tone_loss") and cid_forms and not cit_forms:
+            # For tonal/prosodic events, skip if specific forms were logged for cid and none touch citation
+            if kind_lower in ("tonogenesis", "tone_drift", "tone_loss", "prosody_shift") and cid_forms and not cit_forms:
                 continue
 
             affected_cells: list[str] = []
@@ -1963,6 +2220,8 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
                     if mech
                     else "Tone loss (tonoexodus) — contrastive tones neutralize"
                 )
+            elif synth_tag == "PROSODY_SHIFT":
+                summary_str = _format_prosody_shift_summary(details)
             else:
                 summary_str = f"Sound change: {rule_dsl}" if rule_dsl else "Sound change"
 
@@ -1972,25 +2231,34 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
                 if details
                 else kind_lower
             )
-            derivation_steps_by_concept[cid].append(
-                {
-                    "branch_id": bid,
-                    "event_id": eid,
-                    "time_ky": time_ky,
-                    "step_order": step_order,
-                    "tag": synth_tag,
-                    "src_form": primary_fid,
-                    "dst_form": primary_fid,
-                    "n_slots": 1,
-                    "rule_dsl": rule_dsl,
-                    "summary": summary_str,
-                    "raw_note": raw_detail_str,
-                    "note": summary_str,
-                    "affected_cells": affected_cells,
-                    "affects_citation": True,
-                    "synthesized": True,
-                }
-            )
+            synth_step: dict[str, Any] = {
+                "branch_id": bid,
+                "event_id": eid,
+                "time_ky": time_ky,
+                "step_order": step_order,
+                "tag": synth_tag,
+                "src_form": primary_fid,
+                "dst_form": primary_fid,
+                "n_slots": 1,
+                "rule_dsl": rule_dsl,
+                "summary": summary_str,
+                "raw_note": raw_detail_str,
+                "note": summary_str,
+                "affected_cells": affected_cells,
+                "affects_citation": True,
+                "synthesized": True,
+            }
+            if rid and rid in rule_by_id:
+                rrec = rule_by_id[rid]
+                if rrec.get("areal_source_branch_id"):
+                    synth_step["areal_source_branch_id"] = rrec["areal_source_branch_id"]
+                if rrec.get("areal_source_rule_id"):
+                    synth_step["areal_source_rule_id"] = rrec["areal_source_rule_id"]
+                if rrec.get("linkage_group_id"):
+                    synth_step["linkage_group_id"] = rrec["linkage_group_id"]
+                if rrec.get("linkage_origin_branch_id"):
+                    synth_step["linkage_origin_branch_id"] = rrec["linkage_origin_branch_id"]
+            derivation_steps_by_concept[cid].append(synth_step)
             covered_event_keys.add((cid, bid, eid))
 
     for cid in derivation_steps_by_concept:

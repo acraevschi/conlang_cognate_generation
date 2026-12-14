@@ -15,18 +15,19 @@ SynthPhylo is engineered as a modular, deterministic, zero-`lingpy` / zero-downs
 1. **Common Random Numbers (`rng.py`)**: SHA-256-keyed `SeedHierarchy` splits independent PRNG streams across canonical subsystems (`tree`, `geography`, `priors`, `proto_lexicon`, `phonology`, `sound_change`, `prosody`, `morphology`, `lexical_replacement`, `borrowing`, `noise`, `oracle`) so toggling `noise.level` leaves all upstream Track A vertical evolution 100% bit-for-bit invariant, and toggling `borrowing.enabled` leaves Track A 100% invariant whenever `areal_tone_coupling_strength == 0` and `shared_turnover_coupling == 0`.
 2. **Time-Calibrated Phylogeny & Internal 2D Geography (`tree/`)**:
    - Exact Stadler (2011) / Yang & Rannala (1997) conditioned birth-death trees with controlled hard polytomies and optional outgroups.
-   - Bounded 2D Ornstein–Uhlenbeck habitat trajectories, speciation-time island/barrier founder jumps, scale-invariant isolation scores, and shifted correlated bivariate lognormal phonological & lexical clocks.
+   - Bounded 2D Ornstein–Uhlenbeck habitat trajectories, speciation-time island/barrier founder jumps, scale-invariant isolation scores, bounded OU sociolinguistic prestige trajectories (`prestige_score`, `prestige_asymmetry_strength`), and shifted correlated bivariate lognormal phonological & lexical clocks.
 3. **Orthogonal Annotation-Graph Word State (`schemas/word_state.py`)**:
    - Linear BIPA skeletal slots (`SegSlot`), first-class morphological boundaries (`+` compound, `-` affix), morpheme ownership (`Morph`), autosegmental tones (`ToneAuto`) realizing standalone superscript Chao pitch tokens (`⁵⁵`, `²¹⁴`, `³³`), and deterministic derived syllables (`DerivedSyllable`).
    - Exact slot- and tone-level vertical provenance via typed `DerivationEdge` tags (`COPY`, `SUB`, `DEL`, `INS`, `COAL`, `SPLIT`, `META`, `TRANSPHON`, `COMP_LEN`, `REDOCK`, `FUSION`, `AFFIX`, `COMPOUND`, `REDUP`, `ANALOGY`, `CITATION_SHIFT`, `SEM_SHIFT`, `LOAN`, `NOISE`).
-4. **8-Family Feature-Algebraic Phonology & 3-Stage Tonogenesis (`phonology/`)**:
+4. **8-Family Feature-Algebraic Phonology, Prosody & Contact Diffusion (`phonology/`)**:
    - Compositional BIPA feature algebra over canonical NFC segments and 32 standard natural classes (`$FRONT_VOWEL`, `$VOICELESS_STOP`, `$VOWEL`, etc.).
    - Per-family Dirichlet-Multinomial rule propensities calibrated to exposure-normalized *Index Diachronica* transitions, Martinet push-chain ordering, Wedel et al. (2013) functional-load merger damping, and PHOIBLE inventory homeostasis.
-   - 3-stage Haudricourt–Thurgood–Gedney coda-loss tonogenesis, onset-voicing registrogenesis, contour drift/tone-box mergers, and Goldsmith floating-tone `REDOCK` on vowel deletion.
-5. **Inflectional Paradigms, Morphology & Co-Evolving Lexicon (`morphology/`, `lexicon/`)**:
-   - `ISOLATING` (1-cell), `AGGLUTINATIVE` (4–6-cell), and `FUSIONAL` (4–6-cell with metaphony & early fusion) inflectional paradigms; Kuryłowicz/Mańczak analogical leveling with high-stability relic resistance; Romance-style citation-cell shifts; clade affixation; reduplication; and `+`/`-` boundary fusion feeding cross-boundary phonology while preserving disjoint morpheme slices.
-   - `N_core` core concepts co-evolving alongside a `3×` latent semantic-shift pool (`POOL_*`), CLICS³-weighted semantic shifts (naturally inducing parallel semantic-shift homoplasy), erosion-boosted compounding, and calibrated synonymy.
-   - Contemporaneous `ContacTrees` horizontal borrowing with articulatory feature-distance nativization and 4 cognacy policies (`stratified`, `always_lumped`, `always_separate`, `flagged_doubt`).
+   - Branch-evolving `SyllabificationGrammar` (`max_onset`, `max_coda` drift) and standalone diachronic stress shifts (`prosody_shift`), plus 3-stage Haudricourt–Thurgood–Gedney coda-loss tonogenesis, onset-voicing registrogenesis, contour drift/tone-box mergers, and Goldsmith floating-tone `REDOCK` on vowel deletion.
+   - *Sprachbund* areal sound-change diffusion (`areal_phon_coupling_strength`, `areal_source_branch_id`) and post-split dialect-continuum wave-model linkage (`linkage_window_ky`, `linkage_origin_branch_id`).
+5. **Inflectional Classes, Morphology & Co-Evolving Lexicon (`morphology/`, `lexicon/`)**:
+   - `ISOLATING` (1-cell), `AGGLUTINATIVE` (4–6-cell), and `FUSIONAL` (4–6-cell with metaphony & early fusion) inflectional paradigms across 1–3 inflectional classes (`cls_major`, `cls_minor`, `cls_archaic`), with class-contagion leveling, inter-class productive migration, lexical-source grammaticalization of clade affixes (`grammaticalization_probability`), Romance-style citation-cell shifts, reduplication, and `+`/`-` boundary fusion.
+   - `N_core` core concepts co-evolving alongside a `3×` latent semantic-shift pool (`POOL_*`), CLICS³ `t=0` colexification/derivation networks and diachronic core-to-core shifts (`core_colex_shift`), erosion-boosted compounding, and calibrated synonymy.
+   - Contemporaneous `ContacTrees` horizontal borrowing with prestige asymmetry, phonotactic loanword syllable repair (`epenthesis`/`deletion`), prestige-gated marginal loan phonemes (promoting to core on threshold attestation), multi-hop *Wanderwörter* cascades, and 4 cognacy policies (`stratified`, `always_lumped`, `always_separate`, `flagged_doubt`).
    - Calibrated fieldwork micro-noise (`sterile` 0%, `light_default` 2.5%, `fieldwork_noisy` 8.0%) via Miller–Nicely perceptual confusions and Chao tone slips.
 6. **Multi-Level Identifiability Oracle (`oracle/`)** & **Standardized Export (`export/`)**:
    - Exact `pycldf`-validated CLDF Wordlists, versioned JSON sidecars + JSON Schemas, optional zero-dependency `WorkbenchPayload` JSON adapter, and programmatic `validate_bundle`.
@@ -138,7 +139,7 @@ synthphylo export-schemas --output-dir ./schemas
 
 ### 6. Interactive Language-Family Inspector (`synthphylo inspect`)
 
-Build a self-contained 32-inch-ready interactive HTML explorer (zero `matplotlib`/`PIL` dependencies) to inspect one or more exported SynthPhylo bundles family-by-family — featuring a fluid `1920px` layout, **Presentation View**, side-by-side **Split** / **Expand Map** view, **Fit Clade** auto-zoom & **Full World (R=10)** toggles with mouse-wheel zoom/pan and 2D collision-free node labels, open-fork cladogram labels with inherited island markers and directional borrowing arrows, unified color-coded morpheme chips with inline Chao tones, target-isolated textbook derivation traces (with optional **Show technical IDs**), inflectional paradigm matrices, and the 3-level Identifiability Oracle:
+Build a self-contained desktop- and mobile/touch-ready interactive HTML explorer (zero `matplotlib`/`PIL` dependencies) to inspect one or more exported SynthPhylo bundles family-by-family — featuring a fluid `1920px` layout, responsive `Stacked | Cladogram | 2D Map` subtabs, **Presentation View**, side-by-side **Split** / **Expand Map** view, **Fit Clade** auto-zoom & **Full World (R=10)** toggles with pinch/wheel zoom, pan, and 2D collision-free node labels, open-fork cladogram labels with inherited island markers and directional borrowing arrows, unified color-coded morpheme chips with inline Chao tones, target-isolated textbook derivation traces (with optional **Show technical IDs**), v0.3 provenance pills/badges (`PROSODY_SHIFT`, `Sprachbund ← ...`, `Linkage ↔ ...`, `Wanderwort`, `Marginal`, `Syllables`, `Prestige`, and paradigm `cls_major`/`cls_minor`/`cls_archaic`), inflectional paradigm matrices, and the 3-level Identifiability Oracle:
 
 ```bash
 synthphylo inspect \
@@ -218,12 +219,12 @@ Every generated family is written to `<output-dir>/<family_id>/`:
 
 | Preset | Leaves | Depth (ky) | Morphology | Prosody / Tone | Contact / Geography |
 |---|---:|---:|---|---|---|
-| `open` *(default)* | 12 | 4.0 | Open draw (`22%` iso / `48%` agg / `30%` fus) | WALS 13A root tone prior + unified CTMC (gain/split/drift/merger/tonoexodus) | Continuous 2D radius, island jumps, heterotachous rate, shared turnover |
+| `open` *(default)* | 12 | 4.0 | Open draw (`22%` iso / `48%` agg / `30%` fus, 1–3 classes) | WALS 12A syllable + 13A tone prior, stress/syllable drift & CTMC | Continuous 2D radius, prestige drift, *Sprachbund* & linkage diffusion |
 | `standard` | 12 | 4.0 | Agglutinative (4N/5V) | Penultimate stress, unified CTMC | Moderate contact, `light_default` noise |
-| `icelandic_isolate` | 10 | 4.5 | Fusional (5N/5V) | Initial stress | High island-jump rate & isolation damping |
+| `icelandic_isolate` | 10 | 4.5 | Fusional (5N/5V) | Initial stress | High island-jump rate, low areal/linkage coupling & isolation damping |
 | `tonal_sinosphere` | 12 | 3.5 | Isolating (1N/1V) | Stressless, boosted coda tonogenesis & register splits, contour drift | Moderate contact, high compounding |
-| `fusional_paradigmatic` | 10 | 4.0 | Fusional (6N/6V, exported) | Weight-sensitive stress | High fusion, leveling & citation-cell shift |
-| `high_contact_sprachbund` | 14 | 4.0 | Agglutinative (4N/4V) | Penultimate stress, high areal tone coupling | Compact habitat, zero island barriers, heavy borrowing |
+| `fusional_paradigmatic` | 10 | 4.0 | Fusional (6N/6V, 3 classes, exported) | Weight-sensitive stress | High fusion, class-contagion leveling, migration & citation-cell shift |
+| `high_contact_sprachbund` | 14 | 4.0 | Agglutinative (4N/4V) | Penultimate stress, high areal tone & rule coupling | Compact habitat, zero island barriers, *Wanderwörter* & marginal loans |
 | `golden_fixture` | 6 (4 in curated) | 3.0 (2.5) | Agglutinative (4N/4V, exported) | Coda-loss tonogenesis | `STRATIFIED` loans, `WorkbenchPayload` enabled |
 
 ### Curated 18-Concept Golden Fixture (`SYNTH_GOLDEN_001`)

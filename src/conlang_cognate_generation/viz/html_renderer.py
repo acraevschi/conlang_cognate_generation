@@ -525,6 +525,7 @@ _APP_SCRIPT_JS = r"""
       TONOGENESIS: 'Tonogenesis',
       TONE_DRIFT: 'Tonal Drift',
       TONE_LOSS: 'Tone Loss',
+      PROSODY_SHIFT: 'Prosody / Syllable Shift',
       COMP_LEN: 'Compensatory Lengthening',
       REDOCK: 'Tone Re-docking',
       FUSION: 'Boundary Fusion',
@@ -548,6 +549,7 @@ _APP_SCRIPT_JS = r"""
       tonogenesis: 'Tonogenesis',
       tone_drift: 'Tonal Drift',
       tone_loss: 'Tone Loss',
+      prosody_shift: 'Prosody / Syllable Shift',
       morphology: 'Morphological Innovation',
       semantic_shift: 'Semantic Shift',
       noise: 'Transcription Noise',
@@ -761,6 +763,7 @@ _APP_SCRIPT_JS = r"""
       case 'TONE_DRIFT':
       case 'TONE_LOSS':
       case 'REDOCK': return 'border-[var(--chart-4)] text-[var(--chart-4)]';
+      case 'PROSODY_SHIFT': return 'border-[var(--chart-6)] text-[var(--chart-6)]';
       case 'NOISE': return 'border-[var(--error)] text-[var(--error)]';
       case 'ALLOMORPHY': return 'border-[var(--chart-5)] text-[var(--chart-5)]';
       default: return 'border-[var(--border)] text-[var(--muted-foreground)]';
@@ -857,6 +860,61 @@ _APP_SCRIPT_JS = r"""
     return badges.map(b =>
       '<span title="' + esc(b) + '" class="inline-block px-1.5 py-0.5 rounded text-xs font-medium border ' + badgeColorClass(b) + '">' + esc(humanTag(b)) + '</span>'
     ).join(' ');
+  }
+
+  function pillHtml(text, colorVar, titleText) {
+    const col = colorVar || 'var(--border)';
+    const txtCol = colorVar || 'var(--muted-foreground)';
+    const titleAttr = titleText ? (' title="' + esc(titleText) + '"') : '';
+    return '<span' + titleAttr + ' class="inline-block px-1.5 py-0.5 rounded text-[11px] font-mono border bg-[var(--content)]" style="border-color:' + col + ';color:' + txtCol + ';">' + esc(text) + '</span>';
+  }
+
+  function parseMarginalList(rawVal) {
+    if (!rawVal) return [];
+    const arr = Array.isArray(rawVal)
+      ? rawVal.map(s => String(s || '').trim())
+      : String(rawVal).split(/[,;\s]+/).map(s => s.trim());
+    const out = [];
+    arr.forEach(s => {
+      const clean = s.replace(/^\/+|\/+$/g, '');
+      if (clean && clean.toLowerCase() !== 'none' && !out.includes(clean)) out.push(clean);
+    });
+    return out;
+  }
+
+  function formatSignedPrestige(val) {
+    const n = Number(val);
+    if (Number.isNaN(n)) return '0.0';
+    if (Math.abs(n) < 1e-9) return '0.0';
+    return (n > 0 ? '+' : '') + Number(n.toFixed(2));
+  }
+
+  function collectV03ProvenancePills(obj) {
+    if (!obj || typeof obj !== 'object') return [];
+    const pills = [];
+    if (obj.areal_source_branch_id) {
+      pills.push(pillHtml('Sprachbund ← ' + obj.areal_source_branch_id, 'var(--chart-4)', 'Areal sound-change diffusion (Sprachbund)'));
+    }
+    if (obj.linkage_origin_branch_id || obj.linkage_group_id) {
+      pills.push(pillHtml('Linkage ↔ ' + (obj.linkage_origin_branch_id || obj.linkage_group_id), 'var(--chart-6)', 'Post-split dialect-continuum linkage'));
+    }
+    const hopN = Number(obj.wanderwort_hop || 0);
+    if (obj.wanderwort_chain_id || hopN > 0) {
+      pills.push(pillHtml(hopN > 0 ? ('Wanderwort hop #' + hopN) : 'Wanderwort', 'var(--chart-4)', obj.wanderwort_chain_id || 'Multi-hop Wanderwort cascade'));
+    }
+    const repN = Number(obj.phonotactic_repairs || 0);
+    if (repN > 0) {
+      const strat = (obj.repair_strategy && obj.repair_strategy !== 'none') ? (' ' + obj.repair_strategy) : '';
+      pills.push(pillHtml('repaired: ' + repN + strat, 'var(--chart-2)', 'Phonotactic syllable repair on borrowed stem'));
+    }
+    const mSegs = parseMarginalList(obj.imported_marginal_segments);
+    if (mSegs.length) {
+      pills.push(pillHtml('Marginal: ' + mSegs.map(s => '/' + s + '/').join(', '), 'var(--chart-4)', 'Imported marginal loan phoneme(s)'));
+    }
+    if (obj.grammaticalized_from) {
+      pills.push(pillHtml('grammaticalized < ' + obj.grammaticalized_from, 'var(--chart-3)', 'Grammaticalized from lexical root'));
+    }
+    return pills;
   }
 
   function getAncestorPath(fam, targetNodeId) {
@@ -1860,6 +1918,8 @@ _APP_SCRIPT_JS = r"""
           if (r.merger) flags.push('<span class="px-1.5 py-0.5 rounded text-xs border border-[var(--error)] text-[var(--error)]">Merger</span>');
           if (r.split) flags.push('<span class="px-1.5 py-0.5 rounded text-xs border border-[var(--chart-2)] text-[var(--chart-2)]">Split</span>');
           if (r.tonogenesis) flags.push('<span class="px-1.5 py-0.5 rounded text-xs border border-[var(--chart-4)] text-[var(--chart-4)]">Tonogenesis</span>');
+          if (r.areal_source_branch_id) flags.push(pillHtml('Sprachbund ← ' + r.areal_source_branch_id, 'var(--chart-4)', 'Areal sound-change diffusion (Sprachbund)'));
+          if (r.linkage_origin_branch_id || r.linkage_group_id) flags.push(pillHtml('Linkage ↔ ' + (r.linkage_origin_branch_id || r.linkage_group_id), 'var(--chart-6)', 'Post-split dialect-continuum linkage'));
           const deltaStr = Object.entries(r.delta || {}).map(([k, v]) => v + k).join(', ');
           const classHints = (r.classes || []).map(cid => {
             const mem = (classMap[cid] || []).slice(0, 10).join(' ');
@@ -1888,10 +1948,29 @@ _APP_SCRIPT_JS = r"""
             'class="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] hover:text-[var(--primary)] font-mono text-[11px] transition-colors">' + esc(cid) + '</button>'
           )).join(' ');
           const extraCnt = Number(e.num_concepts) > 5 ? '<span class="text-[11px] font-mono text-[var(--muted-foreground)]">+' + esc(Number(e.num_concepts) - 5) + '</span>' : '';
+          const det = e.details || {};
+          const evPills = collectV03ProvenancePills(det);
+          if (det.grammaticalized && (det.grammaticalized_source_form || det.grammaticalized_from_etymon_id)) {
+            const gSrc = det.grammaticalized_source_form ? ('*' + det.grammaticalized_source_form) : det.grammaticalized_from_etymon_id;
+            evPills.push(pillHtml('grammaticalized < ' + gSrc, 'var(--chart-3)', 'Grammaticalized from lexical root'));
+          }
+          if (Number(det.class_migrations_count || 0) > 0) {
+            evPills.push(pillHtml('class migrations: ' + det.class_migrations_count, 'var(--chart-3)', 'Inter-class migration to productive paradigm'));
+          }
+          if (Number(det.contagion_boosted_count || 0) > 0) {
+            evPills.push(pillHtml('class contagion (' + det.contagion_boosted_count + ')', 'var(--chart-5)', 'Class-contagion analogical leveling'));
+          }
+          if (det.mechanism === 'core_colex_shift' && det.source_core_concept_id) {
+            evPills.push(pillHtml('colexified/derived ← ' + det.source_core_concept_id, 'var(--warning)', 'Core-to-core colexification/derivation shift'));
+          }
+          const evKindHtml = e.kind === 'prosody_shift'
+            ? '<span class="px-1.5 py-0.5 rounded font-semibold border ' + badgeColorClass('PROSODY_SHIFT') + '">' + esc(humanTag('PROSODY_SHIFT')) + '</span>' +
+              (e.summary ? ' <span class="text-[var(--muted-foreground)]">' + esc(e.summary) + '</span>' : '')
+            : '<span class="font-medium text-[var(--foreground)]">' + esc(humanEventKind(e.kind)) +
+              (e.donor_node_id ? ' <span class="font-mono text-[var(--muted-foreground)]">(from ' + esc(e.donor_node_id) + ')</span>' : '') + '</span>';
           return (
             '<div class="flex flex-wrap items-center justify-between gap-2 py-1.5 border-b border-[var(--card-border)] last:border-0 text-xs">' +
-            '  <span class="font-medium text-[var(--foreground)]">' + esc(humanEventKind(e.kind)) +
-            (e.donor_node_id ? ' <span class="font-mono text-[var(--muted-foreground)]">(from ' + esc(e.donor_node_id) + ')</span>' : '') + '</span>' +
+            '  <div class="flex flex-wrap items-center gap-1.5">' + evKindHtml + (evPills.length ? ' ' + evPills.join(' ') : '') + '</div>' +
             '  <div class="flex flex-wrap items-center gap-1.5"><span class="font-mono text-[var(--muted-foreground)]">t=' + fmtNum(e.time_ky, 2) + ' ky</span>' + cBtns + extraCnt + '</div>' +
             '</div>'
           );
@@ -1923,6 +2002,25 @@ _APP_SCRIPT_JS = r"""
     const geoSummary = (selNode && selNode.geo)
       ? 'Coordinates (' + fmtNum(selNode.geo.x, 2) + ', ' + fmtNum(selNode.geo.y, 2) + ') · Isolation: ' + fmtNum(selNode.geo.isolation, 2) + ' (' + isolationLevel(selNode.geo.isolation) + ') · Sound-change rate (rₑ): ' + fmtNum(selNode.geo.rate_mult, 2) + (selNode.geo.island_jump ? ' · Island jump' : (selNode.is_island ? ' · Island clade' : ''))
       : 'No geography data';
+
+    const nodeMetaPills = [];
+    if (selNode && selNode.geo && selNode.geo.prestige_score !== null && selNode.geo.prestige_score !== undefined) {
+      nodeMetaPills.push(pillHtml('Prestige: ' + formatSignedPrestige(selNode.geo.prestige_score), 'var(--chart-3)', 'Asymmetric sociolinguistic prestige score'));
+    }
+    if (selNode && selNode.syllable_grammar) {
+      const sg = selNode.syllable_grammar;
+      const sgLbl = sg.label || ('O≤' + sg.max_onset + '/C≤' + sg.max_coda);
+      nodeMetaPills.push(pillHtml('Syllables: ' + sgLbl, 'var(--chart-2)', 'Max onset ' + sg.max_onset + ', max coda ' + sg.max_coda));
+    }
+    if (selNode && selNode.stress_system) {
+      nodeMetaPills.push(pillHtml('Stress: ' + titleFromCode(selNode.stress_system), 'var(--muted-foreground)', 'Stress system: ' + selNode.stress_system));
+    }
+    if (selNode && Array.isArray(selNode.marginal_inventory) && selNode.marginal_inventory.length) {
+      nodeMetaPills.push(pillHtml('Marginal: ' + selNode.marginal_inventory.map(s => '/' + s + '/').join(', '), 'var(--chart-4)', 'Prestige-gated marginal loan phonemes'));
+    }
+    const nodeMetaPillsHtml = nodeMetaPills.length
+      ? '<div class="flex flex-wrap gap-1.5">' + nodeMetaPills.join('') + '</div>'
+      : '';
 
     const cladoSpan = state.mapExpanded ? 'lg:col-span-12' : 'lg:col-span-6';
     const mapSpan = state.mapExpanded ? 'lg:col-span-12' : 'lg:col-span-6';
@@ -2061,6 +2159,7 @@ _APP_SCRIPT_JS = r"""
       '        </div>' +
       '      </div>' +
       '      <div class="text-xs text-[var(--muted-foreground)]">' + esc(geoSummary) + '</div>' +
+      nodeMetaPillsHtml +
       '      <div><div class="text-xs font-medium text-[var(--muted-foreground)] mb-1">Phoneme Inventory (' + esc(selInvCount) + ')</div><div class="flex flex-wrap gap-1">' + invHtml + '</div></div>' +
       '      <div><div class="text-xs font-medium text-[var(--muted-foreground)] mb-1">Tonal System</div><div class="flex flex-wrap gap-1">' + tonesHtml + '</div>' + toneMetaHtml + '</div>' +
       '    </div>' +
@@ -2525,6 +2624,7 @@ _APP_SCRIPT_JS = r"""
       }
       return flist.map((f, fIdx) => {
         const cogLabel = state.showGroundTruth ? (f.etymon_id || '—') : (f.blind_cog_id || '—');
+        const fPills = collectV03ProvenancePills(f);
         return (
           '<tr data-trace-node="' + esc(n.id) + '" class="sp-row-hoverable cursor-pointer ' + rowCls + '">' +
           '  <td class="py-1.5 px-2 text-xs font-mono whitespace-nowrap" style="padding-left:' + (8 + indentPx) + 'px">' +
@@ -2537,6 +2637,7 @@ _APP_SCRIPT_JS = r"""
           '  <td class="py-1.5 px-2 text-xs whitespace-nowrap">' +
           '    <span class="font-mono text-[var(--muted-foreground)] mr-1.5">' + esc(cogLabel) + '</span>' +
           renderBadges(f.badges) +
+          (fPills.length ? ' ' + fPills.join(' ') : '') +
           '  </td>' +
           '</tr>'
         );
@@ -2588,12 +2689,15 @@ _APP_SCRIPT_JS = r"""
                     '</div>'
                   : '';
 
+                const stepPills = collectV03ProvenancePills(st);
+
                 return (
                   '<div class="ml-4 pl-3 border-l-2 border-[var(--primary)] py-1.5 text-xs space-y-1 min-w-0 overflow-hidden">' +
                   '  <div class="flex flex-wrap items-center gap-1.5">' +
                   '    <span class="px-1.5 py-0.5 rounded font-semibold border ' + badgeColorClass(st.tag) + '">' + esc(humanTag(st.tag)) + '</span>' +
                   '    <span class="font-mono text-[var(--muted-foreground)]">@ ' + fmtNum(st.time_ky, 2) + ' ky</span>' +
                   (cellsNote ? '<span class="px-1.5 py-0.5 rounded bg-[var(--secondary)] text-[var(--muted-foreground)] text-[11px]">' + esc(cellsNote) + '</span>' : '') +
+                  (stepPills.length ? stepPills.join(' ') : '') +
                   '  </div>' +
                   (st.rule_dsl ? '<div class="font-mono text-xs text-[var(--code-foreground)] break-words">' + esc(st.rule_dsl) + '</div>' : '') +
                   arrowHtml +
@@ -2605,6 +2709,7 @@ _APP_SCRIPT_JS = r"""
             : '<div class="ml-4 pl-3 border-l-2 border-[var(--border)] py-1 text-xs text-[var(--muted-foreground)]">' + esc(branchLabel) + ' · Inherited unchanged</div>')
         : '';
 
+      const nodeCardPills = f ? collectV03ProvenancePills(f) : [];
       const nodeCard =
         '<div class="p-2.5 rounded border border-[var(--card-border)] bg-[var(--content)] overflow-hidden min-w-0">' +
         '  <div class="flex flex-wrap items-center justify-between gap-2">' +
@@ -2616,6 +2721,7 @@ _APP_SCRIPT_JS = r"""
             '  <span class="text-sm font-mono font-bold text-[var(--foreground)]">' + (node.is_leaf ? '' : '*') + esc(f.form) + '</span>' +
             '  <div>' + renderMorphTokens(f.tokens, f.slices) + '</div>' +
             renderBadges(f.badges) +
+            (nodeCardPills.length ? nodeCardPills.join(' ') : '') +
             '</div>'
           : '<div class="mt-1 text-xs text-[var(--muted-foreground)]">Unattested</div>') +
         '</div>';
@@ -2845,6 +2951,15 @@ _APP_SCRIPT_JS = r"""
       const hasAllomorphy = rootForms.size > 1;
       const rowBadges = (nodePar.badges || []).slice();
       if (hasAllomorphy) rowBadges.push('ALLOMORPHY');
+      const clsId = nodePar.class_id && nodePar.class_id !== 'default' ? nodePar.class_id : '';
+      const clsColorMap = {
+        cls_major: 'var(--chart-2)',
+        cls_minor: 'var(--chart-3)',
+        cls_archaic: 'var(--chart-5)'
+      };
+      const clsPillHtml = clsId
+        ? pillHtml(clsId, clsColorMap[clsId] || 'var(--primary)', 'Inflectional class: ' + clsId)
+        : '';
 
       const cellTds = cellsOrder.map(cellId => {
         const cell = nodePar.cells[cellId];
@@ -2865,7 +2980,7 @@ _APP_SCRIPT_JS = r"""
         '<tr>' +
         '  <td class="py-2 px-2 text-xs font-mono min-w-[110px] max-w-[165px] sm:max-w-none" style="padding-left:' + (8 + indentPx) + 'px">' +
         '    <div class="whitespace-nowrap ' + (n.is_leaf ? 'font-semibold text-[var(--foreground)]' : 'text-[var(--muted-foreground)]') + '">' + esc(n.id) + '</div>' +
-        '    <div class="mt-0.5 flex flex-wrap gap-1">' + renderBadges(rowBadges) + '</div>' +
+        '    <div class="mt-0.5 flex flex-wrap gap-1">' + clsPillHtml + (clsPillHtml && rowBadges.length ? ' ' : '') + renderBadges(rowBadges) + '</div>' +
         '  </td>' +
         cellTds +
         '</tr>'

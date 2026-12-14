@@ -1684,3 +1684,444 @@ def test_jsc_mobile_gestures_standalone_theme_and_zero_collisions(
     assert res.returncode == 0, f"JSC mobile audit failed:\nstdout={res.stdout}\nstderr={res.stderr}"
     assert "OK_MOBILE_ALL_8" in res.stdout
 
+
+# ---------------------------------------------------------------------------
+# 11. SynthPhylo v0.3 Macro-Diachronic Metadata, Provenance & XSS Tests
+# ---------------------------------------------------------------------------
+
+
+def test_v03_macro_diachronic_extraction_previews_and_xss_safe_rendering(
+    golden_bundle_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """Verify v0.3 extraction (prestige, stress/syllable, marginal, areal/linkage, Wanderwort, gram, class_id) & XSS-safe HTML/JS."""
+    import shutil
+    from conlang_cognate_generation.viz.bundle_extractor import _attach_branch_form_previews
+    from conlang_cognate_generation.viz.html_renderer import _APP_SCRIPT_JS
+
+    bdir = tmp_path / "v03_bundle"
+    shutil.copytree(golden_bundle_dir, bdir)
+
+    # 1. Inject v0.3 node metadata into truth/proto_lexicons.json
+    proto_path = bdir / "truth" / "proto_lexicons.json"
+    proto = json.loads(proto_path.read_text(encoding="utf-8"))
+    for g in proto["node_geographies"]:
+        if g["node_id"] == "N01":
+            g["prestige_score"] = 0.8
+        elif g["node_id"] == "L01":
+            g["prestige_score"] = -0.35
+        else:
+            g["prestige_score"] = 0.0
+    proto["node_stress_systems"] = {"N00": "weight_sensitive", "N01": "initial", "L01": "initial"}
+    proto["node_syllable_grammars"] = {
+        "N00": {"max_onset": 2, "max_coda": 1},
+        "N01": {"max_onset": 2, "max_coda": 0},
+        "L01": {"max_onset": 1, "max_coda": 0},
+    }
+    proto["node_marginal_inventories"] = {"L01": ["f", "θ"]}
+    proto_path.write_text(json.dumps(proto, ensure_ascii=False), encoding="utf-8")
+
+    # 2. Inject v0.3 areal & linkage provenance into truth/branch_rules.json
+    rules_path = bdir / "truth" / "branch_rules.json"
+    rules_data = json.loads(rules_path.read_text(encoding="utf-8"))
+    rules_data["rules"].extend(
+        [
+            {
+                "rule_id": "R_V03_AREAL",
+                "branch_id": "N00->N01",
+                "step_order": 90,
+                "time_from_root_ky": 0.6,
+                "rule_family": "lenition",
+                "target_predicate": {"continuant": "-"},
+                "feature_delta": {"voiced": "+"},
+                "left_context_predicate": {},
+                "right_context_predicate": {},
+                "syllable_position": "intervocalic",
+                "dsl_projection": "p > b / V _ V",
+                "referenced_class_ids": [],
+                "affected_form_count": 3,
+                "caused_merger": False,
+                "caused_split": False,
+                "caused_tonogenesis": False,
+                "areal_source_branch_id": "N00->N02",
+                "areal_source_rule_id": "R_SRC_02",
+            },
+            {
+                "rule_id": "R_V03_LINKAGE",
+                "branch_id": "N01->L01",
+                "step_order": 91,
+                "time_from_root_ky": 1.3,
+                "rule_family": "vowel_shift",
+                "target_predicate": {"syllabic": "+"},
+                "feature_delta": {"high": "+"},
+                "left_context_predicate": {},
+                "right_context_predicate": {},
+                "syllable_position": "any",
+                "dsl_projection": "e > i",
+                "referenced_class_ids": [],
+                "affected_form_count": 2,
+                "caused_merger": False,
+                "caused_split": False,
+                "caused_tonogenesis": False,
+                "linkage_group_id": "LINK_N01_1",
+                "linkage_origin_branch_id": "N01->L02",
+            },
+        ]
+    )
+    rules_path.write_text(json.dumps(rules_data, ensure_ascii=False), encoding="utf-8")
+
+    # 3. Inject v0.3 events & trace edges (prosody_shift, Wanderwort loan, grammaticalized affix, class_migration/contagion, core_colex_shift)
+    events_path = bdir / "truth" / "events.json"
+    traces_path = bdir / "truth" / "derivation_traces.json"
+    ev_data = json.loads(events_path.read_text(encoding="utf-8"))
+    tr_data = json.loads(traces_path.read_text(encoding="utf-8"))
+
+    ev_data["events"].extend(
+        [
+            {
+                "event_id": "EVT_V03_PROSODY",
+                "branch_id": "N00->N01",
+                "step_order": 92,
+                "time_from_root_ky": 0.75,
+                "event_kind": "prosody_shift",
+                "affected_concept_ids": ["CONCEPT_001"],
+                "affected_form_ids": ["F_N01_CONCEPT_001"],
+                "details": {
+                    "previous_stress_system": "weight_sensitive",
+                    "reanalyzed_stress_system": "initial",
+                    "previous_max_coda": 2,
+                    "max_coda": 0,
+                    "reason": "coda_erosion",
+                },
+            },
+            {
+                "event_id": "EVT_V03_WW_LOAN",
+                "branch_id": "N01->L01",
+                "step_order": 93,
+                "time_from_root_ky": 1.75,
+                "event_kind": "borrowing",
+                "donor_node_id": "L03",
+                "affected_concept_ids": ["CONCEPT_014"],
+                "affected_form_ids": ["F_L01_CONCEPT_014"],
+                "details": {
+                    "wanderwort_chain_id": "WW_EVT_1",
+                    "wanderwort_hop": 1,
+                    "phonotactic_repairs": 2,
+                    "repair_strategy": "epenthesis",
+                    "imported_marginal_segments": "f",
+                },
+            },
+            {
+                "event_id": "EVT_V03_GRAM_AFFIX",
+                "branch_id": "N01->L01",
+                "step_order": 94,
+                "time_from_root_ky": 1.85,
+                "event_kind": "morphology",
+                "affected_concept_ids": ["CONCEPT_007"],
+                "affected_form_ids": ["F_L01_CONCEPT_007"],
+                "details": {
+                    "operation": "clade_suffix",
+                    "grammaticalized": True,
+                    "grammaticalized_from_etymon_id": "ETY_ROOT_005",
+                    "grammaticalized_from_concept_id": "CONCEPT_005",
+                    "grammaticalized_source_form": "mens",
+                },
+            },
+            {
+                "event_id": "EVT_V03_CLASS_MIG",
+                "branch_id": "N01->L01",
+                "step_order": 95,
+                "time_from_root_ky": 1.9,
+                "event_kind": "morphology",
+                "affected_concept_ids": ["CONCEPT_011", "CONCEPT_012"],
+                "affected_form_ids": ["F_L01_CONCEPT_011_nom_sg", "F_L01_CONCEPT_012_nom_sg"],
+                "details": {
+                    "operation": "analogical_leveling",
+                    "class_migrations_count": 1,
+                    "contagion_boosted_count": 1,
+                },
+            },
+            {
+                "event_id": "EVT_V03_COLEX",
+                "branch_id": "N01->L01",
+                "step_order": 96,
+                "time_from_root_ky": 1.95,
+                "event_kind": "semantic_shift",
+                "affected_concept_ids": ["CONCEPT_015"],
+                "affected_form_ids": ["F_L01_CONCEPT_015"],
+                "details": {
+                    "mechanism": "core_colex_shift",
+                    "source_core_concept_id": "CONCEPT_014",
+                },
+            },
+        ]
+    )
+    tr_data["edges"].extend(
+        [
+            {
+                "edge_id": "EDGE_V03_WW",
+                "branch_id": "N01->L01",
+                "event_id": "EVT_V03_WW_LOAN",
+                "tag": "LOAN",
+                "source_form_id": "F_L03_CONCEPT_014",
+                "target_form_id": "F_L01_CONCEPT_014",
+                "source_slot_ids": ["S1"],
+                "target_slot_ids": ["S2"],
+                "note": "loan:donor=L03:mode=stratified:cryptic=False:nativized=0",
+            },
+            {
+                "edge_id": "EDGE_V03_GRAM",
+                "branch_id": "N01->L01",
+                "event_id": "EVT_V03_GRAM_AFFIX",
+                "tag": "AFFIX",
+                "source_form_id": "F_N01_CONCEPT_007",
+                "target_form_id": "F_L01_CONCEPT_007",
+                "source_slot_ids": ["S1"],
+                "target_slot_ids": ["S2", "S3"],
+                "note": "clade_suffix:me:added=S_F_L01_CONCEPT_007_aff_0:gram_from=ETY_ROOT_005",
+            },
+            {
+                "edge_id": "EDGE_V03_CMIG",
+                "branch_id": "N01->L01",
+                "event_id": "EVT_V03_CLASS_MIG",
+                "tag": "ANALOGY",
+                "source_form_id": "F_N01_CONCEPT_011_nom_sg",
+                "target_form_id": "F_L01_CONCEPT_011_nom_sg",
+                "source_slot_ids": ["S1"],
+                "target_slot_ids": ["S2"],
+                "note": "class_migration:cls_minor->cls_major",
+            },
+            {
+                "edge_id": "EDGE_V03_CONTAGION",
+                "branch_id": "N01->L01",
+                "event_id": "EVT_V03_CLASS_MIG",
+                "tag": "ANALOGY",
+                "source_form_id": "F_N01_CONCEPT_011_nom_sg",
+                "target_form_id": "F_L01_CONCEPT_011_nom_sg",
+                "source_slot_ids": ["S1"],
+                "target_slot_ids": ["S2"],
+                "note": "paradigm_leveling:stem:from_acc_sg:contagion",
+            },
+            {
+                "edge_id": "EDGE_V03_LVL_NO_CONTAGION",
+                "branch_id": "N01->L01",
+                "event_id": "EVT_V03_CLASS_MIG",
+                "tag": "ANALOGY",
+                "source_form_id": "F_N01_CONCEPT_012_nom_sg",
+                "target_form_id": "F_L01_CONCEPT_012_nom_sg",
+                "source_slot_ids": ["S1"],
+                "target_slot_ids": ["S2"],
+                "note": "paradigm_leveling:stem:from_nom_sg",
+            },
+            {
+                "edge_id": "EDGE_V03_COLEX",
+                "branch_id": "N01->L01",
+                "event_id": "EVT_V03_COLEX",
+                "tag": "SEM_SHIFT",
+                "source_form_id": "F_N01_CONCEPT_015",
+                "target_form_id": "F_L01_CONCEPT_015",
+                "source_slot_ids": ["S1"],
+                "target_slot_ids": ["S2"],
+                "note": "core_colex_shift:from=CONCEPT_014:mode=colexification",
+            },
+        ]
+    )
+    events_path.write_text(json.dumps(ev_data, ensure_ascii=False), encoding="utf-8")
+    traces_path.write_text(json.dumps(tr_data, ensure_ascii=False), encoding="utf-8")
+
+    # 4. Inject class_id on Tab 3 paradigms
+    par_path = bdir / "truth" / "paradigms.json"
+    par_data = json.loads(par_path.read_text(encoding="utf-8"))
+    for p in par_data["paradigms"]:
+        if p["concept_id"] == "CONCEPT_010":
+            if p["variety_id"] == "N01":
+                p["class_id"] = "cls_archaic"
+            elif p["variety_id"] == "L01":
+                p["class_id"] = "cls_minor"
+            elif p["variety_id"] == "N00":
+                p["class_id"] = "cls_major"
+            else:
+                p.pop("class_id", None)  # verify default fallback -> "default"
+    par_path.write_text(json.dumps(par_data, ensure_ascii=False), encoding="utf-8")
+
+    # Extract & verify all v0.3 payload fields
+    payload = extract_family_view_payload(bdir)
+    nodes = {n["id"]: n for n in payload["tree"]["nodes"]}
+    assert nodes["N01"]["geo"]["prestige_score"] == pytest.approx(0.8)
+    assert nodes["L01"]["geo"]["prestige_score"] == pytest.approx(-0.35)
+    assert nodes["N00"]["stress_system"] == "weight_sensitive"
+    assert nodes["N01"]["stress_system"] == "initial"
+    assert nodes["N00"]["syllable_grammar"] == {"max_onset": 2, "max_coda": 1, "label": "C(C)VC"}
+    assert nodes["L01"]["syllable_grammar"] == {"max_onset": 1, "max_coda": 0, "label": "CV"}
+    assert nodes["L01"]["marginal_inventory"] == ["f", "θ"]
+
+    r_areal = next(r for r in payload["branch_rules"]["N00->N01"] if r["rule_id"] == "R_V03_AREAL")
+    assert r_areal["areal_source_branch_id"] == "N00->N02"
+    assert r_areal["areal_label"] == "Sprachbund ← N00->N02"
+    r_link = next(r for r in payload["branch_rules"]["N01->L01"] if r["rule_id"] == "R_V03_LINKAGE")
+    assert r_link["linkage_origin_branch_id"] == "N01->L02"
+    assert r_link["linkage_label"] == "Linkage ↔ N01->L02"
+
+    # Branch events & Tab 2 steps
+    prosody_ev = next(e for e in payload["events"] if e["event_id"] == "EVT_V03_PROSODY")
+    assert "stress shift: weight_sensitive → initial" in prosody_ev["summary"]
+    assert "syllable drift: max_coda 2 → 0" in prosody_ev["summary"]
+
+    c1_prosody = [s for s in payload["derivation_steps"]["CONCEPT_001"] if s["tag"] == "PROSODY_SHIFT"]
+    assert len(c1_prosody) == 1
+    assert "stress shift: weight_sensitive → initial" in c1_prosody[0]["summary"]
+    assert "syllable drift: max_coda 2 → 0" in c1_prosody[0]["summary"]
+
+    # B8 preview guard: PROSODY_SHIFT + SUB never fabricates intermediate forms
+    branch_map = {"N00->N01": {"parent_id": "N00", "child_id": "N01"}}
+    forms_b8 = {"N00": [{"form": "pata"}], "N01": [{"form": "bada"}]}
+    steps_b8 = [
+        {"branch_id": "N00->N01", "tag": "SUB", "affects_citation": True},
+        {"branch_id": "N00->N01", "tag": "PROSODY_SHIFT", "affects_citation": True},
+    ]
+    _attach_branch_form_previews(steps_b8, forms_b8, branch_map)
+    assert all("before_form" not in st and "after_form" not in st for st in steps_b8)
+
+    c14_loan = next(s for s in payload["derivation_steps"]["CONCEPT_014"] if s["event_id"] == "EVT_V03_WW_LOAN")
+    assert "Wanderwort hop #1" in c14_loan["summary"]
+    assert "repaired: 2 epenthesis" in c14_loan["summary"]
+    assert "imported /f/" in c14_loan["summary"]
+    assert c14_loan["imported_marginal_segments"] == ["f"]
+
+    c7_gram = next(s for s in payload["derivation_steps"]["CONCEPT_007"] if s["event_id"] == "EVT_V03_GRAM_AFFIX")
+    assert "grammaticalized < *mens" in c7_gram["summary"]
+
+    c11_steps = [s for s in payload["derivation_steps"]["CONCEPT_011"] if s["event_id"] == "EVT_V03_CLASS_MIG"]
+    c11_summary = " ".join(s["summary"] for s in c11_steps)
+    assert "class shift: cls_minor → cls_major" in c11_summary
+    assert "class contagion" in c11_summary
+
+    c12_steps = [s for s in payload["derivation_steps"]["CONCEPT_012"] if s["event_id"] == "EVT_V03_CLASS_MIG"]
+    assert len(c12_steps) == 1
+    assert "Analogical leveling (modeled on NOM.SG)" in c12_steps[0]["summary"]
+    assert "class contagion" not in c12_steps[0]["summary"].lower()
+
+    c15_colex = next(s for s in payload["derivation_steps"]["CONCEPT_015"] if s["event_id"] == "EVT_V03_COLEX")
+    assert "colexified/derived ← CONCEPT_014" in c15_colex["summary"]
+
+    # Tab 3 class_id extraction & default fallback
+    c10_nodes = payload["paradigms"]["by_concept"]["CONCEPT_010"]["by_node"]
+    assert c10_nodes["N00"]["class_id"] == "cls_major"
+    assert c10_nodes["N01"]["class_id"] == "cls_archaic"
+    assert c10_nodes["L01"]["class_id"] == "cls_minor"
+    assert c10_nodes["N02"]["class_id"] == "default"
+
+    # HTML rendering & XSS checks in JavaScriptCore
+    html_text = render_family_inspector_html(payload, antigravity_ui=True)
+    _assert_antigravity_token_hygiene(html_text)
+    assert "PROSODY_SHIFT" in html_text
+    assert "Sprachbund ←" in html_text
+    assert "Linkage ↔" in html_text
+
+    jsc = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+    if jsc.is_file():
+        evil = "<script>alert('xss_v03')</script>"
+        xss_payload = json.loads(json.dumps(payload, ensure_ascii=False))
+        for n in xss_payload["tree"]["nodes"]:
+            if n["id"] == "N01":
+                n["stress_system"] = evil
+                n["syllable_grammar"] = {"max_onset": 1, "max_coda": 0, "label": evil}
+                n["marginal_inventory"] = [evil]
+        xss_payload["branch_rules"]["N00->N01"][0]["areal_source_branch_id"] = evil
+        xss_payload["branch_rules"]["N00->N01"][0]["linkage_origin_branch_id"] = evil
+        xss_payload["paradigms"]["by_concept"]["CONCEPT_010"]["by_node"]["N01"]["class_id"] = evil
+        xss_payload["derivation_steps"]["CONCEPT_014"][0]["wanderwort_chain_id"] = evil
+        xss_payload["derivation_steps"]["CONCEPT_014"][0]["imported_marginal_segments"] = [evil]
+
+        app_p = tmp_path / "app_v03.js"
+        pay_p = tmp_path / "pay_v03.json"
+        xss_p = tmp_path / "xss_v03.json"
+        app_p.write_text(_APP_SCRIPT_JS, encoding="utf-8")
+        pay_p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        xss_p.write_text(json.dumps(xss_payload, ensure_ascii=False), encoding="utf-8")
+
+        harness = r"""
+        const appSrc = read(APP_JS_PATH);
+        const fam = JSON.parse(read(PAY_PATH));
+        const xssFam = JSON.parse(read(XSS_PATH));
+        new Function(appSrc);
+
+        globalThis.window = globalThis;
+        globalThis.addEventListener = function() {};
+        globalThis.getComputedStyle = function() { return { getPropertyValue() { return '#3b82f6'; } }; };
+        globalThis.document = {
+          title: 'SynthPhylo v0.3 Audit',
+          readyState: 'complete',
+          documentElement: { style: { setProperty() {} }, getAttribute() { return 'dark'; } },
+          getElementById() { return null; },
+          querySelectorAll() { return []; },
+          addEventListener() {},
+        };
+        const exposed = appSrc.replace(
+          "  boot();",
+          "  globalThis.__SP_V03__ = { state, initFamilyDefaults, renderPhyloTab, renderConceptTab, renderParadigmTab };"
+        );
+        eval(exposed);
+        const app = globalThis.__SP_V03__;
+
+        app.state.families = [fam];
+        app.state.familyIdx = 0;
+        app.initFamilyDefaults(fam);
+        app.state.selectedNodeId = 'N01';
+        app.state.selectedBranchId = 'N00->N01';
+        const tab1N01 = app.renderPhyloTab(fam);
+        for (const marker of ['Prestige: +0.8', 'Syllables: C(C)V', 'Sprachbund ← N00-&gt;N02', 'Prosody / Syllable Shift', 'stress shift: weight_sensitive → initial']) {
+          if (!tab1N01.includes(marker)) throw new Error('Missing Tab 1 N01 marker: ' + marker);
+        }
+        app.state.selectedNodeId = 'L01';
+        app.state.selectedBranchId = 'N01->L01';
+        const tab1L01 = app.renderPhyloTab(fam);
+        for (const marker of ['Prestige: -0.35', 'Syllables: CV', 'Marginal: /f/, /θ/', 'Linkage ↔ N01-&gt;L02', 'Wanderwort hop #1', 'repaired: 2 epenthesis']) {
+          if (!tab1L01.includes(marker)) throw new Error('Missing Tab 1 L01 marker: ' + marker);
+        }
+
+        app.state.selectedConceptId = 'CONCEPT_001';
+        app.state.traceTargetNodeId = 'L01';
+        const tab2C1 = app.renderConceptTab(fam);
+        if (!tab2C1.includes('Prosody / Syllable Shift')) throw new Error('Missing Tab 2 PROSODY_SHIFT badge');
+
+        app.state.selectedConceptId = 'CONCEPT_014';
+        const tab2C14 = app.renderConceptTab(fam);
+        for (const marker of ['Wanderwort hop #1', 'repaired: 2 epenthesis', 'Marginal: /f/']) {
+          if (!tab2C14.includes(marker)) throw new Error('Missing Tab 2 loan marker: ' + marker);
+        }
+
+        app.state.paradigmConceptId = 'CONCEPT_010';
+        const tab3 = app.renderParadigmTab(fam);
+        for (const marker of ['cls_major', 'cls_archaic', 'cls_minor']) {
+          if (!tab3.includes(marker)) throw new Error('Missing Tab 3 class_id pill: ' + marker);
+        }
+
+        // XSS audit
+        app.state.families = [xssFam];
+        app.initFamilyDefaults(xssFam);
+        app.state.selectedNodeId = 'N01';
+        app.state.selectedBranchId = 'N00->N01';
+        app.state.selectedConceptId = 'CONCEPT_014';
+        app.state.traceTargetNodeId = 'L01';
+        app.state.paradigmConceptId = 'CONCEPT_010';
+        const xssHtml = [app.renderPhyloTab(xssFam), app.renderConceptTab(xssFam), app.renderParadigmTab(xssFam)].join('\n');
+        if (xssHtml.includes("<script>alert('xss_v03')</script>")) {
+          throw new Error('Unescaped v0.3 XSS payload detected');
+        }
+        if (!xssHtml.includes('&lt;script&gt;alert(&#39;xss_v03&#39;)&lt;/script&gt;')) {
+          throw new Error('Expected escaped XSS string missing');
+        }
+        print('OK_V03_RENDER_XSS');
+        """
+        script = (
+            f"const APP_JS_PATH = {str(app_p)!r};\n"
+            f"const PAY_PATH = {str(pay_p)!r};\n"
+            f"const XSS_PATH = {str(xss_p)!r};\n"
+            + harness
+        )
+        res = subprocess.run([str(jsc), "-e", script], capture_output=True, text=True)
+        assert res.returncode == 0, f"JSC v0.3 audit failed:\nstdout={res.stdout}\nstderr={res.stderr}"
+        assert "OK_V03_RENDER_XSS" in res.stdout
+
+
