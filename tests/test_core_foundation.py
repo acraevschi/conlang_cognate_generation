@@ -121,7 +121,7 @@ SRC_ROOT = REPO_ROOT / "src" / "conlang_cognate_generation"
 
 
 def test_package_version_and_cli_placeholder() -> None:
-    assert __version__ == "0.1.0"
+    assert __version__ == "0.3.0"
     assert cli_main([]) == 0
 
 

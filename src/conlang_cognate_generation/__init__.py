@@ -40,7 +40,7 @@ if TYPE_CHECKING:
         write_family_inspector,
     )
 
-__version__ = "0.1.0"
+__version__ = "0.3.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "BundleValidationReport": ("conlang_cognate_generation.export.validator", "BundleValidationReport"),
