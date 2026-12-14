@@ -242,21 +242,24 @@ class ExecutableSoundRule:
 
 def _compound_cuts(form: WordForm, respect_compound_boundary: bool) -> set[int]:
     """Return slot indices immediately followed by an opaque ``+`` compound boundary."""
-    if not respect_compound_boundary:
+    if not respect_compound_boundary or not form.boundaries:
         return set()
     return {b.after_slot_index for b in form.boundaries if b.symbol == "+"}
 
 
 def _domain_bounds_for_index(idx: int, n_slots: int, cuts: set[int]) -> tuple[int, int]:
     """Return inclusive-start, exclusive-end ``(start, end)`` of prosodic word containing ``idx``."""
+    if not cuts:
+        return 0, n_slots
+    sorted_cuts = sorted(cuts)
     start = 0
-    for c in sorted(cuts):
+    for c in sorted_cuts:
         if c < idx:
             start = c + 1
         else:
             break
     end = n_slots
-    for c in sorted(cuts):
+    for c in sorted_cuts:
         if c >= idx:
             end = c + 1
             break
@@ -291,7 +294,11 @@ def _matches_target(
 
 def _prosodic_domain_ids(form: WordForm) -> tuple[int, ...]:
     """Return 0-based `+`-delimited prosodic-word domain index for each slot in ``form``."""
+    if not form.boundaries:
+        return (0,) * len(form.slots)
     compound_cuts = {b.after_slot_index for b in form.boundaries if b.symbol == "+"}
+    if not compound_cuts:
+        return (0,) * len(form.slots)
     dom_ids: list[int] = []
     cur = 0
     for idx in range(len(form.slots)):
@@ -590,6 +597,16 @@ def _dock_tones_on_new_nuclei(
 # ---------------------------------------------------------------------------
 
 
+_DEFAULT_RULE_GRAMMAR: Final[SyllabificationGrammar] = SyllabificationGrammar()
+_DEFAULT_RULE_PROSODY_CFG: Final[ProsodyToneConfig] = ProsodyToneConfig()
+_SYL_POS_NEEDS_MAP: Final[frozenset[str]] = frozenset(
+    {"onset", "nucleus", "coda", "stressed", "unstressed"}
+)
+_OPS_NEED_USED_SLOTS: Final[frozenset[RuleOperation]] = frozenset(
+    {RuleOperation.EPENTHESIS, RuleOperation.COALESCE, RuleOperation.SPLIT}
+)
+
+
 def apply_rule_to_form(
     form: WordForm,
     rule: ExecutableSoundRule,
@@ -614,8 +631,8 @@ def apply_rule_to_form(
     if skip_exception:
         return form, (), False
 
-    gram = grammar if grammar is not None else SyllabificationGrammar()
-    p_cfg = prosody_cfg if prosody_cfg is not None else ProsodyToneConfig()
+    gram = grammar if grammar is not None else _DEFAULT_RULE_GRAMMAR
+    p_cfg = prosody_cfg if prosody_cfg is not None else _DEFAULT_RULE_PROSODY_CFG
     ev_id = event_id or f"ev_{rule.rule_id}"
     tgt_form_id = target_form_id or form.form_id
 
@@ -662,8 +679,12 @@ def apply_rule_to_form(
     slots = list(base_form.slots)
     n_slots = len(slots)
     cuts = _compound_cuts(base_form, rule.respect_compound_boundary)
-    syl_map = slot_syllable_map(base_form)
-    used_slot_ids = {s.slot_id for s in slots}
+    syl_map = (
+        slot_syllable_map(base_form) if rule.syllable_position in _SYL_POS_NEEDS_MAP else {}
+    )
+    used_slot_ids = (
+        {s.slot_id for s in slots} if rule.operation in _OPS_NEED_USED_SLOTS else set()
+    )
     edges: list[DerivationEdge] = []
     edge_idx = 0
 

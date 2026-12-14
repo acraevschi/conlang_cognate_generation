@@ -228,11 +228,13 @@ class FeatureVector:
         return FeatureVector(tuple(vals))
 
     def matches(self, bundle: Mapping[str, FeatureValue]) -> bool:
+        vals = self.values
+        idx_map = FEATURE_INDEX
         for key, expected in bundle.items():
-            idx = FEATURE_INDEX.get(key)
+            idx = idx_map.get(key)
             if idx is None:
                 raise KeyError(f"Unknown phonological feature: {key!r}")
-            if self.values[idx] != expected:
+            if vals[idx] != expected:
                 return False
         return True
 
@@ -437,6 +439,9 @@ def _canonicalize_combining_cluster(cluster: str) -> str:
     return unicodedata.normalize("NFC", base + "".join(unique_marks))
 
 
+_KNOWN_CANONICAL_SEGMENTS: frozenset[str] = frozenset()
+
+
 def canonicalize_bipa_token(token: str) -> str:
     """Canonicalize a BIPA segment or Chao tone token to NFC + deterministic modifier order.
 
@@ -445,6 +450,8 @@ def canonicalize_bipa_token(token: str) -> str:
     orders combining diacritics deterministically, orders post-base spacing modifiers
     (``ʼ ʰ ʷ ʲ ˠ ˤ ː``), and returns Unicode NFC.
     """
+    if type(token) is str and token in _KNOWN_CANONICAL_SEGMENTS:
+        return token
     if not isinstance(token, str):
         raise TypeError(f"token must be str, got {type(token).__name__}")
     if not token:
@@ -492,6 +499,8 @@ def canonicalize_bipa_token(token: str) -> str:
 
 def validate_bipa_token(token: str, *, allow_chao_tone: bool = False) -> str:
     """Validate and canonicalize a BIPA token, raising ``ValueError`` on hygiene violations."""
+    if type(token) is str and token in _KNOWN_CANONICAL_SEGMENTS:
+        return token
     if not isinstance(token, str):
         raise TypeError(f"BIPA token must be str, got {type(token).__name__}")
     if not token:
@@ -945,10 +954,13 @@ def _build_compositional_inventory(
 BASE_PHONEMES: Final[dict[str, FeatureVector]] = _build_base_phonemes()
 BIPA_INVENTORY, _FEATURE_TO_BIPA = _build_compositional_inventory(BASE_PHONEMES)
 ALL_BIPA_SEGMENTS: Final[tuple[str, ...]] = tuple(sorted(BIPA_INVENTORY))
+_KNOWN_CANONICAL_SEGMENTS = frozenset(BIPA_INVENTORY)
 
 
 def is_known_bipa_segment(symbol: str) -> bool:
     """Return True iff ``symbol`` (after canonicalization) is in the compositional BIPA closure."""
+    if type(symbol) is str and symbol in BIPA_INVENTORY:
+        return True
     try:
         canon = canonicalize_bipa_token(symbol)
     except TypeError:
@@ -958,6 +970,10 @@ def is_known_bipa_segment(symbol: str) -> bool:
 
 def get_feature_vector(symbol: str) -> FeatureVector:
     """Return the 28-feature ``FeatureVector`` for a canonical BIPA segment."""
+    if type(symbol) is str:
+        fv = BIPA_INVENTORY.get(symbol)
+        if fv is not None:
+            return fv
     canon = validate_bipa_token(symbol, allow_chao_tone=False)
     fv = BIPA_INVENTORY.get(canon)
     if fv is None:

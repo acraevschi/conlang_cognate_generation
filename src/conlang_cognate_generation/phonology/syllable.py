@@ -90,7 +90,7 @@ class SyllabificationGrammar:
 
     def is_medial_segment(self, symbol: str) -> bool:
         """Return True iff ``symbol`` can occupy a syllable medial (M) slot."""
-        canon = symbol if symbol in BIPA_INVENTORY else canonicalize_bipa_token(symbol)
+        canon = symbol if (type(symbol) is str and symbol in BIPA_INVENTORY) else canonicalize_bipa_token(symbol)
         if self.allowed_medial_symbols is not None:
             return canon in self.medial_symbols()
         if self.allow_medial_glide and canon in DEFAULT_MEDIAL_GLIDES:
@@ -136,6 +136,12 @@ def _compute_sonority_rank(fv: FeatureVector) -> int:
 _SONORITY_CACHE: Final[dict[str, int]] = {
     sym: _compute_sonority_rank(fv) for sym, fv in BIPA_INVENTORY.items()
 }
+_IS_SYLLABIC_CACHE: Final[dict[str, bool]] = {
+    sym: (fv["syllabic"] == "+") for sym, fv in BIPA_INVENTORY.items()
+}
+_IS_LONG_CACHE: Final[dict[str, bool]] = {
+    sym: (fv["long"] == "+") for sym, fv in BIPA_INVENTORY.items()
+}
 
 
 def sonority_rank(symbol: str) -> int:
@@ -147,7 +153,7 @@ def sonority_rank(symbol: str) -> int:
 
 
 def _is_licit_onset_cluster(
-    cluster: list[SegSlot],
+    cluster: Sequence[SegSlot],
     grammar: SyllabificationGrammar,
     *,
     allow_s_appendix: bool = False,
@@ -209,7 +215,7 @@ def _is_licit_coda_cluster(
 
 
 def _split_onset_and_medial(
-    pre_nuclear: list[SegSlot],
+    pre_nuclear: Sequence[SegSlot],
     grammar: SyllabificationGrammar,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Partition pre-nuclear slots into ``(onset_slot_ids, medial_slot_ids)``."""
@@ -294,7 +300,7 @@ def _domain_spans(
 
 
 def _syllabify_domain(
-    domain_slots: list[SegSlot],
+    domain_slots: Sequence[SegSlot],
     grammar: SyllabificationGrammar,
     stress_system: StressSystem,
     docked_tone_by_slot: dict[str, str],
@@ -302,11 +308,14 @@ def _syllabify_domain(
 ) -> list[DerivedSyllable]:
     """Syllabify one prosodic-word domain losslessly into ``DerivedSyllable``s."""
     # 1. Identify syllable nuclei (every +syllabic slot).
-    nucleus_positions = [
-        idx
-        for idx, slot in enumerate(domain_slots)
-        if _fast_fv(slot.symbol)["syllabic"] == "+"
-    ]
+    is_syl_get = _IS_SYLLABIC_CACHE.get
+    nucleus_positions: list[int] = []
+    for idx, slot in enumerate(domain_slots):
+        s_flag = is_syl_get(slot.symbol)
+        if s_flag is None:
+            s_flag = _fast_fv(slot.symbol)["syllabic"] == "+"
+        if s_flag:
+            nucleus_positions.append(idx)
 
     # Fallback when a domain has no vowel (e.g. consonantal clitic or extreme erosion).
     if not nucleus_positions:
@@ -320,34 +329,40 @@ def _syllabify_domain(
             nucleus_positions = [len(domain_slots) // 2]
 
     num_syls = len(nucleus_positions)
-    pre_nuclears: list[list[SegSlot]] = [[] for _ in range(num_syls)]
-    codas: list[list[SegSlot]] = [[] for _ in range(num_syls)]
+    pre_nuclears: list[Sequence[SegSlot]] = [() for _ in range(num_syls)]
+    codas: list[Sequence[SegSlot]] = [() for _ in range(num_syls)]
 
     # Leading consonants before the first nucleus attach to syllable 0's pre-nuclear span.
     first_nuc = nucleus_positions[0]
     pre_nuclears[0] = domain_slots[:first_nuc]
 
     # Partition each intervocalic consonant cluster using Maximal Onset Principle (MOP).
+    max_onset = grammar.max_onset
     for k in range(num_syls - 1):
         left_nuc = nucleus_positions[k]
         right_nuc = nucleus_positions[k + 1]
-        cluster = domain_slots[left_nuc + 1 : right_nuc]
-        m = len(cluster)
+        m = right_nuc - left_nuc - 1
         if m == 0:
+            continue
+        cluster = domain_slots[left_nuc + 1 : right_nuc]
+        if m == 1:
+            if max_onset >= 1:
+                pre_nuclears[k + 1] = cluster
+            else:
+                codas[k] = cluster
             continue
 
         # Maximize onset length <= min(m, grammar.max_onset) subject to licit onset & coda bounds.
         best_onset_len = 0
-        max_try = min(m, grammar.max_onset)
+        max_try = m if m < max_onset else max_onset
         for cand_len in range(max_try, 0, -1):
-            cand_onset = cluster[m - cand_len :]
-            if _is_licit_onset_cluster(cand_onset, grammar):
+            if cand_len == 1 or _is_licit_onset_cluster(cluster[m - cand_len :], grammar):
                 best_onset_len = cand_len
                 break
 
         # If coda would exceed max_coda and max_onset > 0, still prefer a single onset consonant
         # (guaranteed licit whenever max_onset >= 1).
-        if best_onset_len == 0 and grammar.max_onset >= 1 and m >= 1:
+        if best_onset_len == 0 and max_onset >= 1:
             best_onset_len = 1
 
         split_at = m - best_onset_len
@@ -359,34 +374,59 @@ def _syllabify_domain(
     codas[-1] = domain_slots[last_nuc + 1 :]
 
     # Compute syllable weight (`heavy`) and stress.
+    is_long_get = _IS_LONG_CACHE.get
     heavy_flags: list[bool] = []
     for k, nuc_pos in enumerate(nucleus_positions):
-        nuc_fv = _fast_fv(domain_slots[nuc_pos].symbol)
-        is_heavy = (len(codas[k]) >= 1) or (nuc_fv["long"] == "+")
-        heavy_flags.append(is_heavy)
+        if codas[k]:
+            heavy_flags.append(True)
+        else:
+            l_flag = is_long_get(domain_slots[nuc_pos].symbol)
+            if l_flag is None:
+                l_flag = _fast_fv(domain_slots[nuc_pos].symbol)["long"] == "+"
+            heavy_flags.append(l_flag)
 
     stressed_idx = _pick_stressed_index(heavy_flags, stress_system)
 
     # Assemble DerivedSyllable records.
     syllables: list[DerivedSyllable] = []
+    mc = DerivedSyllable.model_construct
+    tone_get = docked_tone_by_slot.get
     for k, nuc_pos in enumerate(nucleus_positions):
-        onset_ids, medial_ids = _split_onset_and_medial(pre_nuclears[k], grammar)
+        pn = pre_nuclears[k]
+        n_pn = len(pn)
+        if n_pn == 0:
+            onset_ids: tuple[str, ...] = ()
+            medial_ids: tuple[str, ...] = ()
+        elif n_pn == 1:
+            onset_ids = (pn[0].slot_id,)
+            medial_ids = ()
+        else:
+            onset_ids, medial_ids = _split_onset_and_medial(pn, grammar)
         nuc_slot = domain_slots[nuc_pos]
-        coda_ids = tuple(s.slot_id for s in codas[k])
-        tone_id = docked_tone_by_slot.get(nuc_slot.slot_id)
+        coda = codas[k]
+        n_coda = len(coda)
+        if n_coda == 0:
+            coda_ids: tuple[str, ...] = ()
+        elif n_coda == 1:
+            coda_ids = (coda[0].slot_id,)
+        else:
+            coda_ids = tuple(s.slot_id for s in coda)
         syllables.append(
-            DerivedSyllable(
+            mc(
                 syllable_index=start_syllable_index + k,
                 onset_slot_ids=onset_ids,
                 medial_slot_ids=medial_ids,
                 nucleus_slot_ids=(nuc_slot.slot_id,),
                 coda_slot_ids=coda_ids,
                 stressed=(k == stressed_idx),
-                tone_id=tone_id,
+                tone_id=tone_get(nuc_slot.slot_id),
                 heavy=heavy_flags[k],
             )
         )
     return syllables
+
+
+_DEFAULT_SYLLABLE_GRAMMAR = SyllabificationGrammar()
 
 
 def syllabify_word(
@@ -400,25 +440,35 @@ def syllabify_word(
     - Unfused ``-`` affix boundaries allow heterosyllabic onset maximization across ``-``.
     - Links each syllable's ``tone_id`` to any ``ToneAuto`` docked on its nucleus slot.
     """
-    gram = grammar if grammar is not None else SyllabificationGrammar()
+    gram = grammar if grammar is not None else _DEFAULT_SYLLABLE_GRAMMAR
     docked_tone_by_slot: dict[str, str] = {}
-    for tone in form.tones:
-        if tone.docked_nucleus_slot_id is not None and tone.docked_nucleus_slot_id not in docked_tone_by_slot:
-            docked_tone_by_slot[tone.docked_nucleus_slot_id] = tone.tone_id
+    if form.tones:
+        for tone in form.tones:
+            if tone.docked_nucleus_slot_id is not None and tone.docked_nucleus_slot_id not in docked_tone_by_slot:
+                docked_tone_by_slot[tone.docked_nucleus_slot_id] = tone.tone_id
 
-    derived: list[DerivedSyllable] = []
-    for start, end in _domain_spans(form, gram):
-        domain_slots = list(form.slots[start:end])
-        domain_syls = _syllabify_domain(
-            domain_slots=domain_slots,
+    if not form.boundaries:
+        derived = _syllabify_domain(
+            domain_slots=form.slots,
             grammar=gram,
             stress_system=stress_system,
             docked_tone_by_slot=docked_tone_by_slot,
-            start_syllable_index=len(derived),
+            start_syllable_index=0,
         )
-        derived.extend(domain_syls)
+        return form.model_copy(update={"syllables": tuple(derived)})
 
-    return form.model_copy(update={"syllables": tuple(derived)})
+    derived_all: list[DerivedSyllable] = []
+    for start, end in _domain_spans(form, gram):
+        domain_syls = _syllabify_domain(
+            domain_slots=form.slots[start:end],
+            grammar=gram,
+            stress_system=stress_system,
+            docked_tone_by_slot=docked_tone_by_slot,
+            start_syllable_index=len(derived_all),
+        )
+        derived_all.extend(domain_syls)
+
+    return form.model_copy(update={"syllables": tuple(derived_all)})
 
 
 def slot_syllable_map(

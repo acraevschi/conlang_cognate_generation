@@ -742,9 +742,6 @@ def _fast_apply_substitute(
     if not changed:
         return form, False
     assert new_slots is not None
-    if not need_resyl and form.syllables:
-        if any(len(syl.onset_slot_ids) > 1 or len(syl.medial_slot_ids) > 0 for syl in form.syllables):
-            need_resyl = True
     return _clone_form(form, slots=tuple(new_slots)), need_resyl
 
 
@@ -1680,10 +1677,13 @@ class _CascadeEngine:
                 changed_step = new_curr is not curr
                 curr = new_curr
                 if need_resyl:
-                    curr = syllabify_word(
-                        curr, grammar=eff_grammar, stress_system=eff_prosody_cfg.stress_system
-                    )
-                    syls_dirty = False
+                    if is_tonal_now:
+                        curr = syllabify_word(
+                            curr, grammar=eff_grammar, stress_system=eff_prosody_cfg.stress_system
+                        )
+                        syls_dirty = False
+                    else:
+                        syls_dirty = True
                 if changed_step and is_tonal_now and active_inv is not None:
                     curr, _ = apply_intraword_tone_constraints(
                         curr, active_inv, eff_prosody_cfg, grammar=eff_grammar, emit_edges=False
@@ -2136,8 +2136,8 @@ def _substitute_slot_in_form(
     new_slots = list(form.slots)
     new_slots[slot_idx] = _clone_slot_symbol(old_slot, new_symbol)
 
-    # Fast-path: when syllabicity, length, and cluster sonority/mediality are unchanged and the
-    # form has no multi-consonant onset/medial clusters, derived syllables and stress are invariant.
+    # Fast-path: _syllabify_domain depends on vowels solely via (syllabic, long) and on
+    # non-nucleus consonants solely via cluster (sonority_rank, is_medial_segment).
     has_adj_c = (
         (slot_idx > 0 and _fast_fv(form.slots[slot_idx - 1].symbol)["syllabic"] != "+")
         or (slot_idx + 1 < len(form.slots) and _fast_fv(form.slots[slot_idx + 1].symbol)["syllabic"] != "+")
@@ -2154,10 +2154,6 @@ def _substitute_slot_in_form(
         and old_fv["syllabic"] == new_fv["syllabic"]
         and old_fv["long"] == new_fv["long"]
         and not (has_adj_c and sonority_or_medial_changed)
-        and all(
-            len(syl.onset_slot_ids) <= 1 and len(syl.medial_slot_ids) == 0
-            for syl in form.syllables
-        )
     )
     if can_keep_syls:
         return _clone_form(form, slots=tuple(new_slots))
@@ -5095,6 +5091,15 @@ def _stem_slot_indices(form: WordForm) -> list[int]:
     return [i for i, s in enumerate(form.slots) if s.morph_id in stem_mids]
 
 
+def _affix_morph_signature(form: WordForm) -> tuple[tuple[MorphRole, str], ...]:
+    """Return ordered ``(role, etymon_id)`` signature of inflectional/derivational affixes."""
+    return tuple(
+        (m.role, m.etymon_id)
+        for m in form.morphs
+        if m.role in (MorphRole.PREFIX, MorphRole.SUFFIX)
+    )
+
+
 def _compute_paradigm_comparison(
     *,
     node_id: str,
@@ -5112,6 +5117,7 @@ def _compute_paradigm_comparison(
     mean_dur: float = 1.0,
     citation_level_i: LevelIFormReplayResult | None = None,
     dist_cache: dict[tuple[str, str], float] | None = None,
+    events_by_concept: Mapping[str, Sequence[SimulationEventTruth]] | None = None,
 ) -> ParadigmRecoverabilityComparison | None:
     """Intersect stem-slot counterfactual fibers & run genuine LOO-CTMC Felsenstein pruning across paradigm cells."""
     if len(node_paradigm.cells) < 2:
@@ -5206,6 +5212,61 @@ def _compute_paradigm_comparison(
     all_cell_aligned_cols: list[dict[int, dict[str, tuple[str, ...]]]] = []
     any_observed_leaf_paradigm = False
 
+    # Precompute non-regular form IDs on descendant branches of node_id so analogically
+    # leveled / class-migrated / class-split / noisy oblique cells are never asserted as
+    # exact regular phonological cascade targets.
+    desc_branch_set = engine.descendant_branches(node_id)
+    non_reg_form_ids: set[str] = set()
+    if events_by_concept is not None:
+        for ev in events_by_concept.get(concept_id, ()):
+            if ev.branch_id not in desc_branch_set:
+                continue
+            if ev.event_kind == "noise":
+                non_reg_form_ids.update(ev.affected_form_ids)
+            elif ev.event_kind == "morphology":
+                op_name = str(ev.details.get("operation", ""))
+                if op_name in (
+                    "analogical_leveling",
+                    "paradigm_class_split",
+                    "citation_cell_shift",
+                    "paradigm_feature_loss",
+                    "clade_affixation",
+                    "reduplication",
+                    "boundary_fusion",
+                ):
+                    non_reg_form_ids.update(ev.affected_form_ids)
+
+    def _align_cell_leaf_stems(
+        leaf_seqs: Mapping[str, tuple[tuple[str, ...], ...]],
+    ) -> dict[int, dict[str, tuple[str, ...]]] | None:
+        if not leaf_seqs:
+            return None
+        cell_cols, _ = _progressive_msa_along_tree(msa_root, leaf_seqs, engine, d_cache)
+        if not cell_cols:
+            return None
+        consensus = [
+            Counter(t for toks in col.values() for t in toks).most_common(1)[0][0]
+            for col in cell_cols
+        ]
+        pairs = _align_word_to_word(true_stem_syms, consensus, d_cache)
+        aligned_for_cell: dict[int, dict[str, tuple[str, ...]]] = {}
+        s_cur = 0
+        c_cur = 0
+        gap_col = {lid: (_GAP_TOKEN,) for lid in leaf_seqs}
+        for p_tok, c_tok in pairs:
+            if p_tok is not None and c_tok is not None:
+                if s_cur < len(cit_stem_indices) and c_cur < len(cell_cols):
+                    aligned_for_cell[s_cur] = cell_cols[c_cur]
+                s_cur += 1
+                c_cur += 1
+            elif p_tok is not None:
+                if s_cur < len(cit_stem_indices):
+                    aligned_for_cell[s_cur] = gap_col
+                s_cur += 1
+            else:
+                c_cur += 1
+        return aligned_for_cell or None
+
     for cell in ordered_cells:
         is_cit_cell = cell.cell_id == node_paradigm.citation_cell_id
         cell_form = (
@@ -5221,6 +5282,7 @@ def _compute_paradigm_comparison(
         if len(c_stem_indices) != len(cit_stem_indices):
             continue
 
+        node_affix_sig = _affix_morph_signature(cell_form)
         needs_fiber_replay = (is_cit_cell and not reused_citation_fibers) or (
             not is_cit_cell
             and any(len(intersected_slot_fibers.get(j_p, ())) > 1 for j_p in range(len(cit_stem_indices)))
@@ -5247,12 +5309,24 @@ def _compute_paradigm_comparison(
             if l_stem_toks:
                 cell_stem_leaf_seqs[lid] = (l_stem_toks,)
             if lid in desc_leaf_set:
-                target_toks = (
-                    _project_tokens(engine.replay_path(node_id, lid, cell_form).serialize_tokens(), view)
-                    if needs_fiber_replay
-                    else None
-                )
-                cog_desc_for_cell.append((lid, target_toks, l_cell.form))
+                if not needs_fiber_replay:
+                    cog_desc_for_cell.append((lid, None, l_cell.form))
+                else:
+                    # Guard counterfactual exact replay: only assert engine.replay_path(u, lid, cell_form)
+                    # on cells whose stem+affix evolved purely via the regular phonological cascade.
+                    if l_cell.form.has_noise or l_cell.form.form_id in non_reg_form_ids:
+                        continue
+                    if _affix_morph_signature(l_cell.form) != node_affix_sig:
+                        continue
+                    if (not is_cit_cell) and l_par.class_id != node_paradigm.class_id:
+                        continue
+                    target_toks = _project_tokens(
+                        engine.replay_path(node_id, lid, cell_form).serialize_tokens(), view
+                    )
+                    obs_cell_toks = _project_tokens(l_cell.form.serialize_tokens(), view)
+                    if target_toks != obs_cell_toks:
+                        continue
+                    cog_desc_for_cell.append((lid, target_toks, l_cell.form))
 
         if not cog_desc_for_cell and not cell_stem_leaf_seqs:
             continue
@@ -5335,34 +5409,41 @@ def _compute_paradigm_comparison(
                         intersected_slot_fibers[j_pos] &= cell_fiber
 
         # 2. Align observed leaf stems for this cell via phylogenetic MSA for LOO-CTMC Felsenstein pruning.
-        if cell_stem_leaf_seqs:
-            cell_cols, _ = _progressive_msa_along_tree(msa_root, cell_stem_leaf_seqs, engine, d_cache)
-            if cell_cols:
-                consensus = [
-                    Counter(t for toks in col.values() for t in toks).most_common(1)[0][0]
-                    for col in cell_cols
-                ]
-                pairs = _align_word_to_word(true_stem_syms, consensus, d_cache)
-                aligned_for_cell: dict[int, dict[str, tuple[str, ...]]] = {}
-                s_cur = 0
-                c_cur = 0
-                gap_col = {lid: (_GAP_TOKEN,) for lid in cell_stem_leaf_seqs}
-                for p_tok, c_tok in pairs:
-                    if p_tok is not None and c_tok is not None:
-                        if s_cur < len(cit_stem_indices) and c_cur < len(cell_cols):
-                            aligned_for_cell[s_cur] = cell_cols[c_cur]
-                        s_cur += 1
-                        c_cur += 1
-                    elif p_tok is not None:
-                        if s_cur < len(cit_stem_indices):
-                            aligned_for_cell[s_cur] = gap_col
-                        s_cur += 1
-                    else:
-                        c_cur += 1
-                if aligned_for_cell:
-                    if is_cit_cell:
-                        cit_aligned_cols = aligned_for_cell
-                    all_cell_aligned_cols.append(aligned_for_cell)
+        aligned_for_cell = _align_cell_leaf_stems(cell_stem_leaf_seqs)
+        if aligned_for_cell:
+            if is_cit_cell:
+                cit_aligned_cols = aligned_for_cell
+            all_cell_aligned_cols.append(aligned_for_cell)
+
+    # 2b. Gather aligned cognate stem columns from shared daughter-innovated cells
+    # (cells innovated below node_id that appear in >= 2 cognate descendant leaves of node_id).
+    node_cell_id_set = {c.cell_id for c in node_paradigm.cells}
+    innovated_cell_leaf_seqs: dict[str, dict[str, tuple[tuple[str, ...], ...]]] = {}
+    for lid in obs_leaves:
+        l_par = leaf_paradigms_by_lc.get((lid, concept_id))
+        if l_par is None:
+            continue
+        for l_cell in l_par.cells:
+            if l_cell.cell_id in node_cell_id_set:
+                continue
+            if not _is_cognate_leaf_paradigm(l_par, l_cell.form):
+                continue
+            l_stem_idxs = _stem_slot_indices(l_cell.form)
+            l_stem_toks = _project_tokens(
+                tuple(l_cell.form.slots[i].symbol for i in l_stem_idxs),
+                view,
+            )
+            if l_stem_toks:
+                innovated_cell_leaf_seqs.setdefault(l_cell.cell_id, {})[lid] = (l_stem_toks,)
+
+    for innov_cid in sorted(innovated_cell_leaf_seqs):
+        innov_seqs = innovated_cell_leaf_seqs[innov_cid]
+        if sum(1 for lid in innov_seqs if lid in desc_leaf_set) < 2:
+            continue
+        any_observed_leaf_paradigm = True
+        aligned_innov = _align_cell_leaf_stems(innov_seqs)
+        if aligned_innov:
+            all_cell_aligned_cols.append(aligned_innov)
 
     if not citation_slot_fibers or not any_observed_leaf_paradigm:
         return None
@@ -6140,6 +6221,7 @@ def compute_identifiability_oracle(
                 mean_dur=mean_dur,
                 citation_level_i=l1_dict[(adapter_reg, adapter_view)][0],
                 dist_cache=par_dist_cache,
+                events_by_concept=events_by_concept,
             )
 
         oracle_records.append(

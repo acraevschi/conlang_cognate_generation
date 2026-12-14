@@ -24,7 +24,7 @@ isolation via ``SeedHierarchy``:
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 import json
 import math
@@ -61,6 +61,7 @@ from conlang_cognate_generation.lexicon.borrowing import (
 from conlang_cognate_generation.lexicon.initializer import (
     ConceptProfile,
     initialize_proto_lexicon,
+    sanitize_id_fragment,
 )
 from conlang_cognate_generation.lexicon.noise import (
     apply_leaf_transcription_noise,
@@ -76,11 +77,18 @@ from conlang_cognate_generation.morphology.innovations import (
     apply_reduplication,
 )
 from conlang_cognate_generation.morphology.paradigms import (
+    NOUN_FEATURE_CATALOG,
+    VERB_FEATURE_CATALOG,
     ParadigmTemplateSet,
+    _extract_stem_form_from_paradigm,
+    _inflect_single_cell_spec,
     adapt_paradigm_templates_to_inventory,
     apply_analogical_leveling,
     apply_citation_cell_shift,
+    apply_paradigm_feature_evolution,
+    inflect_stem,
     initialize_paradigms,
+    synchronize_lexicon_paradigms_to_templates,
 )
 from conlang_cognate_generation.oracle import compute_identifiability_oracle
 from conlang_cognate_generation.phonology.features import (
@@ -239,6 +247,7 @@ class _RecordedVerticalAction:
         "boundary_fusion",
         "analogical_leveling",
         "citation_shift",
+        "paradigm_feature_shift",
         "lexical_replacement",
     ]
     rule: ExecutableSoundRule | None = None
@@ -257,6 +266,15 @@ class _RecordedVerticalAction:
     affix_segments: tuple[str, ...] | None = None
     affix_target_concept_ids: tuple[str, ...] | None = None
     affix_event_details: dict[str, str | int | float | bool | None] | None = None
+    # For diachronic paradigm feature evolution & CRN-isolated morphology replay:
+    paradigm_post_templates: ParadigmTemplateSet | None = None
+    paradigm_shift_events: tuple[SimulationEventTruth, ...] = ()
+    morph_min_cells: int = 0
+    analogical_contagion_leveled_cids: frozenset[str] | None = None
+    analogical_contagion_migrated_cids: frozenset[str] | None = None
+    citation_shift_pos: PartOfSpeech | None = None
+    citation_shift_cell_id: str | None = None
+    citation_shift_concept_ids: tuple[str, ...] | None = None
     # For lexical replacement replay (exact Track-A replaced core entries):
     replaced_entries: dict[str, LexemeEntry] | None = None
     replacement_edges: tuple[DerivationEdge, ...] = ()
@@ -478,37 +496,64 @@ def _ensure_unique_form_ids_for_variety(
         if entry.paradigm is not None:
             par = entry.paradigm
             new_cells: list[ParadigmCell] = []
+            cells_changed = False
             cit_form: WordForm | None = None
             for cell in par.cells:
                 fid = _mint(f"F_{vid}_{c_frag}_{_cldf_frag(cell.cell_id)}")
-                cform = cell.form.model_copy(update={"form_id": fid, "variety_id": vid})
-                new_cells.append(cell.model_copy(update={"form": cform}))
+                if cell.form.form_id == fid and cell.form.variety_id == vid:
+                    cform = cell.form
+                    new_cells.append(cell)
+                else:
+                    cform = cell.form.model_copy(update={"form_id": fid, "variety_id": vid})
+                    new_cells.append(cell.model_copy(update={"form": cform}))
+                    cells_changed = True
                 if cell.cell_id == par.citation_cell_id:
                     cit_form = cform
             assert cit_form is not None
-            new_par = par.model_copy(
-                update={
-                    "paradigm_id": _cldf_frag(f"PAR_{vid}_{c_frag}"),
-                    "variety_id": vid,
-                    "cells": tuple(new_cells),
-                }
-            )
+            exp_pid = _cldf_frag(f"PAR_{vid}_{c_frag}")
+            if not cells_changed and par.paradigm_id == exp_pid and par.variety_id == vid:
+                new_par = par
+            else:
+                new_par = par.model_copy(
+                    update={
+                        "paradigm_id": exp_pid,
+                        "variety_id": vid,
+                        "cells": tuple(new_cells),
+                    }
+                )
             extra_syns: list[WordForm] = []
+            syns_changed = False
             for idx, syn in enumerate(entry.citation_forms[1:], start=1):
                 sfid = _mint(f"F_{vid}_{c_frag}_syn{idx}")
-                extra_syns.append(syn.model_copy(update={"form_id": sfid, "variety_id": vid}))
-            out[cid] = entry.model_copy(
-                update={
-                    "citation_forms": (cit_form,) + tuple(extra_syns),
-                    "paradigm": new_par,
-                }
-            )
+                if syn.form_id == sfid and syn.variety_id == vid:
+                    extra_syns.append(syn)
+                else:
+                    extra_syns.append(syn.model_copy(update={"form_id": sfid, "variety_id": vid}))
+                    syns_changed = True
+            if (
+                new_par is par
+                and not syns_changed
+                and entry.citation_forms[0] is cit_form
+            ):
+                out[cid] = entry
+            else:
+                out[cid] = entry.model_copy(
+                    update={
+                        "citation_forms": (cit_form,) + tuple(extra_syns),
+                        "paradigm": new_par,
+                    }
+                )
         else:
             new_cits: list[WordForm] = []
+            cits_changed = False
             for idx, form in enumerate(entry.citation_forms):
                 fid = _mint(f"F_{vid}_{c_frag}_{idx}")
-                new_cits.append(form.model_copy(update={"form_id": fid, "variety_id": vid}))
-            out[cid] = entry.model_copy(update={"citation_forms": tuple(new_cits)})
+                if form.form_id == fid and form.variety_id == vid:
+                    new_cits.append(form)
+                else:
+                    new_cits.append(form.model_copy(update={"form_id": fid, "variety_id": vid}))
+                    cits_changed = True
+            out[cid] = entry if not cits_changed else entry.model_copy(update={"citation_forms": tuple(new_cits)})
     return out
 
 
@@ -1590,12 +1635,19 @@ def _apply_analogical_leveling_isolated(
     tone_realization_map: Mapping[str, str] | None = None,
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
     checked_tone_categories: Sequence[str] = (),
+    cell_count_analogy_exponent: float = 0.0,
+    e_i_coupling_strength: float = 0.0,
+    include_compound_leveling: bool = True,
+    contagion_leveled_cids: Collection[str] | None = None,
+    contagion_migrated_cids: Collection[str] | None = None,
     record_truth: bool = True,
 ) -> tuple[
     dict[str, LexemeEntry],
     list[DerivationEdge],
     list[SimulationEventTruth],
     list[str],
+    frozenset[str],
+    frozenset[str],
 ]:
     """Apply multi-class ``apply_analogical_leveling`` with class contagion & productive migration."""
     rng_lvl = seeds.branch_generator("morphology", branch_id, subkey=morph_subkey)
@@ -1608,6 +1660,7 @@ def _apply_analogical_leveling_isolated(
         rng=rng_lvl,
         leveling_rate_per_ky=leveling_rate_per_ky,
         dt_effective_ky=dt_effective_ky,
+        include_compound_leveling=include_compound_leveling,
         templates=templates,
         class_migration_rate_per_ky=class_migration_rate_per_ky,
         class_contagion_strength=class_contagion_strength,
@@ -1619,15 +1672,424 @@ def _apply_analogical_leveling_isolated(
         concept_rng_factory=lambda op_tag, cid: seeds.derive(
             "morphology", branch_id, morph_subkey, op_tag, cid
         ),
+        cell_count_analogy_exponent=cell_count_analogy_exponent,
+        e_i_coupling_strength=e_i_coupling_strength,
+        contagion_leveled_cids=contagion_leveled_cids,
+        contagion_migrated_cids=contagion_migrated_cids,
     )
     if not res.affected_concept_ids:
-        return dict(lexicon), [], [], []
+        return dict(lexicon), [], [], [], frozenset(), frozenset()
     return (
         dict(res.lexemes),
         list(res.edges) if record_truth else [],
         list(res.events) if record_truth else [],
         list(res.affected_concept_ids),
+        frozenset(res.leveled_concept_ids),
+        frozenset(res.migrated_concept_ids),
     )
+
+
+def _replay_paradigm_feature_shift_on_lexicon(
+    lexicon: Mapping[str, LexemeEntry],
+    *,
+    prev_templates: ParadigmTemplateSet,
+    post_templates: ParadigmTemplateSet,
+    recorded_events: Sequence[SimulationEventTruth],
+    branch_id: str,
+    step_order: int,
+    inventory: PhonemeInventory,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None,
+    syllabify_fn: Any,
+    record_truth: bool = True,
+) -> tuple[
+    dict[str, LexemeEntry],
+    list[DerivationEdge],
+    list[SimulationEventTruth],
+    list[str],
+]:
+    """Deterministically replay recorded Track-A ``paradigm_feature_shift`` events on live Track B/C lexicon.
+
+    Preserves 100% CRN invariance across noise levels while seamlessly updating any
+    lexemes borrowed earlier on the branch to the evolved paradigm cell set.
+    """
+    updated_lex: dict[str, LexemeEntry] = dict(lexicon)
+    replayed_edges: list[DerivationEdge] = []
+    replayed_events: list[SimulationEventTruth] = []
+    affected_cids_all: list[str] = []
+    affected_cid_set: set[str] = set()
+    edge_counter = 0
+
+    safe_branch = sanitize_id_fragment(branch_id)
+    eff_vowels = tuple(inventory.vowels)
+    eff_tone_map = inventory.tone_realization_map or None
+    eff_policy = post_templates.affix_tone_policy
+    if eff_policy is AffixTonePolicy.TONELESS and eff_tone_map:
+        eff_policy = inventory.affix_tone_policy
+    eff_checked = tuple(inventory.checked_tone_categories)
+
+    def _record_cids(cids: Sequence[str]) -> None:
+        for cid_val in cids:
+            if cid_val not in affected_cid_set:
+                affected_cid_set.add(cid_val)
+                affected_cids_all.append(cid_val)
+
+    for ev in recorded_events:
+        op = str(ev.details.get("operation", ""))
+        pos_raw = ev.details.get("pos")
+        if not isinstance(pos_raw, str):
+            continue
+        pos = PartOfSpeech(pos_raw)
+        if pos not in post_templates.templates:
+            continue
+
+        if op == "paradigm_feature_gain":
+            added_raw = str(ev.details.get("added_cells", ""))
+            added_cells = tuple(c for c in added_raw.split(",") if c)
+            added_set = set(added_cells)
+            if not added_set:
+                continue
+            axis = str(ev.details.get("feature_axis", ""))
+            new_val = str(ev.details.get("new_value", ""))
+            catalog = NOUN_FEATURE_CATALOG if pos is PartOfSpeech.NOUN else VERB_FEATURE_CATALOG
+            canonical_cit_id = "nom_sg" if pos is PartOfSpeech.NOUN else "prs_3sg"
+            was_one_cell_citation = (
+                pos in prev_templates.templates
+                and tuple(c.cell_id for c in prev_templates.for_pos(pos).cells) == ("citation",)
+            )
+            pos_affected_cids: list[str] = []
+            pos_affected_fids: list[str] = []
+
+            for cid in sorted(updated_lex):
+                entry = updated_lex[cid]
+                if entry.pos is not pos or entry.paradigm is None:
+                    continue
+                old_par = entry.paradigm
+                old_cls_tmpl = (
+                    prev_templates.for_pos_and_class(pos, old_par.class_id)
+                    if pos in prev_templates.templates
+                    else post_templates.for_pos_and_class(pos, old_par.class_id)
+                )
+                new_cls_tmpl = post_templates.for_pos_and_class(pos, old_par.class_id)
+                stem_form = _extract_stem_form_from_paradigm(old_par, old_cls_tmpl)
+                if stem_form is None:
+                    continue
+
+                old_cit_cell = next(
+                    (c for c in old_par.cells if c.cell_id == old_par.citation_cell_id),
+                    old_par.cells[0],
+                )
+                old_cit_form = old_cit_cell.form
+
+                kept_cells: list[ParadigmCell] = []
+                new_cit_cell_id = old_par.citation_cell_id
+                if (
+                    (was_one_cell_citation or (len(old_par.cells) == 1 and old_par.cells[0].cell_id == "citation"))
+                    and len(old_par.cells) == 1
+                    and old_par.cells[0].cell_id == "citation"
+                ):
+                    _, cit_feats, _ = catalog[canonical_cit_id]
+                    retagged_form = old_cit_form.model_copy(update={"cell_id": canonical_cit_id})
+                    kept_cells.append(
+                        old_cit_cell.model_copy(
+                            update={
+                                "cell_id": canonical_cit_id,
+                                "features": cit_feats,
+                                "is_citation": True,
+                                "form": retagged_form,
+                            }
+                        )
+                    )
+                    new_cit_cell_id = canonical_cit_id
+                else:
+                    kept_cells.extend(old_par.cells)
+
+                existing_cids_in_par = {c.cell_id for c in kept_cells}
+                gain_prefix = (
+                    f"F_{sanitize_id_fragment(old_cit_form.variety_id)}_"
+                    f"{sanitize_id_fragment(cid)}_fg{step_order}"
+                )
+                appended_any = False
+                for cell_spec in new_cls_tmpl.cells:
+                    if cell_spec.cell_id not in added_set or cell_spec.cell_id in existing_cids_in_par:
+                        continue
+                    new_cell = _inflect_single_cell_spec(
+                        stem_form,
+                        cell_spec,
+                        target_variety=old_par.variety_id,
+                        target_concept=cid,
+                        base_prefix=gain_prefix,
+                        available_vowels=eff_vowels,
+                        eff_policy=eff_policy,
+                        eff_tone_map=eff_tone_map,
+                        tone_targets_map=tone_targets_map,
+                        eff_checked=eff_checked,
+                        syllabify_fn=syllabify_fn,
+                    )
+                    kept_cells.append(new_cell)
+                    existing_cids_in_par.add(new_cell.cell_id)
+                    pos_affected_fids.append(new_cell.form.form_id)
+                    appended_any = True
+                    if record_truth:
+                        replayed_edges.append(
+                            DerivationEdge(
+                                edge_id=f"E_{safe_branch}_{step_order}_PFE_{edge_counter}",
+                                branch_id=branch_id,
+                                event_id=ev.event_id,
+                                tag=EdgeTag.AFFIX,
+                                source_form_id=old_cit_form.form_id,
+                                target_form_id=new_cell.form.form_id,
+                                source_slot_ids=tuple(s.slot_id for s in old_cit_form.slots),
+                                target_slot_ids=tuple(s.slot_id for s in new_cell.form.slots),
+                                note=(
+                                    f"paradigm_feature_gain:{axis}:{new_val}:"
+                                    f"{cell_spec.cell_id}:{cell_spec.etymon_id}"
+                                ),
+                            )
+                        )
+                    edge_counter += 1
+
+                if appended_any:
+                    new_par = old_par.model_copy(
+                        update={
+                            "citation_cell_id": new_cit_cell_id,
+                            "cells": tuple(kept_cells),
+                        }
+                    )
+                    cit_cell_now = next(
+                        c for c in new_par.cells if c.cell_id == new_par.citation_cell_id
+                    )
+                    updated_lex[cid] = entry.model_copy(
+                        update={
+                            "paradigm": new_par,
+                            "citation_forms": (cit_cell_now.form,) + entry.citation_forms[1:],
+                        }
+                    )
+                    pos_affected_cids.append(cid)
+
+            _record_cids(pos_affected_cids)
+            if record_truth:
+                replayed_events.append(
+                    ev.model_copy(
+                        update={
+                            "affected_concept_ids": tuple(pos_affected_cids),
+                            "affected_form_ids": tuple(pos_affected_fids),
+                            "details": {
+                                **ev.details,
+                                "affected_count": len(pos_affected_cids),
+                            },
+                        }
+                    )
+                )
+
+        elif op == "paradigm_feature_loss":
+            removed_raw = str(ev.details.get("removed_cells", ""))
+            removed_cells = tuple(c for c in removed_raw.split(",") if c)
+            removed_set = set(removed_cells)
+            if not removed_set:
+                continue
+            axis = str(ev.details.get("feature_axis", ""))
+            new_val = str(ev.details.get("new_value", ""))
+            pos_affected_cids = []
+            pos_affected_fids = []
+            cit_shifted_count = 0
+
+            for cid in sorted(updated_lex):
+                entry = updated_lex[cid]
+                if entry.pos is not pos or entry.paradigm is None:
+                    continue
+                old_par = entry.paradigm
+                if not any(c.cell_id in removed_set for c in old_par.cells):
+                    continue
+                old_cit_cell = next(
+                    (c for c in old_par.cells if c.cell_id == old_par.citation_cell_id),
+                    old_par.cells[0],
+                )
+                kept_cells_list = [c for c in old_par.cells if c.cell_id not in removed_set]
+                if not kept_cells_list:
+                    kept_cells_list = [old_cit_cell]
+
+                cls_tmpl_now = post_templates.for_pos_and_class(pos, old_par.class_id)
+                cit_was_dropped = old_par.citation_cell_id in removed_set or not any(
+                    c.cell_id == old_par.citation_cell_id for c in kept_cells_list
+                )
+                if cit_was_dropped:
+                    new_cit_id = (
+                        cls_tmpl_now.citation_cell_id
+                        if any(c.cell_id == cls_tmpl_now.citation_cell_id for c in kept_cells_list)
+                        else kept_cells_list[0].cell_id
+                    )
+                    synced_cells = tuple(
+                        c.model_copy(update={"is_citation": c.cell_id == new_cit_id})
+                        for c in kept_cells_list
+                    )
+                    new_cit_cell = next(c for c in synced_cells if c.cell_id == new_cit_id)
+                    new_par = old_par.model_copy(
+                        update={"citation_cell_id": new_cit_id, "cells": synced_cells}
+                    )
+                    updated_lex[cid] = entry.model_copy(
+                        update={
+                            "paradigm": new_par,
+                            "citation_forms": (new_cit_cell.form,) + entry.citation_forms[1:],
+                        }
+                    )
+                    if new_cit_id != old_par.citation_cell_id and new_cit_cell.form.form_id != old_cit_cell.form.form_id:
+                        pos_affected_fids.append(new_cit_cell.form.form_id)
+                        if record_truth:
+                            replayed_edges.append(
+                                DerivationEdge(
+                                    edge_id=f"E_{safe_branch}_{step_order}_PFE_{edge_counter}",
+                                    branch_id=branch_id,
+                                    event_id=ev.event_id,
+                                    tag=EdgeTag.CITATION_SHIFT,
+                                    source_form_id=old_cit_cell.form.form_id,
+                                    target_form_id=new_cit_cell.form.form_id,
+                                    source_slot_ids=tuple(s.slot_id for s in old_cit_cell.form.slots),
+                                    target_slot_ids=tuple(s.slot_id for s in new_cit_cell.form.slots),
+                                    note=(
+                                        f"paradigm_feature_loss:{axis}:{new_val}:"
+                                        f"citation_shift:{old_par.citation_cell_id}->{new_cit_id}"
+                                    ),
+                                )
+                            )
+                        edge_counter += 1
+                        cit_shifted_count += 1
+                else:
+                    new_par = old_par.model_copy(update={"cells": tuple(kept_cells_list)})
+                    updated_lex[cid] = entry.model_copy(update={"paradigm": new_par})
+                pos_affected_cids.append(cid)
+
+            _record_cids(pos_affected_cids)
+            if record_truth:
+                replayed_events.append(
+                    ev.model_copy(
+                        update={
+                            "affected_concept_ids": tuple(pos_affected_cids),
+                            "affected_form_ids": tuple(pos_affected_fids),
+                            "details": {
+                                **ev.details,
+                                "citation_shifts_count": cit_shifted_count,
+                                "affected_count": len(pos_affected_cids),
+                            },
+                        }
+                    )
+                )
+
+        elif op == "paradigm_class_split":
+            new_cls_id = str(ev.details.get("new_class_id", ""))
+            condition = str(ev.details.get("condition", "stability_core"))
+            if not new_cls_id:
+                continue
+            major_tpl = post_templates.for_pos(pos)
+            new_tmpl = post_templates.for_pos_and_class(pos, new_cls_id)
+            if new_tmpl.class_id != new_cls_id:
+                continue
+            pos_affected_cids = []
+            pos_affected_fids = []
+
+            for cid in ev.affected_concept_ids:
+                entry = updated_lex.get(cid)
+                if (
+                    entry is None
+                    or entry.pos is not pos
+                    or entry.paradigm is None
+                    or entry.paradigm.class_id != major_tpl.class_id
+                ):
+                    continue
+                par = entry.paradigm
+                stem_form = _extract_stem_form_from_paradigm(par, major_tpl)
+                if stem_form is None:
+                    continue
+                prefix = (
+                    f"F_{sanitize_id_fragment(stem_form.variety_id)}_"
+                    f"{sanitize_id_fragment(cid)}_spl{step_order}"
+                )
+                reinflected = inflect_stem(
+                    stem_form,
+                    new_tmpl,
+                    variety_id=stem_form.variety_id,
+                    concept_id=cid,
+                    form_id_prefix=prefix,
+                    available_vowels=eff_vowels,
+                    affix_tone_policy=eff_policy,
+                    tone_realization_map=eff_tone_map,
+                    tone_targets_map=tone_targets_map,
+                    checked_tone_categories=eff_checked,
+                    syllabify_fn=syllabify_fn,
+                )
+                old_cells_by_id = {c.cell_id: c for c in par.cells}
+                target_cit_id = (
+                    par.citation_cell_id
+                    if any(c.cell_id == par.citation_cell_id for c in reinflected.cells)
+                    else reinflected.citation_cell_id
+                )
+                final_cells: list[ParadigmCell] = []
+                note = f"paradigm_class_split:{pos.value}:cls_major->{new_cls_id}:{condition}"
+                for new_c in reinflected.cells:
+                    is_cit = new_c.cell_id == target_cit_id
+                    old_c = old_cells_by_id.get(new_c.cell_id)
+                    if (
+                        old_c is not None
+                        and old_c.form.serialize_tokens() == new_c.form.serialize_tokens()
+                        and tuple((m.role, m.etymon_id) for m in old_c.form.morphs)
+                        == tuple((m.role, m.etymon_id) for m in new_c.form.morphs)
+                    ):
+                        final_cells.append(old_c.model_copy(update={"is_citation": is_cit}))
+                        continue
+                    final_cells.append(new_c.model_copy(update={"is_citation": is_cit}))
+                    pos_affected_fids.append(new_c.form.form_id)
+                    src_f = (
+                        old_c.form
+                        if old_c is not None
+                        else old_cells_by_id[par.citation_cell_id].form
+                    )
+                    if record_truth:
+                        replayed_edges.append(
+                            DerivationEdge(
+                                edge_id=f"E_{safe_branch}_{step_order}_PFE_{edge_counter}",
+                                branch_id=branch_id,
+                                event_id=ev.event_id,
+                                tag=EdgeTag.ANALOGY,
+                                source_form_id=src_f.form_id,
+                                target_form_id=new_c.form.form_id,
+                                source_slot_ids=tuple(s.slot_id for s in src_f.slots),
+                                target_slot_ids=tuple(s.slot_id for s in new_c.form.slots),
+                                note=note,
+                            )
+                        )
+                    edge_counter += 1
+
+                final_par = reinflected.model_copy(
+                    update={
+                        "class_id": new_cls_id,
+                        "citation_cell_id": target_cit_id,
+                        "cells": tuple(final_cells),
+                    }
+                )
+                cit_cell = next(c for c in final_par.cells if c.cell_id == target_cit_id)
+                updated_lex[cid] = entry.model_copy(
+                    update={
+                        "paradigm": final_par,
+                        "citation_forms": (cit_cell.form,) + entry.citation_forms[1:],
+                    }
+                )
+                pos_affected_cids.append(cid)
+
+            _record_cids(pos_affected_cids)
+            if record_truth and pos_affected_cids:
+                replayed_events.append(
+                    ev.model_copy(
+                        update={
+                            "affected_concept_ids": tuple(pos_affected_cids),
+                            "affected_form_ids": tuple(pos_affected_fids),
+                            "details": {
+                                **ev.details,
+                                "split_count": len(pos_affected_cids),
+                            },
+                        }
+                    )
+                )
+
+    return updated_lex, replayed_edges, replayed_events, affected_cids_all
 
 
 # ---------------------------------------------------------------------------
@@ -1660,6 +2122,8 @@ class _TrackABranchState:
     rule_counter: int = 0
     step_order: int = 0
     had_phonological_mutation: bool = False
+    cached_precond_key: tuple[int, int, int, str] | None = None
+    cached_precond: Any | None = None
 
 
 def _compute_areal_tonal_neighbor_fraction(
@@ -1818,6 +2282,29 @@ def _run_track_a_vertical_spine(
                     for idx_m, mt in enumerate(m_times):
                         scheduled.append((mt, seq_tie, m_kind, {"subkey": f"{m_kind}_{idx_m}"}))
                         seq_tie += 1
+
+            # Diachronic paradigm feature evolution checkpoints (v0.4, dedicated CRN subkeys).
+            if (
+                m_cfg.paradigm_evolution_enabled
+                and (
+                    m_cfg.profile is not MorphologyProfile.ISOLATING
+                    or m_cfg.allow_isolating_grammaticalization
+                )
+                and edge.duration_ky > _TIME_EPS
+            ):
+                n_pf = max(1, min(6, int(round(edge.duration_ky / 0.60))))
+                dt_pf_raw = edge.duration_ky / float(n_pf)
+                for pf_idx in range(n_pf):
+                    t_pf = edge.t_start_ky + (pf_idx + 0.5) * dt_pf_raw
+                    scheduled.append(
+                        (
+                            t_pf,
+                            seq_tie,
+                            "paradigm_feature_shift",
+                            {"subkey": f"par_feat_{pf_idx}", "dt_feat": dt_pf_raw},
+                        )
+                    )
+                    seq_tie += 1
 
             # Lexical replacement checkpoints aligned to global time grid sub-intervals.
             branch_cuts = (
@@ -2711,7 +3198,7 @@ def _run_track_a_vertical_spine(
             t_targets = _build_tone_targets_map(
                 st.inventory.tone_realization_map, st.prosody_cfg.max_targets_per_tbu
             )
-            new_core, lvl_edges, lvl_events, lvl_cids = _apply_analogical_leveling_isolated(
+            new_core, lvl_edges, lvl_events, lvl_cids, lvl_leveled, lvl_migrated = _apply_analogical_leveling_isolated(
                 st.core_lexicon,
                 concept_profiles,
                 seeds=seeds,
@@ -2729,6 +3216,8 @@ def _run_track_a_vertical_spine(
                 tone_realization_map=st.inventory.tone_realization_map or None,
                 tone_targets_map=t_targets,
                 checked_tone_categories=st.inventory.checked_tone_categories,
+                cell_count_analogy_exponent=float(config.morphology.cell_count_analogy_exponent),
+                e_i_coupling_strength=float(config.morphology.e_i_coupling_strength),
                 record_truth=True,
             )
             if lvl_cids:
@@ -2750,6 +3239,8 @@ def _run_track_a_vertical_spine(
                         active_stress_system=eff_stress,
                         morph_subkey=subkey,
                         morph_dt_eff=dt_eff,
+                        analogical_contagion_leveled_cids=lvl_leveled,
+                        analogical_contagion_migrated_cids=lvl_migrated,
                     )
                 )
                 st.step_order += 1
@@ -2776,6 +3267,9 @@ def _run_track_a_vertical_spine(
                 )
                 st.all_edges.extend(res.edges)
                 st.all_events.extend(res.events)
+                cs_ev_details = res.events[0].details if res.events else {}
+                cs_pos_raw = cs_ev_details.get("pos")
+                cs_cell_raw = cs_ev_details.get("to_cell_id")
                 st.actions.append(
                     _RecordedVerticalAction(
                         time_ky=t_ev,
@@ -2784,9 +3278,160 @@ def _run_track_a_vertical_spine(
                         post_inventory=st.inventory,
                         active_stress_system=eff_stress,
                         morph_subkey=subkey,
+                        citation_shift_pos=(
+                            PartOfSpeech(cs_pos_raw) if isinstance(cs_pos_raw, str) else None
+                        ),
+                        citation_shift_cell_id=(
+                            str(cs_cell_raw) if isinstance(cs_cell_raw, str) and cs_cell_raw else None
+                        ),
+                        citation_shift_concept_ids=tuple(res.affected_concept_ids),
                     )
                 )
                 st.step_order += 1
+
+        elif ev_type == "paradigm_feature_shift":
+            subkey = str(payload["subkey"])
+            dt_feat = float(payload["dt_feat"])
+            rng_pf = seeds.branch_generator("morphology", bid, subkey=subkey)
+            t_targets = _build_tone_targets_map(
+                st.inventory.tone_realization_map, st.prosody_cfg.max_targets_per_tbu
+            )
+            donor_lexemes = {**st.core_lexicon, **st.latent_pool}
+            res = apply_paradigm_feature_evolution(
+                st.core_lexicon,
+                st.templates,
+                st.inventory.consonants,
+                st.inventory.vowels,
+                branch_id=bid,
+                step_order=st.step_order,
+                time_from_root_ky=t_ev,
+                dt_effective_ky=dt_feat,
+                morphology_config=config.morphology,
+                rng=rng_pf,
+                priors=priors,
+                donor_lexemes=donor_lexemes,
+                concept_profiles=concept_profiles,
+                tone_realization_map=st.inventory.tone_realization_map or None,
+                tone_targets_map=t_targets,
+                checked_tone_categories=st.inventory.checked_tone_categories,
+                inventory=st.inventory,
+                grammar=st.grammar,
+                syllabify_fn=syllabify_fn,
+            )
+            if res.templates != st.templates or res.events:
+                st.templates = res.templates
+                if any(e.paradigm is not None for e in st.latent_pool.values()):
+                    st.latent_pool = synchronize_lexicon_paradigms_to_templates(
+                        st.latent_pool,
+                        st.templates,
+                        available_vowels=st.inventory.vowels,
+                        tone_realization_map=st.inventory.tone_realization_map or None,
+                        tone_targets_map=t_targets,
+                        checked_tone_categories=st.inventory.checked_tone_categories,
+                        inventory=st.inventory,
+                        syllabify_fn=syllabify_fn,
+                    )
+                if res.affected_concept_ids:
+                    st.core_lexicon = _apply_intraword_constraints_to_lexicon_subset(
+                        dict(res.lexemes),
+                        res.affected_concept_ids,
+                        st.inventory,
+                        st.prosody_cfg,
+                        st.grammar,
+                    )
+                else:
+                    st.core_lexicon = dict(res.lexemes)
+                st.all_edges.extend(res.edges)
+                st.all_events.extend(res.events)
+                st.actions.append(
+                    _RecordedVerticalAction(
+                        time_ky=t_ev,
+                        step_order=st.step_order,
+                        kind="paradigm_feature_shift",
+                        post_inventory=st.inventory,
+                        active_stress_system=eff_stress,
+                        morph_subkey=subkey,
+                        morph_dt_eff=dt_feat,
+                        paradigm_post_templates=st.templates,
+                        paradigm_shift_events=res.events,
+                    )
+                )
+                st.step_order += 1
+
+            # E-I coupled high-cell regularization pressure: large paradigms (>= 6 cells)
+            # experience continuous stem-leveling & class-collapse pressure at each checkpoint.
+            if (
+                float(config.morphology.e_i_coupling_strength) > 0.0
+                and float(config.morphology.cell_count_analogy_exponent) > 0.0
+                and (
+                    float(config.morphology.analogical_leveling_rate_per_ky) > 0.0
+                    or float(config.morphology.class_migration_rate_per_ky) > 0.0
+                )
+            ):
+                large_par_sub = {
+                    cid_l: ent_l
+                    for cid_l, ent_l in st.core_lexicon.items()
+                    if ent_l.paradigm is not None and len(ent_l.paradigm.cells) >= 6
+                }
+                if large_par_sub:
+                    ei_subkey = f"{subkey}_eireg"
+                    new_sub, ei_edges, ei_events, ei_cids, ei_leveled, ei_migrated = _apply_analogical_leveling_isolated(
+                        large_par_sub,
+                        concept_profiles,
+                        seeds=seeds,
+                        branch_id=bid,
+                        morph_subkey=ei_subkey,
+                        step_order=st.step_order,
+                        time_from_root_ky=t_ev,
+                        leveling_rate_per_ky=float(config.morphology.analogical_leveling_rate_per_ky),
+                        dt_effective_ky=dt_feat,
+                        syllabify_fn=syllabify_fn,
+                        templates=st.templates,
+                        class_migration_rate_per_ky=float(
+                            config.morphology.class_migration_rate_per_ky
+                        ),
+                        class_contagion_strength=float(
+                            config.morphology.class_contagion_strength
+                        ),
+                        available_vowels=st.inventory.vowels,
+                        tone_realization_map=st.inventory.tone_realization_map or None,
+                        tone_targets_map=t_targets,
+                        checked_tone_categories=st.inventory.checked_tone_categories,
+                        cell_count_analogy_exponent=float(
+                            config.morphology.cell_count_analogy_exponent
+                        ),
+                        e_i_coupling_strength=float(config.morphology.e_i_coupling_strength),
+                        include_compound_leveling=False,
+                        record_truth=True,
+                    )
+                    if ei_cids:
+                        merged_core = dict(st.core_lexicon)
+                        for cid_e in ei_cids:
+                            merged_core[cid_e] = new_sub[cid_e]
+                        st.core_lexicon = _apply_intraword_constraints_to_lexicon_subset(
+                            merged_core,
+                            ei_cids,
+                            st.inventory,
+                            st.prosody_cfg,
+                            st.grammar,
+                        )
+                        st.all_edges.extend(ei_edges)
+                        st.all_events.extend(ei_events)
+                        st.actions.append(
+                            _RecordedVerticalAction(
+                                time_ky=t_ev,
+                                step_order=st.step_order,
+                                kind="analogical_leveling",
+                                post_inventory=st.inventory,
+                                active_stress_system=eff_stress,
+                                morph_subkey=ei_subkey,
+                                morph_dt_eff=dt_feat,
+                                morph_min_cells=6,
+                                analogical_contagion_leveled_cids=ei_leveled,
+                                analogical_contagion_migrated_cids=ei_migrated,
+                            )
+                        )
+                        st.step_order += 1
 
         elif ev_type == "lexical_replacement":
             sub_idx = int(payload["sub_idx"])
@@ -2997,18 +3642,32 @@ def _run_track_a_vertical_spine(
         ctmc_count: dict[str, int] = {}
         next_ctmc: dict[str, tuple[float, float] | None] = {}
 
+        def _get_branch_precond(st_b: _TrackABranchState) -> Any:
+            p_key = (
+                st_b.step_order,
+                st_b.grammar.max_onset,
+                st_b.grammar.max_coda,
+                st_b.prosody_cfg.stress_system,
+            )
+            if st_b.cached_precond_key == p_key and st_b.cached_precond is not None:
+                return st_b.cached_precond
+            lex_forms = [entry.citation_forms[0] for entry in st_b.core_lexicon.values()] + [
+                entry.citation_forms[0] for entry in st_b.latent_pool.values()
+            ]
+            precond_val = compute_lexical_tone_preconditions(
+                lex_forms, grammar=st_b.grammar, prosody_cfg=st_b.prosody_cfg
+            )
+            st_b.cached_precond_key = p_key
+            st_b.cached_precond = precond_val
+            return precond_val
+
         def _propose_next_ctmc(b_id: str) -> tuple[float, float] | None:
             if ctmc_count[b_id] >= 2 or ctmc_t_cur[b_id] >= ctmc_slice_hi[b_id] - _TIME_EPS:
                 return None
             st_b = active[b_id]
             geo_b = geography.branch(b_id)
             rho_t, has_nb = ctmc_rho[b_id]
-            lex_forms = [entry.citation_forms[0] for entry in st_b.core_lexicon.values()] + [
-                entry.citation_forms[0] for entry in st_b.latent_pool.values()
-            ]
-            precond = compute_lexical_tone_preconditions(
-                lex_forms, grammar=st_b.grammar, prosody_cfg=st_b.prosody_cfg
-            )
+            precond = _get_branch_precond(st_b)
             hazards = compute_prosody_ctmc_hazards(
                 st_b.inventory,
                 precond,
@@ -3081,12 +3740,7 @@ def _run_track_a_vertical_spine(
                 geo_b = geography.branch(best_bid)
                 rho_t, has_nb = ctmc_rho[best_bid]
                 rng_ctmc = ctmc_rngs[best_bid]
-                lex_forms_now = [entry.citation_forms[0] for entry in st.core_lexicon.values()] + [
-                    entry.citation_forms[0] for entry in st.latent_pool.values()
-                ]
-                precond_now = compute_lexical_tone_preconditions(
-                    lex_forms_now, grammar=st.grammar, prosody_cfg=st.prosody_cfg
-                )
+                precond_now = _get_branch_precond(st)
                 hazards_now = compute_prosody_ctmc_hazards(
                     st.inventory,
                     precond_now,
@@ -3688,8 +4342,18 @@ def _replay_chronological(
                     t_targets = _build_tone_targets_map(
                         st.inventory.tone_realization_map, st.prosody_cfg.max_targets_per_tbu
                     )
-                    new_core, lvl_edges, lvl_events, lvl_cids = _apply_analogical_leveling_isolated(
-                        st.core_lexicon,
+                    lvl_input = (
+                        {
+                            cid_l: ent_l
+                            for cid_l, ent_l in st.core_lexicon.items()
+                            if ent_l.paradigm is not None
+                            and len(ent_l.paradigm.cells) >= act.morph_min_cells
+                        }
+                        if act.morph_min_cells > 0
+                        else st.core_lexicon
+                    )
+                    new_core, lvl_edges, lvl_events, lvl_cids, _, _ = _apply_analogical_leveling_isolated(
+                        lvl_input,
                         concept_profiles,
                         seeds=seeds,
                         branch_id=bid,
@@ -3710,11 +4374,25 @@ def _replay_chronological(
                         tone_realization_map=st.inventory.tone_realization_map or None,
                         tone_targets_map=t_targets,
                         checked_tone_categories=st.inventory.checked_tone_categories,
+                        cell_count_analogy_exponent=float(
+                            config.morphology.cell_count_analogy_exponent
+                        ),
+                        e_i_coupling_strength=float(config.morphology.e_i_coupling_strength),
+                        include_compound_leveling=(act.morph_min_cells == 0),
+                        contagion_leveled_cids=act.analogical_contagion_leveled_cids,
+                        contagion_migrated_cids=act.analogical_contagion_migrated_cids,
                         record_truth=record_truth,
                     )
                     if lvl_cids:
+                        if act.morph_min_cells > 0:
+                            merged_lvl = dict(st.core_lexicon)
+                            for cid_e in lvl_cids:
+                                merged_lvl[cid_e] = new_core[cid_e]
+                            lvl_target_lex = merged_lvl
+                        else:
+                            lvl_target_lex = new_core
                         st.core_lexicon = _apply_intraword_constraints_to_lexicon_subset(
-                            new_core,
+                            lvl_target_lex,
                             lvl_cids,
                             st.inventory,
                             st.prosody_cfg,
@@ -3733,6 +4411,9 @@ def _replay_chronological(
                         step_order=act.step_order,
                         time_from_root_ky=act.time_ky,
                         rng=rng_m,
+                        target_pos=act.citation_shift_pos,
+                        target_cell_id=act.citation_shift_cell_id,
+                        target_concept_ids=act.citation_shift_concept_ids,
                         subset_fraction=0.45,
                         syllabify_fn=_branch_syllabify,
                     )
@@ -3747,6 +4428,42 @@ def _replay_chronological(
                         if record_truth:
                             all_edges.extend(res.edges)
                             all_events.extend(res.events)
+
+                elif act.kind == "paradigm_feature_shift":
+                    if act.paradigm_post_templates is not None:
+                        prev_tmpls = st.templates
+                        st.templates = act.paradigm_post_templates
+                        pf_inv = act.post_inventory if act.post_inventory is not None else st.inventory
+                        t_targets = _build_tone_targets_map(
+                            pf_inv.tone_realization_map, st.prosody_cfg.max_targets_per_tbu
+                        )
+                        new_core, pfe_edges, pfe_events, pfe_cids = (
+                            _replay_paradigm_feature_shift_on_lexicon(
+                                st.core_lexicon,
+                                prev_templates=prev_tmpls,
+                                post_templates=st.templates,
+                                recorded_events=act.paradigm_shift_events,
+                                branch_id=bid,
+                                step_order=act.step_order,
+                                inventory=pf_inv,
+                                tone_targets_map=t_targets,
+                                syllabify_fn=_branch_syllabify,
+                                record_truth=record_truth,
+                            )
+                        )
+                        if pfe_cids:
+                            st.core_lexicon = _apply_intraword_constraints_to_lexicon_subset(
+                                new_core,
+                                pfe_cids,
+                                st.inventory,
+                                st.prosody_cfg,
+                                st.grammar,
+                            )
+                        else:
+                            st.core_lexicon = new_core
+                        if record_truth:
+                            all_edges.extend(pfe_edges)
+                            all_events.extend(pfe_events)
 
                 elif act.kind == "lexical_replacement":
                     if act.replaced_entries:
@@ -4271,7 +4988,7 @@ def simulate_family(
         )
 
     rng_par = seeds.generator("morphology", subkey="root_paradigms")
-    root_core, root_pool_raw, root_templates = initialize_paradigms(
+    root_core, root_pool, root_templates = initialize_paradigms(
         init_lex,
         config.morphology,
         root_inventory.consonants,
@@ -4280,13 +4997,8 @@ def simulate_family(
         priors=resolved_priors,
         inventory=root_inventory,
         syllabify_fn=syllabify_fn,
+        citation_only_latent_pool=True,
     )
-    # Latent pool items evolve as citation stems and are inflected on promotion by replace_single_concept,
-    # avoiding 30k+ unused ParadigmCell copies across tree branches while staying 100% CRN-identical.
-    root_pool = {
-        pid: entry.model_copy(update={"paradigm": None})
-        for pid, entry in root_pool_raw.items()
-    }
     if root_inventory.is_tonal:
         root_core = {
             cid: _apply_intraword_constraints_to_entry(
