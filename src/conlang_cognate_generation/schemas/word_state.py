@@ -393,7 +393,7 @@ class ParadigmCell(SynthPhyloModel):
 
 
 class InflectionalParadigm(SynthPhyloModel):
-    """1–6 cell inflectional paradigm tracking stem allomorphy, leveling, and citation shifts."""
+    """1–16 cell inflectional paradigm tracking stem allomorphy, leveling, and citation shifts."""
 
     paradigm_id: NonEmptyStr
     variety_id: NonEmptyStr
@@ -402,7 +402,7 @@ class InflectionalParadigm(SynthPhyloModel):
     class_id: NonEmptyStr = "default"
     stem_etymon_id: NonEmptyStr
     citation_cell_id: NonEmptyStr
-    cells: tuple[ParadigmCell, ...] = Field(min_length=1, max_length=6)
+    cells: tuple[ParadigmCell, ...] = Field(min_length=1, max_length=16)
 
     @model_validator(mode="after")
     def _validate_cells(self) -> InflectionalParadigm:

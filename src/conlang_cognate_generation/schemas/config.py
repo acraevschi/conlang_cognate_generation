@@ -309,11 +309,11 @@ class ProsodyToneConfig(SynthPhyloModel):
 
 
 class MorphologyConfig(SynthPhyloModel):
-    """4–6-cell noun/verb inflectional paradigms, fusion, leveling, and citation shifts."""
+    """1–12-cell noun/verb inflectional paradigms, diachronic feature CTMCs, E–I coupling, and analogy."""
 
     profile: MorphologyProfile = MorphologyProfile.AGGLUTINATIVE
-    noun_paradigm_cells: int = Field(default=4, ge=1, le=6)
-    verb_paradigm_cells: int = Field(default=5, ge=1, le=6)
+    noun_paradigm_cells: int = Field(default=4, ge=1, le=12)
+    verb_paradigm_cells: int = Field(default=5, ge=1, le=12)
     num_inflectional_classes: int = Field(default=2, ge=1, le=3)
     affix_innovation_rate_per_ky: NonNegFloat = Field(default=0.35)
     boundary_fusion_rate_per_ky: NonNegFloat = Field(default=0.30)
@@ -323,6 +323,13 @@ class MorphologyConfig(SynthPhyloModel):
     class_migration_rate_per_ky: NonNegFloat = Field(default=0.22)
     class_contagion_strength: NonNegFloat = Field(default=1.5)
     grammaticalization_probability: UnitFloat = Field(default=0.65)
+    paradigm_evolution_enabled: bool = True
+    allow_isolating_grammaticalization: bool = False
+    feature_gain_rate_per_ky: NonNegFloat = Field(default=0.28)
+    feature_loss_rate_per_ky: NonNegFloat = Field(default=0.24)
+    max_paradigm_cells: int = Field(default=10, ge=1, le=16)
+    e_i_coupling_strength: NonNegFloat = Field(default=0.90)
+    cell_count_analogy_exponent: NonNegFloat = Field(default=1.15)
     export_paradigms: bool = False
 
     @model_validator(mode="after")
@@ -339,15 +346,25 @@ class MorphologyConfig(SynthPhyloModel):
                     "MorphologyProfile.ISOLATING requires num_inflectional_classes=1"
                 )
         else:
-            if not (4 <= self.noun_paradigm_cells <= 6):
+            if not (2 <= self.noun_paradigm_cells <= 12):
                 raise ValueError(
-                    f"{self.profile.value} profile requires noun_paradigm_cells in 4..6, "
+                    f"{self.profile.value} profile requires noun_paradigm_cells in 2..12, "
                     f"got {self.noun_paradigm_cells}"
                 )
-            if not (4 <= self.verb_paradigm_cells <= 6):
+            if not (2 <= self.verb_paradigm_cells <= 12):
                 raise ValueError(
-                    f"{self.profile.value} profile requires verb_paradigm_cells in 4..6, "
+                    f"{self.profile.value} profile requires verb_paradigm_cells in 2..12, "
                     f"got {self.verb_paradigm_cells}"
+                )
+            if self.noun_paradigm_cells > self.max_paradigm_cells:
+                raise ValueError(
+                    f"noun_paradigm_cells ({self.noun_paradigm_cells}) must be <= "
+                    f"max_paradigm_cells ({self.max_paradigm_cells})"
+                )
+            if self.verb_paradigm_cells > self.max_paradigm_cells:
+                raise ValueError(
+                    f"verb_paradigm_cells ({self.verb_paradigm_cells}) must be <= "
+                    f"max_paradigm_cells ({self.max_paradigm_cells})"
                 )
         return self
 
@@ -651,6 +668,72 @@ def sample_open_simulation_config(
     areal_phon_coupling_strength = round(float(rng.uniform(0.15, 0.65)), 4)
     linkage_sharing_prob = round(float(rng.uniform(0.20, 0.50)), 4)
 
+    # 5. v0.4 Diachronic paradigm evolution & E-I aware root draws (appended after v0.3 RNG draws)
+    if profile is MorphologyProfile.ISOLATING:
+        iso_gain_rate = _clip_lognormal(rng, 0.14, 0.30, 0.05, 0.30)
+        iso_loss_rate = _clip_lognormal(rng, 0.22, 0.30, 0.08, 0.50)
+        iso_max_cells = int(rng.choice((4, 5, 6), p=(0.50, 0.35, 0.15)))
+        morphology = MorphologyConfig(
+            **{
+                **morphology.model_dump(),
+                "paradigm_evolution_enabled": True,
+                "allow_isolating_grammaticalization": True,
+                "feature_gain_rate_per_ky": iso_gain_rate,
+                "feature_loss_rate_per_ky": iso_loss_rate,
+                "max_paradigm_cells": iso_max_cells,
+            }
+        )
+    elif profile is MorphologyProfile.AGGLUTINATIVE:
+        if morphology.num_inflectional_classes == 2:
+            agg_noun_cells = int(rng.choice((4, 5, 6, 7, 8), p=(0.20, 0.26, 0.24, 0.18, 0.12)))
+            agg_verb_cells = int(rng.choice((4, 5, 6, 7, 8), p=(0.20, 0.26, 0.24, 0.18, 0.12)))
+        else:
+            agg_noun_cells = int(rng.choice((4, 5, 6), p=(0.45, 0.35, 0.20)))
+            agg_verb_cells = int(rng.choice((4, 5, 6), p=(0.45, 0.35, 0.20)))
+        agg_gain_rate = _clip_lognormal(rng, 0.30, 0.30, 0.12, 0.65)
+        agg_loss_rate = _clip_lognormal(rng, 0.22, 0.30, 0.08, 0.55)
+        agg_max_cells = max(
+            int(rng.choice((8, 10, 12), p=(0.30, 0.45, 0.25))),
+            agg_noun_cells,
+            agg_verb_cells,
+        )
+        morphology = MorphologyConfig(
+            **{
+                **morphology.model_dump(),
+                "noun_paradigm_cells": agg_noun_cells,
+                "verb_paradigm_cells": agg_verb_cells,
+                "paradigm_evolution_enabled": True,
+                "feature_gain_rate_per_ky": agg_gain_rate,
+                "feature_loss_rate_per_ky": agg_loss_rate,
+                "max_paradigm_cells": agg_max_cells,
+            }
+        )
+    else:
+        if morphology.num_inflectional_classes == 3:
+            fus_noun_cells = int(rng.choice((3, 4, 5), p=(0.35, 0.40, 0.25)))
+            fus_verb_cells = int(rng.choice((3, 4, 5), p=(0.35, 0.40, 0.25)))
+        else:
+            fus_noun_cells = int(rng.choice((3, 4, 5, 6), p=(0.15, 0.35, 0.30, 0.20)))
+            fus_verb_cells = int(rng.choice((3, 4, 5, 6), p=(0.15, 0.35, 0.30, 0.20)))
+        fus_gain_rate = _clip_lognormal(rng, 0.22, 0.30, 0.08, 0.50)
+        fus_loss_rate = _clip_lognormal(rng, 0.28, 0.30, 0.10, 0.65)
+        fus_max_cells = max(
+            int(rng.choice((8, 10, 12), p=(0.45, 0.40, 0.15))),
+            fus_noun_cells,
+            fus_verb_cells,
+        )
+        morphology = MorphologyConfig(
+            **{
+                **morphology.model_dump(),
+                "noun_paradigm_cells": fus_noun_cells,
+                "verb_paradigm_cells": fus_verb_cells,
+                "paradigm_evolution_enabled": True,
+                "feature_gain_rate_per_ky": fus_gain_rate,
+                "feature_loss_rate_per_ky": fus_loss_rate,
+                "max_paradigm_cells": fus_max_cells,
+            }
+        )
+
     base_kwargs: dict[str, Any] = {
         "family_id": family_id if family_id is not None else f"SYNTH_OPEN_{seed:03d}",
         "seed": seed,
@@ -803,6 +886,8 @@ def _preset_tonal_sinosphere() -> dict[str, Any]:
             boundary_fusion_rate_per_ky=0.40,
             analogical_leveling_rate_per_ky=0.05,
             citation_shift_rate_per_ky=0.0,
+            paradigm_evolution_enabled=False,
+            allow_isolating_grammaticalization=False,
             export_paradigms=False,
         ),
         "lexicon": LexiconConfig(
@@ -923,6 +1008,7 @@ def _preset_golden_fixture() -> dict[str, Any]:
             profile=MorphologyProfile.AGGLUTINATIVE,
             noun_paradigm_cells=4,
             verb_paradigm_cells=4,
+            paradigm_evolution_enabled=False,
             export_paradigms=True,
         ),
         "lexicon": LexiconConfig(num_core_concepts=40, latent_pool_multiplier=3),

@@ -122,13 +122,13 @@
     },
     "InflectionalParadigm": {
       "additionalProperties": false,
-      "description": "1–6 cell inflectional paradigm tracking stem allomorphy, leveling, and citation shifts.",
+      "description": "1–16 cell inflectional paradigm tracking stem allomorphy, leveling, and citation shifts.",
       "properties": {
         "cells": {
           "items": {
             "$ref": "#/$defs/ParadigmCell"
           },
-          "maxItems": 6,
+          "maxItems": 16,
           "minItems": 1,
           "title": "Cells",
           "type": "array"

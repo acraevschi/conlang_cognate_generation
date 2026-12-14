@@ -312,13 +312,18 @@
     },
     "MorphologyConfig": {
       "additionalProperties": false,
-      "description": "4–6-cell noun/verb inflectional paradigms, fusion, leveling, and citation shifts.",
+      "description": "1–12-cell noun/verb inflectional paradigms, diachronic feature CTMCs, E–I coupling, and analogy.",
       "properties": {
         "affix_innovation_rate_per_ky": {
           "default": 0.35,
           "minimum": 0.0,
           "title": "Affix Innovation Rate Per Ky",
           "type": "number"
+        },
+        "allow_isolating_grammaticalization": {
+          "default": false,
+          "title": "Allow Isolating Grammaticalization",
+          "type": "boolean"
         },
         "analogical_leveling_rate_per_ky": {
           "default": 0.4,
@@ -330,6 +335,12 @@
           "default": 0.3,
           "minimum": 0.0,
           "title": "Boundary Fusion Rate Per Ky",
+          "type": "number"
+        },
+        "cell_count_analogy_exponent": {
+          "default": 1.15,
+          "minimum": 0.0,
+          "title": "Cell Count Analogy Exponent",
           "type": "number"
         },
         "citation_shift_rate_per_ky": {
@@ -350,10 +361,28 @@
           "title": "Class Migration Rate Per Ky",
           "type": "number"
         },
+        "e_i_coupling_strength": {
+          "default": 0.9,
+          "minimum": 0.0,
+          "title": "E I Coupling Strength",
+          "type": "number"
+        },
         "export_paradigms": {
           "default": false,
           "title": "Export Paradigms",
           "type": "boolean"
+        },
+        "feature_gain_rate_per_ky": {
+          "default": 0.28,
+          "minimum": 0.0,
+          "title": "Feature Gain Rate Per Ky",
+          "type": "number"
+        },
+        "feature_loss_rate_per_ky": {
+          "default": 0.24,
+          "minimum": 0.0,
+          "title": "Feature Loss Rate Per Ky",
+          "type": "number"
         },
         "grammaticalization_probability": {
           "default": 0.65,
@@ -362,9 +391,16 @@
           "title": "Grammaticalization Probability",
           "type": "number"
         },
+        "max_paradigm_cells": {
+          "default": 10,
+          "maximum": 16,
+          "minimum": 1,
+          "title": "Max Paradigm Cells",
+          "type": "integer"
+        },
         "noun_paradigm_cells": {
           "default": 4,
-          "maximum": 6,
+          "maximum": 12,
           "minimum": 1,
           "title": "Noun Paradigm Cells",
           "type": "integer"
@@ -375,6 +411,11 @@
           "minimum": 1,
           "title": "Num Inflectional Classes",
           "type": "integer"
+        },
+        "paradigm_evolution_enabled": {
+          "default": true,
+          "title": "Paradigm Evolution Enabled",
+          "type": "boolean"
         },
         "profile": {
           "$ref": "#/$defs/MorphologyProfile",
@@ -388,7 +429,7 @@
         },
         "verb_paradigm_cells": {
           "default": 5,
-          "maximum": 6,
+          "maximum": 12,
           "minimum": 1,
           "title": "Verb Paradigm Cells",
           "type": "integer"
