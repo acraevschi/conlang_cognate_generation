@@ -20,7 +20,7 @@ Supports:
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 import math
 import re
@@ -3858,9 +3858,13 @@ def sample_next_sound_rule(
                                     post_c_esc.add(sym)
                         unatt_c = inventory.consonant_set - pre_c_frozen
                         unatt_v = inventory.vowel_set - pre_v_frozen
+                        marg_c_set = set(inventory.marginal_consonants)
+                        marg_v_set = set(inventory.marginal_vowels)
                         post_esc_inv = PhonemeInventory(
-                            consonants=tuple(sorted(post_c_esc | unatt_c)),
-                            vowels=tuple(sorted(post_v_esc | unatt_v)),
+                            consonants=tuple(sorted((post_c_esc - marg_c_set) | unatt_c)),
+                            vowels=tuple(sorted((post_v_esc - marg_v_set) | unatt_v)),
+                            marginal_consonants=inventory.marginal_consonants,
+                            marginal_vowels=inventory.marginal_vowels,
                             is_tonal=inventory.is_tonal,
                             tone_categories=inventory.tone_categories,
                             tone_realization_map=inventory.copy_tone_map(),
@@ -3901,6 +3905,211 @@ def sample_next_sound_rule(
             syllable_position=fb_pos,
             description=f"Homeostasis-safe {fb_pos} lengthening of {fallback_v}",
         ),
+    )
+
+
+def adapt_rule_for_recipient_branch(
+    rule: ExecutableSoundRule,
+    recipient_inventory: PhonemeInventory,
+    config: SimulationConfig,
+    *,
+    new_rule_id: str,
+    lexical_words: Sequence[tuple[str, ...]] = (),
+) -> ExecutableSoundRule | None:
+    """Adapt a regular segmental ``ExecutableSoundRule`` for a recipient branch.
+
+    Used by both *Sprachbund* areal sound-change diffusion (#6) and post-split
+    dialect-continuum linkage (#7):
+    - Rejects tone-CTMC rules (``TONOGENESIS_CODA``, ``REGISTROGENESIS_ONSET``).
+    - Verifies ``rule`` matches ``>= 1`` live segment in
+      ``recipient_inventory.all_active_segments`` (and in ``lexical_words`` when supplied).
+    - Recomputes ``explicit_mapping`` over ``recipient_inventory.all_active_segments``
+      for natural-class / feature-delta ``SUBSTITUTE`` rules so all matching recipient
+      segments participate cleanly.
+    - Enforces PHOIBLE upper-quantile homeostasis and unconditioned deletion/merger
+      floors strictly on native-core ``recipient_inventory.size``.
+    """
+    op = rule.operation
+    if op in (RuleOperation.TONOGENESIS_CODA, RuleOperation.REGISTROGENESIS_ONSET):
+        return None
+
+    active_segs = recipient_inventory.all_active_segments
+    if not active_segs:
+        return None
+    active_set = recipient_inventory.active_segment_set
+
+    p_cfg = config.phonology
+    min_c = int(p_cfg.homeostasis_min_consonants)
+    min_v = int(p_cfg.homeostasis_min_vowels)
+    max_inv = int(p_cfg.homeostasis_max_inventory)
+
+    # 1. Match live targets against recipient's active (core + marginal) segments.
+    if op is RuleOperation.VOWEL_HARMONY:
+        active_vowels = recipient_inventory.all_active_vowels
+        if len(active_vowels) < 2:
+            return None
+        matching_targets = tuple(
+            v
+            for v in active_vowels
+            if (not rule.target_predicate or _fast_matches(v, rule.target_predicate))
+        )
+        if not matching_targets:
+            return None
+        if lexical_words:
+            target_set = set(matching_targets)
+            has_harmony_word = False
+            for w in lexical_words:
+                v_cnt = 0
+                has_t = False
+                for raw in w:
+                    sym = _fast_canon(raw)
+                    if _fast_fv(sym)["syllabic"] == "+":
+                        v_cnt += 1
+                        if sym in target_set:
+                            has_t = True
+                if v_cnt >= 2 and has_t:
+                    has_harmony_word = True
+                    break
+            if not has_harmony_word:
+                return None
+    else:
+        matching_targets = tuple(
+            sym
+            for sym in active_segs
+            if _matches_target(sym, rule.target_predicate, rule.target_symbols)
+        )
+        if not matching_targets:
+            return None
+
+        matching_second: tuple[str, ...] = ()
+        needs_second = op in (
+            RuleOperation.COALESCE,
+            RuleOperation.METATHESIS,
+            RuleOperation.COMPENSATORY_LENGTHENING,
+        )
+        if needs_second:
+            matching_second = tuple(
+                sym
+                for sym in active_segs
+                if _matches_target(sym, rule.second_target_predicate, rule.second_target_symbols)
+            )
+            if not matching_second:
+                return None
+
+        if op is RuleOperation.EPENTHESIS and rule.insert_symbol is None:
+            return None
+
+        if lexical_words:
+            t1_set = set(matching_targets)
+            if needs_second:
+                t2_set = set(matching_second)
+                matched_word = any(
+                    len(w) >= 2
+                    and any(_fast_canon(s) in t1_set for s in w)
+                    and any(_fast_canon(s) in t2_set for s in w)
+                    for w in lexical_words
+                )
+            else:
+                matched_word = any(
+                    any(_fast_canon(s) in t1_set for s in w) for w in lexical_words
+                )
+            if not matched_word:
+                return None
+
+    # 2. Recompute explicit_mapping for SUBSTITUTE over recipient_inventory.all_active_segments.
+    new_explicit: dict[str, str] | None = None
+    produced_outputs: set[str] = set()
+    if op is RuleOperation.SUBSTITUTE:
+        recomputed: dict[str, str] = {}
+        for sym in matching_targets:
+            out_sym = _resolve_substitute_symbol(sym, rule)
+            if out_sym is not None and out_sym != sym:
+                recomputed[sym] = out_sym
+        if not recomputed:
+            return None
+        new_explicit = recomputed
+        produced_outputs = set(recomputed.values())
+    elif op is RuleOperation.EPENTHESIS:
+        assert rule.insert_symbol is not None
+        produced_outputs = {rule.insert_symbol}
+    elif op is RuleOperation.SPLIT:
+        if rule.split_outputs is None:
+            return None
+        produced_outputs = set(rule.split_outputs)
+    elif op is RuleOperation.COALESCE:
+        if rule.explicit_mapping:
+            produced_outputs = set(rule.explicit_mapping.values())
+        elif rule.insert_symbol is not None:
+            produced_outputs = {rule.insert_symbol}
+        elif rule.feature_delta:
+            for sym in matching_targets:
+                out_sym = _resolve_substitute_symbol(sym, rule)
+                if out_sym is not None:
+                    produced_outputs.add(out_sym)
+    elif op is RuleOperation.COMPENSATORY_LENGTHENING:
+        for sym in matching_targets:
+            out_sym = _resolve_substitute_symbol(sym, rule)
+            if out_sym is not None:
+                produced_outputs.add(out_sym)
+    elif op is RuleOperation.VOWEL_HARMONY and rule.harmony_feature is not None:
+        h_feat = rule.harmony_feature
+        for v in matching_targets:
+            for polarity in ("+", "-"):
+                if _fast_fv(v)[h_feat] != polarity:
+                    out_v = apply_feature_delta(v, {h_feat: polarity}, allow_nearest_fallback=False)
+                    if out_v is not None:
+                        produced_outputs.add(out_v)
+
+    # 3. Enforce PHOIBLE upper-quantile homeostasis & lower consonant/vowel floors.
+    novel_outputs = produced_outputs - recipient_inventory.segment_set
+    n_novel = len(novel_outputs)
+    if n_novel > 0:
+        if recipient_inventory.size + n_novel > max_inv - 2:
+            return None
+        if recipient_inventory.size >= 33 and n_novel > 2:
+            return None
+
+    is_unconditioned = (
+        not rule.left_context_predicate
+        and not rule.right_context_predicate
+        and rule.syllable_position == "any"
+    )
+    if op is RuleOperation.DELETE and is_unconditioned:
+        del_c = sum(1 for s in matching_targets if s in recipient_inventory.consonant_set)
+        del_v = sum(1 for s in matching_targets if s in recipient_inventory.vowel_set)
+        if del_c > 0 and (len(recipient_inventory.consonants) <= min_c or len(recipient_inventory.consonants) - del_c < min_c):
+            return None
+        if del_v > 0 and (len(recipient_inventory.vowels) <= min_v or len(recipient_inventory.vowels) - del_v < min_v):
+            return None
+    elif op is RuleOperation.SUBSTITUTE and is_unconditioned and new_explicit is not None:
+        core_explicit = {
+            src: dst
+            for src, dst in new_explicit.items()
+            if src in recipient_inventory.segment_set
+        }
+        post_c = (recipient_inventory.consonant_set - set(core_explicit)) | {
+            dst for dst in core_explicit.values() if _fast_fv(dst)["syllabic"] == "-"
+        }
+        post_v = (recipient_inventory.vowel_set - set(core_explicit)) | {
+            dst for dst in core_explicit.values() if _fast_fv(dst)["syllabic"] == "+"
+        }
+        if len(post_c) < min_c or len(post_v) < min_v:
+            return None
+
+    # Also verify non-empty target intersection with active_set for safety.
+    if op is RuleOperation.SUBSTITUTE and new_explicit is not None:
+        if not (set(new_explicit) & active_set):
+            return None
+
+    return replace(
+        rule,
+        rule_id=new_rule_id,
+        target_predicate=dict(rule.target_predicate),
+        feature_delta=dict(rule.feature_delta),
+        left_context_predicate=dict(rule.left_context_predicate),
+        right_context_predicate=dict(rule.right_context_predicate),
+        explicit_mapping=(dict(new_explicit) if new_explicit is not None else dict(rule.explicit_mapping)),
+        second_target_predicate=dict(rule.second_target_predicate),
     )
 
 
@@ -4228,6 +4437,10 @@ def to_chronological_rule_truth(
     caused_split: bool = False,
     caused_tonogenesis: bool | None = None,
     inventory_segments: Iterable[str] | None = None,
+    areal_source_branch_id: str | None = None,
+    areal_source_rule_id: str | None = None,
+    linkage_group_id: str | None = None,
+    linkage_origin_branch_id: str | None = None,
 ) -> ChronologicalRuleTruth:
     """Convert an ``ExecutableSoundRule`` into a validated ``ChronologicalRuleTruth`` sidecar record."""
     dsl, ref_classes = compile_rule_dsl_projection(rule, inventory_segments=inventory_segments)
@@ -4253,6 +4466,10 @@ def to_chronological_rule_truth(
         caused_merger=caused_merger,
         caused_split=caused_split,
         caused_tonogenesis=is_tono,
+        areal_source_branch_id=areal_source_branch_id,
+        areal_source_rule_id=areal_source_rule_id,
+        linkage_group_id=linkage_group_id,
+        linkage_origin_branch_id=linkage_origin_branch_id,
     )
 
 
@@ -4263,14 +4480,14 @@ def compile_phoneme_classes_file(
 ) -> PhonemeClassFile:
     """Compile one unscoped family-wide ``PhonemeClassFile`` (``phoneme-classes-v1``) solving ``B8``.
 
-    - Takes the family-wide union of all canonical BIPA segments across ``inventories``.
+    - Takes the family-wide union of all canonical BIPA segments (core + marginal) across ``inventories``.
     - Emits **exactly one unscoped (``scope_node_ids=()``) ``PhonemeClassDefinition``
       per ``class_id``** with strictly valid class IDs (zero ``__``, zero leading ``$``)
       and non-empty canonical BIPA ``members``.
     """
     family_segments: set[str] = set()
     for inv in inventories:
-        segs: Iterable[str] = inv.all_segments if isinstance(inv, PhonemeInventory) else inv
+        segs: Iterable[str] = inv.all_active_segments if isinstance(inv, PhonemeInventory) else inv
         for raw in segs:
             if is_boundary_token(raw) or is_chao_tone_token(raw):
                 continue
@@ -4381,6 +4598,7 @@ __all__ = [
     "ExecutableSoundRule",
     "RuleOperation",
     "SyllablePosition",
+    "adapt_rule_for_recipient_branch",
     "apply_rule_to_form",
     "compile_phoneme_classes_file",
     "compile_rule_dsl_projection",

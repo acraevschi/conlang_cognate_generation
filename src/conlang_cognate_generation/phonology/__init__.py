@@ -76,12 +76,14 @@ if TYPE_CHECKING:
         compute_lexical_tone_preconditions,
         compute_prosody_ctmc_hazards,
         enforce_tone_domain_invariants,
+        evaluate_syllable_grammar_drift,
         initialize_system_wide_tones,
         is_checked_syllable,
         is_reduced_minor_presyllable,
         local_max_targets_for_syllable,
         resolve_affix_tone,
         resolve_floating_tones_on_deletion,
+        sample_standalone_stress_shift,
         select_coda_tonogenesis_target_regime,
     )
     from conlang_cognate_generation.phonology.rules import (
@@ -102,6 +104,8 @@ if TYPE_CHECKING:
         StressSystem,
         SyllabificationGrammar,
         SyllableRole,
+        find_phonotactic_violations,
+        is_skeleton_licit_for_grammar,
         slot_syllable_map,
         sonority_rank,
         syllabify_word,
@@ -115,6 +119,14 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "StressSystem": ("conlang_cognate_generation.phonology.syllable", "StressSystem"),
     "SyllabificationGrammar": ("conlang_cognate_generation.phonology.syllable", "SyllabificationGrammar"),
     "SyllableRole": ("conlang_cognate_generation.phonology.syllable", "SyllableRole"),
+    "find_phonotactic_violations": (
+        "conlang_cognate_generation.phonology.syllable",
+        "find_phonotactic_violations",
+    ),
+    "is_skeleton_licit_for_grammar": (
+        "conlang_cognate_generation.phonology.syllable",
+        "is_skeleton_licit_for_grammar",
+    ),
     "slot_syllable_map": ("conlang_cognate_generation.phonology.syllable", "slot_syllable_map"),
     "sonority_rank": ("conlang_cognate_generation.phonology.syllable", "sonority_rank"),
     "syllabify_word": ("conlang_cognate_generation.phonology.syllable", "syllabify_word"),
@@ -176,6 +188,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "conlang_cognate_generation.phonology.prosody",
         "enforce_tone_domain_invariants",
     ),
+    "evaluate_syllable_grammar_drift": (
+        "conlang_cognate_generation.phonology.prosody",
+        "evaluate_syllable_grammar_drift",
+    ),
     "initialize_system_wide_tones": (
         "conlang_cognate_generation.phonology.prosody",
         "initialize_system_wide_tones",
@@ -193,6 +209,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "resolve_floating_tones_on_deletion": (
         "conlang_cognate_generation.phonology.prosody",
         "resolve_floating_tones_on_deletion",
+    ),
+    "sample_standalone_stress_shift": (
+        "conlang_cognate_generation.phonology.prosody",
+        "sample_standalone_stress_shift",
     ),
     "select_coda_tonogenesis_target_regime": (
         "conlang_cognate_generation.phonology.prosody",
@@ -299,8 +319,10 @@ __all__ = [
     "default_chao_realization_table",
     "drift_clade_rule_propensities",
     "enforce_tone_domain_invariants",
+    "evaluate_syllable_grammar_drift",
     "feature_distance",
     "feature_vector_distance",
+    "find_phonotactic_violations",
     "format_chao_tone",
     "get_feature_vector",
     "initialize_system_wide_tones",
@@ -309,6 +331,7 @@ __all__ = [
     "is_checked_syllable",
     "is_known_bipa_segment",
     "is_reduced_minor_presyllable",
+    "is_skeleton_licit_for_grammar",
     "is_valid_bipa_token",
     "local_max_targets_for_syllable",
     "lookup_by_features",
@@ -325,6 +348,7 @@ __all__ = [
     "sample_family_rule_propensities",
     "sample_next_sound_rule",
     "sample_proto_inventory",
+    "sample_standalone_stress_shift",
     "select_coda_tonogenesis_target_regime",
     "slot_syllable_map",
     "sonority_rank",

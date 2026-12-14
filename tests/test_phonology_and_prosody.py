@@ -1912,4 +1912,533 @@ def test_v02_s1_s2_s3_s4_s5_s6_m2_prosody_and_tone_invariants() -> None:
     assert tones_m2 == ()
 
 
+# ---------------------------------------------------------------------------
+# 9. v0.3 Marginal Loan Stratum, Syllable Grammar, Stress Shift & Rule Adaptation
+# ---------------------------------------------------------------------------
+
+
+def test_v03_marginal_loan_phoneme_stratum_and_tone_ctmc_preservation() -> None:
+    """v0.3: Marginal loan phonemes stay excluded from .size, promote cleanly, and survive tone CTMC ops."""
+    from conlang_cognate_generation.phonology.prosody import (
+        apply_tone_merger,
+        apply_tonoexodus,
+    )
+    from conlang_cognate_generation.schemas import (
+        AffixTonePolicy,
+        SandhiRegime,
+        ToneDomain,
+        ToneRegime,
+    )
+
+    # Core segments passed into marginal_* are automatically excluded; duplicates sorted cleanly.
+    inv = PhonemeInventory(
+        consonants=("p", "t", "k", "b", "d", "g", "m", "n", "s", "ʔ", "h", "l"),
+        vowels=("a", "i", "u", "e", "o"),
+        marginal_consonants=("f", "p", "x", "f"),
+        marginal_vowels=("y", "a", "ø"),
+    )
+    assert inv.size == 12 + 5
+    assert inv.consonants == ("b", "d", "g", "h", "k", "l", "m", "n", "p", "s", "t", "ʔ")
+    assert inv.vowels == ("a", "e", "i", "o", "u")
+    assert inv.marginal_consonants == ("f", "x")
+    assert inv.marginal_vowels == ("y", "ø")
+    assert inv.marginal_segments == ("f", "x", "y", "ø")
+    assert inv.marginal_segment_set == frozenset({"f", "x", "y", "ø"})
+    assert "f" not in inv.segment_set
+    assert "y" not in inv.segment_set
+    assert {"f", "x", "b"} <= set(inv.all_active_consonants)
+    assert {"y", "ø", "a"} <= set(inv.all_active_vowels)
+    assert inv.active_segment_set == (inv.segment_set | inv.marginal_segment_set)
+    assert inv.all_active_segments == tuple(sorted(inv.active_segment_set))
+
+    # Syllabicity & invalid-token enforcement on marginal strata.
+    with pytest.raises(ValueError, match="marginal consonant"):
+        PhonemeInventory(consonants=("p", "t"), vowels=("a",), marginal_consonants=("y",))
+    with pytest.raises(ValueError, match="marginal vowel"):
+        PhonemeInventory(consonants=("p", "t"), vowels=("a",), marginal_vowels=("f",))
+
+    # with_marginal_segments: add (skips core), remove, promote_to_core.
+    inv_added = inv.with_marginal_segments(add=("θ", "p", "œ"))
+    assert inv_added.size == inv.size
+    assert "θ" in inv_added.marginal_consonants
+    assert "œ" in inv_added.marginal_vowels
+    assert "p" not in inv_added.marginal_consonants
+
+    inv_removed = inv_added.with_marginal_segments(remove=("x", "œ"))
+    assert inv_removed.size == inv.size
+    assert "x" not in inv_removed.marginal_consonants
+    assert "œ" not in inv_removed.marginal_vowels
+    assert "p" in inv_removed.consonants
+
+    inv_promoted = inv_removed.with_marginal_segments(promote_to_core=("f", "y"))
+    assert inv_promoted.size == inv.size + 2
+    assert "f" in inv_promoted.consonant_set
+    assert "y" in inv_promoted.vowel_set
+    assert "f" not in inv_promoted.marginal_consonants
+    assert "y" not in inv_promoted.marginal_vowels
+    assert inv_promoted.marginal_consonants == ("θ",)
+    assert inv_promoted.marginal_vowels == ("ø",)
+
+    # with_updated_segments & with_tonal_state preserve remaining marginal segments.
+    inv_upd = inv_promoted.with_updated_segments(add=("v",), remove=("θ",))
+    assert "v" in inv_upd.consonants
+    assert inv_upd.marginal_consonants == ()
+    assert inv_upd.marginal_vowels == ("ø",)
+
+    inv_for_ctmc = inv_promoted
+    assert inv_for_ctmc.marginal_consonants == ("θ",)
+    assert inv_for_ctmc.marginal_vowels == ("ø",)
+
+    inv_tonal_state = inv_for_ctmc.with_tonal_state(
+        is_tonal=True,
+        tone_categories=("A", "B", "C", "D"),
+        tone_realization_map={"A": "³³", "B": "⁵⁵", "C": "²¹", "D": "⁴⁴"},
+        tone_regime=ToneRegime.COMPLEX,
+        tone_domain=ToneDomain.OMNISYLLABIC_CONTOUR,
+        affix_tone_policy=AffixTonePolicy.TONELESS,
+        sandhi_regime=SandhiRegime.RIGHT_DOMINANT,
+    )
+    assert inv_tonal_state.marginal_consonants == ("θ",)
+    assert inv_tonal_state.marginal_vowels == ("ø",)
+
+    # Full tone CTMC operator pipeline preserves marginal_consonants & marginal_vowels.
+    priors = load_bundled_priors()
+    p_cfg = ProsodyToneConfig(
+        initial_tonal=False,
+        tonogenesis_probability=0.95,
+        registrogenesis_probability=0.80,
+        stress_system="none",
+    )
+    forms = [
+        _make_word(("p", "a"), form_id="M1", concept_id="C1"),
+        _make_word(("t", "a", "ʔ"), form_id="M2", concept_id="C2"),
+        _make_word(("k", "a", "h"), form_id="M3", concept_id="C3"),
+        _make_word(("b", "a", "k"), form_id="M4", concept_id="C4"),
+    ]
+    rng = SeedHierarchy(303).generator("marg_ctmc")
+    res_s1 = apply_coda_tonogenesis(forms, inv_for_ctmc, p_cfg, priors=priors, rng=rng)
+    assert res_s1.inventory.marginal_consonants == ("θ",)
+    assert res_s1.inventory.marginal_vowels == ("ø",)
+
+    res_s2 = apply_onset_registrogenesis(res_s1.forms, res_s1.inventory, p_cfg, priors=priors, rng=rng)
+    assert res_s2.inventory.marginal_consonants == ("θ",)
+    assert res_s2.inventory.marginal_vowels == ("ø",)
+
+    res_drift = apply_tone_contour_drift(
+        res_s2.forms, res_s2.inventory, p_cfg, priors=priors, rng=rng, merge_probability=0.0
+    )
+    assert res_drift.inventory.marginal_consonants == ("θ",)
+    assert res_drift.inventory.marginal_vowels == ("ø",)
+
+    res_merge = apply_tone_merger(res_drift.forms, res_drift.inventory, p_cfg, rng=rng)
+    assert res_merge.inventory.marginal_consonants == ("θ",)
+    assert res_merge.inventory.marginal_vowels == ("ø",)
+
+    res_loss = apply_tonoexodus(res_merge.forms, res_merge.inventory, p_cfg, rng=rng)
+    assert res_loss.inventory.is_tonal is False
+    assert res_loss.inventory.marginal_consonants == ("θ",)
+    assert res_loss.inventory.marginal_vowels == ("ø",)
+
+
+def test_v03_syllable_grammar_limits_violations_stress_shift_and_drift() -> None:
+    """v0.3: SyllabificationGrammar.with_limits, skeleton/violation checks (+ domains), stress shift & drift."""
+    from conlang_cognate_generation.phonology import (
+        evaluate_syllable_grammar_drift,
+        find_phonotactic_violations,
+        is_skeleton_licit_for_grammar,
+        sample_standalone_stress_shift,
+    )
+    from conlang_cognate_generation.schemas import ToneDomain, ToneRegime
+
+    base_g = SyllabificationGrammar(max_onset=2, max_coda=2, allow_medial_liquid=True)
+    tight_g = base_g.with_limits(max_onset=1, max_coda=0)
+    assert tight_g.max_onset == 1
+    assert tight_g.max_coda == 0
+    assert tight_g.allow_medial_liquid is True
+    assert base_g.max_onset == 2 and base_g.max_coda == 2
+    with pytest.raises(ValueError):
+        base_g.with_limits(max_onset=-1)
+    with pytest.raises(ValueError):
+        base_g.with_limits(max_coda=-1)
+
+    # is_skeleton_licit_for_grammar across open-syllable (1,0), (1,1), and complex (2,2).
+    assert is_skeleton_licit_for_grammar("CVCV", tight_g) is True
+    assert is_skeleton_licit_for_grammar("CCVCV", tight_g) is False
+    assert is_skeleton_licit_for_grammar("CVC", tight_g) is False
+    assert is_skeleton_licit_for_grammar("CVCCV", tight_g) is False
+    assert is_skeleton_licit_for_grammar("", base_g) is False
+    assert is_skeleton_licit_for_grammar("CCC", base_g) is False
+    assert is_skeleton_licit_for_grammar("CVX", base_g) is False
+
+    g_11 = SyllabificationGrammar(max_onset=1, max_coda=1)
+    assert is_skeleton_licit_for_grammar("CVCCV", g_11) is True
+    assert is_skeleton_licit_for_grammar("CVCCCV", g_11) is False
+    assert is_skeleton_licit_for_grammar("CCVCC", base_g) is True
+
+    # find_phonotactic_violations: onset_cluster, coda_cluster, medial_cluster, and `+` domain isolation.
+    bad_onset = _make_word(("r", "p", "a"))  # bad falling sonority onset
+    v_ons = find_phonotactic_violations(bad_onset.slots, bad_onset.boundaries, base_g)
+    assert [v["kind"] for v in v_ons] == ["onset_cluster"]
+
+    # Word-initial #s+stop appendix is licit under max_onset >= 2, but rejected under max_onset == 1.
+    st_onset = _make_word(("s", "t", "a"))
+    assert find_phonotactic_violations(st_onset.slots, st_onset.boundaries, base_g) == []
+    assert [v["kind"] for v in find_phonotactic_violations(st_onset.slots, st_onset.boundaries, g_11)] == [
+        "onset_cluster"
+    ]
+
+    # Coda sonority violation (`a p r` rising in coda) and length violation.
+    bad_coda = _make_word(("a", "p", "r"))
+    v_cod = find_phonotactic_violations(bad_coda.slots, bad_coda.boundaries, base_g)
+    assert [v["kind"] for v in v_cod] == ["coda_cluster"]
+
+    # Medial cluster across transparent `-` vs opaque `+` boundary!
+    # `k a p t - s t a` with max_onset=1, max_coda=1 -> medial cluster `p t s t` (len 4 > 2) -> medial_cluster!
+    aff_med = _make_word(
+        ("k", "a", "p", "t", "s", "t", "a"),
+        boundaries=((3, "-"),),
+        morph_splits=((0, 4, "m_root", MorphRole.ROOT), (4, 7, "m_sfx", MorphRole.SUFFIX)),
+    )
+    v_med = find_phonotactic_violations(aff_med.slots, aff_med.boundaries, g_11)
+    assert any(v["kind"] == "medial_cluster" and v["excess_count"] == 2 for v in v_med)
+
+    # With opaque `+` compound boundary (`k a r t + p l a`) under max_onset=2, max_coda=2:
+    # domain 1 has coda `r t` (falling sonority, len 2 <= 2) and domain 2 has onset `p l` (rising, len 2 <= 2) -> ZERO violations!
+    cmp_ok = _make_word(
+        ("k", "a", "r", "t", "p", "l", "a"),
+        boundaries=((3, "+"),),
+        morph_splits=((0, 4, "m_s1", MorphRole.ROOT), (4, 7, "m_s2", MorphRole.COMPOUND_STEM)),
+    )
+    assert find_phonotactic_violations(cmp_ok.slots, cmp_ok.boundaries, base_g) == []
+
+    # sample_standalone_stress_shift: COMPLEX tone suppresses; ATONAL & SIMPLE sample Markov transitions != current_stress.
+    inv_complex = PhonemeInventory(
+        consonants=("p", "t", "k"),
+        vowels=("a", "i", "u"),
+        is_tonal=True,
+        tone_categories=("A", "B", "C"),
+        tone_realization_map={"A": "³³", "B": "⁵⁵", "C": "²¹"},
+        tone_regime=ToneRegime.COMPLEX,
+        tone_domain=ToneDomain.OMNISYLLABIC_CONTOUR,
+    )
+    inv_simple = PhonemeInventory(
+        consonants=("p", "t", "k"),
+        vowels=("a", "i", "u"),
+        is_tonal=True,
+        tone_categories=("H", "L"),
+        tone_realization_map={"H": "⁵", "L": "¹"},
+        tone_regime=ToneRegime.SIMPLE,
+        tone_domain=ToneDomain.SYLLABLE_PRIVATIVE,
+    )
+    inv_atonal = PhonemeInventory(consonants=("p", "t", "k"), vowels=("a", "i", "u"))
+
+    rng_ps = SeedHierarchy(901).generator("stress_shift_unit")
+    assert sample_standalone_stress_shift("penultimate", inv_complex, rng_ps) is None
+
+    for inv_active in (inv_atonal, inv_simple):
+        for cur in ("initial", "penultimate", "final", "weight_sensitive", "none"):
+            sampled = {sample_standalone_stress_shift(cur, inv_active, rng_ps) for _ in range(32)}
+            assert None not in sampled
+            assert cur not in sampled
+            assert sampled <= {"initial", "penultimate", "final", "weight_sensitive"}
+
+    # evaluate_syllable_grammar_drift: coda reduction (2 -> 1 -> 0) and syncope onset expansion (1 -> 2).
+    g_22 = SyllabificationGrammar(max_onset=2, max_coda=2)
+    simple_coda_forms = [
+        syllabify_word(_make_word(("p", "a", "t"), form_id=f"SC{i}"), grammar=g_22)
+        for i in range(10)
+    ]
+    drifted_21 = evaluate_syllable_grammar_drift(
+        simple_coda_forms, g_22, recent_coda_deletion=True
+    )
+    assert drifted_21 == SyllabificationGrammar(max_onset=2, max_coda=1)
+
+    # With 40 open CV syllables + 1 CVC syllable (1/41 < 0.03), max_coda=1 drifts to 0.
+    mostly_open = [
+        syllabify_word(_make_word(("p", "a"), form_id=f"CV{i}"), grammar=drifted_21)
+        for i in range(40)
+    ] + [syllabify_word(_make_word(("p", "a", "t"), form_id="ONE_CVC"), grammar=drifted_21)]
+    drifted_10 = evaluate_syllable_grammar_drift(
+        mostly_open, drifted_21, recent_coda_deletion=True
+    )
+    assert drifted_10 == SyllabificationGrammar(max_onset=2, max_coda=0)
+
+    # No drift when >= 3% closed syllables remain.
+    still_closed = [
+        syllabify_word(_make_word(("p", "a", "t"), form_id=f"CL{i}"), grammar=drifted_21)
+        for i in range(5)
+    ]
+    assert (
+        evaluate_syllable_grammar_drift(still_closed, drifted_21, recent_coda_deletion=True)
+        == drifted_21
+    )
+
+    # Vowel syncope creating CC cluster under max_onset=1 expands max_onset to 2.
+    syncopated = [syllabify_word(_make_word(("p", "r", "a"), form_id="SYN1"), grammar=g_11)]
+    expanded = evaluate_syllable_grammar_drift(syncopated, g_11, recent_vowel_syncope=True)
+    assert expanded == SyllabificationGrammar(max_onset=2, max_coda=1)
+
+
+def test_v03_adapt_rule_for_recipient_branch_marginal_coverage_and_phoible_cap() -> None:
+    """v0.3: adapt_rule_for_recipient_branch recomputes $CLASS_ID maps over marginal segments & enforces PHOIBLE caps."""
+    from conlang_cognate_generation.phonology.rules import adapt_rule_for_recipient_branch
+
+    cfg = SimulationConfig(
+        seed=55,
+        phonology=PhonologyConfig(
+            homeostasis_min_consonants=10,
+            homeostasis_min_vowels=3,
+            homeostasis_max_inventory=38,
+        ),
+    )
+    recip_inv = PhonemeInventory(
+        consonants=("p", "t", "k", "m", "n", "s", "l", "r", "j", "w", "h"),
+        vowels=("a", "i", "u", "e", "o"),
+        marginal_consonants=("f", "θ"),
+    )
+    assert recip_inv.size == 16
+
+    # 1. Rejects tone-CTMC rules.
+    tono_rule = ExecutableSoundRule(
+        rule_id="R_TONO",
+        rule_family=RuleFamily.PROSODY_TONOGENESIS,
+        operation=RuleOperation.TONOGENESIS_CODA,
+        target_predicate={"syllabic": "-", "consonantal": "-", "sonorant": "-"},
+        syllable_position="coda",
+    )
+    reg_rule = ExecutableSoundRule(
+        rule_id="R_REG",
+        rule_family=RuleFamily.PROSODY_TONOGENESIS,
+        operation=RuleOperation.REGISTROGENESIS_ONSET,
+        target_predicate=dict(STANDARD_NATURAL_CLASSES["VOICED_OBSTRUENT"]),
+        feature_delta={"voice": "-"},
+    )
+    assert adapt_rule_for_recipient_branch(tono_rule, recip_inv, cfg, new_rule_id="R_NEW_1") is None
+    assert adapt_rule_for_recipient_branch(reg_rule, recip_inv, cfg, new_rule_id="R_NEW_2") is None
+
+    # 2. Natural-class voiceless fricative voicing recomputes explicit_mapping over all_active_segments (incl. marginal f, θ!).
+    donor_fric_voicing = ExecutableSoundRule(
+        rule_id="R_FRIC_VCD",
+        rule_family=RuleFamily.LENITION,
+        operation=RuleOperation.SUBSTITUTE,
+        target_predicate={**STANDARD_NATURAL_CLASSES["FRICATIVE"], "voice": "-"},
+        feature_delta={"voice": "+"},
+        syllable_position="intervocalic",
+        explicit_mapping={"s": "z"},
+    )
+    adapted = adapt_rule_for_recipient_branch(
+        donor_fric_voicing,
+        recip_inv,
+        cfg,
+        new_rule_id="R_FRIC_ADAPTED",
+        lexical_words=(("a", "f", "a"), ("k", "a", "s", "a")),
+    )
+    assert adapted is not None
+    assert adapted.rule_id == "R_FRIC_ADAPTED"
+    assert donor_fric_voicing.explicit_mapping == {"s": "z"}  # source rule unmutated
+    assert adapted.explicit_mapping["s"] == "z"
+    assert adapted.explicit_mapping["f"] == "v"
+    assert adapted.explicit_mapping["θ"] == "ð"
+
+    # $CLASS_ID projection & compile_phoneme_classes_file cover marginal loan phonemes via all_active_segments.
+    class_fric_rule = ExecutableSoundRule(
+        rule_id="R_FRIC_CLS",
+        rule_family=RuleFamily.LENITION,
+        operation=RuleOperation.SUBSTITUTE,
+        target_predicate=dict(STANDARD_NATURAL_CLASSES["FRICATIVE"]),
+        feature_delta={"voice": "+"},
+    )
+    adapted_cls = adapt_rule_for_recipient_branch(
+        class_fric_rule,
+        recip_inv,
+        cfg,
+        new_rule_id="R_FRIC_CLS_ADAPTED",
+    )
+    assert adapted_cls is not None
+    assert {"s", "f", "θ"} <= set(adapted_cls.explicit_mapping)
+    tr_cls = to_chronological_rule_truth(
+        adapted_cls,
+        branch_id="N00->N01",
+        step_order=0,
+        time_from_root_ky=0.4,
+        inventory_segments=recip_inv.all_active_segments,
+    )
+    assert "FRICATIVE" in tr_cls.referenced_class_ids
+    pc_marg = compile_phoneme_classes_file("SYNTH_MARG_CLS", [tr_cls], [recip_inv])
+    pc_by_id = {c.class_id: set(c.members) for c in pc_marg.classes}
+    assert {"f", "θ"} <= pc_by_id["FRICATIVE"]
+    assert {"f", "θ"} <= pc_by_id["CONSONANT"]
+
+    # Rejects when lexical_words lack any matching target.
+    assert (
+        adapt_rule_for_recipient_branch(
+            donor_fric_voicing,
+            recip_inv,
+            cfg,
+            new_rule_id="R_NO_LEX_HIT",
+            lexical_words=(("p", "a", "t", "a"),),
+        )
+        is None
+    )
+
+    # 3. PHOIBLE upper-quantile cap:
+    # (a) size + n_novel > max_inv - 2 -> rejected
+    near_max_inv = PhonemeInventory(
+        consonants=(
+            "p", "t", "k", "b", "d", "g", "m", "n", "ŋ", "s",
+            "z", "ʃ", "ʒ", "x", "ɣ", "l", "r", "j", "w", "h",
+            "ʔ", "pʰ", "tʰ", "kʰ", "tʃ", "dʒ", "ɲ", "ʎ", "β", "ð",
+        ),
+        vowels=("a", "i", "u", "e", "o", "ə"),  # size = 36, max_inv - 2 = 36
+    )
+    assert near_max_inv.size == 36
+    assert (
+        adapt_rule_for_recipient_branch(
+            ExecutableSoundRule(
+                rule_id="R_NOVEL_1",
+                rule_family=RuleFamily.FORTITION,
+                operation=RuleOperation.EPENTHESIS,
+                target_predicate={"syllabic": "-"},
+                insert_symbol="q",
+            ),
+            near_max_inv,
+            cfg,
+            new_rule_id="R_CAP_A",
+        )
+        is None
+    )
+
+    # (b) Even with large homeostasis_max_inventory=65, size >= 33 and n_novel > 2 -> rejected!
+    large_cfg = SimulationConfig(
+        seed=56,
+        phonology=PhonologyConfig(homeostasis_max_inventory=65),
+    )
+    # Voiceless stops {p, t, k, pʰ, tʰ, kʰ} -> ejectives adds >= 3 novel outputs when ejectives absent!
+    ejective_rule = ExecutableSoundRule(
+        rule_id="R_NOVEL_3",
+        rule_family=RuleFamily.FORTITION,
+        operation=RuleOperation.SUBSTITUTE,
+        target_predicate=dict(STANDARD_NATURAL_CLASSES["VOICELESS_STOP"]),
+        feature_delta={"constricted_glottis": "+"},
+    )
+    assert (
+        adapt_rule_for_recipient_branch(
+            ejective_rule,
+            near_max_inv,
+            large_cfg,
+            new_rule_id="R_CAP_B",
+        )
+        is None
+    )
+
+    # (c) Unconditioned deletion checks native-core floor (marginal consonants don't pad core below min_c=10).
+    floor_inv = PhonemeInventory(
+        consonants=("p", "t", "k", "m", "n", "s", "l", "r", "j", "w"),  # exact min_c = 10
+        vowels=("a", "i", "u"),
+        marginal_consonants=("f", "θ", "x"),
+    )
+    uncond_del_p = ExecutableSoundRule(
+        rule_id="R_DEL_P",
+        rule_family=RuleFamily.DELETION_EPENTHESIS,
+        operation=RuleOperation.DELETE,
+        target_predicate={"syllabic": "-", "labial": "+", "continuant": "-", "sonorant": "-"},
+        target_symbols=("p",),
+        syllable_position="any",
+    )
+    assert (
+        adapt_rule_for_recipient_branch(uncond_del_p, floor_inv, cfg, new_rule_id="R_FLOOR")
+        is None
+    )
+
+
+def test_v03_remediation_m4_m5_m7_phonology_guards() -> None:
+    """v0.3 audit regressions: M4 native-core floor in adapt_rule_for_recipient_branch, M5 medial sonority split in find_phonotactic_violations, and M7 marginal preservation in sample_next_sound_rule."""
+    from conlang_cognate_generation.phonology.rules import adapt_rule_for_recipient_branch
+    from conlang_cognate_generation.phonology.syllable import find_phonotactic_violations
+
+    # --- M4: Unconditioned SUBSTITUTE floor must NOT be padded by marginal-only outputs ---
+    cfg_m4 = SimulationConfig(
+        seed=81,
+        phonology=PhonologyConfig(
+            homeostasis_min_consonants=8,
+            homeostasis_min_vowels=3,
+        ),
+    )
+    inv_m4 = PhonemeInventory(
+        consonants=("p", "t", "k", "m", "n", "s", "l", "r"),  # exact min_c = 8
+        vowels=("a", "i", "u"),
+        marginal_consonants=("θ",),
+    )
+    # p -> t collapses core consonants from 8 -> 7; marginal θ -> f must NOT pad core back to 8!
+    rule_m4 = ExecutableSoundRule(
+        rule_id="R_M4_SUBST",
+        rule_family=RuleFamily.LENITION,
+        operation=RuleOperation.SUBSTITUTE,
+        target_predicate={"syllabic": "-", "voice": "-"},
+        target_symbols=("p", "θ"),
+        explicit_mapping={"p": "t", "θ": "f"},
+        syllable_position="any",
+    )
+    assert (
+        adapt_rule_for_recipient_branch(rule_m4, inv_m4, cfg_m4, new_rule_id="R_M4_ADAPT")
+        is None
+    )
+
+    # --- M5: find_phonotactic_violations catches sonority-invalid medial clusters under max_coda=0 ---
+    gram_no_coda = SyllabificationGrammar(max_onset=2, max_coda=0, sonority_sequencing=True)
+    w_arpa = _make_word(("a", "r", "p", "a"), form_id="F_ARPA")
+    viols_arpa = find_phonotactic_violations(w_arpa.slots, w_arpa.boundaries, gram_no_coda)
+    assert len(viols_arpa) == 1
+    assert viols_arpa[0]["kind"] == "medial_cluster"
+    assert viols_arpa[0]["slot_indices"] == (1, 2)
+
+    # Valid rising medial onset (a p r a) under max_onset=2, max_coda=0 has 0 violations.
+    w_apra = _make_word(("a", "p", "r", "a"), form_id="F_APRA")
+    assert find_phonotactic_violations(w_apra.slots, w_apra.boundaries, gram_no_coda) == []
+
+    # Under max_coda=1, (a r . p a) has a licit coda+onset split -> 0 violations.
+    gram_coda1 = SyllabificationGrammar(max_onset=1, max_coda=1, sonority_sequencing=True)
+    assert find_phonotactic_violations(w_arpa.slots, w_arpa.boundaries, gram_coda1) == []
+
+    # --- M7: sample_next_sound_rule runs cleanly when inventory carries marginal segments ---
+    priors = load_bundled_priors()
+    cfg_m7 = SimulationConfig(seed=93)
+    inv_m7 = PhonemeInventory(
+        consonants=("p", "t", "k", "b", "d", "g", "m", "n", "s", "l", "r", "h"),
+        vowels=("a", "i", "u", "e", "o"),
+        marginal_consonants=("θ", "x"),
+        marginal_vowels=("y",),
+    )
+    forms_m7 = [
+        syllabify_word(_make_word(segs, form_id=f"F_M7_{i}", concept_id=f"CONCEPT_{i:03d}"))
+        for i, segs in enumerate(
+            [
+                ("p", "a", "t", "a"),
+                ("k", "i", "m", "u"),
+                ("b", "e", "d", "o"),
+                ("g", "a", "s", "i"),
+                ("n", "u", "l", "a"),
+                ("r", "o", "h", "e"),
+                ("θ", "a", "x", "y"),
+            ]
+        )
+    ]
+    rng_m7 = SeedHierarchy(93).generator("sound_change", subkey="m7")
+    props_m7 = sample_family_rule_propensities(cfg_m7, priors, rng_m7)
+    sampled = sample_next_sound_rule(
+        inv_m7,
+        forms_m7,
+        props_m7,
+        cfg_m7,
+        priors,
+        rng_m7,
+        rule_index=0,
+        branch_id="N00_to_N01",
+        grammar=SyllabificationGrammar(),
+    )
+    assert len(sampled) >= 1
+
+
+
+
 

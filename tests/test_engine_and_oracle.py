@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import time
+from typing import Any
 
 import pytest
 
@@ -2122,4 +2123,728 @@ def test_v02_s8_donor_recipient_causal_loan_floor_and_metadata_sync() -> None:
                 assert ev.details["is_cryptic"] == ((not is_ext) and (expected_age >= cryptic_thresh))
 
     assert total_loans_checked >= 5
+
+
+# ---------------------------------------------------------------------------
+# 7. v0.3 Macro Mechanisms, Dialect Linkage, Prosody/Grammar Drift & Oracle
+# ---------------------------------------------------------------------------
+
+
+def test_v03_sprachbund_areal_diffusion_and_post_split_dialect_linkage(tmp_path: Path) -> None:
+    """v0.3 #6 & #7: Non-sister Sprachbund areal diffusion & same-island post-split linkage without echo."""
+    cfg = SimulationConfig.from_preset(
+        PresetName.HIGH_CONTACT_SPRACHBUND,
+        family_id="SYNTH_V03_AREAL_LINK",
+        seed=404,
+        tree=TreeConfig(num_leaves=10, root_depth_ky=4.0),
+        lexicon=LexiconConfig(num_core_concepts=40, latent_pool_multiplier=2),
+        phonology=PhonologyConfig(
+            areal_phon_coupling_strength=0.90,
+            linkage_sharing_prob=0.65,
+            linkage_window_ky=0.65,
+            linkage_radius=4.5,
+            initial_max_onset=1,
+            initial_max_coda=2,
+        ),
+        borrowing=BorrowingConfig(
+            enabled=True,
+            lognormal_mu=1.5,
+            marginal_phoneme_import_prob=0.40,
+            marginal_phonologization_threshold=2,
+            wanderwort_relay_prob=0.50,
+        ),
+        noise=NoiseConfig.for_level(NoiseLevel.STERILE),
+        oracle=OracleConfig(enabled=True, compute_level_ii=False, compute_paradigm_comparison=False),
+    )
+    bundle = simulate_family(cfg)
+    edge_by_id = {e.branch_id: e for e in bundle.phylogeny.edges}
+    rule_by_bid_id = {(r.branch_id, r.rule_id): r for r in bundle.branch_rules.rules}
+    sound_ev_by_bid_rid = {
+        (ev.branch_id, ev.rule_id): ev
+        for ev in bundle.events.events
+        if ev.event_kind == "sound_change" and ev.rule_id is not None
+    }
+
+    # #6 Sprachbund areal diffusion: strictly non-sister source within 0.60 ky lag & event sync.
+    areal_rules = [r for r in bundle.branch_rules.rules if r.areal_source_branch_id is not None]
+    assert len(areal_rules) >= 1, "Expected >= 1 Sprachbund areal diffused rule"
+    for r in areal_rules:
+        src_bid = r.areal_source_branch_id
+        src_rid = r.areal_source_rule_id
+        assert src_bid is not None and src_rid is not None
+        assert src_bid != r.branch_id
+        assert edge_by_id[src_bid].parent_id != edge_by_id[r.branch_id].parent_id, (
+            f"Sprachbund source {src_bid} is sister to recipient {r.branch_id}"
+        )
+        src_rule = rule_by_bid_id[(src_bid, src_rid)]
+        assert src_rule.time_from_root_ky < r.time_from_root_ky
+        assert (r.time_from_root_ky - src_rule.time_from_root_ky) <= 0.60 + 1e-6
+        ev = sound_ev_by_bid_rid[(r.branch_id, r.rule_id)]
+        assert ev.details.get("areal_source_branch_id") == src_bid
+        assert ev.details.get("areal_source_rule_id") == src_rid
+
+    # #7 Post-split dialect linkage: shared sister within linkage_window_ky & same island, zero echo.
+    lnk_rules = [r for r in bundle.branch_rules.rules if r.linkage_group_id is not None]
+    assert len(lnk_rules) >= 2, "Expected >= 1 linkage group (origin + recipient sister)"
+    groups: dict[str, list] = {}
+    for r in lnk_rules:
+        assert r.linkage_group_id is not None and r.linkage_origin_branch_id is not None
+        groups.setdefault(r.linkage_group_id, []).append(r)
+
+    lnk_win = float(cfg.phonology.linkage_window_ky)
+    for grp_id, members in groups.items():
+        origin_bid = members[0].linkage_origin_branch_id
+        assert origin_bid is not None
+        assert all(m.linkage_origin_branch_id == origin_bid for m in members)
+        # No infinite echo: each branch participates at most once in a given linkage group.
+        member_bids = [m.branch_id for m in members]
+        assert len(member_bids) == len(set(member_bids)), f"Echo duplicate in {grp_id}: {member_bids}"
+        assert origin_bid in member_bids
+        recip_members = [m for m in members if m.branch_id != origin_bid]
+        assert len(recip_members) >= 1
+        origin_edge = edge_by_id[origin_bid]
+        origin_island = bundle.geography.branch(origin_bid).island_group_id
+        for rm in recip_members:
+            rec_edge = edge_by_id[rm.branch_id]
+            assert rec_edge.parent_id == origin_edge.parent_id
+            assert bundle.geography.branch(rm.branch_id).island_group_id == origin_island
+            assert 0.0 < (rm.time_from_root_ky - rec_edge.t_start_ky) <= lnk_win + 1e-5
+            ev = sound_ev_by_bid_rid[(rm.branch_id, rm.rule_id)]
+            assert ev.details.get("linkage_group_id") == grp_id
+            assert ev.details.get("linkage_origin_branch_id") == origin_bid
+
+    exported = export_simulation_bundle(bundle, tmp_path)
+    assert exported.validation_report.ok, f"Validation errors: {exported.validation_report.errors}"
+
+
+def test_v03_prosody_shift_grammar_drift_and_oracle_counterfactual_parity() -> None:
+    """v0.3 #3: End-to-end prosody_shift/grammar drift + synthetic _ProsodyShiftStep Oracle replay & Level I parity."""
+    from conlang_cognate_generation.phonology.syllable import SyllabificationGrammar
+
+    # Part A: End-to-end simulation emits standalone stress shifts & grammar drift, populates truth dicts,
+    # and achieves 100% _CascadeEngine.replay_branch parity across prosody_shift branches.
+    cfg_e2e = SimulationConfig.from_preset(
+        PresetName.STANDARD,
+        family_id="SYNTH_V03_PROSODY_E2E",
+        seed=404,
+        tree=TreeConfig(num_leaves=8, root_depth_ky=4.0),
+        lexicon=LexiconConfig(num_core_concepts=35, latent_pool_multiplier=2),
+        phonology=PhonologyConfig(initial_max_onset=1, initial_max_coda=2, rule_rate_per_ky=4.0),
+        prosody_tone=ProsodyToneConfig(standalone_stress_shift_rate_per_ky=0.55),
+        borrowing=BorrowingConfig(enabled=False),
+        noise=NoiseConfig.for_level(NoiseLevel.STERILE),
+        oracle=OracleConfig(enabled=False),
+    )
+    bundle = simulate_family(cfg_e2e)
+    all_nids = {n.node_id for n in bundle.phylogeny.nodes}
+    assert set(bundle.proto_lexicons.node_stress_systems) == all_nids
+    assert set(bundle.proto_lexicons.node_syllable_grammars) == all_nids
+    assert bundle.proto_lexicons.node_syllable_grammars[bundle.phylogeny.root_id] == {
+        "max_onset": 1,
+        "max_coda": 2,
+    }
+    ps_events = [e for e in bundle.events.events if e.event_kind == "prosody_shift"]
+    assert len(ps_events) >= 1, "Expected standalone prosody_shift events"
+    assert any(e.details.get("reason") == "standalone_stress_shift" for e in ps_events)
+    for nid, gdict in bundle.proto_lexicons.node_syllable_grammars.items():
+        assert set(gdict) == {"max_onset", "max_coda"}
+        assert gdict["max_onset"] >= 1 and gdict["max_coda"] >= 0
+
+    engine_e2e = _CascadeEngine(
+        phylogeny=bundle.phylogeny,
+        prosody_cfg=cfg_e2e.prosody_tone,
+        executable_rules_by_branch=bundle.executable_rules_by_branch,
+        node_inventories=bundle.node_inventories,
+        proto_lexicons=bundle.proto_lexicons,
+        events=bundle.events,
+        initial_grammar=SyllabificationGrammar(max_onset=1, max_coda=2),
+    )
+    non_regular: set[tuple[str, str]] = set()
+    for ev in bundle.events.events:
+        if ev.event_kind in ("semantic_shift", "borrowing", "morphology", "noise"):
+            for cid in ev.affected_concept_ids:
+                non_regular.add((ev.branch_id, cid))
+    ps_branches = {e.branch_id for e in ps_events}
+    checked_ps = 0
+    for edge in bundle.phylogeny.edges:
+        for cid, p_forms in bundle.node_forms_by_node[edge.parent_id].items():
+            if (edge.branch_id, cid) in non_regular:
+                continue
+            pf = p_forms[0]
+            cf = bundle.node_forms_by_node[edge.child_id][cid][0]
+            if pf.etymon_id != cf.etymon_id:
+                continue
+            replayed = engine_e2e.replay_branch(edge.branch_id, pf)
+            assert replayed.serialize_tokens() == cf.serialize_tokens()
+            if edge.branch_id in ps_branches:
+                checked_ps += 1
+    assert checked_ps >= 10
+
+    # Part B: Synthetic order-sensitive mid-branch _ProsodyShiftStep + Level I counterfactual parity.
+    # N00 starts at (stress="initial", max_onset=1, max_coda=2):
+    #   *papreta -> [p a p] (stressed) . [r e] . [t a] -> middle `p` is CODA!
+    # On N00->N01:
+    #   step 0: prosody_shift (stress="initial"->"penultimate", max_onset=1->2, max_coda=2->0)
+    #     -> resyllabifies to [p a] . [p r e (stressed)] . [t a] -> middle `p` moves into ONSET & `e` becomes STRESSED!
+    #   step 1: onset p > b -> voices BOTH onset `p`s -> `b a b r e t a`!
+    # On N01->L01 & N01->L02:
+    #   stressed vowel merger {e, eː} > i -> `b a b r i t a` (Level I at N01 MUST find {e, eː} fiber -> UNDERDETERMINED!).
+    phylo = _make_four_leaf_phylogeny()
+    g_12 = SyllabificationGrammar(max_onset=1, max_coda=2)
+    g_20 = SyllabificationGrammar(max_onset=2, max_coda=0)
+    p_init = ProsodyToneConfig(stress_system="initial")
+    p_pen = ProsodyToneConfig(stress_system="penultimate")
+    cfg_syn = SimulationConfig(
+        family_id="SYNTH_V03_PS_ORACLE",
+        seed=88,
+        tree=TreeConfig(num_leaves=4, root_depth_ky=2.5),
+        phonology=PhonologyConfig(initial_max_onset=1, initial_max_coda=2),
+        prosody_tone=p_init,
+        lexicon=LexiconConfig(num_core_concepts=10, latent_pool_multiplier=1),
+        noise=NoiseConfig.for_level(NoiseLevel.STERILE),
+        oracle=OracleConfig(enabled=True, compute_level_ii=False, compute_paradigm_comparison=False),
+    )
+
+    n00_c1 = syllabify_word(
+        _make_word_form(
+            form_id="F_N00_C1",
+            variety_id="N00",
+            concept_id="CONCEPT_001",
+            etymon_id="ETY_001",
+            segments=("p", "a", "p", "r", "e", "t", "a"),
+        ),
+        grammar=g_12,
+        stress_system="initial",
+    )
+    n00_c2 = syllabify_word(
+        _make_word_form(
+            form_id="F_N00_C2",
+            variety_id="N00",
+            concept_id="CONCEPT_002",
+            etymon_id="ETY_002",
+            segments=("p", "a", "k", "eː", "t", "a"),
+        ),
+        grammar=g_12,
+        stress_system="initial",
+    )
+    assert n00_c1.syllables[0].coda_slot_ids == ("S_F_N00_C1_2",)
+    assert n00_c1.syllables[0].stressed is True
+
+    r_onset_p_to_b = ExecutableSoundRule(
+        rule_id="R_ONS_P_B",
+        rule_family=RuleFamily.LENITION,
+        operation=RuleOperation.SUBSTITUTE,
+        target_predicate={"syllabic": "-", "labial": "+", "voice": "-", "continuant": "-", "sonorant": "-"},
+        target_symbols=("p",),
+        explicit_mapping={"p": "b"},
+        syllable_position="onset",
+    )
+    r_stressed_e_merge = ExecutableSoundRule(
+        rule_id="R_STR_E_I",
+        rule_family=RuleFamily.VOWEL_SHIFT,
+        operation=RuleOperation.SUBSTITUTE,
+        target_predicate={"syllabic": "+", "back": "-", "high": "-", "low": "-"},
+        target_symbols=("e", "eː"),
+        explicit_mapping={"e": "i", "eː": "i"},
+        syllable_position="stressed",
+    )
+
+    # Apply N00->N01 truth: prosody_shift (step 0) then onset p>b (step 1).
+    n01_c1_shifted = syllabify_word(
+        n00_c1.model_copy(update={"form_id": "F_N01_C1", "variety_id": "N01"}),
+        grammar=g_20,
+        stress_system="penultimate",
+    )
+    n01_c2_shifted = syllabify_word(
+        n00_c2.model_copy(update={"form_id": "F_N01_C2", "variety_id": "N01"}),
+        grammar=g_20,
+        stress_system="penultimate",
+    )
+    n01_c1, _, _ = apply_rule_to_form(n01_c1_shifted, r_onset_p_to_b, grammar=g_20, prosody_cfg=p_pen)
+    n01_c2, _, _ = apply_rule_to_form(n01_c2_shifted, r_onset_p_to_b, grammar=g_20, prosody_cfg=p_pen)
+    assert n01_c1.serialize_tokens() == ("b", "a", "b", "r", "e", "t", "a")
+    assert n01_c1.syllables[1].stressed is True
+
+    def _apply_n01_leaf(f: WordForm, lid: str) -> WordForm:
+        cur = f.model_copy(update={"form_id": f"F_{lid}_{f.concept_id}", "variety_id": lid})
+        out, _, _ = apply_rule_to_form(cur, r_stressed_e_merge, grammar=g_20, prosody_cfg=p_pen)
+        return out
+
+    node_forms: dict[str, dict[str, WordForm]] = {
+        "N00": {"CONCEPT_001": n00_c1, "CONCEPT_002": n00_c2},
+        "N01": {"CONCEPT_001": n01_c1, "CONCEPT_002": n01_c2},
+        "N02": {
+            "CONCEPT_001": n00_c1.model_copy(update={"form_id": "F_N02_C1", "variety_id": "N02"}),
+            "CONCEPT_002": n00_c2.model_copy(update={"form_id": "F_N02_C2", "variety_id": "N02"}),
+        },
+        "L01": {cid: _apply_n01_leaf(f, "L01") for cid, f in (("CONCEPT_001", n01_c1), ("CONCEPT_002", n01_c2))},
+        "L02": {cid: _apply_n01_leaf(f, "L02") for cid, f in (("CONCEPT_001", n01_c1), ("CONCEPT_002", n01_c2))},
+        "L03": {
+            "CONCEPT_001": n00_c1.model_copy(update={"form_id": "F_L03_C1", "variety_id": "L03"}),
+            "CONCEPT_002": n00_c2.model_copy(update={"form_id": "F_L03_C2", "variety_id": "L03"}),
+        },
+        "L04": {
+            "CONCEPT_001": n00_c1.model_copy(update={"form_id": "F_L04_C1", "variety_id": "L04"}),
+            "CONCEPT_002": n00_c2.model_copy(update={"form_id": "F_L04_C2", "variety_id": "L04"}),
+        },
+    }
+    assert node_forms["L01"]["CONCEPT_001"].serialize_tokens() == ("b", "a", "b", "r", "i", "t", "a")
+
+    inv_all = PhonemeInventory(
+        consonants=("p", "t", "k", "b", "r"),
+        vowels=("a", "e", "eː", "i"),
+    )
+    node_invs = {nid: inv_all for nid in node_forms}
+    rules_by_branch = {
+        "N00->N01": (r_onset_p_to_b,),
+        "N00->N02": (),
+        "N01->L01": (r_stressed_e_merge,),
+        "N01->L02": (r_stressed_e_merge,),
+        "N02->L03": (),
+        "N02->L04": (),
+    }
+    events_ps = EventsTruthFile(
+        family_id=cfg_syn.family_id,
+        events=(
+            SimulationEventTruth(
+                event_id="EVT_PS_N01",
+                branch_id="N00->N01",
+                step_order=0,
+                time_from_root_ky=0.3,
+                event_kind="prosody_shift",
+                details={
+                    "reason": "standalone_stress_shift",
+                    "previous_stress_system": "initial",
+                    "reanalyzed_stress_system": "penultimate",
+                    "previous_max_onset": 1,
+                    "max_onset": 2,
+                    "previous_max_coda": 2,
+                    "max_coda": 0,
+                },
+            ),
+            SimulationEventTruth(
+                event_id="EVT_SC_N01",
+                branch_id="N00->N01",
+                step_order=1,
+                time_from_root_ky=0.6,
+                event_kind="sound_change",
+                rule_id="R_ONS_P_B",
+            ),
+        ),
+    )
+    proto_ps = ProtoLexiconTruthFile(
+        family_id=cfg_syn.family_id,
+        dataset_id=cfg_syn.family_id,
+        root_node_id="N00",
+        newick=phylo.to_newick(),
+        proto_forms=tuple(
+            build_proto_form_truth(node_forms[nid][cid])
+            for nid in phylo.internal_node_ids
+            for cid in sorted(node_forms[nid])
+        ),
+        node_inventories={nid: inv_all.all_segments for nid in node_forms},
+        node_stress_systems={
+            "N00": "initial",
+            "N01": "penultimate",
+            "N02": "initial",
+            "L01": "penultimate",
+            "L02": "penultimate",
+            "L03": "initial",
+            "L04": "initial",
+        },
+        node_syllable_grammars={
+            "N00": {"max_onset": 1, "max_coda": 2},
+            "N01": {"max_onset": 2, "max_coda": 0},
+            "N02": {"max_onset": 1, "max_coda": 2},
+            "L01": {"max_onset": 2, "max_coda": 0},
+            "L02": {"max_onset": 2, "max_coda": 0},
+            "L03": {"max_onset": 1, "max_coda": 2},
+            "L04": {"max_onset": 1, "max_coda": 2},
+        },
+    )
+
+    eng_ps = _CascadeEngine(
+        phylogeny=phylo,
+        prosody_cfg=p_init,
+        executable_rules_by_branch=rules_by_branch,
+        node_inventories=node_invs,
+        proto_lexicons=proto_ps,
+        events=events_ps,
+        initial_grammar=g_12,
+    )
+    assert eng_ps.node_stress_systems["N01"] == "penultimate"
+    assert eng_ps.node_stress_systems["L01"] == "penultimate"
+    assert eng_ps.node_grammars["N01"] == g_20
+    assert eng_ps.node_grammars["L01"] == g_20
+
+    re_n01 = eng_ps.replay_branch("N00->N01", n00_c1)
+    assert re_n01.serialize_tokens() == ("b", "a", "b", "r", "e", "t", "a")
+    re_l01 = eng_ps.replay_branch("N01->L01", re_n01)
+    assert re_l01.serialize_tokens() == ("b", "a", "b", "r", "i", "t", "a")
+
+    oracle_ps, _ = compute_identifiability_oracle(
+        config=cfg_syn,
+        phylogeny=phylo,
+        leaf_forms=[node_forms[lid][cid] for lid in phylo.leaf_ids for cid in sorted(node_forms[lid])],
+        proto_lexicons=proto_ps,
+        branch_rules=BranchRulesTruthFile(
+            family_id=cfg_syn.family_id,
+            rules=(
+                to_chronological_rule_truth(r_onset_p_to_b, branch_id="N00->N01", step_order=1, time_from_root_ky=0.6),
+                to_chronological_rule_truth(r_stressed_e_merge, branch_id="N01->L01", step_order=0, time_from_root_ky=1.5, caused_merger=True),
+                to_chronological_rule_truth(r_stressed_e_merge, branch_id="N01->L02", step_order=0, time_from_root_ky=1.5, caused_merger=True),
+            ),
+        ),
+        events=events_ps,
+        paradigms=ParadigmTableTruth(family_id=cfg_syn.family_id, morphology_profile=MorphologyProfile.ISOLATING),
+        executable_rules_by_branch=rules_by_branch,
+        node_inventories=node_invs,
+    )
+    rec_n01 = next(r for r in oracle_ps.records if r.node_id == "N01" and r.concept_id == "CONCEPT_001")
+    l1_n01 = next(
+        v
+        for v in rec_n01.level_i_by_view
+        if v.regime is EvaluationRegime.BLIND_SUBTREE_ONLY and v.view is EvaluationView.RAW_TOKENS
+    )
+    assert l1_n01.recommended_validity is TargetValidity.UNDERDETERMINED
+    assert {"e", "eː"} <= set(l1_n01.slot_results[4].fiber_candidates)
+
+
+def test_v03_mechanisms_1_2_4_5_8_and_zero_noise_inventory_leak_invariance(tmp_path: Path) -> None:
+    """v0.3 #1, #2, #4, #5, #8 end-to-end integration + STERILE/LIGHT_DEFAULT/FIELDWORK_NOISY inventory invariance."""
+    # 1. Mechanism #1: multi-class InflectionalParadigm.class_id, class migration & contagion.
+    cfg_fus = SimulationConfig.from_preset(
+        PresetName.FUSIONAL_PARADIGMATIC,
+        family_id="SYNTH_V03_MULTICLASS",
+        seed=303,
+        tree=TreeConfig(num_leaves=6, root_depth_ky=3.5),
+        lexicon=LexiconConfig(num_core_concepts=30, latent_pool_multiplier=2),
+        noise=NoiseConfig.for_level(NoiseLevel.STERILE),
+        oracle=OracleConfig(enabled=True, compute_level_ii=False, compute_paradigm_comparison=True),
+    )
+    b_fus = simulate_family(cfg_fus)
+    assert {"cls_major", "cls_minor", "cls_archaic"} <= {p.class_id for p in b_fus.leaf_paradigms}
+    assert any(
+        e.event_kind == "morphology" and int(e.details.get("class_migrations_count", 0) or 0) > 0
+        for e in b_fus.events.events
+    )
+    assert any(
+        edge.note is not None and "class_migration:" in edge.note
+        for edge in b_fus.derivation_traces.edges
+    )
+    assert b_fus.oracle is not None and any(r.paradigm_comparison is not None for r in b_fus.oracle.records)
+    exp_fus = export_simulation_bundle(b_fus, tmp_path)
+    assert exp_fus.cldf_result.has_paradigms_table is True
+    assert exp_fus.validation_report.ok
+
+    # 2. Mechanisms #4 (Wanderwoerter), #5 (grammaticalized clade affixes), #8 (core colexification shifts).
+    cfg_hc = SimulationConfig.from_preset(
+        PresetName.HIGH_CONTACT_SPRACHBUND,
+        family_id="SYNTH_V03_MECH458",
+        seed=404,
+        tree=TreeConfig(num_leaves=10, root_depth_ky=4.0),
+        lexicon=LexiconConfig(num_core_concepts=40, latent_pool_multiplier=2),
+        phonology=PhonologyConfig(areal_phon_coupling_strength=0.90, linkage_sharing_prob=0.65),
+        borrowing=BorrowingConfig(
+            enabled=True,
+            lognormal_mu=1.5,
+            marginal_phoneme_import_prob=0.40,
+            marginal_phonologization_threshold=2,
+            wanderwort_relay_prob=0.50,
+        ),
+        noise=NoiseConfig.for_level(NoiseLevel.STERILE),
+        oracle=OracleConfig(enabled=False),
+    )
+    b_hc = simulate_family(cfg_hc)
+    ww_events = [
+        e for e in b_hc.events.events
+        if e.event_kind == "borrowing" and e.details.get("wanderwort_chain_id") is not None
+    ]
+    assert any(int(e.details.get("wanderwort_hop", 0) or 0) >= 1 for e in ww_events)
+    # Zero loan clobbering across direct AND Wanderwort-relayed loans.
+    borrowed_times: dict[tuple[str, str], float] = {}
+    for ev in b_hc.events.events:
+        if ev.event_kind == "borrowing":
+            for cid in ev.affected_concept_ids:
+                key = (ev.branch_id, cid)
+                borrowed_times[key] = min(borrowed_times.get(key, float("inf")), ev.time_from_root_ky)
+    for ev in b_hc.events.events:
+        if ev.event_kind == "semantic_shift":
+            for cid in ev.affected_concept_ids:
+                key = (ev.branch_id, cid)
+                if key in borrowed_times:
+                    assert ev.time_from_root_ky < borrowed_times[key]
+
+    gram_events = [
+        e for e in b_hc.events.events
+        if e.event_kind == "morphology" and e.details.get("grammaticalized") is True
+    ]
+    assert len(gram_events) >= 1
+    assert all(
+        isinstance(e.details.get("grammaticalized_from_etymon_id"), str)
+        and isinstance(e.details.get("grammaticalized_from_concept_id"), str)
+        and isinstance(e.details.get("grammaticalized_source_form"), str)
+        for e in gram_events
+    )
+    assert any(
+        edge.note is not None and ":gram_from=" in edge.note
+        for edge in b_hc.derivation_traces.edges
+    )
+
+    colex_events = [
+        e for e in b_hc.events.events
+        if e.event_kind == "semantic_shift" and e.details.get("mechanism") == "core_colex_shift"
+    ]
+    assert len(colex_events) >= 1
+    assert any(
+        edge.note is not None and "core_colex_shift:" in edge.note
+        for edge in b_hc.derivation_traces.edges
+    )
+
+    # 3. Mechanism #2 (marginal loan phoneme $CLASS_ID coverage + K-threshold promotion)
+    #    & Zero noise-leak invariance across STERILE vs LIGHT_DEFAULT vs FIELDWORK_NOISY.
+    cfg_marg_k2 = SimulationConfig.from_preset(
+        PresetName.HIGH_CONTACT_SPRACHBUND,
+        family_id="SYNTH_V03_MARG_INV",
+        seed=707,
+        tree=TreeConfig(num_leaves=8, root_depth_ky=4.0),
+        lexicon=LexiconConfig(num_core_concepts=40, latent_pool_multiplier=2),
+        borrowing=BorrowingConfig(
+            enabled=True,
+            lognormal_mu=1.8,
+            external_substrate_rate_per_100_ky=3.0,
+            marginal_phoneme_import_prob=0.80,
+            marginal_phonologization_threshold=2,
+            wanderwort_relay_prob=0.50,
+        ),
+        noise=NoiseConfig.for_level(NoiseLevel.STERILE),
+        oracle=OracleConfig(enabled=False),
+    )
+    cfg_marg_k15 = cfg_marg_k2.model_copy(
+        update={"borrowing": cfg_marg_k2.borrowing.model_copy(update={"marginal_phonologization_threshold": 15})}
+    )
+    b_k2 = simulate_family(cfg_marg_k2)
+    b_k15 = simulate_family(cfg_marg_k15)
+
+    # K=15 keeps unpromoted marginal segments in node_marginal_inventories AND covers them in phoneme_classes.
+    assert len(b_k15.proto_lexicons.node_marginal_inventories) >= 1
+    pc_members = {m for c in b_k15.phoneme_classes.classes for m in c.members}
+    all_core_k15 = {s for segs in b_k15.proto_lexicons.node_inventories.values() for s in segs}
+    all_marg_k15 = {s for segs in b_k15.proto_lexicons.node_marginal_inventories.values() for s in segs}
+    assert all_marg_k15 <= pc_members
+    unpromoted_only = all_marg_k15 - all_core_k15
+    if unpromoted_only:
+        assert unpromoted_only <= pc_members
+
+    # K=2 promotes marginal segments attested in >= 2 clean forms into core node_inventories.
+    promoted_nodes = [
+        nid for nid in sorted(b_k2.node_inventories)
+        if set(b_k2.proto_lexicons.node_inventories[nid]) > set(b_k15.proto_lexicons.node_inventories[nid])
+        and set(b_k15.proto_lexicons.node_marginal_inventories.get(nid, ())) > set(b_k2.proto_lexicons.node_marginal_inventories.get(nid, ()))
+    ]
+    assert len(promoted_nodes) >= 1, "Expected K=2 threshold to promote >= 1 marginal segment to core"
+
+    # Zero noise-leak invariance across STERILE vs LIGHT_DEFAULT vs FIELDWORK_NOISY.
+    b_light = simulate_family(
+        cfg_marg_k2.model_copy(update={"noise": NoiseConfig.for_level(NoiseLevel.LIGHT_DEFAULT)})
+    )
+    b_noisy = simulate_family(
+        cfg_marg_k2.model_copy(update={"noise": NoiseConfig.for_level(NoiseLevel.FIELDWORK_NOISY)})
+    )
+    n_sterile_noise = sum(1 for f in b_k2.leaf_forms if f.has_noise)
+    n_light_noise = sum(1 for f in b_light.leaf_forms if f.has_noise)
+    n_noisy_noise = sum(1 for f in b_noisy.leaf_forms if f.has_noise)
+    assert n_sterile_noise == 0 < n_light_noise < n_noisy_noise
+    assert b_k2.proto_lexicons.node_inventories == b_light.proto_lexicons.node_inventories
+    assert b_k2.proto_lexicons.node_inventories == b_noisy.proto_lexicons.node_inventories
+    assert b_k2.proto_lexicons.node_marginal_inventories == b_light.proto_lexicons.node_marginal_inventories
+    assert b_k2.proto_lexicons.node_marginal_inventories == b_noisy.proto_lexicons.node_marginal_inventories
+    for nid in b_k2.node_inventories:
+        assert (
+            b_k2.node_inventories[nid].all_active_segments
+            == b_light.node_inventories[nid].all_active_segments
+            == b_noisy.node_inventories[nid].all_active_segments
+        )
+
+
+def test_v03_remediation_b1a_b1b_s2_s4_m3_m6_integration() -> None:
+    """v0.3 audit regressions: B1a/B1b CRN isolation & Oracle Level II purity, S2 live snapshot & anti-double-loan, S4 borrowed-source colex guard, M3 Sprachbund 2-hop guard, and M6 clean-form inventory hygiene."""
+
+    def _cfg(
+        preset: PresetName,
+        seed: int,
+        n_core: int,
+        *,
+        noise_level: NoiseLevel | None = None,
+        oracle_enabled: bool = False,
+    ) -> SimulationConfig:
+        base = SimulationConfig.from_preset(preset, seed=seed)
+        upd: dict[str, Any] = {
+            "lexicon": base.lexicon.model_copy(update={"num_core_concepts": n_core}),
+            "oracle": base.oracle.model_copy(update={"enabled": oracle_enabled}),
+        }
+        if noise_level is not None:
+            upd["noise"] = base.noise.model_copy(update={"level": noise_level})
+        return base.model_copy(update=upd)
+
+    def _assert_clean_concept_crn_invariance(preset: PresetName, seed: int, n_core: int) -> None:
+        r_s = simulate_family(
+            _cfg(preset, seed, n_core, noise_level=NoiseLevel.STERILE, oracle_enabled=False)
+        )
+        r_l = simulate_family(
+            _cfg(preset, seed, n_core, noise_level=NoiseLevel.LIGHT_DEFAULT, oracle_enabled=True)
+        )
+        assert r_l.oracle is not None
+
+        s_forms: dict[tuple[str, str], list[WordForm]] = {}
+        for f in r_s.leaf_forms:
+            s_forms.setdefault((f.concept_id, f.variety_id), []).append(f)
+        l_forms: dict[tuple[str, str], list[WordForm]] = {}
+        for f in r_l.leaf_forms:
+            l_forms.setdefault((f.concept_id, f.variety_id), []).append(f)
+        s_pars = {(p.concept_id, p.variety_id): p for p in r_s.leaf_paradigms}
+        l_pars = {(p.concept_id, p.variety_id): p for p in r_l.leaf_paradigms}
+        cids = sorted({f.concept_id for f in r_s.leaf_forms})
+        lids = sorted({f.variety_id for f in r_s.leaf_forms})
+
+        clean_cids: set[str] = set()
+        for cid in cids:
+            noisy_anywhere = False
+            for lid in lids:
+                if any(f.has_noise for f in l_forms[(cid, lid)]):
+                    noisy_anywhere = True
+                    break
+                p = l_pars.get((cid, lid))
+                if p is not None and any(c.form.has_noise for c in p.cells):
+                    noisy_anywhere = True
+                    break
+            if not noisy_anywhere:
+                clean_cids.add(cid)
+
+        assert len(clean_cids) >= 1
+        for cid in sorted(clean_cids):
+            for lid in lids:
+                fs_list = s_forms[(cid, lid)]
+                fl_list = l_forms[(cid, lid)]
+                assert [f.serialize_tokens() for f in fs_list] == [
+                    f.serialize_tokens() for f in fl_list
+                ], (
+                    f"B1 CRN leak on {preset.value} seed={seed} {cid}@{lid}: "
+                    f"{[f.serialize_tokens() for f in fs_list]} vs "
+                    f"{[f.serialize_tokens() for f in fl_list]}"
+                )
+                assert [f.etymon_id for f in fs_list] == [f.etymon_id for f in fl_list]
+                ps = s_pars.get((cid, lid))
+                pl = l_pars.get((cid, lid))
+                assert (ps.class_id if ps else None) == (pl.class_id if pl else None)
+
+        lump_err_cids = {
+            f.concept_id
+            for f in r_l.leaf_forms
+            if any(fid == f.form_id for fid, _ in r_l.cognate_overrides)
+        }
+        for rec in r_l.oracle.records:
+            if rec.concept_id in clean_cids and rec.concept_id not in lump_err_cids:
+                for l2 in rec.level_ii_by_view:
+                    if l2.noise_ablation_delta_ned is not None:
+                        assert abs(l2.noise_ablation_delta_ned) <= 1e-9, (
+                            f"B1 Oracle Level II corruption on {preset.value} seed={seed} "
+                            f"{rec.concept_id}@{rec.node_id} {l2.view}: {l2.noise_ablation_delta_ned}"
+                        )
+
+    # 1. B1a smoking gun: fusional_paradigmatic seed=400 (35 concepts)
+    _assert_clean_concept_crn_invariance(PresetName.FUSIONAL_PARADIGMATIC, 400, 35)
+
+    # 2. B1b smoking gun: open seed=15 (35 concepts)
+    _assert_clean_concept_crn_invariance(PresetName.OPEN, 15, 35)
+
+    # 3. S2 smoking gun: open seed=8 (40 concepts) — zero stale-donor causal violations
+    res_s2 = simulate_family(_cfg(PresetName.OPEN, 8, 40, oracle_enabled=False))
+    loan_events = [ev for ev in res_s2.events.events if ev.event_kind == "borrowing"]
+    loan_edges_by_ev = {
+        e.event_id: e for e in res_s2.derivation_traces.edges if e.tag is EdgeTag.LOAN
+    }
+    by_bc: dict[tuple[str, str], list[tuple[float, str, str]]] = {}
+    for ev in loan_events:
+        edge = loan_edges_by_ev[ev.event_id]
+        cid = ev.affected_concept_ids[0]
+        by_bc.setdefault((ev.branch_id, cid), []).append(
+            (ev.time_from_root_ky, edge.target_form_id, ev.event_id)
+        )
+    for ev in loan_events:
+        edge = loan_edges_by_ev[ev.event_id]
+        cid = ev.affected_concept_ids[0]
+        dbid = ev.details.get("donor_branch_id")
+        if not isinstance(dbid, str):
+            continue
+        for dt, d_target_fid, dev_id in by_bc.get((dbid, cid), ()):
+            if dt < ev.time_from_root_ky and edge.source_form_id != d_target_fid:
+                intervening = [
+                    e2
+                    for e2 in res_s2.events.events
+                    if e2.branch_id == dbid
+                    and dt < e2.time_from_root_ky < ev.time_from_root_ky
+                    and cid in e2.affected_concept_ids
+                ]
+                assert intervening, (
+                    f"S2 stale-donor time-travel loan on {ev.event_id}: borrowed "
+                    f"{edge.source_form_id} from {dbid} at t={ev.time_from_root_ky} "
+                    f"after {dev_id} produced {d_target_fid} at t={dt}"
+                )
+
+    # 4. S4 smoking gun: open seed=3 (40 concepts) — zero core_colex_shift from borrowed source
+    res_s4 = simulate_family(_cfg(PresetName.OPEN, 3, 40, oracle_enabled=False))
+    parent_branch_of: dict[str, str | None] = {}
+    branch_by_child = {e.child_id: e.branch_id for e in res_s4.phylogeny.edges}
+    for e in res_s4.phylogeny.edges:
+        parent_branch_of[e.branch_id] = branch_by_child.get(e.parent_id)
+
+    loan_times_s4: dict[tuple[str, str], float] = {}
+    for ev in res_s4.events.events:
+        if ev.event_kind == "borrowing":
+            for cid in ev.affected_concept_ids:
+                key = (ev.branch_id, cid)
+                loan_times_s4[key] = min(loan_times_s4.get(key, 1e9), ev.time_from_root_ky)
+
+    for ev in res_s4.events.events:
+        if (
+            ev.event_kind == "semantic_shift"
+            and ev.details.get("mechanism") == "core_colex_shift"
+        ):
+            src_cid = ev.details.get("source_core_concept_id")
+            assert isinstance(src_cid, str)
+            # Must not have been borrowed earlier on the same branch or any ancestor branch.
+            cur_b: str | None = ev.branch_id
+            while cur_b is not None:
+                lt = loan_times_s4.get((cur_b, src_cid))
+                if lt is not None:
+                    assert cur_b == ev.branch_id and lt >= ev.time_from_root_ky, (
+                        f"S4 core_colex_shift {ev.event_id} copied borrowed source {src_cid} "
+                        f"(borrowed on {cur_b} at t={lt} before t={ev.time_from_root_ky})"
+                    )
+                cur_b = parent_branch_of.get(cur_b)
+
+    # 5. M3: Sprachbund adopted areal rules must not be re-broadcast as 2-hop areal donors
+    res_m3 = simulate_family(
+        _cfg(PresetName.HIGH_CONTACT_SPRACHBUND, 500, 30, oracle_enabled=False)
+    )
+    for ev in res_m3.events.events:
+        src_rid = ev.details.get("areal_source_rule_id")
+        if isinstance(src_rid, str):
+            assert not src_rid.endswith("_areal"), (
+                f"M3 2-hop Sprachbund re-broadcast detected: {ev.event_id} <- {src_rid}"
+            )
+
+    # 6. M6 smoking gun: open seed=77 (40 concepts) — zero clean forms with out-of-inventory segments
+    res_m6 = simulate_family(_cfg(PresetName.OPEN, 77, 40, oracle_enabled=False))
+    for f in res_m6.leaf_forms:
+        if not f.has_noise:
+            allowed = set(res_m6.node_inventories[f.variety_id].all_active_segments)
+            bad = [s.symbol for s in f.slots if s.symbol not in allowed]
+            assert not bad, (
+                f"M6 out-of-inventory segment {bad} on clean form {f.variety_id} {f.concept_id}: "
+                f"{f.serialize_tokens()}"
+            )
+
+
 

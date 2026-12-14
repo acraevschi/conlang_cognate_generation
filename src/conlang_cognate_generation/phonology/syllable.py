@@ -14,8 +14,9 @@ spine (``WordForm.slots``) and morphological boundaries (``WordForm.boundaries``
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Final, Literal
+from typing import Any, Final, Literal
 
 from conlang_cognate_generation.phonology.features import (
     BIPA_INVENTORY,
@@ -24,6 +25,7 @@ from conlang_cognate_generation.phonology.features import (
     get_feature_vector,
 )
 from conlang_cognate_generation.schemas.word_state import (
+    BoundarySlot,
     DerivedSyllable,
     SegSlot,
     WordForm,
@@ -55,6 +57,25 @@ class SyllabificationGrammar:
             raise ValueError(f"max_onset must be >= 0, got {self.max_onset}")
         if self.max_coda < 0:
             raise ValueError(f"max_coda must be >= 0, got {self.max_coda}")
+
+    def with_limits(
+        self,
+        *,
+        max_onset: int | None = None,
+        max_coda: int | None = None,
+    ) -> SyllabificationGrammar:
+        """Return a copy of this grammar with updated ``max_onset`` / ``max_coda`` bounds."""
+        return SyllabificationGrammar(
+            max_onset=self.max_onset if max_onset is None else int(max_onset),
+            max_coda=self.max_coda if max_coda is None else int(max_coda),
+            allow_medial_glide=self.allow_medial_glide,
+            allow_medial_liquid=self.allow_medial_liquid,
+            allowed_medial_symbols=self.allowed_medial_symbols,
+            compound_boundary_opaque=self.compound_boundary_opaque,
+            affix_boundary_transparent=self.affix_boundary_transparent,
+            sonority_sequencing=self.sonority_sequencing,
+            allow_syllabic_sonorant_nucleus=self.allow_syllabic_sonorant_nucleus,
+        )
 
     def medial_symbols(self) -> frozenset[str]:
         """Return the set of canonical BIPA symbols permitted in the medial (M) slot."""
@@ -171,6 +192,22 @@ def _is_licit_onset_cluster(
     return False
 
 
+def _is_licit_coda_cluster(
+    cluster: Sequence[SegSlot],
+    grammar: SyllabificationGrammar,
+) -> bool:
+    """Check whether a consonant sequence can serve as a syllable's coda."""
+    k = len(cluster)
+    if k == 0:
+        return True
+    if k > grammar.max_coda:
+        return False
+    if k == 1 or not grammar.sonority_sequencing:
+        return True
+    ranks = [sonority_rank(slot.symbol) for slot in cluster]
+    return all(ranks[i] > ranks[i + 1] for i in range(k - 1))
+
+
 def _split_onset_and_medial(
     pre_nuclear: list[SegSlot],
     grammar: SyllabificationGrammar,
@@ -224,14 +261,14 @@ def _pick_stressed_index(
     raise ValueError(f"Unknown stress_system: {stress_system!r}")
 
 
-def _domain_spans(
-    form: WordForm,
+def _domain_spans_from_parts(
+    n_slots: int,
+    boundaries: Sequence[BoundarySlot],
     grammar: SyllabificationGrammar,
 ) -> list[tuple[int, int]]:
-    """Split ``form.slots`` into half-open ``[start, end)`` prosodic-word domain spans."""
-    n = len(form.slots)
+    """Split ``[0, n_slots)`` into half-open ``[start, end)`` prosodic-word domain spans."""
     cut_points: list[int] = []
-    for boundary in form.boundaries:
+    for boundary in boundaries:
         if boundary.symbol == "+" and grammar.compound_boundary_opaque:
             cut_points.append(boundary.after_slot_index + 1)
         elif boundary.symbol == "-" and not grammar.affix_boundary_transparent:
@@ -240,12 +277,20 @@ def _domain_spans(
     spans: list[tuple[int, int]] = []
     start = 0
     for cut in sorted(set(cut_points)):
-        if start < cut < n:
+        if start < cut < n_slots:
             spans.append((start, cut))
             start = cut
-    if start < n:
-        spans.append((start, n))
+    if start < n_slots:
+        spans.append((start, n_slots))
     return spans
+
+
+def _domain_spans(
+    form: WordForm,
+    grammar: SyllabificationGrammar,
+) -> list[tuple[int, int]]:
+    """Split ``form.slots`` into half-open ``[start, end)`` prosodic-word domain spans."""
+    return _domain_spans_from_parts(len(form.slots), form.boundaries, grammar)
 
 
 def _syllabify_domain(
@@ -393,12 +438,137 @@ def slot_syllable_map(
     return mapping
 
 
+def is_skeleton_licit_for_grammar(
+    skeleton: str,
+    grammar: SyllabificationGrammar,
+) -> bool:
+    """Return True iff CV ``skeleton`` respects ``grammar`` onset, medial, and coda bounds."""
+    if not skeleton or "V" not in skeleton or any(ch not in {"C", "V"} for ch in skeleton):
+        return False
+    max_ons = max(1, int(grammar.max_onset))
+    max_cod = max(0, int(grammar.max_coda))
+
+    first_v = skeleton.find("V")
+    last_v = skeleton.rfind("V")
+    if first_v > max_ons:
+        return False
+    if (len(skeleton) - 1 - last_v) > max_cod:
+        return False
+
+    med_limit = max_ons + max_cod
+    run = 0
+    for ch in skeleton[first_v + 1 : last_v]:
+        if ch == "C":
+            run += 1
+            if run > med_limit:
+                return False
+        else:
+            run = 0
+    return True
+
+
+def find_phonotactic_violations(
+    slots: Sequence[SegSlot],
+    boundaries: Sequence[BoundarySlot],
+    grammar: SyllabificationGrammar,
+) -> list[dict[str, Any]]:
+    """Identify onset, medial, and coda cluster violations within each prosodic-word domain."""
+    if not slots:
+        return []
+
+    violations: list[dict[str, Any]] = []
+    med_limit = grammar.max_onset + grammar.max_coda
+
+    for start, end in _domain_spans_from_parts(len(slots), boundaries, grammar):
+        nuc_indices = [
+            i for i in range(start, end) if _fast_fv(slots[i].symbol)["syllabic"] == "+"
+        ]
+        if not nuc_indices:
+            run_indices = tuple(range(start, end))
+            if len(run_indices) > grammar.max_onset:
+                violations.append(
+                    {
+                        "kind": "onset_cluster",
+                        "slot_indices": run_indices,
+                        "excess_count": len(run_indices) - grammar.max_onset,
+                    }
+                )
+            continue
+
+        onset_indices = tuple(range(start, nuc_indices[0]))
+        if onset_indices:
+            onset_slots = [slots[i] for i in onset_indices]
+            len_excess = len(onset_slots) - grammar.max_onset
+            sonority_bad = (
+                grammar.sonority_sequencing
+                and len(onset_slots) >= 2
+                and not _is_licit_onset_cluster(onset_slots, grammar, allow_s_appendix=True)
+            )
+            if len_excess > 0 or sonority_bad:
+                violations.append(
+                    {
+                        "kind": "onset_cluster",
+                        "slot_indices": onset_indices,
+                        "excess_count": max(1, len_excess),
+                    }
+                )
+
+        for idx in range(len(nuc_indices) - 1):
+            med_indices = tuple(range(nuc_indices[idx] + 1, nuc_indices[idx + 1]))
+            if not med_indices:
+                continue
+            med_slots = [slots[i] for i in med_indices]
+            len_excess = len(med_slots) - med_limit
+            has_licit_split = False
+            if len_excess <= 0:
+                max_k = min(len(med_slots), grammar.max_coda)
+                min_k = max(0, len(med_slots) - grammar.max_onset)
+                for k in range(min_k, max_k + 1):
+                    if _is_licit_coda_cluster(
+                        med_slots[:k], grammar
+                    ) and _is_licit_onset_cluster(
+                        med_slots[k:], grammar, allow_s_appendix=False
+                    ):
+                        has_licit_split = True
+                        break
+            if len_excess > 0 or not has_licit_split:
+                violations.append(
+                    {
+                        "kind": "medial_cluster",
+                        "slot_indices": med_indices,
+                        "excess_count": max(1, len_excess),
+                    }
+                )
+
+        coda_indices = tuple(range(nuc_indices[-1] + 1, end))
+        if coda_indices:
+            coda_slots = [slots[i] for i in coda_indices]
+            len_excess = len(coda_slots) - grammar.max_coda
+            sonority_bad = (
+                grammar.sonority_sequencing
+                and len(coda_slots) >= 2
+                and not _is_licit_coda_cluster(coda_slots, grammar)
+            )
+            if len_excess > 0 or sonority_bad:
+                violations.append(
+                    {
+                        "kind": "coda_cluster",
+                        "slot_indices": coda_indices,
+                        "excess_count": max(1, len_excess),
+                    }
+                )
+
+    return violations
+
+
 __all__ = [
     "DEFAULT_MEDIAL_GLIDES",
     "DEFAULT_MEDIAL_LIQUIDS",
     "StressSystem",
     "SyllabificationGrammar",
     "SyllableRole",
+    "find_phonotactic_violations",
+    "is_skeleton_licit_for_grammar",
     "slot_syllable_map",
     "sonority_rank",
     "syllabify_word",

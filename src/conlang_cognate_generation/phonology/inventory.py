@@ -119,6 +119,27 @@ _CHECKED_PREFERRED_CHAO_2DIGIT: Final[tuple[str, ...]] = ("⁴⁴", "⁵⁵", "�
 _CHECKED_PREFERRED_CHAO_1DIGIT: Final[tuple[str, ...]] = ("⁴", "⁵", "³", "²", "¹")
 
 
+def _validate_segments(
+    segments: Iterable[str],
+    *,
+    expected_syllabic: str,
+    label: str,
+) -> list[str]:
+    """Canonicalize BIPA tokens and enforce expected syllabicity (``'+'`` or ``'-'``)."""
+    canon: list[str] = []
+    for seg in segments:
+        fv = BIPA_INVENTORY.get(seg)
+        if fv is not None:
+            tok = seg
+        else:
+            tok = validate_bipa_token(seg, allow_chao_tone=False)
+            fv = get_feature_vector(tok)
+        if fv["syllabic"] != expected_syllabic:
+            raise ValueError(f"Expected {label} ({expected_syllabic}syllabic), got {tok!r}")
+        canon.append(tok)
+    return canon
+
+
 @dataclass(frozen=True, slots=True)
 class PhonemeInventory:
     """Immutable canonical BIPA phoneme inventory plus per-lineage tonal realization state."""
@@ -134,31 +155,29 @@ class PhonemeInventory:
     sandhi_regime: SandhiRegime = SandhiRegime.NONE
     checked_tone_categories: tuple[str, ...] = ()
     checked_opening_map: dict[str, str] = field(default_factory=dict)
+    marginal_consonants: tuple[str, ...] = ()
+    marginal_vowels: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        canon_c: list[str] = []
-        for seg in self.consonants:
-            fv = BIPA_INVENTORY.get(seg)
-            if fv is not None:
-                tok = seg
-            else:
-                tok = validate_bipa_token(seg, allow_chao_tone=False)
-                fv = get_feature_vector(tok)
-            if fv["syllabic"] != "-":
-                raise ValueError(f"Expected consonant (-syllabic), got {tok!r}")
-            canon_c.append(tok)
+        canon_c = _validate_segments(self.consonants, expected_syllabic="-", label="consonant")
+        canon_v = _validate_segments(self.vowels, expected_syllabic="+", label="vowel")
+        core_c = tuple(sorted(dict.fromkeys(canon_c)))
+        core_v = tuple(sorted(dict.fromkeys(canon_v)))
+        core_c_set = frozenset(core_c)
+        core_v_set = frozenset(core_v)
 
-        canon_v: list[str] = []
-        for seg in self.vowels:
-            fv = BIPA_INVENTORY.get(seg)
-            if fv is not None:
-                tok = seg
-            else:
-                tok = validate_bipa_token(seg, allow_chao_tone=False)
-                fv = get_feature_vector(tok)
-            if fv["syllabic"] != "+":
-                raise ValueError(f"Expected vowel (+syllabic), got {tok!r}")
-            canon_v.append(tok)
+        canon_mc = _validate_segments(
+            self.marginal_consonants,
+            expected_syllabic="-",
+            label="marginal consonant",
+        )
+        canon_mv = _validate_segments(
+            self.marginal_vowels,
+            expected_syllabic="+",
+            label="marginal vowel",
+        )
+        marg_c = tuple(sorted({tok for tok in canon_mc if tok not in core_c_set}))
+        marg_v = tuple(sorted({tok for tok in canon_mv if tok not in core_v_set}))
 
         norm_tone_map: dict[str, str] = {}
         for key, chao in self.tone_realization_map.items():
@@ -217,8 +236,8 @@ class PhonemeInventory:
             checked_cats = ()
             checked_map = {}
 
-        object.__setattr__(self, "consonants", tuple(sorted(dict.fromkeys(canon_c))))
-        object.__setattr__(self, "vowels", tuple(sorted(dict.fromkeys(canon_v))))
+        object.__setattr__(self, "consonants", core_c)
+        object.__setattr__(self, "vowels", core_v)
         object.__setattr__(self, "is_tonal", effective_tonal)
         object.__setattr__(self, "tone_categories", norm_cats)
         object.__setattr__(self, "tone_realization_map", norm_tone_map)
@@ -228,6 +247,8 @@ class PhonemeInventory:
         object.__setattr__(self, "sandhi_regime", sandhi)
         object.__setattr__(self, "checked_tone_categories", checked_cats)
         object.__setattr__(self, "checked_opening_map", checked_map)
+        object.__setattr__(self, "marginal_consonants", marg_c)
+        object.__setattr__(self, "marginal_vowels", marg_v)
 
     @property
     def consonant_set(self) -> frozenset[str]:
@@ -248,6 +269,36 @@ class PhonemeInventory:
     @property
     def size(self) -> int:
         return len(self.consonants) + len(self.vowels)
+
+    @property
+    def marginal_segments(self) -> tuple[str, ...]:
+        """Sorted canonical BIPA tokens in the marginal loan-phoneme stratum."""
+        return tuple(sorted(set(self.marginal_consonants) | set(self.marginal_vowels)))
+
+    @property
+    def marginal_segment_set(self) -> frozenset[str]:
+        """Frozen set of canonical BIPA tokens in the marginal loan-phoneme stratum."""
+        return frozenset(self.marginal_consonants) | frozenset(self.marginal_vowels)
+
+    @property
+    def all_active_consonants(self) -> tuple[str, ...]:
+        """Sorted native-core plus marginal loan consonants."""
+        return tuple(sorted(set(self.consonants) | set(self.marginal_consonants)))
+
+    @property
+    def all_active_vowels(self) -> tuple[str, ...]:
+        """Sorted native-core plus marginal loan vowels."""
+        return tuple(sorted(set(self.vowels) | set(self.marginal_vowels)))
+
+    @property
+    def all_active_segments(self) -> tuple[str, ...]:
+        """Sorted union of native-core and marginal loan segments."""
+        return tuple(sorted(self.segment_set | self.marginal_segment_set))
+
+    @property
+    def active_segment_set(self) -> frozenset[str]:
+        """Frozen set union of native-core and marginal loan segments."""
+        return self.segment_set | self.marginal_segment_set
 
     @property
     def has_laryngeal_codas(self) -> bool:
@@ -272,20 +323,26 @@ class PhonemeInventory:
         add: Iterable[str] = (),
         remove: Iterable[str] = (),
     ) -> PhonemeInventory:
-        """Return a new ``PhonemeInventory`` adding/removing canonical BIPA segments."""
+        """Return a new ``PhonemeInventory`` adding/removing canonical BIPA core segments."""
         cons = set(self.consonants)
         vows = set(self.vowels)
+        marg_c = set(self.marginal_consonants)
+        marg_v = set(self.marginal_vowels)
         for seg in remove:
             canon = canonicalize_bipa_token(seg)
             cons.discard(canon)
             vows.discard(canon)
+            marg_c.discard(canon)
+            marg_v.discard(canon)
         for seg in add:
             tok = validate_bipa_token(seg, allow_chao_tone=False)
             fv = get_feature_vector(tok)
             if fv["syllabic"] == "+":
                 vows.add(tok)
+                marg_v.discard(tok)
             else:
                 cons.add(tok)
+                marg_c.discard(tok)
         return PhonemeInventory(
             consonants=tuple(sorted(cons)),
             vowels=tuple(sorted(vows)),
@@ -298,6 +355,61 @@ class PhonemeInventory:
             sandhi_regime=self.sandhi_regime,
             checked_tone_categories=self.checked_tone_categories,
             checked_opening_map=dict(self.checked_opening_map),
+            marginal_consonants=tuple(sorted(marg_c)),
+            marginal_vowels=tuple(sorted(marg_v)),
+        )
+
+    def with_marginal_segments(
+        self,
+        *,
+        add: Iterable[str] = (),
+        remove: Iterable[str] = (),
+        promote_to_core: Iterable[str] = (),
+    ) -> PhonemeInventory:
+        """Return a new ``PhonemeInventory`` updating or promoting marginal loan phonemes."""
+        cons = set(self.consonants)
+        vows = set(self.vowels)
+        marg_c = set(self.marginal_consonants)
+        marg_v = set(self.marginal_vowels)
+
+        for seg in remove:
+            canon = canonicalize_bipa_token(seg)
+            marg_c.discard(canon)
+            marg_v.discard(canon)
+
+        for seg in add:
+            tok = validate_bipa_token(seg, allow_chao_tone=False)
+            fv = get_feature_vector(tok)
+            if fv["syllabic"] == "+":
+                if tok not in vows:
+                    marg_v.add(tok)
+            elif tok not in cons:
+                marg_c.add(tok)
+
+        for seg in promote_to_core:
+            tok = validate_bipa_token(seg, allow_chao_tone=False)
+            fv = get_feature_vector(tok)
+            if fv["syllabic"] == "+":
+                vows.add(tok)
+                marg_v.discard(tok)
+            else:
+                cons.add(tok)
+                marg_c.discard(tok)
+
+        return PhonemeInventory(
+            consonants=tuple(sorted(cons)),
+            vowels=tuple(sorted(vows)),
+            is_tonal=self.is_tonal,
+            tone_categories=self.tone_categories,
+            tone_realization_map=dict(self.tone_realization_map),
+            tone_regime=self.tone_regime,
+            tone_domain=self.tone_domain,
+            affix_tone_policy=self.affix_tone_policy,
+            sandhi_regime=self.sandhi_regime,
+            checked_tone_categories=self.checked_tone_categories,
+            checked_opening_map=dict(self.checked_opening_map),
+            marginal_consonants=tuple(sorted(marg_c)),
+            marginal_vowels=tuple(sorted(marg_v)),
         )
 
     def with_tonal_state(
@@ -331,6 +443,8 @@ class PhonemeInventory:
                 sandhi_regime=SandhiRegime.NONE,
                 checked_tone_categories=(),
                 checked_opening_map={},
+                marginal_consonants=self.marginal_consonants,
+                marginal_vowels=self.marginal_vowels,
             )
         return PhonemeInventory(
             consonants=self.consonants,
@@ -354,6 +468,8 @@ class PhonemeInventory:
                 if checked_opening_map is not None
                 else dict(self.checked_opening_map)
             ),
+            marginal_consonants=self.marginal_consonants,
+            marginal_vowels=self.marginal_vowels,
         )
 
     @classmethod

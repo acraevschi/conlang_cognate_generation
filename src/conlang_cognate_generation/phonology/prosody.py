@@ -23,7 +23,7 @@ Implements:
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 import math
 from typing import Final, Literal
@@ -44,7 +44,9 @@ from conlang_cognate_generation.phonology.features import (
 )
 from conlang_cognate_generation.phonology.inventory import PhonemeInventory
 from conlang_cognate_generation.phonology.syllable import (
+    StressSystem,
     SyllabificationGrammar,
+    find_phonotactic_violations,
     syllabify_word,
 )
 from conlang_cognate_generation.priors.loader import BundledPriors
@@ -128,6 +130,15 @@ _STRESS_REANALYSIS_CHOICES: Final[tuple[Literal["penultimate", "initial", "final
     "final",
 )
 _STRESS_REANALYSIS_PROBS: Final[tuple[float, ...]] = (0.55, 0.30, 0.15)
+_STANDALONE_STRESS_TRANSITIONS: Final[
+    dict[StressSystem, tuple[tuple[StressSystem, ...], tuple[float, ...]]]
+] = {
+    "weight_sensitive": (("penultimate", "initial", "final"), (0.45, 0.35, 0.20)),
+    "penultimate": (("initial", "final", "weight_sensitive"), (0.45, 0.30, 0.25)),
+    "initial": (("penultimate", "weight_sensitive", "final"), (0.50, 0.30, 0.20)),
+    "final": (("penultimate", "weight_sensitive", "initial"), (0.50, 0.30, 0.20)),
+    "none": (("penultimate", "initial", "weight_sensitive", "final"), (0.40, 0.30, 0.20, 0.10)),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -3627,6 +3638,74 @@ def resolve_floating_tones_on_deletion(
     return final_tones, tuple(edges)
 
 
+def sample_standalone_stress_shift(
+    current_stress: StressSystem,
+    inventory: PhonemeInventory,
+    rng: np.random.Generator,
+) -> StressSystem | None:
+    """Sample a diachronic stress-system shift on atonal or ``ToneRegime.SIMPLE`` lineages."""
+    if inventory.is_tonal and inventory.tone_regime is ToneRegime.COMPLEX:
+        return None
+    choices, probs = _STANDALONE_STRESS_TRANSITIONS.get(
+        current_stress,
+        _STANDALONE_STRESS_TRANSITIONS["none"],
+    )
+    return choices[int(rng.choice(len(choices), p=probs))]
+
+
+def evaluate_syllable_grammar_drift(
+    forms: Iterable[WordForm],
+    current_grammar: SyllabificationGrammar,
+    *,
+    recent_coda_deletion: bool = False,
+    recent_vowel_syncope: bool = False,
+) -> SyllabificationGrammar:
+    """Evolve ``SyllabificationGrammar`` onset/coda limits after coda deletion or vowel syncope."""
+    form_list = tuple(forms)
+    if not form_list:
+        return current_grammar
+
+    new_max_onset = current_grammar.max_onset
+    new_max_coda = current_grammar.max_coda
+
+    if recent_coda_deletion and current_grammar.max_coda >= 1:
+        total_syls = 0
+        closed_syls = 0
+        complex_coda_syls = 0
+        for form in form_list:
+            syls = (
+                form.syllables
+                if form.syllables
+                else syllabify_word(form, grammar=current_grammar).syllables
+            )
+            for syl in syls:
+                total_syls += 1
+                coda_len = len(syl.coda_slot_ids)
+                if coda_len >= 1:
+                    closed_syls += 1
+                if coda_len >= 2:
+                    complex_coda_syls += 1
+        if total_syls > 0:
+            closed_frac = closed_syls / total_syls
+            if current_grammar.max_coda >= 2 and complex_coda_syls == 0:
+                new_max_coda = 1
+            elif current_grammar.max_coda == 1 and closed_frac < 0.03:
+                new_max_coda = 0
+
+    if recent_vowel_syncope and current_grammar.max_onset == 1:
+        for form in form_list:
+            if any(
+                v["kind"] in ("onset_cluster", "medial_cluster")
+                for v in find_phonotactic_violations(form.slots, form.boundaries, current_grammar)
+            ):
+                new_max_onset = 2
+                break
+
+    if new_max_onset == current_grammar.max_onset and new_max_coda == current_grammar.max_coda:
+        return current_grammar
+    return current_grammar.with_limits(max_onset=new_max_onset, max_coda=new_max_coda)
+
+
 __all__ = [
     "DEFAULT_STAGE1_CHAO",
     "DEFAULT_STAGE1_TARGETS",
@@ -3651,11 +3730,13 @@ __all__ = [
     "compute_lexical_tone_preconditions",
     "compute_prosody_ctmc_hazards",
     "enforce_tone_domain_invariants",
+    "evaluate_syllable_grammar_drift",
     "initialize_system_wide_tones",
     "is_checked_syllable",
     "is_reduced_minor_presyllable",
     "local_max_targets_for_syllable",
     "resolve_affix_tone",
     "resolve_floating_tones_on_deletion",
+    "sample_standalone_stress_shift",
     "select_coda_tonogenesis_target_regime",
 ]

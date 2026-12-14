@@ -50,6 +50,7 @@ from conlang_cognate_generation.phonology.features import (
     get_feature_vector,
     is_boundary_token,
     is_chao_tone_token,
+    nearest_bipa_segment,
     token_distance,
 )
 from conlang_cognate_generation.phonology.inventory import PhonemeInventory
@@ -178,6 +179,10 @@ def score_directional_naturalness(
 _CHAO_TONE_SET: frozenset[str] = frozenset(ALL_CHAO_TONES)
 _CHAO_TARGETS_CACHE: dict[tuple[str, int], tuple[str, ...]] = {}
 _SUBST_RESOLVE_CACHE: dict[tuple[str, tuple[tuple[str, str], ...], bool], str | None] = {}
+_HARMONY_TARGET_CACHE: dict[tuple[str, str, str, bool], str | None] = {}
+_ALL_VOWELS_ORACLE: tuple[str, ...] = tuple(
+    sym for sym in ALL_BIPA_SEGMENTS if BIPA_INVENTORY[sym]["syllabic"] == "+"
+)
 
 
 def _clone_slot_symbol(slot: SegSlot, symbol: str) -> SegSlot:
@@ -436,6 +441,39 @@ class _ToneLossStep:
     details: Mapping[str, str | int | float | bool | None]
 
 
+@dataclass(frozen=True, slots=True)
+class _ProsodyShiftStep:
+    step_order: int
+    details: Mapping[str, str | int | float | bool | None]
+
+
+def _extract_grammar_int(
+    details: Mapping[str, Any] | None,
+    key: str,
+) -> int | None:
+    if details is None:
+        return None
+    val = details.get(key)
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        return val
+    return None
+
+
+def _apply_grammar_limits_from_mapping(
+    grammar: SyllabificationGrammar,
+    mapping: Mapping[str, Any] | None,
+) -> SyllabificationGrammar:
+    if not mapping:
+        return grammar
+    new_onset = _extract_grammar_int(mapping, "max_onset")
+    new_coda = _extract_grammar_int(mapping, "max_coda")
+    if (new_onset is None or new_onset == grammar.max_onset) and (
+        new_coda is None or new_coda == grammar.max_coda
+    ):
+        return grammar
+    return grammar.with_limits(max_onset=new_onset, max_coda=new_coda)
+
+
 def _compile_rule(
     rule: ExecutableSoundRule,
     *,
@@ -569,7 +607,7 @@ def _fast_apply_substitute(
     compiled: _CompiledRule,
     grammar: SyllabificationGrammar,
 ) -> tuple[WordForm, bool]:
-    """Zero-DerivationEdge fast-path for 1-to-1 ``SUBSTITUTE`` rules without syllable-role predicates.
+    """Zero-DerivationEdge fast-path for 1-to-1 ``SUBSTITUTE`` rules.
 
     Returns ``(updated_form, needs_resyllabify)`` mathematically identical to ``apply_rule_to_form``.
     """
@@ -587,6 +625,19 @@ def _fast_apply_substitute(
     l_pred = rule.left_context_predicate
     r_pred = rule.right_context_predicate
     pos = rule.syllable_position
+    syl_roles: dict[str, tuple[str, bool]] | None = None
+    if compiled.uses_syllable_pos:
+        syl_roles = {}
+        for syl in form.syllables:
+            st = bool(syl.stressed)
+            for sid in syl.onset_slot_ids:
+                syl_roles[sid] = ("onset", st)
+            for sid in syl.medial_slot_ids:
+                syl_roles[sid] = ("medial", st)
+            for sid in syl.nucleus_slot_ids:
+                syl_roles[sid] = ("nucleus", st)
+            for sid in syl.coda_slot_ids:
+                syl_roles[sid] = ("coda", st)
 
     changed = False
     need_resyl = False
@@ -600,6 +651,21 @@ def _fast_apply_substitute(
             continue
         if t_pred and sym not in BIPA_INVENTORY and not _fast_fv(sym).matches(t_pred):
             continue
+        if syl_roles is not None:
+            sinfo = syl_roles.get(slot.slot_id)
+            if sinfo is None:
+                continue
+            if pos in ("onset", "nucleus", "coda"):
+                if sinfo[0] != pos:
+                    continue
+            elif pos == "stressed":
+                if not sinfo[1]:
+                    continue
+            elif pos == "unstressed":
+                if sinfo[1]:
+                    continue
+            else:
+                continue
         new_sym = exp_map.get(sym)
         if new_sym is None:
             if resolve_fn is None:
@@ -682,6 +748,78 @@ def _fast_apply_substitute(
     return _clone_form(form, slots=tuple(new_slots)), need_resyl
 
 
+def _fast_apply_vowel_harmony(
+    form: WordForm,
+    compiled: _CompiledRule,
+) -> tuple[WordForm, bool]:
+    """Zero-DerivationEdge cached fast-path for ``VOWEL_HARMONY`` rules."""
+    rule = compiled.rule
+    slots = form.slots
+    n = len(slots)
+    h_feat = rule.harmony_feature or "back"
+    cuts: tuple[int, ...] = (
+        tuple(sorted(b.after_slot_index for b in form.boundaries if b.symbol == "+"))
+        if (rule.respect_compound_boundary and form.boundaries)
+        else ()
+    )
+    domain_starts = [0] + [c + 1 for c in cuts if c + 1 < n]
+    domain_ends = [c + 1 for c in cuts if c + 1 < n] + [n]
+    t_pred = rule.target_predicate
+    allow_fb = bool(rule.allow_nearest_fallback)
+    progressive = rule.harmony_direction == "progressive"
+
+    changed = False
+    need_resyl = False
+    new_slots: list[SegSlot] | None = None
+
+    for d_start, d_end in zip(domain_starts, domain_ends, strict=True):
+        vowel_indices = [
+            i for i in range(d_start, d_end) if _fast_fv(slots[i].symbol)["syllabic"] == "+"
+        ]
+        if len(vowel_indices) < 2:
+            continue
+        trigger_idx = vowel_indices[0] if progressive else vowel_indices[-1]
+        trigger_val = _fast_fv(slots[trigger_idx].symbol)[h_feat]
+        if trigger_val not in ("+", "-"):
+            continue
+        for v_idx in vowel_indices:
+            if v_idx == trigger_idx:
+                continue
+            slot = slots[v_idx]
+            sym = slot.symbol
+            old_fv = _fast_fv(sym)
+            if t_pred and not old_fv.matches(t_pred):
+                continue
+            if old_fv[h_feat] == trigger_val:
+                continue
+            hkey = (sym, h_feat, trigger_val, allow_fb)
+            if hkey in _HARMONY_TARGET_CACHE:
+                target_sym = _HARMONY_TARGET_CACHE[hkey]
+            else:
+                target_sym = apply_feature_delta(
+                    sym, {h_feat: trigger_val}, allow_nearest_fallback=False
+                )
+                if target_sym is None and allow_fb:
+                    target_sym = nearest_bipa_segment(
+                        old_fv.with_updates({h_feat: trigger_val}),
+                        candidates=_ALL_VOWELS_ORACLE,
+                    )
+                _HARMONY_TARGET_CACHE[hkey] = target_sym
+            if target_sym is None or target_sym == sym:
+                continue
+            if old_fv["long"] != _fast_fv(target_sym)["long"]:
+                need_resyl = True
+            if new_slots is None:
+                new_slots = list(slots)
+            new_slots[v_idx] = _clone_slot_symbol(slot, target_sym)
+            changed = True
+
+    if not changed:
+        return form, False
+    assert new_slots is not None
+    return _clone_form(form, slots=tuple(new_slots)), need_resyl
+
+
 def _cached_chao_targets(chao: str, max_targets: int) -> tuple[str, ...]:
     key = (chao, max_targets)
     res = _CHAO_TARGETS_CACHE.get(key)
@@ -707,6 +845,8 @@ def _decode_event_tone_inventory(
 
     cons = anchor.consonants if anchor is not None else ("p", "t", "k")
     vows = anchor.vowels if anchor is not None else ("a", "i", "u")
+    marg_c = anchor.marginal_consonants if anchor is not None else ()
+    marg_v = anchor.marginal_vowels if anchor is not None else ()
 
     regime = (
         ToneRegime(str(raw_regime))
@@ -726,6 +866,8 @@ def _decode_event_tone_inventory(
             sandhi_regime=SandhiRegime.NONE,
             checked_tone_categories=(),
             checked_opening_map={},
+            marginal_consonants=marg_c,
+            marginal_vowels=marg_v,
         )
 
     tmap: dict[str, str] = {}
@@ -785,6 +927,8 @@ def _decode_event_tone_inventory(
         sandhi_regime=sandhi,
         checked_tone_categories=checked_cats,
         checked_opening_map=checked_open,
+        marginal_consonants=marg_c,
+        marginal_vowels=marg_v,
     )
 
 
@@ -986,10 +1130,18 @@ class _CascadeEngine:
         node_inventories: Mapping[str, PhonemeInventory],
         proto_lexicons: ProtoLexiconTruthFile,
         events: EventsTruthFile,
+        initial_grammar: SyllabificationGrammar | None = None,
     ) -> None:
         self.phylogeny = phylogeny
         self.prosody_cfg = prosody_cfg
-        self.grammar = SyllabificationGrammar()
+        base_grammar = initial_grammar if initial_grammar is not None else SyllabificationGrammar()
+        root_id = phylogeny.root_id
+        root_stress = proto_lexicons.node_stress_systems.get(root_id) or prosody_cfg.stress_system
+        root_grammar = _apply_grammar_limits_from_mapping(
+            base_grammar,
+            proto_lexicons.node_syllable_grammars.get(root_id),
+        )
+        self.grammar = root_grammar
         self.node_inventories = dict(node_inventories)
 
         self.node_map = {n.node_id: n for n in phylogeny.nodes}
@@ -1011,11 +1163,12 @@ class _CascadeEngine:
             self.ancestors_list[n.node_id] = anc
             self.ancestors_set[n.node_id] = frozenset(anc)
 
-        # Precompile branch rules, tone maps, tone_drift, and tone_loss events.
+        # Precompile branch rules, tone maps, tone_drift, tone_loss, and prosody_shift events.
         rule_step_by_id: dict[tuple[str, str], int] = {}
         rule_details_by_id: dict[tuple[str, str], Mapping[str, str | int | float | bool | None]] = {}
         drift_by_branch: dict[str, list[_ToneDriftStep]] = defaultdict(list)
         loss_by_branch: dict[str, list[_ToneLossStep]] = defaultdict(list)
+        prosody_by_branch: dict[str, list[_ProsodyShiftStep]] = defaultdict(list)
         for ev in events.events:
             if ev.rule_id is not None and ev.event_kind in ("sound_change", "tonogenesis"):
                 rule_step_by_id[(ev.branch_id, ev.rule_id)] = ev.step_order
@@ -1028,30 +1181,67 @@ class _CascadeEngine:
                 loss_by_branch[ev.branch_id].append(
                     _ToneLossStep(step_order=ev.step_order, details=ev.details)
                 )
+            elif ev.event_kind == "prosody_shift":
+                prosody_by_branch[ev.branch_id].append(
+                    _ProsodyShiftStep(step_order=ev.step_order, details=ev.details)
+                )
 
-        # Propagate per-node effective stress system (honoring tonoexodus stress reanalysis).
-        self.node_stress_systems: dict[str, str] = {phylogeny.root_id: prosody_cfg.stress_system}
+        # Propagate per-node effective stress system AND SyllabificationGrammar in preorder
+        # (honoring both tonoexodus stress reanalysis and standalone prosody_shift events).
+        self.node_stress_systems: dict[str, str] = {root_id: root_stress}
+        self.node_grammars: dict[str, SyllabificationGrammar] = {root_id: root_grammar}
         for edge in phylogeny.preorder_edges():
-            cur_s = self.node_stress_systems.get(edge.parent_id, prosody_cfg.stress_system)
-            for tl in sorted(loss_by_branch.get(edge.branch_id, ()), key=lambda x: x.step_order):
-                re_s = tl.details.get("reanalyzed_stress_system")
+            cur_s = self.node_stress_systems.get(edge.parent_id, root_stress)
+            cur_g = self.node_grammars.get(edge.parent_id, root_grammar)
+            chron_prosody: list[tuple[int, int, _ToneLossStep | _ProsodyShiftStep]] = []
+            for l_idx, tl in enumerate(loss_by_branch.get(edge.branch_id, ())):
+                chron_prosody.append((tl.step_order, 200000 + l_idx, tl))
+            for p_idx, ps in enumerate(prosody_by_branch.get(edge.branch_id, ())):
+                chron_prosody.append((ps.step_order, 250000 + p_idx, ps))
+            chron_prosody.sort(key=lambda item: (item[0], item[1]))
+            stress_updated = False
+            grammar_updated = False
+            for _, _, p_step in chron_prosody:
+                re_s = p_step.details.get("reanalyzed_stress_system")
                 if isinstance(re_s, str) and re_s:
                     cur_s = re_s
+                    stress_updated = True
+                if isinstance(p_step, _ProsodyShiftStep):
+                    next_g = _apply_grammar_limits_from_mapping(cur_g, p_step.details)
+                    if next_g != cur_g:
+                        cur_g = next_g
+                        grammar_updated = True
+            if not stress_updated and edge.child_id in proto_lexicons.node_stress_systems:
+                cur_s = proto_lexicons.node_stress_systems[edge.child_id]
+            if not grammar_updated and edge.child_id in proto_lexicons.node_syllable_grammars:
+                cur_g = _apply_grammar_limits_from_mapping(
+                    cur_g, proto_lexicons.node_syllable_grammars[edge.child_id]
+                )
             self.node_stress_systems[edge.child_id] = cur_s
+            self.node_grammars[edge.child_id] = cur_g
 
         self.branch_steps: dict[
-            str, tuple[tuple[int, int, _CompiledRule | _ToneDriftStep | _ToneLossStep], ...]
+            str,
+            tuple[
+                tuple[int, int, _CompiledRule | _ToneDriftStep | _ToneLossStep | _ProsodyShiftStep],
+                ...,
+            ],
         ] = {}
         self.branch_tone_maps: dict[str, dict[str, str]] = {}
         self.branch_trigger_sets: dict[str, frozenset[str] | None] = {}
         self.branch_seg_mutators: dict[str, frozenset[str] | None] = {}
 
-        # Gather family-wide active BIPA segments once for fast rule compilation.
+        # Gather family-wide active BIPA segments (including marginal loan phonemes) once for fast rule compilation.
         fam_segs: set[str] = set()
         for inv in node_inventories.values():
             fam_segs.update(inv.consonants)
             fam_segs.update(inv.vowels)
+            fam_segs.update(inv.marginal_segments)
         for segs in proto_lexicons.node_inventories.values():
+            for raw_s in segs:
+                if not is_boundary_token(raw_s) and not is_chao_tone_token(raw_s):
+                    fam_segs.add(_fast_canon(raw_s))
+        for segs in proto_lexicons.node_marginal_inventories.values():
             for raw_s in segs:
                 if not is_boundary_token(raw_s) and not is_chao_tone_token(raw_s):
                     fam_segs.add(_fast_canon(raw_s))
@@ -1063,7 +1253,9 @@ class _CascadeEngine:
             if raw_rules is None:
                 raw_rules = executable_rules_by_branch.get(edge.child_id, ())
 
-            steps: list[tuple[int, int, _CompiledRule | _ToneDriftStep | _ToneLossStep]] = []
+            steps: list[
+                tuple[int, int, _CompiledRule | _ToneDriftStep | _ToneLossStep | _ProsodyShiftStep]
+            ] = []
             for idx, rule in enumerate(raw_rules):
                 step_ord = rule_step_by_id.get((bid, rule.rule_id), idx)
                 ev_det = rule_details_by_id.get((bid, rule.rule_id))
@@ -1082,6 +1274,8 @@ class _CascadeEngine:
                 steps.append((drift.step_order, 100000 + d_idx, drift))
             for l_idx, tloss in enumerate(loss_by_branch.get(bid, ())):
                 steps.append((tloss.step_order, 200000 + l_idx, tloss))
+            for p_idx, pshift in enumerate(prosody_by_branch.get(bid, ())):
+                steps.append((pshift.step_order, 250000 + p_idx, pshift))
             steps.sort(key=lambda item: (item[0], item[1]))
             self.branch_steps[bid] = tuple(steps)
             self.branch_tone_maps[bid] = _pick_node_tone_map(
@@ -1091,10 +1285,10 @@ class _CascadeEngine:
             # 1. Exact whole-branch skip trigger set (None if prosody/tone-drift/tone-loss/harmony can fire).
             trig_union: set[str] | None = set()
             # 2. Exact segmental mutator set (every segment NOT in seg_mut is guaranteed never
-            #    altered or deleted on this branch, even when tonogenesis/tone-drift/tone-loss is present!).
+            #    altered or deleted on this branch, even when tonogenesis/tone-drift/tone-loss/prosody_shift is present!).
             seg_mut: set[str] | None = set()
             for _, _, st in steps:
-                if isinstance(st, (_ToneDriftStep, _ToneLossStep)):
+                if isinstance(st, (_ToneDriftStep, _ToneLossStep, _ProsodyShiftStep)):
                     trig_union = None
                     continue
                 op = st.rule.operation
@@ -1249,6 +1443,11 @@ class _CascadeEngine:
             if edge is not None
             else self.prosody_cfg.stress_system
         )
+        eff_grammar = (
+            self.node_grammars.get(edge.parent_id, self.grammar)
+            if edge is not None
+            else self.grammar
+        )
         branch_is_tonal = bool(
             form.tones
             or (parent_inv is not None and parent_inv.is_tonal)
@@ -1264,7 +1463,11 @@ class _CascadeEngine:
                 if form.tones
                 else ()
             ),
-            tuple(syl.stressed for syl in form.syllables),
+            tuple(
+                (len(syl.onset_slot_ids), len(syl.coda_slot_ids), syl.stressed)
+                for syl in form.syllables
+            ),
+            (eff_grammar.max_onset, eff_grammar.max_coda),
         )
         cached = self._branch_cache.get(cache_key)
         if cached is not None:
@@ -1281,6 +1484,17 @@ class _CascadeEngine:
                 re_s = step.details.get("reanalyzed_stress_system")
                 stress_changes = isinstance(re_s, str) and bool(re_s) and re_s != start_stress
                 if form.tones or stress_changes:
+                    any_may = True
+                    break
+            elif isinstance(step, _ProsodyShiftStep):
+                re_s = step.details.get("reanalyzed_stress_system")
+                stress_changes = isinstance(re_s, str) and bool(re_s) and re_s != start_stress
+                next_g = _apply_grammar_limits_from_mapping(eff_grammar, step.details)
+                grammar_changes = (
+                    next_g.max_onset != eff_grammar.max_onset
+                    or next_g.max_coda != eff_grammar.max_coda
+                )
+                if stress_changes or grammar_changes:
                     any_may = True
                     break
             elif _rule_may_apply(form, step):
@@ -1306,6 +1520,17 @@ class _CascadeEngine:
         syls_dirty = False
         n_steps = len(steps)
         for idx, (_, _, step) in enumerate(steps):
+            if isinstance(step, _ProsodyShiftStep):
+                re_s = step.details.get("reanalyzed_stress_system")
+                if isinstance(re_s, str) and re_s and re_s != eff_prosody_cfg.stress_system:
+                    eff_prosody_cfg = eff_prosody_cfg.model_copy(update={"stress_system": re_s})
+                eff_grammar = _apply_grammar_limits_from_mapping(eff_grammar, step.details)
+                curr = syllabify_word(
+                    curr, grammar=eff_grammar, stress_system=eff_prosody_cfg.stress_system
+                )
+                syls_dirty = False
+                continue
+
             if isinstance(step, _ToneLossStep):
                 re_s = step.details.get("reanalyzed_stress_system")
                 if isinstance(re_s, str) and re_s and re_s != eff_prosody_cfg.stress_system:
@@ -1313,7 +1538,7 @@ class _CascadeEngine:
                 curr, _, _ = apply_tonoexodus_to_form(
                     curr,
                     stress_system=eff_prosody_cfg.stress_system,
-                    grammar=self.grammar,
+                    grammar=eff_grammar,
                     branch_id=branch_id,
                 )
                 syls_dirty = False
@@ -1335,7 +1560,7 @@ class _CascadeEngine:
             if isinstance(step, _ToneDriftStep):
                 if syls_dirty:
                     curr = syllabify_word(
-                        curr, grammar=self.grammar, stress_system=eff_prosody_cfg.stress_system
+                        curr, grammar=eff_grammar, stress_system=eff_prosody_cfg.stress_system
                     )
                     syls_dirty = False
                 post_inv = _decode_event_tone_inventory(active_inv, step.details, child_inv)
@@ -1343,7 +1568,7 @@ class _CascadeEngine:
                     curr,
                     step,
                     prosody_cfg=eff_prosody_cfg,
-                    grammar=self.grammar,
+                    grammar=eff_grammar,
                     post_inventory=post_inv,
                 )
                 if post_inv is not None:
@@ -1357,7 +1582,7 @@ class _CascadeEngine:
             if step.rule.operation is RuleOperation.TONOGENESIS_CODA:
                 if syls_dirty:
                     curr = syllabify_word(
-                        curr, grammar=self.grammar, stress_system=eff_prosody_cfg.stress_system
+                        curr, grammar=eff_grammar, stress_system=eff_prosody_cfg.stress_system
                     )
                     syls_dirty = False
                 post_inv = _decode_event_tone_inventory(active_inv, step.event_details, child_inv)
@@ -1375,7 +1600,7 @@ class _CascadeEngine:
                     curr,
                     tone_map=eff_tmap,
                     prosody_cfg=eff_prosody_cfg,
-                    grammar=self.grammar,
+                    grammar=eff_grammar,
                     target_regime=eff_reg,
                     tone_domain=(post_inv.tone_domain if post_inv is not None else None),
                     affix_tone_policy=(post_inv.affix_tone_policy if post_inv is not None else None),
@@ -1392,7 +1617,7 @@ class _CascadeEngine:
             if step.rule.operation is RuleOperation.REGISTROGENESIS_ONSET:
                 if syls_dirty:
                     curr = syllabify_word(
-                        curr, grammar=self.grammar, stress_system=eff_prosody_cfg.stress_system
+                        curr, grammar=eff_grammar, stress_system=eff_prosody_cfg.stress_system
                     )
                     syls_dirty = False
                 post_inv = _decode_event_tone_inventory(active_inv, step.event_details, child_inv)
@@ -1410,7 +1635,7 @@ class _CascadeEngine:
                     curr,
                     tone_map=eff_tmap,
                     prosody_cfg=eff_prosody_cfg,
-                    grammar=self.grammar,
+                    grammar=eff_grammar,
                     aspirate_devoiced=bool(step.rule.aspirate_devoiced),
                     target_regime=eff_reg,
                     tone_domain=(post_inv.tone_domain if post_inv is not None else None),
@@ -1426,22 +1651,42 @@ class _CascadeEngine:
                 continue
 
             is_tonal_now = active_inv is not None and active_inv.is_tonal
-            if (
-                step.rule.operation is RuleOperation.SUBSTITUTE
-                and not step.uses_syllable_pos
-                and (step.preserves_syllabicity or not curr.tones)
-            ):
-                new_curr, need_resyl = _fast_apply_substitute(curr, step, self.grammar)
+            if step.rule.operation is RuleOperation.VOWEL_HARMONY:
+                new_curr, need_resyl = _fast_apply_vowel_harmony(curr, step)
                 changed_step = new_curr is not curr
                 curr = new_curr
-                if need_resyl:
+                if need_resyl or (changed_step and is_tonal_now and (syls_dirty or not curr.syllables)):
                     curr = syllabify_word(
-                        curr, grammar=self.grammar, stress_system=eff_prosody_cfg.stress_system
+                        curr, grammar=eff_grammar, stress_system=eff_prosody_cfg.stress_system
                     )
                     syls_dirty = False
                 if changed_step and is_tonal_now and active_inv is not None:
                     curr, _ = apply_intraword_tone_constraints(
-                        curr, active_inv, eff_prosody_cfg, grammar=self.grammar, emit_edges=False
+                        curr, active_inv, eff_prosody_cfg, grammar=eff_grammar, emit_edges=False
+                    )
+                    syls_dirty = False
+                continue
+
+            if (
+                step.rule.operation is RuleOperation.SUBSTITUTE
+                and (step.preserves_syllabicity or not curr.tones)
+            ):
+                if step.uses_syllable_pos and (syls_dirty or not curr.syllables):
+                    curr = syllabify_word(
+                        curr, grammar=eff_grammar, stress_system=eff_prosody_cfg.stress_system
+                    )
+                    syls_dirty = False
+                new_curr, need_resyl = _fast_apply_substitute(curr, step, eff_grammar)
+                changed_step = new_curr is not curr
+                curr = new_curr
+                if need_resyl:
+                    curr = syllabify_word(
+                        curr, grammar=eff_grammar, stress_system=eff_prosody_cfg.stress_system
+                    )
+                    syls_dirty = False
+                if changed_step and is_tonal_now and active_inv is not None:
+                    curr, _ = apply_intraword_tone_constraints(
+                        curr, active_inv, eff_prosody_cfg, grammar=eff_grammar, emit_edges=False
                     )
                     syls_dirty = False
                 continue
@@ -1475,7 +1720,7 @@ class _CascadeEngine:
             curr, _, changed_step = apply_rule_to_form(
                 curr,
                 step.rule,
-                grammar=self.grammar,
+                grammar=eff_grammar,
                 prosody_cfg=eff_prosody_cfg,
                 tone_map=tmap,
                 branch_id=branch_id,
@@ -1484,7 +1729,7 @@ class _CascadeEngine:
             )
             if changed_step and is_tonal_now and active_inv is not None:
                 curr, _ = apply_intraword_tone_constraints(
-                    curr, active_inv, eff_prosody_cfg, grammar=self.grammar, emit_edges=False
+                    curr, active_inv, eff_prosody_cfg, grammar=eff_grammar, emit_edges=False
                 )
                 syls_dirty = False
             elif skip_post and changed_step:
@@ -1494,7 +1739,7 @@ class _CascadeEngine:
 
         if syls_dirty or not curr.syllables:
             curr = syllabify_word(
-                curr, grammar=self.grammar, stress_system=eff_prosody_cfg.stress_system
+                curr, grammar=eff_grammar, stress_system=eff_prosody_cfg.stress_system
             )
 
         self._branch_cache[cache_key] = curr
@@ -1950,6 +2195,9 @@ def _build_candidate_form_tokens(
     template_form: WordForm,
     slot_replacements: Mapping[int, str | None],
     tone_replacements: Mapping[int, str],
+    *,
+    grammar: SyllabificationGrammar | None = None,
+    stress_system: StressSystem = "penultimate",
 ) -> tuple[str, ...] | None:
     """Serialize a counterfactual ``WordForm`` into valid CLDF tokens (omitting ``None`` slots)."""
     # Build modified form cleanly and serialize so Chao tone placement matches CLDF exact order.
@@ -2006,7 +2254,11 @@ def _build_candidate_form_tokens(
             "syllables": (),
         }
     )
-    cand_form = syllabify_word(cand_form)
+    cand_form = syllabify_word(
+        cand_form,
+        grammar=grammar,
+        stress_system=stress_system,
+    )
     toks = cand_form.serialize_tokens()
     if not toks:
         return None
@@ -2332,6 +2584,7 @@ def _compute_level_i_for_cognacy(
         chao_to_cat.setdefault(chao, cat)
 
     node_stress = engine.node_stress_systems.get(node_id, config.prosody_tone.stress_system)
+    node_grammar = engine.node_grammars.get(node_id, engine.grammar)
     node_prosody_cfg = (
         config.prosody_tone
         if node_stress == config.prosody_tone.stress_system
@@ -2396,7 +2649,7 @@ def _compute_level_i_for_cognacy(
                 template_form,
                 z_idx,
                 prosody_cfg=node_prosody_cfg,
-                grammar=engine.grammar,
+                grammar=node_grammar,
             )
             if omitted is not None:
                 alt_forms.append(omitted)
@@ -2415,7 +2668,7 @@ def _compute_level_i_for_cognacy(
                         z_idx,
                         p,
                         prosody_cfg=node_prosody_cfg,
-                        grammar=engine.grammar,
+                        grammar=node_grammar,
                     )
                 )
 
@@ -2480,6 +2733,7 @@ def _compute_level_i_for_cognacy(
         for anc, group in by_anc.items():
             a_tmpl = group[0][1]
             anc_stress = engine.node_stress_systems.get(anc, config.prosody_tone.stress_system)
+            anc_grammar = engine.node_grammars.get(anc, engine.grammar)
             anc_prosody_cfg = (
                 config.prosody_tone
                 if anc_stress == config.prosody_tone.stress_system
@@ -2534,7 +2788,7 @@ def _compute_level_i_for_cognacy(
                         a_idx,
                         c_sym,
                         prosody_cfg=anc_prosody_cfg,
-                        grammar=engine.grammar,
+                        grammar=anc_grammar,
                     )
                     _record_anc_candidate(a_cand)
 
@@ -2544,7 +2798,7 @@ def _compute_level_i_for_cognacy(
                     a_tmpl,
                     a_idx,
                     prosody_cfg=anc_prosody_cfg,
-                    grammar=engine.grammar,
+                    grammar=anc_grammar,
                 )
                 if a_omit is not None:
                     _record_anc_candidate(a_omit)
@@ -2562,7 +2816,7 @@ def _compute_level_i_for_cognacy(
                         t_chao,
                         chao_to_cat=anc_chao_to_cat,
                         prosody_cfg=anc_prosody_cfg,
-                        grammar=engine.grammar,
+                        grammar=anc_grammar,
                     )
                     _record_anc_candidate(a_tcand)
 
@@ -2586,7 +2840,7 @@ def _compute_level_i_for_cognacy(
                             a_tmpl,
                             az,
                             prosody_cfg=anc_prosody_cfg,
-                            grammar=engine.grammar,
+                            grammar=anc_grammar,
                         )
                         if az_omit is None:
                             continue
@@ -2624,14 +2878,14 @@ def _compute_level_i_for_cognacy(
                                         aj,
                                         aj_rep,
                                         prosody_cfg=anc_prosody_cfg,
-                                        grammar=engine.grammar,
+                                        grammar=anc_grammar,
                                     )
                                     if az_rep is None:
                                         a_jcand = _omit_slot_from_form(
                                             wf1,
                                             az,
                                             prosody_cfg=anc_prosody_cfg,
-                                            grammar=engine.grammar,
+                                            grammar=anc_grammar,
                                         )
                                         if a_jcand is None:
                                             continue
@@ -2641,7 +2895,7 @@ def _compute_level_i_for_cognacy(
                                             az,
                                             az_rep,
                                             prosody_cfg=anc_prosody_cfg,
-                                            grammar=engine.grammar,
+                                            grammar=anc_grammar,
                                         )
                                     _record_anc_candidate(a_jcand)
 
@@ -2706,7 +2960,7 @@ def _compute_level_i_for_cognacy(
                     s_idx,
                     c_sym,
                     prosody_cfg=node_prosody_cfg,
-                    grammar=engine.grammar,
+                    grammar=node_grammar,
                 )
                 leaf_outs = {}
                 possible_any_view = True
@@ -2728,7 +2982,7 @@ def _compute_level_i_for_cognacy(
                     template_form,
                     s_idx,
                     prosody_cfg=node_prosody_cfg,
-                    grammar=engine.grammar,
+                    grammar=node_grammar,
                 )
                 if omitted_wf is not None:
                     leaf_outs = {
@@ -2757,7 +3011,7 @@ def _compute_level_i_for_cognacy(
                         t_chao,
                         chao_to_cat=chao_to_cat,
                         prosody_cfg=node_prosody_cfg,
-                        grammar=engine.grammar,
+                        grammar=node_grammar,
                     )
                     leaf_outs = {}
                     possible_tone_view = True
@@ -2805,14 +3059,14 @@ def _compute_level_i_for_cognacy(
                             j_idx,
                             j_rep,
                             prosody_cfg=node_prosody_cfg,
-                            grammar=engine.grammar,
+                            grammar=node_grammar,
                         )
                         if z_rep is None:
                             wf_joint = _omit_slot_from_form(
                                 wf1,
                                 z_idx,
                                 prosody_cfg=node_prosody_cfg,
-                                grammar=engine.grammar,
+                                grammar=node_grammar,
                             )
                             if wf_joint is None:
                                 continue
@@ -2822,7 +3076,7 @@ def _compute_level_i_for_cognacy(
                                 z_idx,
                                 z_rep,
                                 prosody_cfg=node_prosody_cfg,
-                                grammar=engine.grammar,
+                                grammar=node_grammar,
                             )
                         leaf_outs = {
                             lid: _fast_serialize_tokens(engine.replay_path(node_id, lid, wf_joint))
@@ -2840,7 +3094,7 @@ def _compute_level_i_for_cognacy(
                                 j_idx,
                                 j_rep,
                                 prosody_cfg=node_prosody_cfg,
-                                grammar=engine.grammar,
+                                grammar=node_grammar,
                             )
                             for z_rem in sorted(z_combo, reverse=True):
                                 if wf_cur is None:
@@ -2849,7 +3103,7 @@ def _compute_level_i_for_cognacy(
                                     wf_cur,
                                     z_rem,
                                     prosody_cfg=node_prosody_cfg,
-                                    grammar=engine.grammar,
+                                    grammar=node_grammar,
                                 )
                             if wf_cur is None:
                                 continue
@@ -2978,7 +3232,13 @@ def _compute_level_i_for_cognacy(
                         seg_fiber[s_idx].append(c_sym)
                     if c_sym != true_sym:
                         rep = None if c_sym == "Ø" else c_sym
-                        alt_toks = _build_candidate_form_tokens(template_form, {s_idx: rep}, {})
+                        alt_toks = _build_candidate_form_tokens(
+                            template_form,
+                            {s_idx: rep},
+                            {},
+                            grammar=node_grammar,
+                            stress_system=node_prosody_cfg.stress_system,
+                        )
                         if alt_toks is not None and alt_toks != proto_form.tokens:
                             seg_alt_forms[s_idx].append((c_sym, alt_toks))
 
@@ -2995,7 +3255,13 @@ def _compute_level_i_for_cognacy(
                         if t_chao not in tone_fiber[t_idx]:
                             tone_fiber[t_idx].append(t_chao)
                         if t_chao != true_chao:
-                            alt_toks = _build_candidate_form_tokens(template_form, {}, {t_idx: t_chao})
+                            alt_toks = _build_candidate_form_tokens(
+                                template_form,
+                                {},
+                                {t_idx: t_chao},
+                                grammar=node_grammar,
+                                stress_system=node_prosody_cfg.stress_system,
+                            )
                             if alt_toks is not None and alt_toks != proto_form.tokens:
                                 tone_alt_forms[t_idx].append((t_chao, alt_toks))
 
@@ -3008,7 +3274,13 @@ def _compute_level_i_for_cognacy(
                 if all(_project_tokens(leaf_outs[lid], view) == target_proj_by_leaf[lid] for lid in desc_cognate_leaves):
                     if use_outgroups and not _is_outgroup_consistent(wf_joint, view):
                         continue
-                    alt_toks = _build_candidate_form_tokens(template_form, reps, {})
+                    alt_toks = _build_candidate_form_tokens(
+                        template_form,
+                        reps,
+                        {},
+                        grammar=node_grammar,
+                        stress_system=node_prosody_cfg.stress_system,
+                    )
                     if alt_toks is not None and alt_toks != proto_form.tokens:
                         joint_matches.append((reps, alt_toks))
                         for idx_k, rep_v in reps.items():
@@ -4847,6 +5119,7 @@ def _compute_paradigm_comparison(
 
     d_cache = dist_cache if dist_cache is not None else {}
     node_stress = engine.node_stress_systems.get(node_id, config.prosody_tone.stress_system)
+    node_grammar = engine.node_grammars.get(node_id, engine.grammar)
     node_prosody_cfg = (
         config.prosody_tone
         if node_stress == config.prosody_tone.stress_system
@@ -4861,7 +5134,7 @@ def _compute_paradigm_comparison(
         if cit_cell.form.syllables
         else syllabify_word(
             cit_cell.form,
-            grammar=engine.grammar,
+            grammar=node_grammar,
             stress_system=node_prosody_cfg.stress_system,
         )
     )
@@ -4940,7 +5213,7 @@ def _compute_paradigm_comparison(
             if cell.form.syllables
             else syllabify_word(
                 cell.form,
-                grammar=engine.grammar,
+                grammar=node_grammar,
                 stress_system=node_prosody_cfg.stress_system,
             )
         )
@@ -5033,7 +5306,7 @@ def _compute_paradigm_comparison(
                                 cell_form,
                                 slot_idx,
                                 prosody_cfg=node_prosody_cfg,
-                                grammar=engine.grammar,
+                                grammar=node_grammar,
                             )
                             if cand_wf is None:
                                 continue
@@ -5045,7 +5318,7 @@ def _compute_paradigm_comparison(
                                 slot_idx,
                                 cand_sym,
                                 prosody_cfg=node_prosody_cfg,
-                                grammar=engine.grammar,
+                                grammar=node_grammar,
                             )
                         if all(
                             _project_tokens(_fast_serialize_tokens(engine.replay_path(node_id, lid, cand_wf)), view)
@@ -5534,6 +5807,18 @@ def compute_identifiability_oracle(
 ) -> tuple[IdentifiabilityOracleFile, ProtoLexiconTruthFile]:
     """Compute the full multi-level ``v1`` Identifiability Oracle and populate ``validity_by_view``."""
     resolved_priors = priors if priors is not None else load_bundled_priors()
+    init_grammar = SyllabificationGrammar(
+        max_onset=(
+            config.phonology.initial_max_onset
+            if config.phonology.initial_max_onset is not None
+            else 2
+        ),
+        max_coda=(
+            config.phonology.initial_max_coda
+            if config.phonology.initial_max_coda is not None
+            else 2
+        ),
+    )
     engine = _CascadeEngine(
         phylogeny=phylogeny,
         prosody_cfg=config.prosody_tone,
@@ -5541,6 +5826,7 @@ def compute_identifiability_oracle(
         node_inventories=node_inventories,
         proto_lexicons=proto_lexicons,
         events=events,
+        initial_grammar=init_grammar,
     )
 
     def _index_forms(forms: Sequence[WordForm]) -> dict[tuple[str, str], list[WordForm]]:
@@ -5583,6 +5869,7 @@ def compute_identifiability_oracle(
             node_stress = engine.node_stress_systems.get(
                 pf.node_id, config.prosody_tone.stress_system
             )
+            node_grammar = engine.node_grammars.get(pf.node_id, engine.grammar)
             node_prosody_cfg = (
                 config.prosody_tone
                 if node_stress == config.prosody_tone.stress_system
@@ -5592,7 +5879,7 @@ def compute_identifiability_oracle(
                 pf,
                 tone_map=tmap,
                 prosody_cfg=node_prosody_cfg,
-                grammar=engine.grammar,
+                grammar=node_grammar,
             )
 
     leaf_cons: dict[str, set[str]] = defaultdict(set)
@@ -5602,9 +5889,17 @@ def compute_identifiability_oracle(
     for lid in phylogeny.leaf_ids:
         inv = node_inventories.get(lid)
         if inv is not None:
-            leaf_cons[lid].update(inv.consonants)
-            leaf_vows[lid].update(inv.vowels)
+            leaf_cons[lid].update(inv.all_active_consonants)
+            leaf_vows[lid].update(inv.all_active_vowels)
             leaf_tones[lid].update(inv.tone_realization_map.values())
+        for raw_seg in proto_lexicons.node_marginal_inventories.get(lid, ()):
+            if is_boundary_token(raw_seg) or is_chao_tone_token(raw_seg):
+                continue
+            sym = _fast_canon(raw_seg)
+            if _fast_fv(sym)["syllabic"] == "+":
+                leaf_vows[lid].add(sym)
+            else:
+                leaf_cons[lid].add(sym)
     for form in leaf_forms:
         lid = form.variety_id
         for s in form.slots:
@@ -5633,10 +5928,20 @@ def compute_identifiability_oracle(
         u_vows: set[str] = set()
         u_tones: set[str] = set()
         if inv is not None:
-            u_cons.update(inv.consonants)
-            u_vows.update(inv.vowels)
+            u_cons.update(inv.all_active_consonants)
+            u_vows.update(inv.all_active_vowels)
             u_tones.update(inv.tone_realization_map.values())
         for raw_seg in proto_lexicons.node_inventories.get(nid, ()):
+            if is_boundary_token(raw_seg) or is_chao_tone_token(raw_seg):
+                continue
+            sym = _fast_canon(raw_seg)
+            if _fast_fv(sym)["syllabic"] == "+":
+                u_vows.add(sym)
+            else:
+                u_cons.add(sym)
+        for raw_seg in proto_lexicons.node_marginal_inventories.get(nid, ()):
+            if is_boundary_token(raw_seg) or is_chao_tone_token(raw_seg):
+                continue
             sym = _fast_canon(raw_seg)
             if _fast_fv(sym)["syllabic"] == "+":
                 u_vows.add(sym)
