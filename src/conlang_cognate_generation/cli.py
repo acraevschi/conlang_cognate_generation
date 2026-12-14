@@ -44,12 +44,12 @@ from conlang_cognate_generation.schemas import (
     export_json_schemas,
 )
 
-_REQUIRED_HOLDOUT_DATASETS: tuple[str, ...] = (
-    "walworthpolynesian",
-    "hillburmish",
-    "iecor",
-    "meloniromance",
-    "saenkoromance",
+_META_APPENDIX_HEADINGS: frozenset[str] = frozenset(
+    {
+        "meta_appendix",
+        "vowel shifts",
+        "most-wanted sound changes",
+    }
 )
 
 
@@ -213,18 +213,22 @@ def _cmd_golden_fixture(args: argparse.Namespace) -> int:
 
 
 def _verify_priors_holdouts(priors: Any) -> list[str]:
-    """Check that bundled priors record all holdouts and contain zero holdout leaks."""
+    """Check that bundled priors exclude META_APPENDIX and contain zero declared-holdout leaks."""
     issues: list[str] = []
-    manifest_holdouts = set(priors.manifest.held_out_datasets)
-    missing_holdouts = sorted(set(_REQUIRED_HOLDOUT_DATASETS) - manifest_holdouts)
-    if missing_holdouts:
-        issues.append(f"Missing required held_out_datasets in manifest: {missing_holdouts}")
 
-    # Check diachronica macro-families for holdout clade leakage.
-    forbidden_macro = {"indo-european", "romance", "polynesian", "burmish", "lolo-burmese"}
+    # META_APPENDIX is a non-family duplicate appendix and must never appear in macro_families_used.
+    # Any clade explicitly declared in held_out_diachronica_clades must also be absent.
+    declared_holdout_macros = {
+        clade.strip().lower()
+        for clade in priors.manifest.held_out_diachronica_clades
+        if clade and clade.strip()
+    }
     for macro in priors.diachronica.dirichlet_rule_family.macro_families_used:
-        if macro.strip().lower() in forbidden_macro:
-            issues.append(f"Holdout clade leaked into diachronica macro_families_used: {macro!r}")
+        macro_low = macro.strip().lower()
+        if macro_low in _META_APPENDIX_HEADINGS:
+            issues.append(f"Non-family meta-appendix leaked into diachronica macro_families_used: {macro!r}")
+        elif macro_low in declared_holdout_macros:
+            issues.append(f"Declared holdout clade leaked into diachronica macro_families_used: {macro!r}")
 
     # Check manifest files completeness.
     for fname in PRIOR_TABLE_FILENAMES:
@@ -287,9 +291,38 @@ def _cmd_build_priors(args: argparse.Namespace) -> int:
         )
         return 2
 
+    from conlang_cognate_generation.priors.loader import (
+        _extracted_cache_matches_holdouts,
+        _parse_csv_holdout_arg,
+    )
+
     env = dict(os.environ)
     env["SYNTHPHYLO_RAW_CACHE_DIR"] = str(raw_cache_path)
-    cmd = [sys.executable, str(compile_script)]
+    req_clades = _parse_csv_holdout_arg(args.holdout_clades)
+    req_datasets = _parse_csv_holdout_arg(args.holdout_datasets)
+    holdout_args: list[str] = []
+    if req_clades:
+        holdout_args.extend(["--holdout-clades", ",".join(req_clades)])
+    if req_datasets:
+        holdout_args.extend(["--holdout-datasets", ",".join(req_datasets)])
+
+    extract_script = repo_root / "scripts" / "priors" / "extract_lexibank_and_open_priors.py"
+    needs_extract = bool(holdout_args) or not _extracted_cache_matches_holdouts(
+        default_extracted,
+        holdout_datasets=req_datasets,
+        holdout_clades=req_clades,
+    )
+    if needs_extract and extract_script.is_file():
+        ext_proc = subprocess.run(
+            [sys.executable, str(extract_script), *holdout_args],
+            cwd=str(repo_root),
+            env=env,
+            check=False,
+        )
+        if ext_proc.returncode != 0:
+            return int(ext_proc.returncode)
+
+    cmd = [sys.executable, str(compile_script), *holdout_args]
     proc = subprocess.run(cmd, cwd=str(repo_root), env=env, check=False)
     if proc.returncode != 0:
         return int(proc.returncode)
@@ -538,6 +571,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--raw-cache-dir",
         default=".cache/raw_priors",
         help="Path to raw prior cache directory (checked and forwarded via SYNTHPHYLO_RAW_CACHE_DIR with --rebuild).",
+    )
+    p_priors.add_argument(
+        "--holdout-clades",
+        default="",
+        help=(
+            "Optional comma-separated real-language clades to exclude during --rebuild "
+            "(default: empty = full cross-linguistic coverage)."
+        ),
+    )
+    p_priors.add_argument(
+        "--holdout-datasets",
+        default="",
+        help=(
+            "Optional comma-separated Lexibank dataset names to exclude during --rebuild "
+            "(default: empty = full cross-linguistic coverage)."
+        ),
     )
     p_priors.set_defaults(func=_cmd_build_priors)
 

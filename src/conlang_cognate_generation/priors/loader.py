@@ -168,7 +168,7 @@ class NaturalClassTransitionEntry(SynthPhyloModel):
 
 
 class DiachronicaPriors(SynthPhyloModel):
-    """Non-holdout empirical diachronic priors compiled from Index Diachronica."""
+    """Compiled empirical diachronic priors from Index Diachronica."""
 
     schema_version: NonEmptyStr
     source: NonEmptyStr
@@ -211,7 +211,7 @@ class InventoryAnchor(SynthPhyloModel):
 
 
 class InventorySourcePriors(SynthPhyloModel):
-    """Compiled non-holdout inventory priors for one typological database."""
+    """Compiled empirical inventory priors for one typological database."""
 
     inventory_count: PosInt
     total_size: InventoryQuantiles
@@ -242,7 +242,7 @@ class CvTemplateWeight(SynthPhyloModel):
 
 
 class PhonotacticPriors(SynthPhyloModel):
-    """Non-holdout Lexibank phonotactic, syllable, length, and synonymy priors."""
+    """Compiled Lexibank phonotactic, syllable, length, and synonymy priors."""
 
     schema_version: NonEmptyStr
     source: NonEmptyStr
@@ -265,7 +265,7 @@ class PhonotacticPriors(SynthPhyloModel):
 
 
 class ConceptPriorEntry(SynthPhyloModel):
-    """Single empirical concept prior combining non-holdout WOLD, Lexibank cognacy turnover, and CLICS3."""
+    """Single empirical concept prior combining WOLD, Lexibank cognacy turnover, and CLICS3."""
 
     wold_id: NonEmptyStr
     concepticon_id: str
@@ -291,7 +291,7 @@ class ConceptPriors(SynthPhyloModel):
 
 
 class TonogenesisPriors(SynthPhyloModel):
-    """Non-holdout tono_db empirical tonogenesis trigger-to-contour priors."""
+    """Compiled tono_db empirical tonogenesis trigger-to-contour priors."""
 
     schema_version: NonEmptyStr
     source: NonEmptyStr
@@ -415,6 +415,47 @@ def get_prior_table_sha256() -> dict[str, str]:
     return dict(priors.manifest.prior_table_sha256)
 
 
+def _parse_csv_holdout_arg(raw: str) -> tuple[str, ...]:
+    """Parse a comma-separated holdout CLI flag into deduplicated non-empty items."""
+    if not raw or not raw.strip():
+        return ()
+    return tuple(dict.fromkeys(part.strip() for part in raw.split(",") if part.strip()))
+
+
+def _extracted_cache_matches_holdouts(
+    extracted_dir: Path,
+    *,
+    holdout_datasets: Sequence[str] = (),
+    holdout_clades: Sequence[str] = (),
+) -> bool:
+    """Return True iff cached extracted Lexibank/WOLD/CLICS3 JSONs match requested holdouts."""
+    lex_path = extracted_dir / "lexibank_phonotactics.json"
+    con_path = extracted_dir / "concept_and_colex_priors.json"
+    if not lex_path.is_file() or not con_path.is_file():
+        return False
+    try:
+        lex_raw = json.loads(lex_path.read_text(encoding="utf-8"))
+        con_raw = json.loads(con_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+
+    st = lex_raw.get("stats") or {}
+    req_ds = sorted({d.strip() for d in holdout_datasets if d and d.strip()})
+    req_clades = sorted({c.strip().lower() for c in holdout_clades if c and c.strip()})
+    cached_ds = sorted({str(d).strip() for d in st.get("holdout_datasets", []) if str(d).strip()})
+    cached_clades = sorted({str(c).strip().lower() for c in st.get("holdout_clades", []) if str(c).strip()})
+    if cached_ds != req_ds or cached_clades != req_clades:
+        return False
+    if not req_ds and not req_clades:
+        if int(st.get("filtered_holdout_clade_forms", 0)) > 0:
+            return False
+        if len(con_raw.get("wold_holdout_languages_excluded") or []) > 0:
+            return False
+        if int((con_raw.get("clics3_summary") or {}).get("wofam_holdout_excluded", 0)) > 0:
+            return False
+    return True
+
+
 def rebuild_priors_cli_entry(argv: Sequence[str] | None = None) -> int:
     """CLI entry to rebuild (from local source cache) or verify bundled empirical priors."""
     parser = argparse.ArgumentParser(
@@ -425,6 +466,22 @@ def rebuild_priors_cli_entry(argv: Sequence[str] | None = None) -> int:
         "--verify-only",
         action="store_true",
         help="Verify bundled priors and SHA-256 checksums without recompiling from .cache/.",
+    )
+    parser.add_argument(
+        "--holdout-clades",
+        default="",
+        help=(
+            "Optional comma-separated real-language clades to exclude during rebuild "
+            "(default: empty = full cross-linguistic coverage)."
+        ),
+    )
+    parser.add_argument(
+        "--holdout-datasets",
+        default="",
+        help=(
+            "Optional comma-separated Lexibank dataset names to exclude during rebuild "
+            "(default: empty = full cross-linguistic coverage)."
+        ),
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -444,13 +501,33 @@ def rebuild_priors_cli_entry(argv: Sequence[str] | None = None) -> int:
         return 0
 
     repo_root = Path(__file__).resolve().parents[3]
+    extract_script = repo_root / "scripts" / "priors" / "extract_lexibank_and_open_priors.py"
     compile_script = repo_root / "scripts" / "priors" / "compile_all_priors.py"
     if not compile_script.exists():
         raise FileNotFoundError(
             f"Cannot rebuild priors: compiler script not found at {compile_script}. "
             "Pass --verify-only when running from a packaged wheel without raw source caches."
         )
-    proc = subprocess.run([sys.executable, str(compile_script)], check=False)
+
+    req_clades = _parse_csv_holdout_arg(args.holdout_clades)
+    req_datasets = _parse_csv_holdout_arg(args.holdout_datasets)
+    holdout_args: list[str] = []
+    if req_clades:
+        holdout_args.extend(["--holdout-clades", ",".join(req_clades)])
+    if req_datasets:
+        holdout_args.extend(["--holdout-datasets", ",".join(req_datasets)])
+
+    needs_extract = bool(holdout_args) or not _extracted_cache_matches_holdouts(
+        repo_root / ".cache" / "extracted_sources",
+        holdout_datasets=req_datasets,
+        holdout_clades=req_clades,
+    )
+    if needs_extract and extract_script.is_file():
+        ext_proc = subprocess.run([sys.executable, str(extract_script), *holdout_args], check=False)
+        if ext_proc.returncode != 0:
+            return int(ext_proc.returncode)
+
+    proc = subprocess.run([sys.executable, str(compile_script), *holdout_args], check=False)
     load_bundled_priors.cache_clear()
     if proc.returncode == 0:
         load_bundled_priors(verify_sha256=True)

@@ -18,17 +18,25 @@ in this directory are distributed under CC BY-NC-SA 4.0 for research and
 non-commercial use. SHA-256 checksums of all compiled prior tables used in a
 run are recorded in each bundle's `generation_manifest.json`.
 
-Holdout Policy (Anti-Contamination)
------------------------------------
-To prevent train/test leakage into downstream historical reconstruction
-benchmarks, both the 5 benchmark datasets AND all languages descending from the
-corresponding Glottolog clades (`Indo-European`, `Romance`, `Polynesian`,
-`Burmish`, `Lolo-Burmese`, `Loloish`) are strictly excluded across all 5 prior
-tables (Index Diachronica, BDPROTO, PHOIBLE 2.0, Lexibank, WOLD, CLICS³, and
-`tono_db`):
-  - `walworthpolynesian` (Polynesian)
-  - `hillburmish` (Burmish / Lolo-Burmese / Loloish)
-  - `iecor`, `meloniromance`, `saenkoromance` (Indo-European / Romance)
+Holdout Policy (Full Cross-Linguistic Default + Optional Anti-Contamination)
+----------------------------------------------------------------------------
+Because downstream SynthPhylo evaluation is performed strictly on freshly
+generated synthetic families (with newly sampled proto-lexicons and opaque
+identifiers), the default bundled empirical prior tables are compiled over the
+**full cross-linguistic databases** (`held_out_datasets: []`,
+`held_out_diachronica_clades: []`) while always excluding the non-family
+duplicate `META_APPENDIX` ("Vowel Shifts" / "Most-Wanted Sound Changes") from
+Index Diachronica and keeping all loan/doubt/malformed-token hygiene filters
+active.
+
+For users training from-scratch models intended to be evaluated on real-language
+benchmarks, both `scripts/priors/extract_lexibank_and_open_priors.py` and
+`scripts/priors/compile_all_priors.py` (as well as `synthphylo build-priors
+--rebuild` and `synthphylo-rebuild-priors`) accept optional `--holdout-clades`
+and `--holdout-datasets` flags (and `--preset-holdouts benchmark-v1` to
+reproduce the legacy 5-clade / 5-dataset holdout of `walworthpolynesian`,
+`hillburmish`, `iecor`, `meloniromance`, and `saenkoromance` plus their
+Glottolog clades).
 
 Source Attributions
 -------------------
@@ -57,27 +65,28 @@ Source Attributions
    - License: CC BY 4.0.
    - Role: BIPA phoneme and Chao tone transcriptional normalization standards.
 
-5. Lexibank (CLLD Cross-Linguistic Wordlists, non-holdout subset)
+5. Lexibank (CLLD Cross-Linguistic Wordlists)
    - List, J.-M., Forkel, R., Greenhill, S. J., Rzymski, C., Englisch, J., &
      Gray, R. D.
    - License: CC BY 4.0 (per-dataset attributions preserved in source metadata).
    - Role: Phonotactic CV templates, word/morpheme length distributions,
-     synonymy rates, and branch-depth calibration.
+     synonymy rates, and branch-depth calibration (loan/doubt/malformed forms
+     filtered; optional `--holdout-datasets` / `--holdout-clades` supported).
 
-6. WOLD (World Loanword Database, Glottolog-filtered non-holdout subset)
+6. WOLD (World Loanword Database)
    - Haspelmath, M., & Tadmor, U. (eds.).
    - License: CC BY 4.0.
-   - Role: Concept-level borrowability and lexical age profiles recomputed
-     strictly from the 32 non-holdout WOLD languages.
+   - Role: Concept-level borrowability and lexical age profiles computed across
+     all 41 WOLD languages by default (optional clade holdouts supported).
 
 7. Concepticon
    - List, J.-M., Tjuka, A., Blum, F., Kučerová, A., Barrientos Ugarte, C.,
      Rzymski, C., Greenhill, S. J., & Forkel, R.
    - License: CC BY 4.0.
-   - Role: Concepticon concept identifiers linking non-holdout WOLD, Lexibank
-     cognacy turnover, and filtered CLICS³ semantic clusters.
+   - Role: Concepticon concept identifiers linking WOLD, Lexibank cognacy
+     turnover, and CLICS³ semantic clusters.
 
-8. CLICS³ (Database of Cross-Linguistic Colexifications, Glottolog-filtered non-holdout subset)
+8. CLICS³ (Database of Cross-Linguistic Colexifications)
    - Rzymski, C., Tresoldi, T., Greenhill, S. J., Wu, M.-S., Schweikhard, N. E.,
      Koptjevskaja-Tamm, M., Gast, V., Bodt, T. A., Hantgan, A., Kaiping, G. A.,
      Chang, S., Lai, Y., Morozova, N., Arjava, H., Hübler, N., Koile, E.,
@@ -85,10 +94,12 @@ Source Attributions
      Pianykh, K., Ramesh, S., Gray, R. D., Forkel, R., & List, J.-M.
    - License: CC BY 4.0.
    - Role: Colexification-guided semantic-shift affinity weights in the latent
-     replacement pool (strictly filtered to exclude holdout clades).
+     replacement pool (full cross-linguistic graph by default; optional clade
+     holdouts supported).
 
 9. tono_db (Cross-Linguistic Tonogenesis Database)
    - Author / Repository: bambooforest (`https://github.com/bambooforest/tono_db`).
    - License: CC BY 4.0.
    - Role: Empirical tonogenesis and registrogenesis trigger-to-contour priors
-     (strictly filtered to exclude holdout clades).
+     (full cross-linguistic coverage by default; optional clade holdouts
+     supported).

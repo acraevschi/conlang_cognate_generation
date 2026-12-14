@@ -1,64 +1,51 @@
 {
   "schema_version": "priors-manifest-v1",
   "priors_license": "CC-BY-NC-SA-4.0",
-  "held_out_datasets": [
-    "walworthpolynesian",
-    "hillburmish",
-    "iecor",
-    "meloniromance",
-    "saenkoromance"
-  ],
-  "held_out_diachronica_clades": [
-    "Indo-European",
-    "Romance",
-    "Polynesian",
-    "Burmish",
-    "Lolo-Burmese",
-    "META_APPENDIX"
-  ],
+  "held_out_datasets": [],
+  "held_out_diachronica_clades": [],
   "sources": {
-    "diachronica": "Index Diachronica (non-holdout cascades & rules)",
+    "diachronica": "Index Diachronica (full cross-linguistic coverage; META_APPENDIX excluded; 0 held-out clades)",
     "inventory": [
-      "BDPROTO non-holdout proto-inventories (n=193)",
-      "PHOIBLE 2.0 non-holdout inventories (n=2722)"
+      "BDPROTO full cross-linguistic proto-inventories (n=226)",
+      "PHOIBLE 2.0 full cross-linguistic inventories (n=3020)"
     ],
-    "phonotactics": "Lexibank Glottolog-filtered non-holdout (132 segmented datasets, 1926829 clean forms; 416376 holdout-clade forms excluded)",
+    "phonotactics": "Lexibank full cross-linguistic (146 segmented datasets, 2465535 clean forms; 0 holdout-clade forms excluded)",
     "concepts": [
-      "WOLD Glottolog-filtered non-holdout (32 languages, 1814 concepts)",
-      "Lexibank Glottolog-filtered non-holdout cognacy turnover (712 mapped)",
-      "CLICS3 Glottolog-filtered non-holdout (1576 nodes, 3463 edges, 92 clusters)"
+      "WOLD full cross-linguistic (41 languages, 1814 concepts)",
+      "Lexibank full cross-linguistic cognacy turnover (762 mapped)",
+      "CLICS3 full cross-linguistic (1647 nodes, 4228 edges, 75 clusters)"
     ],
-    "tonogenesis": "tono_db non-holdout (n=232 events; 26 holdout excluded)"
+    "tonogenesis": "tono_db full cross-linguistic (n=258 events; 0 holdout excluded)"
   },
-  "total_bundle_bytes": 708023,
-  "bundle_sha256": "73ff41b1a2e720bf9aadeab30f69a71e5183bdf33c07e4f1aa20fedcaec0def2",
+  "total_bundle_bytes": 746217,
+  "bundle_sha256": "8d2c11c3b81acd23d410f9dda3de5ad884c6110f53f7e6f6621aec9375f0bb5f",
   "prior_table_sha256": {
-    "diachronica_priors.json": "61037cbf107df0e272ec9455dacbc4e243a3858e302f3b2071d06d0539289647",
-    "inventory_priors.json": "f16eebeec90a2d886a2cd2c33d9c02ce787d114e4e41cd6494fb2a973d0904cc",
-    "phonotactic_priors.json": "4a1f8aed3589ce70361e76f745be00607aeeb079fb7f866a3fd03959bf69566f",
-    "concept_priors.json": "a300004f29b95287f6fe031462d799d7ead1c9aa2654c06e92bdc0abaadc14f4",
-    "tonogenesis_priors.json": "b44c88abf728aa7c0d7d7cbd7cd6c8d344e0c284c8fe53d2ab2cdb8488865436"
+    "diachronica_priors.json": "5a1b2e81189b616dd9c5793de57186ae2e70dbe372d83fbebfc9f280c7aab136",
+    "inventory_priors.json": "62ec2e8fbc090fd0de00725166303f8f582a17f368e4702e70e9cf82c586bd50",
+    "phonotactic_priors.json": "8be5eae37a65b9e8a60073fe29c391ac580d525381304aca2d240e3edb8aff65",
+    "concept_priors.json": "02a497867fe545fc7e8e27b4ba8109d67581f8e4a38f439cc25830dee0ec3eb9",
+    "tonogenesis_priors.json": "2dd3a55e0b44c7903143430a4dcbaa67a8651f14bd6907c0428cd0623ebb480b"
   },
   "files": {
     "diachronica_priors.json": {
-      "sha256": "61037cbf107df0e272ec9455dacbc4e243a3858e302f3b2071d06d0539289647",
-      "bytes": 309183
+      "sha256": "5a1b2e81189b616dd9c5793de57186ae2e70dbe372d83fbebfc9f280c7aab136",
+      "bytes": 346786
     },
     "inventory_priors.json": {
-      "sha256": "f16eebeec90a2d886a2cd2c33d9c02ce787d114e4e41cd6494fb2a973d0904cc",
-      "bytes": 21828
+      "sha256": "62ec2e8fbc090fd0de00725166303f8f582a17f368e4702e70e9cf82c586bd50",
+      "bytes": 22137
     },
     "phonotactic_priors.json": {
-      "sha256": "4a1f8aed3589ce70361e76f745be00607aeeb079fb7f866a3fd03959bf69566f",
-      "bytes": 20660
+      "sha256": "8be5eae37a65b9e8a60073fe29c391ac580d525381304aca2d240e3edb8aff65",
+      "bytes": 20277
     },
     "concept_priors.json": {
-      "sha256": "a300004f29b95287f6fe031462d799d7ead1c9aa2654c06e92bdc0abaadc14f4",
-      "bytes": 333524
+      "sha256": "02a497867fe545fc7e8e27b4ba8109d67581f8e4a38f439cc25830dee0ec3eb9",
+      "bytes": 332452
     },
     "tonogenesis_priors.json": {
-      "sha256": "b44c88abf728aa7c0d7d7cbd7cd6c8d344e0c284c8fe53d2ab2cdb8488865436",
-      "bytes": 22828
+      "sha256": "2dd3a55e0b44c7903143430a4dcbaa67a8651f14bd6907c0428cd0623ebb480b",
+      "bytes": 24565
     }
   }
 }

@@ -3304,7 +3304,9 @@ def test_v03_remediation_b1a_s1_s3_m6_m8_m9() -> None:
         assert ev_m6.details["imported_marginal_segments"] is None
         assert "marginal=" not in (edge_m6.note or "")
         assert "θ" not in tuple(s.symbol for s in upd_m6.citation_forms[0].slots)
-        assert upd_m6.citation_forms[0].has_noise is False
+        # Propagate donor_form.has_noise so multi-hop loans from a noisy donor cannot
+        # import noise-induced marginal phonemes or violate clean-concept CRN invariance.
+        assert upd_m6.citation_forms[0].has_noise is True
 
     # --- M9: _insert_epenthetic guards against pre-existing S_<frag>_ep0 slot_id collisions ---
     colliding_slots = (

@@ -4,7 +4,7 @@
 
 It simulates realistic diachronic evolution from a proto-language root down a time-calibrated phylogenetic tree to observed leaf languages, exporting standard **CLDF Wordlists** paired with versioned ground-truth proto-lexicons at every internal node, complete slot-level derivation traces, phonological class registries, and a formal **3-level Identifiability Oracle**.
 
-Because generated families use freshly sampled proto-lexicons, opaque identifiers (`L01`.., `N00`.., `CONCEPT_001`..), and empirical priors strictly de-contaminated of held-out benchmark clades, SynthPhylo provides zero-memorization benchmarks and training corpora for automated historical reconstruction systems such as [`cognate-reconstruction`](https://github.com/acraevschi/cognate-reconstruction).
+Because generated families use freshly sampled proto-lexicons, opaque identifiers (`L01`.., `N00`.., `CONCEPT_001`..), and empirical priors compiled from full cross-linguistic typological databases (with optional `--holdout-clades` / `--holdout-datasets` filtering for real-language benchmark training), SynthPhylo provides zero-memorization benchmarks and training corpora for automated historical reconstruction systems such as [`cognate-reconstruction`](https://github.com/acraevschi/cognate-reconstruction).
 
 ---
 
@@ -127,8 +127,11 @@ Verifies `pycldf.Dataset.validate()`, blind-geography/blind-concepticon hygiene,
 # Default verification: checks SHA-256 digests and 0 holdout leaks
 synthphylo build-priors --verify-only
 
-# Developer rebuild from local raw/extracted source caches
+# Developer rebuild from local raw/extracted source caches (default: full cross-linguistic coverage, 0 holdouts)
 synthphylo build-priors --rebuild --raw-cache-dir .cache/raw_priors
+
+# Optional: rebuild excluding specific real-language clades / datasets for real-family evaluation
+synthphylo build-priors --rebuild --holdout-clades Indo-European,Romance,Polynesian,Burmish,Lolo-Burmese --holdout-datasets walworthpolynesian,hillburmish,iecor,meloniromance,saenkoromance
 ```
 
 ### 5. Export Versioned JSON Schemas
@@ -139,7 +142,7 @@ synthphylo export-schemas --output-dir ./schemas
 
 ### 6. Interactive Language-Family Inspector (`synthphylo inspect`)
 
-Build a self-contained desktop- and mobile/touch-ready interactive HTML explorer (zero `matplotlib`/`PIL` dependencies) to inspect one or more exported SynthPhylo bundles family-by-family — featuring a fluid `1920px` layout, responsive `Stacked | Cladogram | 2D Map` subtabs, **Presentation View**, side-by-side **Split** / **Expand Map** view, **Fit Clade** auto-zoom & **Full World (R=10)** toggles with pinch/wheel zoom, pan, and 2D collision-free node labels, open-fork cladogram labels with inherited island markers and directional borrowing arrows, unified color-coded morpheme chips with inline Chao tones, target-isolated textbook derivation traces (with optional **Show technical IDs**), v0.3 provenance pills/badges (`PROSODY_SHIFT`, `Sprachbund ← ...`, `Linkage ↔ ...`, `Wanderwort`, `Marginal`, `Syllables`, `Prestige`, and paradigm `cls_major`/`cls_minor`/`cls_archaic`), inflectional paradigm matrices, and the 3-level Identifiability Oracle:
+Build a self-contained desktop- and mobile/touch-ready interactive HTML explorer (zero `matplotlib`/`PIL` dependencies) to inspect one or more exported SynthPhylo bundles family-by-family — featuring a fluid `1920px` layout, responsive `Stacked | Cladogram | 2D Map` subtabs, **Presentation View**, side-by-side **Split** / **Expand Map** view, **Fit Clade** auto-zoom & **Full World (R=10)** toggles with pinch/wheel zoom, pan, and 2D collision-free node labels, open-fork cladogram labels with inherited island markers and directional borrowing arrows, unified color-coded morpheme chips with inline Chao tones, target-isolated textbook derivation traces (with optional **Show technical IDs**), v0.4 provenance pills/badges (`PROSODY_SHIFT`, `Sprachbund ← ...`, `Linkage ↔ ...`, `Wanderwort`, `Marginal`, `Syllables`, `Prestige`, paradigm `cls_major`/`cls_minor`/`cls_archaic`, and `CELL_GAIN`/`CELL_LOSS`/`CLASS_SPLIT`), inflectional paradigm matrices, and the 3-level Identifiability Oracle:
 
 ```bash
 synthphylo inspect \
@@ -260,8 +263,9 @@ Because neutralizations (pan-clade mergers, pan-clade deletions, lost split trig
    - `cldf/forms.csv` anonymizes leaf IDs to opaque `F_<lang>_<concept>_<idx>`, sets `Loan=False` unless `--expose-loans-in-cldf` is explicitly enabled, and omits inline `Cognateset_ID` (keeping partial-cognate slices exclusively in `cognates.csv`).
    - `cldf/cognates.csv`, `cldf/paradigms.csv`, and `workbench/<family_id>.payload.json` deterministically remap all `Cognateset_ID` / `Etymon_ID` values to SHA-256-ordered opaque `COG_0001`.. IDs in blind mode (storing the opaque↔truth reverse maps exclusively in `truth/proto_lexicons.json`), and `cldf/trees.csv` omits clock-scaled `T02` in blind mode.
    - `generation_manifest.json` never records latent simulation parameters (loan counts, noise rates, coordinates, tonogenesis events, or clock asymmetries) unless `--include-config-snapshot` is explicitly requested (which sets `blind_mode=False`).
-2. **Empirical Holdout Isolation**:
-   - All bundled empirical prior tables exclude the 5 held-out benchmark datasets (`walworthpolynesian`, `hillburmish`, `iecor`, `meloniromance`, `saenkoromance`) and corresponding *Index Diachronica* clades (`Indo-European`, `Romance`, `Polynesian`, `Burmish`, `Lolo-Burmese`, `META_APPENDIX`).
+2. **Full Cross-Linguistic Empirical Priors & Optional Holdout Isolation**:
+   - Default bundled empirical prior tables are compiled over the full cross-linguistic databases (`held_out_datasets: []`, `held_out_diachronica_clades: []`) because all downstream SynthPhylo evaluation is strictly on synthetic families, while always excluding the duplicate `META_APPENDIX` from *Index Diachronica* and keeping all loan/doubt/malformed-token hygiene filters active.
+   - Users training models for evaluation on real-language families can pass `--holdout-clades` and `--holdout-datasets` to `synthphylo build-priors --rebuild` (or `--preset-holdouts benchmark-v1` to the extraction/compilation scripts).
    - Verified programmatically on every `synthphylo build-priors --verify-only` run and recorded with SHA-256 digests in `generation_manifest.json`.
 
 ---
@@ -313,12 +317,12 @@ This repository uses a **dual licensing** model separating source code from pre-
 
 ### Empirical Prior Sources & Attributions
 
-1. **Index Diachronica** — Original compilation by Pogostick Man; structured LaTeX/CSV edition by `chridd` (`index-diachronica.tex`, `diachronica-data-1.csv`). Upstream license: CC BY-NC-SA 3.0 (derivative compilation distributed under CC BY-NC-SA 4.0 via later-version compatibility clause). Used for exposure-normalized diachronic transitions, conditioning templates, cascade ordering, and Dirichlet rule-family dispersion priors (with held-out clades excluded).
+1. **Index Diachronica** — Original compilation by Pogostick Man; structured LaTeX/CSV edition by `chridd` (`index-diachronica.tex`, `diachronica-data-1.csv`). Upstream license: CC BY-NC-SA 3.0 (derivative compilation distributed under CC BY-NC-SA 4.0 via later-version compatibility clause). Used for exposure-normalized diachronic transitions, conditioning templates, cascade ordering, and Dirichlet rule-family dispersion priors (full cross-linguistic coverage with non-family `META_APPENDIX` excluded; optional `--holdout-clades` supported).
 2. **BDPROTO** — Marsico, E., Flavier, S., Verkerk, A., & Moran, S. (*Ancient and Reconstructed Phonological Inventories*). License: CC BY-SA 4.0. Used for proto-inventory sizes and structural series prevalence.
 3. **PHOIBLE 2.0** — Moran, S., & McCloy, D. (eds.). License: CC BY-SA 3.0. Used for synchronic phoneme dispersion and inventory homeostasis bounds.
 4. **CLTS** — List, J.-M., Anderson, C., Tresoldi, T., Rzymski, C., Greenhill, S., & Forkel, R. (*Cross-Linguistic Transcription Systems*). License: CC BY 4.0. Used for BIPA phoneme and Chao tone transcriptional normalization standards.
-5. **Lexibank** — List, J.-M., Forkel, R., Greenhill, S. J., Rzymski, C., Englisch, J., & Gray, R. D. (*CLLD Cross-Linguistic Wordlists*, non-holdout subset). License: CC BY 4.0. Used for phonotactic CV templates, word/morpheme length distributions, synonymy rates, and branch-depth calibration.
-6. **WOLD** — Haspelmath, M., & Tadmor, U. (eds.) (*World Loanword Database*, Glottolog-filtered non-holdout subset). License: CC BY 4.0. Used for concept-level borrowability and lexical age profiles recomputed strictly from the 32 non-holdout WOLD languages.
-7. **Concepticon** — List, J.-M., Tjuka, A., Blum, F., Kučerová, A., Barrientos Ugarte, C., Rzymski, C., Greenhill, S. J., & Forkel, R. License: CC BY 4.0. Used for Concepticon concept identifiers linking non-holdout WOLD, Lexibank cognacy turnover, and filtered CLICS³ semantic clusters.
-8. **CLICS³** — Rzymski, C., Tresoldi, T., Greenhill, S. J., et al. (*Database of Cross-Linguistic Colexifications*, Glottolog-filtered non-holdout subset). License: CC BY 4.0. Used for colexification-guided semantic-shift affinity weights in the `3×` latent replacement pool (with held-out clades excluded).
-9. **tono_db** — Cross-Linguistic Tonogenesis Database (`bambooforest/tono_db`). License: CC BY 4.0. Used for empirical tonogenesis and registrogenesis trigger-to-contour priors (with held-out clades excluded).
+5. **Lexibank** — List, J.-M., Forkel, R., Greenhill, S. J., Rzymski, C., Englisch, J., & Gray, R. D. (*CLLD Cross-Linguistic Wordlists*). License: CC BY 4.0. Used for phonotactic CV templates, word/morpheme length distributions, synonymy rates, and branch-depth calibration (loan/doubt/malformed forms filtered).
+6. **WOLD** — Haspelmath, M., & Tadmor, U. (eds.) (*World Loanword Database*). License: CC BY 4.0. Used for concept-level borrowability and lexical age profiles across all 41 WOLD languages by default (optional clade holdouts supported).
+7. **Concepticon** — List, J.-M., Tjuka, A., Blum, F., Kučerová, A., Barrientos Ugarte, C., Rzymski, C., Greenhill, S. J., & Forkel, R. License: CC BY 4.0. Used for Concepticon concept identifiers linking WOLD, Lexibank cognacy turnover, and CLICS³ semantic clusters.
+8. **CLICS³** — Rzymski, C., Tresoldi, T., Greenhill, S. J., et al. (*Database of Cross-Linguistic Colexifications*). License: CC BY 4.0. Used for colexification-guided semantic-shift affinity weights in the `3×` latent replacement pool (full cross-linguistic graph by default; optional clade holdouts supported).
+9. **tono_db** — Cross-Linguistic Tonogenesis Database (`bambooforest/tono_db`). License: CC BY 4.0. Used for empirical tonogenesis and registrogenesis trigger-to-contour priors (full cross-linguistic coverage by default; optional clade holdouts supported).

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract clean non-holdout empirical summaries from Lexibank, WOLD, Concepticon, CLICS3, BDPROTO, PHOIBLE 2.0, CLTS, and tono_db.
+"""Extract clean empirical summaries from Lexibank, WOLD, Concepticon, CLICS3, BDPROTO, PHOIBLE 2.0, CLTS, and tono_db.
 
 Outputs to .cache/extracted_sources/:
   - lexibank_phonotactics.json
@@ -7,23 +7,30 @@ Outputs to .cache/extracted_sources/:
   - inventory_priors.json
   - tonogenesis_priors.json
 
+Default mode uses full cross-linguistic coverage (0 held-out datasets / clades)
+because downstream SynthPhylo evaluation is strictly on synthetic families.
+Pass ``--holdout-datasets`` / ``--holdout-clades`` (or ``--preset-holdouts benchmark-v1``)
+to exclude specific real-language datasets and Glottolog clades when training
+from-scratch models evaluated on real-language benchmarks.
+
 Strict guardrails:
   - Read-only access to /Users/acraev/Work/cognate-reconstruction/data/lexibank/
   - Zero lingpy imports (GPL-3.0)
-  - Holds out {"walworthpolynesian", "hillburmish", "iecor", "meloniromance", "saenkoromance"}
-    and flags corresponding IE/Polynesian/Burmish/Romance clades in BDPROTO/PHOIBLE/tono_db.
-  - Filters FormTable.Loan==true, non-empty Borrowing, loans.csv/borrowings.csv,
+  - Always filters FormTable.Loan==true, non-empty Borrowing, loans.csv/borrowings.csv,
     CognateTable.Doubt==true, FormTable.Doubt==true, and tokens containing '/' or '<?>'.
 """
 
 from __future__ import annotations
 
+import argparse
 import csv
+from dataclasses import dataclass
 import json
 import re
 import unicodedata
 import zipfile
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +42,7 @@ RAW_DIR = REPO_ROOT / ".cache" / "raw_sources"
 OUT_DIR = REPO_ROOT / ".cache" / "extracted_sources"
 LEXIBANK_ROOT = Path("/Users/acraev/Work/cognate-reconstruction/data/lexibank")
 
-HOLDOUT_DATASETS = frozenset({
+LEGACY_HOLDOUT_DATASETS: frozenset[str] = frozenset({
     "walworthpolynesian",
     "hillburmish",
     "iecor",
@@ -43,33 +50,104 @@ HOLDOUT_DATASETS = frozenset({
     "saenkoromance",
 })
 
-HOLDOUT_CLADE_KEYWORDS = (
-    "indo-european",
-    "indoeuropean",
-    "romance",
-    "polynesian",
-    "burmish",
-    "lolo-burmese",
-    "loloish",
+LEGACY_HOLDOUT_CLADES: tuple[str, ...] = (
+    "Indo-European",
+    "Romance",
+    "Polynesian",
+    "Burmish",
+    "Lolo-Burmese",
 )
 
-_GLOTTOLOG_HOLDOUT_NODES = frozenset(
-    {
-        "indo-european",
-        "romance",
-        "polynesian",
-        "burmish",
-        "lolo-burmese",
-        "loloish",
-    }
-)
-
-_CLADE_KEYWORD_HOLDOUT_RE = re.compile(
-    r"\b(indo-european|indoeuropean|romance|(?<!malayo-)polynesian|burmish|lolo-burmese|loloish)\b",
-    re.IGNORECASE,
-)
+# Default holdouts are empty (full cross-linguistic coverage).
+DEFAULT_HOLDOUT_DATASETS: frozenset[str] = frozenset()
+DEFAULT_HOLDOUT_CLADES: tuple[str, ...] = ()
 
 _AMBIGUOUS_UNCODED_FAMILIES = frozenset({"", "indo-european", "sino-tibetan", "austronesian"})
+
+
+@dataclass(frozen=True)
+class CladeHoldoutSpec:
+    """Configurable clade-level holdout filter (empty by default)."""
+
+    clades: tuple[str, ...] = ()
+    glottolog_nodes: frozenset[str] = frozenset()
+    keyword_re: re.Pattern[str] | None = None
+    drops_ids_austronesian: bool = False
+    drops_ids_sino_tibetan: bool = False
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.clades
+
+    def matches_text(self, text: str) -> bool:
+        if self.keyword_re is None or not text:
+            return False
+        return bool(self.keyword_re.search(text))
+
+    def drops_ids_family(self, family: str) -> bool:
+        if self.is_empty:
+            return False
+        if family == "Austronesian" and self.drops_ids_austronesian:
+            return True
+        if family == "Sino-Tibetan" and self.drops_ids_sino_tibetan:
+            return True
+        return False
+
+
+def parse_csv_arg(raw: str) -> tuple[str, ...]:
+    """Parse a comma-separated CLI flag into a deduplicated tuple of non-empty items."""
+    if not raw or not raw.strip():
+        return ()
+    seen: list[str] = []
+    for part in raw.split(","):
+        item = part.strip()
+        if item and item not in seen:
+            seen.append(item)
+    return tuple(seen)
+
+
+def build_clade_holdout_spec(clades: Sequence[str]) -> CladeHoldoutSpec:
+    """Compile a CladeHoldoutSpec from requested clade names (empty => no holdouts)."""
+    cleaned = tuple(dict.fromkeys(c.strip() for c in clades if c and c.strip()))
+    if not cleaned:
+        return CladeHoldoutSpec()
+
+    glottolog_nodes: set[str] = set()
+    regex_parts: list[str] = []
+    drops_ids_an = False
+    drops_ids_st = False
+
+    for clade in cleaned:
+        low = clade.lower()
+        glottolog_nodes.add(low)
+        if low in {"indo-european", "indoeuropean"}:
+            glottolog_nodes.add("indo-european")
+            regex_parts.extend(["indo-european", "indoeuropean"])
+        elif low == "polynesian":
+            regex_parts.append(r"(?<!malayo-)polynesian")
+            drops_ids_an = True
+        elif low == "austronesian":
+            regex_parts.append("austronesian")
+            drops_ids_an = True
+        elif low in {"burmish", "lolo-burmese", "loloish"}:
+            glottolog_nodes.update({"burmish", "lolo-burmese", "loloish"})
+            regex_parts.extend(["burmish", "lolo-burmese", "loloish"])
+            drops_ids_st = True
+        elif low == "sino-tibetan":
+            regex_parts.append("sino-tibetan")
+            drops_ids_st = True
+        else:
+            regex_parts.append(re.escape(low))
+
+    unique_parts = list(dict.fromkeys(regex_parts))
+    pattern = re.compile(r"\b(" + "|".join(unique_parts) + r")\b", re.IGNORECASE)
+    return CladeHoldoutSpec(
+        clades=cleaned,
+        glottolog_nodes=frozenset(glottolog_nodes),
+        keyword_re=pattern,
+        drops_ids_austronesian=drops_ids_an,
+        drops_ids_sino_tibetan=drops_ids_st,
+    )
 
 SUPERSCRIPT_CHAO_RE = re.compile(r"^[⁰¹²³⁴⁵⁶⁷⁸⁹˥˦˧˨˩]+$")
 VOWEL_CHARS = frozenset("aeiouyøɛœɔɑɒʌɤɯɨʉɪʊəɐɜɞæɿʅᴀᴇ")
@@ -119,45 +197,67 @@ def _load_glottolog_tree() -> dict[str, tuple[str, str]]:
     return tree
 
 
-def _is_glottolog_holdout(gcode: str, tree: dict[str, tuple[str, str]]) -> bool:
-    """Return True if Glottocode descends from IE, Romance, Polynesian, Burmish, or Lolo-Burmese."""
+def _is_glottolog_holdout(
+    gcode: str,
+    tree: dict[str, tuple[str, str]],
+    holdout_spec: CladeHoldoutSpec,
+) -> bool:
+    """Return True if Glottocode descends from any requested holdout clade."""
+    if holdout_spec.is_empty:
+        return False
     cur = gcode.strip()
     seen: set[str] = set()
     while cur and cur in tree and cur not in seen:
         seen.add(cur)
         parent, name = tree[cur]
-        if name.lower() in _GLOTTOLOG_HOLDOUT_NODES:
+        if name.lower() in holdout_spec.glottolog_nodes:
             return True
         cur = parent
     return False
 
 
-def _is_holdout_clade(name: str, root_family: str = "", subfamily: str = "") -> bool:
+def _is_holdout_clade(
+    name: str,
+    root_family: str = "",
+    subfamily: str = "",
+    *,
+    holdout_spec: CladeHoldoutSpec = CladeHoldoutSpec(),
+) -> bool:
+    if holdout_spec.is_empty:
+        return False
     blob = " ".join(x for x in (name, root_family, subfamily) if x)
-    return bool(_CLADE_KEYWORD_HOLDOUT_RE.search(blob))
+    return holdout_spec.matches_text(blob)
 
 
 def _is_holdout_language(
     gcode: str,
     tree: dict[str, tuple[str, str]],
     *labels: str,
+    holdout_spec: CladeHoldoutSpec = CladeHoldoutSpec(),
 ) -> bool:
-    """Combined Glottolog ancestry walk + clade-keyword holdout check."""
-    if gcode and _is_glottolog_holdout(gcode, tree):
+    """Combined Glottolog ancestry walk + clade-keyword holdout check (False when holdouts empty)."""
+    if holdout_spec.is_empty:
+        return False
+    if gcode and _is_glottolog_holdout(gcode, tree, holdout_spec):
         return True
     blob = " ".join(x for x in labels if x)
-    return bool(_CLADE_KEYWORD_HOLDOUT_RE.search(blob))
+    return holdout_spec.matches_text(blob)
 
 
 def _classify_dataset_languages(
     lcsv_path: Path,
     glottolog_tree: dict[str, tuple[str, str]],
+    holdout_spec: CladeHoldoutSpec = CladeHoldoutSpec(),
 ) -> tuple[set[str], set[str]]:
     """Return ``(kept_lang_ids, holdout_lang_ids)`` for one Lexibank ``languages.csv``."""
     rows: list[dict[str, str]] = []
     with lcsv_path.open(encoding="utf-8", newline="") as f:
         for row in csv.DictReader(f):
             rows.append(row)
+
+    if holdout_spec.is_empty:
+        kept_all = {(row.get("ID") or "").strip() for row in rows if (row.get("ID") or "").strip()}
+        return kept_all, set()
 
     direct_holdout: set[str] = set()
     for row in rows:
@@ -173,6 +273,7 @@ def _classify_dataset_languages(
             row.get("SubGroup") or "",
             row.get("Subgroup") or "",
             row.get("Glottolog_Name") or "",
+            holdout_spec=holdout_spec,
         ):
             direct_holdout.add(lid)
 
@@ -260,8 +361,16 @@ def classify_segment(tok: str, clts_types: dict[str, str]) -> str:
 def extract_lexibank_phonotactics(
     clts_types: dict[str, str],
     glottolog_tree: dict[str, tuple[str, str]],
+    *,
+    holdout_datasets: frozenset[str] = DEFAULT_HOLDOUT_DATASETS,
+    holdout_spec: CladeHoldoutSpec = CladeHoldoutSpec(),
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    print("[1/4] Extracting Lexibank phonotactics (Glottolog ancestry + 5 benchmark holdouts)...")
+    mode_desc = (
+        "full cross-linguistic coverage, 0 holdouts"
+        if (not holdout_datasets and holdout_spec.is_empty)
+        else f"{len(holdout_datasets)} holdout datasets, {len(holdout_spec.clades)} holdout clades"
+    )
+    print(f"[1/4] Extracting Lexibank phonotactics ({mode_desc})...")
     dataset_dirs = sorted(
         p for p in LEXIBANK_ROOT.iterdir()
         if p.is_dir() and not p.name.startswith(".") and p.name != "lexibank-analysed" and (p / "cldf" / "forms.csv").exists()
@@ -269,7 +378,8 @@ def extract_lexibank_phonotactics(
 
     stats = {
         "datasets_total_with_forms": len(dataset_dirs),
-        "holdout_datasets": sorted(HOLDOUT_DATASETS),
+        "holdout_datasets": sorted(holdout_datasets),
+        "holdout_clades": list(holdout_spec.clades),
         "datasets_scanned_non_holdout": 0,
         "datasets_fully_excluded_by_glottolog": 0,
         "datasets_with_segments": 0,
@@ -315,16 +425,18 @@ def extract_lexibank_phonotactics(
 
     for ds_dir in dataset_dirs:
         ds_name = ds_dir.name
-        if ds_name in HOLDOUT_DATASETS:
+        if ds_name in holdout_datasets:
             continue
         cldf_dir = ds_dir / "cldf"
 
-        # 0. Strict Glottolog ancestry + clade-keyword filtering on languages.csv
+        # 0. Optional Glottolog ancestry + clade-keyword filtering on languages.csv
         lcsv_path = cldf_dir / "languages.csv"
         kept_lang_ids: set[str] = set()
         holdout_lang_ids: set[str] = set()
         if lcsv_path.exists():
-            kept_lang_ids, holdout_lang_ids = _classify_dataset_languages(lcsv_path, glottolog_tree)
+            kept_lang_ids, holdout_lang_ids = _classify_dataset_languages(
+                lcsv_path, glottolog_tree, holdout_spec
+            )
             stats["holdout_languages_excluded"] += len(holdout_lang_ids)
             stats["kept_languages_total"] += len(kept_lang_ids)
             if holdout_lang_ids and not kept_lang_ids:
@@ -625,9 +737,9 @@ def extract_lexibank_phonotactics(
         json.dumps(out, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
     print(
-        f"    -> lexibank_phonotactics.json ({total_clean:,} clean non-holdout forms across "
+        f"    -> lexibank_phonotactics.json ({total_clean:,} clean forms across "
         f"{stats['datasets_with_segments']} datasets; {stats['filtered_holdout_clade_forms']:,} holdout-clade forms excluded; "
-        f"{len(lexibank_turnover):,} concepts with non-holdout cognacy turnover)"
+        f"{len(lexibank_turnover):,} concepts with Lexibank cognacy turnover)"
     )
     return out, lexibank_turnover
 
@@ -651,13 +763,17 @@ def _map_pos_class(sem_cat: str, pagel_pos: str = "") -> str:
 def extract_concept_and_colex_priors(
     glottolog_tree: dict[str, tuple[str, str]],
     lexibank_turnover: dict[str, dict[str, Any]],
+    *,
+    holdout_datasets: frozenset[str] = DEFAULT_HOLDOUT_DATASETS,
+    holdout_spec: CladeHoldoutSpec = CladeHoldoutSpec(),
 ) -> dict[str, Any]:
-    print("[2/4] Extracting de-contaminated WOLD + non-holdout Lexibank turnover + filtered CLICS3 priors...")
+    mode_lbl = "full cross-linguistic" if (not holdout_datasets and holdout_spec.is_empty) else "non-holdout"
+    print(f"[2/4] Extracting {mode_lbl} WOLD + Lexibank turnover + CLICS3 priors...")
 
-    # 1. WOLD non-holdout languages only (excludes IE/Romance/Polynesian/Burmish/Lolo-Burmese via Glottolog)
+    # 1. WOLD languages (all 41 by default; excludes requested holdout clades when specified)
     wold_dir = LEXIBANK_ROOT / "wold" / "cldf"
     kept_wold_langs, holdout_wold_langs = _classify_dataset_languages(
-        wold_dir / "languages.csv", glottolog_tree
+        wold_dir / "languages.csv", glottolog_tree, holdout_spec
     )
 
     param_loan_counts: dict[str, list[int]] = defaultdict(lambda: [0, 0])  # [loan_true, total]
@@ -747,13 +863,13 @@ def extract_concept_and_colex_priors(
             "empirical_loan_rate": _quantiles([x["emp_loan_rate"] for x in items]),
         }
 
-    # 2. lexibank-analysed (Glottolog + dataset non-holdout languages only!)
+    # 2. lexibank-analysed (optionally filtered by holdout datasets / clades)
     la_dir = LEXIBANK_ROOT / "lexibank-analysed" / "cldf"
     non_holdout_la_langs: set[str] = set()
     with (la_dir / "languages.csv").open(encoding="utf-8", newline="") as f:
         for row in csv.DictReader(f):
             ds = (row.get("Dataset") or "").strip()
-            if ds in HOLDOUT_DATASETS:
+            if ds in holdout_datasets:
                 continue
             gc = (row.get("Glottocode") or "").strip()
             if _is_holdout_language(
@@ -762,6 +878,7 @@ def extract_concept_and_colex_priors(
                 row.get("Name") or "",
                 row.get("Family") or "",
                 row.get("Glottolog_Name") or "",
+                holdout_spec=holdout_spec,
             ):
                 continue
             non_holdout_la_langs.add(row["ID"].strip())
@@ -782,17 +899,18 @@ def extract_concept_and_colex_priors(
         tot = sum(cnts.values())
         la_colex_rates[feat] = {"total_langs": tot, "value_counts": dict(cnts)}
 
-    # 3. CLICS3 (network-3-families.gml) strictly filtered to zero holdout clades
+    # 3. CLICS3 (network-3-families.gml) optionally filtered by holdout datasets / clades
     # Build (dataset, language_id) -> is_holdout lookup across all Lexibank languages.csv
     lexibank_lang_holdout: dict[tuple[str, str], bool] = {}
-    for ds_dir in LEXIBANK_ROOT.iterdir():
-        lcsv = ds_dir / "cldf" / "languages.csv"
-        if ds_dir.is_dir() and not ds_dir.name.startswith(".") and lcsv.exists():
-            kept_ds, holdout_ds = _classify_dataset_languages(lcsv, glottolog_tree)
-            for lid in kept_ds:
-                lexibank_lang_holdout[(ds_dir.name, lid)] = False
-            for lid in holdout_ds:
-                lexibank_lang_holdout[(ds_dir.name, lid)] = True
+    if not holdout_spec.is_empty:
+        for ds_dir in LEXIBANK_ROOT.iterdir():
+            lcsv = ds_dir / "cldf" / "languages.csv"
+            if ds_dir.is_dir() and not ds_dir.name.startswith(".") and lcsv.exists():
+                kept_ds, holdout_ds = _classify_dataset_languages(lcsv, glottolog_tree, holdout_spec)
+                for lid in kept_ds:
+                    lexibank_lang_holdout[(ds_dir.name, lid)] = False
+                for lid in holdout_ds:
+                    lexibank_lang_holdout[(ds_dir.name, lid)] = True
 
     with zipfile.ZipFile(RAW_DIR / "clics3" / "clics3-network.gml.zip") as zf:
         with zf.open("graphs/network-3-families.gml") as gf:
@@ -823,14 +941,14 @@ def extract_concept_and_colex_priors(
                 ds, lid = ds_lang.split("-", 1)
             else:
                 ds, lid = ds_lang, ""
-            if ds in HOLDOUT_DATASETS or fam.lower() == "indo-european" or _CLADE_KEYWORD_HOLDOUT_RE.search(fam):
+            if ds in holdout_datasets or (not holdout_spec.is_empty and holdout_spec.matches_text(fam)):
                 clics_wofam_excluded += 1
                 continue
             if (ds, lid) in lexibank_lang_holdout:
                 if lexibank_lang_holdout[(ds, lid)]:
                     clics_wofam_excluded += 1
                     continue
-            elif ds == "ids" and fam in ("Austronesian", "Sino-Tibetan"):
+            elif ds == "ids" and holdout_spec.drops_ids_family(fam):
                 # ids lacks local per-language Glottocodes; conservatively drop families containing holdout clades.
                 clics_wofam_excluded += 1
                 continue
@@ -928,9 +1046,9 @@ def extract_concept_and_colex_priors(
         json.dumps(out, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
     print(
-        f"    -> concept_and_colex_priors.json ({len(concepts)} concepts from {len(kept_wold_langs)} non-holdout WOLD langs, "
+        f"    -> concept_and_colex_priors.json ({len(concepts)} concepts from {len(kept_wold_langs)} WOLD langs, "
         f"{out['lexibank_turnover_mapped_count']} mapped to Lexibank cognacy turnover, "
-        f"{g.number_of_nodes()} non-holdout CLICS3 nodes / {g.number_of_edges()} edges / {len(cluster_summaries)} clusters)"
+        f"{g.number_of_nodes()} CLICS3 nodes / {g.number_of_edges()} edges / {len(cluster_summaries)} clusters)"
     )
     return out
 
@@ -938,7 +1056,11 @@ def extract_concept_and_colex_priors(
 # ---------------------------------------------------------------------------
 # (c) BDPROTO + PHOIBLE 2.0 Inventory Size & Series Distributions
 # ---------------------------------------------------------------------------
-def extract_inventory_priors(glottolog_tree: dict[str, tuple[str, str]]) -> dict[str, Any]:
+def extract_inventory_priors(
+    glottolog_tree: dict[str, tuple[str, str]],
+    *,
+    holdout_spec: CladeHoldoutSpec = CladeHoldoutSpec(),
+) -> dict[str, Any]:
     print("[3/4] Extracting BDPROTO + PHOIBLE 2.0 inventory & series distributions...")
 
     # Load PHOIBLE parameter features keyed by NFC segment Value/Name
@@ -1032,7 +1154,9 @@ def extract_inventory_priors(glottolog_tree: dict[str, tuple[str, str]]) -> dict
                     "glottocode": gc,
                     "type": row.get("Type", "").strip(),
                     "inventory_type": row.get("InventoryType", "").strip().lower(),
-                    "in_holdout_clade": _is_holdout_language(gc, glottolog_tree, lname, lroot, lfam),
+                    "in_holdout_clade": _is_holdout_language(
+                        gc, glottolog_tree, lname, lroot, lfam, holdout_spec=holdout_spec
+                    ),
                     "phonemes": [],
                 }
             bd_invs[bid]["phonemes"].append(phon)
@@ -1167,11 +1291,12 @@ def extract_inventory_priors(glottolog_tree: dict[str, tuple[str, str]]) -> dict
             glottolog_tree,
             lang.get("Name", ""),
             lang.get("Family_Name", ""),
+            holdout_spec=holdout_spec,
         ):
             ph_non_holdout_ids.append(iid)
 
     out = {
-        "holdout_clade_keywords": list(HOLDOUT_CLADE_KEYWORDS),
+        "holdout_clade_keywords": list(holdout_spec.clades),
         "bdproto": {
             "non_holdout_clades": summarize_inventories(bd_non_holdout_all_type),
             "non_holdout_all_inventory_types_count": len(bd_non_holdout_any_type),
@@ -1187,14 +1312,18 @@ def extract_inventory_priors(glottolog_tree: dict[str, tuple[str, str]]) -> dict
     (OUT_DIR / "inventory_priors.json").write_text(
         json.dumps(out, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
-    print(f"    -> inventory_priors.json (BDPROTO non-holdout full={len(bd_non_holdout_all_type)}/{len(bd_all)}, PHOIBLE non-holdout={len(ph_non_holdout_ids)}/{len(ph_all_ids)})")
+    print(f"    -> inventory_priors.json (BDPROTO included full={len(bd_non_holdout_all_type)}/{len(bd_all)}, PHOIBLE included={len(ph_non_holdout_ids)}/{len(ph_all_ids)})")
     return out
 
 
 # ---------------------------------------------------------------------------
 # (d) tono_db Empirical Trigger-to-Contour Counts
 # ---------------------------------------------------------------------------
-def extract_tonogenesis_priors(glottolog_tree: dict[str, tuple[str, str]]) -> dict[str, Any]:
+def extract_tonogenesis_priors(
+    glottolog_tree: dict[str, tuple[str, str]],
+    *,
+    holdout_spec: CladeHoldoutSpec = CladeHoldoutSpec(),
+) -> dict[str, Any]:
     print("[4/4] Extracting tono_db empirical trigger-to-contour priors...")
     idx_by_id: dict[str, dict[str, str]] = {}
     with (RAW_DIR / "tono_db" / "Tonogenesis_Index.csv").open(encoding="utf-8", newline="") as f:
@@ -1215,7 +1344,7 @@ def extract_tonogenesis_priors(glottolog_tree: dict[str, tuple[str, str]]) -> di
             fam = meta.get("Family", "")
             gc = meta.get("Glottocode", "")
             lvar = clean_row.get("LanguageVariety", "") or meta.get("LanguageVariety", "")
-            is_holdout = _is_holdout_language(gc, glottolog_tree, lvar, fam)
+            is_holdout = _is_holdout_language(gc, glottolog_tree, lvar, fam, holdout_spec=holdout_spec)
             rec = {**clean_row, "family": fam, "glottocode": gc, "in_holdout_clade": is_holdout}
             events_all.append(rec)
             if not is_holdout:
@@ -1328,18 +1457,69 @@ def extract_tonogenesis_priors(glottolog_tree: dict[str, tuple[str, str]]) -> di
     (OUT_DIR / "tonogenesis_priors.json").write_text(
         json.dumps(out, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
-    print(f"    -> tonogenesis_priors.json (non-holdout={len(events_non_holdout)}/{len(events_all)} events)")
+    print(f"    -> tonogenesis_priors.json (included={len(events_non_holdout)}/{len(events_all)} events)")
     return out
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Extract clean empirical summaries from Lexibank, WOLD, Concepticon, CLICS3, "
+            "BDPROTO, PHOIBLE 2.0, CLTS, and tono_db. Defaults to full cross-linguistic "
+            "coverage (0 held-out datasets / clades)."
+        )
+    )
+    parser.add_argument(
+        "--holdout-datasets",
+        default="",
+        help="Comma-separated Lexibank dataset directory names to exclude (default: empty = 0 holdouts).",
+    )
+    parser.add_argument(
+        "--holdout-clades",
+        default="",
+        help="Comma-separated Glottolog/family clade names to exclude (default: empty = 0 holdouts).",
+    )
+    parser.add_argument(
+        "--preset-holdouts",
+        choices=("benchmark-v1",),
+        default=None,
+        help="Optional named holdout preset (e.g. 'benchmark-v1' reproduces the legacy 5-clade/5-dataset holdout).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = build_arg_parser().parse_args(list(argv) if argv is not None else None)
+    ds_list = list(parse_csv_arg(args.holdout_datasets))
+    clade_list = list(parse_csv_arg(args.holdout_clades))
+    if args.preset_holdouts == "benchmark-v1":
+        for d in sorted(LEGACY_HOLDOUT_DATASETS):
+            if d not in ds_list:
+                ds_list.append(d)
+        for c in LEGACY_HOLDOUT_CLADES:
+            if c not in clade_list:
+                clade_list.append(c)
+
+    holdout_datasets = frozenset(ds_list)
+    holdout_spec = build_clade_holdout_spec(clade_list)
+
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     glottolog_tree = _load_glottolog_tree()
     clts_types = load_clts_sound_types()
-    _, lexibank_turnover = extract_lexibank_phonotactics(clts_types, glottolog_tree)
-    extract_concept_and_colex_priors(glottolog_tree, lexibank_turnover)
-    extract_inventory_priors(glottolog_tree)
-    extract_tonogenesis_priors(glottolog_tree)
+    _, lexibank_turnover = extract_lexibank_phonotactics(
+        clts_types,
+        glottolog_tree,
+        holdout_datasets=holdout_datasets,
+        holdout_spec=holdout_spec,
+    )
+    extract_concept_and_colex_priors(
+        glottolog_tree,
+        lexibank_turnover,
+        holdout_datasets=holdout_datasets,
+        holdout_spec=holdout_spec,
+    )
+    extract_inventory_priors(glottolog_tree, holdout_spec=holdout_spec)
+    extract_tonogenesis_priors(glottolog_tree, holdout_spec=holdout_spec)
     print("ALL EXTRACTION COMPLETE.")
 
 

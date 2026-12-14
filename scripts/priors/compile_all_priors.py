@@ -13,7 +13,9 @@ Usage:
 
 from __future__ import annotations
 
+import argparse
 import csv
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -22,6 +24,7 @@ import sys
 import unicodedata
 import zipfile
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +59,7 @@ SHARDS_DIR = CACHE_DIR / "diachronica_shards"
 EXTRACTIONS_DIR = CACHE_DIR / "diachronica_extractions"
 PRIORS_OUT_DIR = SRC_ROOT / "conlang_cognate_generation" / "data" / "priors"
 
-HELD_OUT_DATASETS: tuple[str, ...] = (
+LEGACY_HELD_OUT_DATASETS: tuple[str, ...] = (
     "walworthpolynesian",
     "hillburmish",
     "iecor",
@@ -64,35 +67,148 @@ HELD_OUT_DATASETS: tuple[str, ...] = (
     "saenkoromance",
 )
 
-HELD_OUT_DIACHRONICA_CLADES: tuple[str, ...] = (
+LEGACY_HELD_OUT_DIACHRONICA_CLADES: tuple[str, ...] = (
     "Indo-European",
     "Romance",
     "Polynesian",
     "Burmish",
     "Lolo-Burmese",
-    "META_APPENDIX",
 )
 
-# Deterministic section-path holdout regex (never matches Malayo-Polynesian as Polynesian,
-# and never matches Salishan "Nasal-to-Vowel Shifts" as META_APPENDIX "Vowel Shifts").
-_HOLDOUT_PATH_RE = re.compile(
-    r"\b("
-    r"indo-european|romance|(?<!malayo-)polynesian|burmish|lolo-burmese|loloish|"
-    r"luangiua|hawai['’]?ian|samoan|tongan|maori|tahitian|marquesan|rarotongan|niuean|"
-    r"rapa nui|latin|french|italian|spanish|portuguese|catalan|romanian|greek|"
-    r"english|germanic|slavic|celtic|anatolian|armenian|tocharian|sanskrit|avestan"
-    r")\b",
-    re.IGNORECASE,
-)
+# Default holdouts are empty (full cross-linguistic coverage for synthetic-only evaluation).
+DEFAULT_HELD_OUT_DATASETS: tuple[str, ...] = ()
+DEFAULT_HELD_OUT_DIACHRONICA_CLADES: tuple[str, ...] = ()
 
-_HOLDOUT_TOP_HEADINGS = frozenset(
+# Non-family duplicate meta-index appendix at the back of index-diachronica.tex.
+# ALWAYS excluded regardless of --holdout-clades!
+_META_APPENDIX_HEADINGS = frozenset(
     {
-        "indo-european",
         "meta_appendix",
         "vowel shifts",
         "most-wanted sound changes",
     }
 )
+
+
+@dataclass(frozen=True)
+class CladeHoldoutSpec:
+    """Configurable clade-level holdout matcher for Diachronica, BDPROTO, PHOIBLE, and tono_db."""
+
+    clades: tuple[str, ...] = ()
+    top_headings: frozenset[str] = frozenset()
+    diachronica_path_re: re.Pattern[str] | None = None
+    glottolog_nodes: frozenset[str] = frozenset()
+    lang_keyword_re: re.Pattern[str] | None = None
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.clades
+
+
+def parse_csv_arg(raw: str) -> tuple[str, ...]:
+    """Parse a comma-separated CLI flag into a deduplicated tuple of non-empty items."""
+    if not raw or not raw.strip():
+        return ()
+    seen: list[str] = []
+    for part in raw.split(","):
+        item = part.strip()
+        if item and item not in seen:
+            seen.append(item)
+    return tuple(seen)
+
+
+def build_clade_holdout_spec(clades: Sequence[str]) -> CladeHoldoutSpec:
+    """Compile a CladeHoldoutSpec from requested clade names (empty => 0 real clades held out)."""
+    cleaned = tuple(dict.fromkeys(c.strip() for c in clades if c and c.strip()))
+    if not cleaned:
+        return CladeHoldoutSpec()
+
+    top_headings: set[str] = set()
+    diach_parts: list[str] = []
+    glottolog_nodes: set[str] = set()
+    lang_parts: list[str] = []
+
+    for clade in cleaned:
+        low = clade.lower()
+        top_headings.add(low)
+        glottolog_nodes.add(low)
+        if low in {"indo-european", "indoeuropean"}:
+            top_headings.add("indo-european")
+            glottolog_nodes.add("indo-european")
+            lang_parts.extend(["indo-european", "indoeuropean"])
+            diach_parts.extend(
+                [
+                    "indo-european",
+                    "indoeuropean",
+                    "romance",
+                    "latin",
+                    "french",
+                    "italian",
+                    "spanish",
+                    "portuguese",
+                    "catalan",
+                    "romanian",
+                    "greek",
+                    "english",
+                    "germanic",
+                    "slavic",
+                    "celtic",
+                    "anatolian",
+                    "armenian",
+                    "tocharian",
+                    "sanskrit",
+                    "avestan",
+                ]
+            )
+        elif low == "romance":
+            lang_parts.append("romance")
+            diach_parts.extend(
+                [
+                    "romance",
+                    "latin",
+                    "french",
+                    "italian",
+                    "spanish",
+                    "portuguese",
+                    "catalan",
+                    "romanian",
+                ]
+            )
+        elif low == "polynesian":
+            lang_parts.append(r"(?<!malayo-)polynesian")
+            diach_parts.extend(
+                [
+                    r"(?<!malayo-)polynesian",
+                    "luangiua",
+                    r"hawai['’]?ian",
+                    "samoan",
+                    "tongan",
+                    "maori",
+                    "tahitian",
+                    "marquesan",
+                    "rarotongan",
+                    "niuean",
+                    "rapa nui",
+                ]
+            )
+        elif low in {"burmish", "lolo-burmese", "loloish"}:
+            glottolog_nodes.update({"burmish", "lolo-burmese", "loloish"})
+            lang_parts.extend(["burmish", "lolo-burmese", "loloish"])
+            diach_parts.extend(["burmish", "lolo-burmese", "loloish"])
+        else:
+            esc = re.escape(low)
+            lang_parts.append(esc)
+            diach_parts.append(esc)
+
+    diach_re = re.compile(r"\b(" + "|".join(dict.fromkeys(diach_parts)) + r")\b", re.IGNORECASE)
+    lang_re = re.compile(r"\b(" + "|".join(dict.fromkeys(lang_parts)) + r")\b", re.IGNORECASE)
+    return CladeHoldoutSpec(
+        clades=cleaned,
+        top_headings=frozenset(top_headings),
+        diachronica_path_re=diach_re,
+        glottolog_nodes=frozenset(glottolog_nodes),
+        lang_keyword_re=lang_re,
+    )
 
 # Non-contrastive phonetic diacritics stripped only as a fallback when the raw form
 # is not directly in the 737-segment compositional BIPA closure.
@@ -352,16 +468,25 @@ def _normalize_chao_token(raw: str) -> str | None:
     return None
 
 
-def _is_holdout_cascade(cascade: Any) -> bool:
-    """Deterministic section-path + flag holdout filter (100% IE/Romance/Polynesian/Burmish/Appendix)."""
-    if cascade.is_benchmark_holdout_clade:
+def _is_meta_appendix_cascade(cascade: Any) -> bool:
+    """Return True if cascade belongs to the non-family duplicate META_APPENDIX at the back of Index Diachronica."""
+    if cascade.macro_family.strip().lower() in _META_APPENDIX_HEADINGS:
         return True
-    if cascade.macro_family.lower() in _HOLDOUT_TOP_HEADINGS:
+    if cascade.subfamily_path and cascade.subfamily_path[0].strip().lower() in _META_APPENDIX_HEADINGS:
         return True
-    if cascade.subfamily_path and cascade.subfamily_path[0].strip().lower() in _HOLDOUT_TOP_HEADINGS:
+    return False
+
+
+def _is_holdout_cascade(cascade: Any, holdout_spec: CladeHoldoutSpec = CladeHoldoutSpec()) -> bool:
+    """Return True if a real-family cascade matches any explicitly requested holdout clade."""
+    if holdout_spec.is_empty:
+        return False
+    if cascade.macro_family.strip().lower() in holdout_spec.top_headings:
+        return True
+    if cascade.subfamily_path and cascade.subfamily_path[0].strip().lower() in holdout_spec.top_headings:
         return True
     blob = " / ".join([cascade.macro_family, cascade.ancestor_stage, cascade.daughter_stage, *cascade.subfamily_path])
-    return bool(_HOLDOUT_PATH_RE.search(blob))
+    return bool(holdout_spec.diachronica_path_re and holdout_spec.diachronica_path_re.search(blob))
 
 
 def _digamma(x: float) -> float:
@@ -1045,9 +1170,11 @@ def _extract_natural_class_transitions(
 
         if cover_extracted:
             stats["cover_rules"] += 1
+            stats["unique_nc_rules"] += 1
             continue
 
         # --- Path 2: Multi-phoneme / parallel-series BIPA rules ({p,t,k} > {b,d,g}, multi-row series) ---
+        parallel_extracted = False
         sub_pairs: list[tuple[str, str]] = []
         del_segs: list[str] = []
         for atomic in atomics:
@@ -1106,6 +1233,7 @@ def _extract_natural_class_transitions(
                         for fm, tm in coherent_pairs:
                             agg_pairs[key][(fm, tm)] += 1.0
                         stats["parallel_bipa_sub_rules"] += 1
+                        parallel_extracted = True
 
         # Parallel BIPA deletion (>= 2 distinct source segments deleted together)
         if len(del_segs) >= 2:
@@ -1114,6 +1242,10 @@ def _extract_natural_class_transitions(
                 key = (rf_val, src_cid, "delete", (), cond_type, syl_pos, left_cls, right_cls)
                 agg_counts[key] += 1.0
                 stats["parallel_bipa_del_rules"] += 1
+                parallel_extracted = True
+
+        if parallel_extracted:
+            stats["unique_nc_rules"] += 1
 
     # Filter & rank compactly so bundled JSON stays fast (<50ms) and compact (<1.2 MB)
     sorted_items = sorted(
@@ -1173,7 +1305,9 @@ def _extract_natural_class_transitions(
 # Checks 1–3: Verification & De-contamination
 # ---------------------------------------------------------------------------
 
-def verify_and_load_diachronica() -> dict[str, Any]:
+def verify_and_load_diachronica(
+    holdout_spec: CladeHoldoutSpec = CladeHoldoutSpec(),
+) -> dict[str, Any]:
     """Run Checks 1–3 on all 41 Step B shards, preparsed_rules.json, and diachronica-data-1.csv."""
     csv_path = RAW_DIR / "diachronica" / "diachronica-data-1.csv"
     with csv_path.open(encoding="utf-8", newline="") as f:
@@ -1231,16 +1365,24 @@ def verify_and_load_diachronica() -> dict[str, Any]:
             f"Surjective CSV coverage failed: covered {len(seen_csv_indices)} / {len(csv_rows)}"
         )
 
-    # Check 3: Holdout Enforcement
-    holdout_cascade_ids = {cid for cid, c in all_cascades.items() if _is_holdout_cascade(c)}
-    kept_cascade_ids = set(all_cascades.keys()) - holdout_cascade_ids
+    # Check 3: META_APPENDIX exclusion (always active) + optional real-clade Holdout Enforcement
+    meta_appendix_cascade_ids = {cid for cid, c in all_cascades.items() if _is_meta_appendix_cascade(c)}
+    holdout_cascade_ids = {
+        cid
+        for cid, c in all_cascades.items()
+        if cid not in meta_appendix_cascade_ids and _is_holdout_cascade(c, holdout_spec)
+    }
+    excluded_cascade_ids = meta_appendix_cascade_ids | holdout_cascade_ids
+    kept_cascade_ids = set(all_cascades.keys()) - excluded_cascade_ids
     kept_rules = [r for r in all_rules if r.cascade_id in kept_cascade_ids]
 
-    # Assert zero holdout leaks in kept cascades
+    # Assert zero META_APPENDIX or requested-holdout leaks in kept cascades
     for cid in kept_cascade_ids:
         c = all_cascades[cid]
-        blob = " / ".join([c.macro_family, c.ancestor_stage, c.daughter_stage, *c.subfamily_path])
-        if c.is_benchmark_holdout_clade or _HOLDOUT_PATH_RE.search(blob) or c.macro_family in {"Indo-European", "META_APPENDIX"}:
+        if _is_meta_appendix_cascade(c):
+            raise AssertionError(f"META_APPENDIX leakage detected in kept cascade {cid}: {c.macro_family}")
+        if _is_holdout_cascade(c, holdout_spec):
+            blob = " / ".join([c.macro_family, c.ancestor_stage, c.daughter_stage, *c.subfamily_path])
             raise AssertionError(f"Holdout leakage detected in kept cascade {cid}: {blob}")
 
     return {
@@ -1248,7 +1390,9 @@ def verify_and_load_diachronica() -> dict[str, Any]:
         "pre_by_id": pre_by_id,
         "all_cascades": all_cascades,
         "all_rules": all_rules,
+        "meta_appendix_cascade_ids": meta_appendix_cascade_ids,
         "holdout_cascade_ids": holdout_cascade_ids,
+        "excluded_cascade_ids": excluded_cascade_ids,
         "kept_cascade_ids": kept_cascade_ids,
         "kept_rules": kept_rules,
         "checks": {
@@ -1263,7 +1407,10 @@ def verify_and_load_diachronica() -> dict[str, Any]:
 # Check 4: Empirical Compilation of the 5 Prior Tables
 # ---------------------------------------------------------------------------
 
-def compile_diachronica_priors(verif: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+def compile_diachronica_priors(
+    verif: dict[str, Any],
+    holdout_spec: CladeHoldoutSpec = CladeHoldoutSpec(),
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """Compile diachronica_priors.json and diagnostics for audit_summary.json."""
     tbl_data = json.loads((SHARDS_DIR / "inventory_tables.json").read_text(encoding="utf-8"))
     tables = {t["table_id"]: t for t in tbl_data["tables"]}
@@ -1445,19 +1592,37 @@ def compile_diachronica_priors(verif: dict[str, Any]) -> tuple[dict[str, Any], d
         pre_by_id=pre_by_id,
     )
 
+    meta_appendix_rules_excluded = sum(
+        1 for r in verif["all_rules"] if r.cascade_id in verif["meta_appendix_cascade_ids"]
+    )
+    holdout_rules_excluded = sum(
+        1 for r in verif["all_rules"] if r.cascade_id in verif["holdout_cascade_ids"]
+    )
+    source_desc = (
+        "Index Diachronica (full cross-linguistic coverage; META_APPENDIX excluded; 0 held-out clades)"
+        if holdout_spec.is_empty
+        else (
+            f"Index Diachronica (non-holdout cascades & rules; META_APPENDIX + "
+            f"{len(holdout_spec.clades)} held-out clades excluded)"
+        )
+    )
+
     diachronica_payload = {
         "schema_version": "diachronica-priors-v1",
-        "source": "Index Diachronica (non-holdout cascades & rules)",
+        "source": source_desc,
         "counts": {
             "total_cascades_all": len(all_cascades),
+            "meta_appendix_cascades_excluded": len(verif["meta_appendix_cascade_ids"]),
             "holdout_cascades_excluded": len(verif["holdout_cascade_ids"]),
             "non_holdout_cascades": len(kept_cascades),
             "total_rules_all": len(verif["all_rules"]),
-            "holdout_rules_excluded": len(verif["all_rules"]) - len(kept_rules),
+            "meta_appendix_rules_excluded": meta_appendix_rules_excluded,
+            "holdout_rules_excluded": holdout_rules_excluded,
             "non_holdout_rules": len(kept_rules),
             "macro_families_count": len(macro_names),
             "bound_inventory_cascades": bound_cascade_count,
             "unique_canonical_transitions": sum(len(v) for v in segment_transitions.values()),
+            "natural_class_rules_matched": int(nc_stats.get("unique_nc_rules", 0)),
             "natural_class_transition_count": len(natural_class_transitions),
             "exposure_anomaly_count": len(anomalies),
         },
@@ -1515,22 +1680,6 @@ def compile_diachronica_priors(verif: dict[str, Any]) -> tuple[dict[str, Any], d
     return diachronica_payload, diagnostics
 
 
-_GLOTTOLOG_HOLDOUT_NODES = frozenset(
-    {
-        "indo-european",
-        "romance",
-        "polynesian",
-        "burmish",
-        "lolo-burmese",
-        "loloish",
-    }
-)
-_CLADE_KEYWORD_HOLDOUT_RE = re.compile(
-    r"\b(indo-european|indoeuropean|romance|(?<!malayo-)polynesian|burmish|lolo-burmese|loloish)\b",
-    re.IGNORECASE,
-)
-
-
 def _load_glottolog_tree() -> dict[str, tuple[str, str]]:
     """Load Glottolog languoid parent map {id: (parent_id, name)} from raw cache."""
     tree: dict[str, tuple[str, str]] = {}
@@ -1541,14 +1690,20 @@ def _load_glottolog_tree() -> dict[str, tuple[str, str]]:
     return tree
 
 
-def _is_glottolog_holdout(gcode: str, tree: dict[str, tuple[str, str]]) -> bool:
-    """Return True if Glottocode descends from IE, Romance, Polynesian, Burmish, or Lolo-Burmese."""
+def _is_glottolog_holdout(
+    gcode: str,
+    tree: dict[str, tuple[str, str]],
+    holdout_spec: CladeHoldoutSpec,
+) -> bool:
+    """Return True if Glottocode descends from any explicitly requested holdout clade."""
+    if holdout_spec.is_empty:
+        return False
     cur = gcode.strip()
     seen: set[str] = set()
     while cur and cur in tree and cur not in seen:
         seen.add(cur)
         parent, name = tree[cur]
-        if name.lower() in _GLOTTOLOG_HOLDOUT_NODES:
+        if name.lower() in holdout_spec.glottolog_nodes:
             return True
         cur = parent
     return False
@@ -1558,12 +1713,15 @@ def _is_holdout_language(
     gcode: str,
     tree: dict[str, tuple[str, str]],
     *labels: str,
+    holdout_spec: CladeHoldoutSpec = CladeHoldoutSpec(),
 ) -> bool:
     """Combined Glottolog-tree + clade-keyword holdout check for PHOIBLE/BDPROTO/tono_db."""
-    if gcode and _is_glottolog_holdout(gcode, tree):
+    if holdout_spec.is_empty:
+        return False
+    if gcode and _is_glottolog_holdout(gcode, tree, holdout_spec):
         return True
     blob = " ".join(x for x in labels if x)
-    return bool(_CLADE_KEYWORD_HOLDOUT_RE.search(blob))
+    return bool(holdout_spec.lang_keyword_re and holdout_spec.lang_keyword_re.search(blob))
 
 
 def _quantiles(vals: list[float] | list[int]) -> dict[str, float]:
@@ -1668,8 +1826,11 @@ def _map_inventory_anchors(items: list[dict[str, Any]], *, want_vowel: bool) -> 
     return dict(sorted(merged.items(), key=lambda kv: (-kv[1]["rate"], kv[0])))
 
 
-def compile_inventory_priors(glottolog_tree: dict[str, tuple[str, str]]) -> dict[str, Any]:
-    """Compile inventory_priors.json directly from BDPROTO + PHOIBLE 2.0 with Glottolog holdout filtering."""
+def compile_inventory_priors(
+    glottolog_tree: dict[str, tuple[str, str]],
+    holdout_spec: CladeHoldoutSpec = CladeHoldoutSpec(),
+) -> dict[str, Any]:
+    """Compile inventory_priors.json directly from BDPROTO + PHOIBLE 2.0 (optionally holdout-filtered)."""
     phoible_params: dict[str, dict[str, str]] = {}
     phoible_feats_by_seg: dict[str, dict[str, str]] = {}
     with (RAW_DIR / "phoible" / "parameters.csv").open(encoding="utf-8", newline="") as f:
@@ -1695,7 +1856,9 @@ def compile_inventory_priors(glottolog_tree: dict[str, tuple[str, str]]) -> dict
                 gc = row.get("Glottocode", "").strip()
                 bd_invs[bid] = {
                     "inventory_type": row.get("InventoryType", "").strip().lower(),
-                    "in_holdout_clade": _is_holdout_language(gc, glottolog_tree, lname, lroot, lfam),
+                    "in_holdout_clade": _is_holdout_language(
+                        gc, glottolog_tree, lname, lroot, lfam, holdout_spec=holdout_spec
+                    ),
                     "phonemes": [],
                 }
             bd_invs[bid]["phonemes"].append(phon)
@@ -1777,6 +1940,7 @@ def compile_inventory_priors(glottolog_tree: dict[str, tuple[str, str]]) -> dict
             glottolog_tree,
             lang.get("Name", ""),
             lang.get("Family_Name", ""),
+            holdout_spec=holdout_spec,
         ):
             ph_kept_ids.append(iid)
 
@@ -1848,11 +2012,12 @@ def compile_inventory_priors(glottolog_tree: dict[str, tuple[str, str]]) -> dict
         for seg in sorted(set(bd_v) | set(ph_v))
     }
 
+    inv_scope = "full cross-linguistic" if holdout_spec.is_empty else "non-holdout"
     return {
         "schema_version": "inventory-priors-v1",
         "sources": [
-            f"BDPROTO non-holdout proto-inventories (n={bd_summary['inventory_count']})",
-            f"PHOIBLE 2.0 non-holdout inventories (n={ph_summary['inventory_count']})",
+            f"BDPROTO {inv_scope} proto-inventories (n={bd_summary['inventory_count']})",
+            f"PHOIBLE 2.0 {inv_scope} inventories (n={ph_summary['inventory_count']})",
         ],
         "bdproto": {
             "inventory_count": bd_summary["inventory_count"],
@@ -1963,8 +2128,11 @@ def _renormalize_template_entries(entries: list[dict[str, Any]]) -> list[dict[st
     return out
 
 
-def compile_phonotactic_priors() -> dict[str, Any]:
-    """Compile phonotactic_priors.json from Glottolog-filtered non-holdout Lexibank datasets."""
+def compile_phonotactic_priors(
+    holdout_datasets: tuple[str, ...] = DEFAULT_HELD_OUT_DATASETS,
+    holdout_spec: CladeHoldoutSpec = CladeHoldoutSpec(),
+) -> dict[str, Any]:
+    """Compile phonotactic_priors.json from extracted Lexibank phonotactics."""
     raw = json.loads((EXTRACTED_DIR / "lexibank_phonotactics.json").read_text(encoding="utf-8"))
     st = raw["stats"]
     pos = raw["positional_bipa_frequencies"]
@@ -1984,13 +2152,26 @@ def compile_phonotactic_priors() -> dict[str, Any]:
     word_cv_templates = _renormalize_template_entries(raw["top_word_cv_skeletons"])
     morpheme_cv_templates = _renormalize_template_entries(raw["top_morpheme_cv_skeletons"])
 
-    return {
-        "schema_version": "phonotactic-priors-v1",
-        "source": (
+    is_full = (
+        not holdout_datasets
+        and holdout_spec.is_empty
+        and st.get("filtered_holdout_clade_forms", 0) == 0
+        and len(st.get("holdout_datasets", [])) == 0
+    )
+    lex_source = (
+        f"Lexibank full cross-linguistic ({st['datasets_with_segments']} segmented datasets, "
+        f"{st['clean_segmented_forms']} clean forms; 0 holdout-clade forms excluded)"
+        if is_full
+        else (
             f"Lexibank Glottolog-filtered non-holdout ({st['datasets_with_segments']} segmented datasets, "
             f"{st['clean_segmented_forms']} clean forms; "
             f"{st.get('filtered_holdout_clade_forms', 0)} holdout-clade forms excluded)"
-        ),
+        )
+    )
+
+    return {
+        "schema_version": "phonotactic-priors-v1",
+        "source": lex_source,
         "dataset_count": st["datasets_with_segments"],
         "clean_segmented_forms": st["clean_segmented_forms"],
         "tone_form_rate": raw["tone_form_rate"],
@@ -2042,8 +2223,11 @@ def _map_pos_enum(raw_pos: str) -> str:
     return PartOfSpeech.NOUN.value
 
 
-def compile_concept_priors() -> dict[str, Any]:
-    """Compile concept_priors.json strictly from non-holdout WOLD, Lexibank cognacy turnover, and filtered CLICS3."""
+def compile_concept_priors(
+    holdout_datasets: tuple[str, ...] = DEFAULT_HELD_OUT_DATASETS,
+    holdout_spec: CladeHoldoutSpec = CladeHoldoutSpec(),
+) -> dict[str, Any]:
+    """Compile concept_priors.json from extracted WOLD, Lexibank cognacy turnover, and CLICS3."""
     raw = json.loads((EXTRACTED_DIR / "concept_and_colex_priors.json").read_text(encoding="utf-8"))
     clics = raw["clics3_summary"]
 
@@ -2148,19 +2332,27 @@ def compile_concept_priors() -> dict[str, Any]:
             "stability_gamma_mean": round(float(np.mean([x["stability_gamma"] for x in grp])), 4),
         }
 
+    is_full = (
+        not holdout_datasets
+        and holdout_spec.is_empty
+        and len(raw.get("wold_holdout_languages_excluded", [])) == 0
+        and clics.get("wofam_holdout_excluded", 0) == 0
+    )
+    scope_lbl = "full cross-linguistic" if is_full else "Glottolog-filtered non-holdout"
+
     return {
         "schema_version": "concept-priors-v1",
         "sources": [
             (
-                f"WOLD Glottolog-filtered non-holdout "
+                f"WOLD {scope_lbl} "
                 f"({raw['wold_non_holdout_languages']} languages, {raw['wold_concept_count']} concepts)"
             ),
             (
-                f"Lexibank Glottolog-filtered non-holdout cognacy turnover "
+                f"Lexibank {scope_lbl} cognacy turnover "
                 f"({raw['lexibank_turnover_mapped_count']} mapped)"
             ),
             (
-                f"CLICS3 Glottolog-filtered non-holdout "
+                f"CLICS3 {scope_lbl} "
                 f"({clics['nodes']} nodes, {clics['edges']} edges, {clics['cluster_count']} clusters)"
             ),
         ],
@@ -2173,8 +2365,11 @@ def compile_concept_priors() -> dict[str, Any]:
     }
 
 
-def compile_tonogenesis_priors(glottolog_tree: dict[str, tuple[str, str]]) -> dict[str, Any]:
-    """Compile tonogenesis_priors.json directly from tono_db with Glottolog holdout filtering."""
+def compile_tonogenesis_priors(
+    glottolog_tree: dict[str, tuple[str, str]],
+    holdout_spec: CladeHoldoutSpec = CladeHoldoutSpec(),
+) -> dict[str, Any]:
+    """Compile tonogenesis_priors.json directly from tono_db (optionally holdout-filtered)."""
     idx_by_id: dict[str, dict[str, str]] = {}
     with (RAW_DIR / "tono_db" / "Tonogenesis_Index.csv").open(encoding="utf-8", newline="") as f:
         for row in csv.DictReader(f):
@@ -2192,7 +2387,7 @@ def compile_tonogenesis_priors(glottolog_tree: dict[str, tuple[str, str]]) -> di
             gc = meta.get("Glottocode", "")
             fam = meta.get("Family", "")
             lvar = clean.get("LanguageVariety", "") or meta.get("LanguageVariety", "")
-            if not _is_holdout_language(gc, glottolog_tree, lvar, fam):
+            if not _is_holdout_language(gc, glottolog_tree, lvar, fam, holdout_spec=holdout_spec):
                 kept_events.append(clean)
 
     by_type: Counter[str] = Counter()
@@ -2266,9 +2461,10 @@ def compile_tonogenesis_priors(glottolog_tree: dict[str, tuple[str, str]]) -> di
         return out
 
     holdout_excluded = all_events - len(kept_events)
+    tono_scope = "full cross-linguistic" if (holdout_spec.is_empty and holdout_excluded == 0) else "non-holdout"
     return {
         "schema_version": "tonogenesis-priors-v1",
-        "source": f"tono_db non-holdout (n={len(kept_events)} events; {holdout_excluded} holdout excluded)",
+        "source": f"tono_db {tono_scope} (n={len(kept_events)} events; {holdout_excluded} holdout excluded)",
         "event_count": len(kept_events),
         "holdout_clade_events_excluded": holdout_excluded,
         "trigger_type_probs": _normalize_counter(dict(by_type)),
@@ -2354,18 +2550,26 @@ def _build_stratified_sample(verif: dict[str, Any], target_n: int = 50) -> list[
     return sample
 
 
-def compile_all() -> dict[str, Any]:
+def compile_all(
+    *,
+    holdout_datasets: Sequence[str] = DEFAULT_HELD_OUT_DATASETS,
+    holdout_clades: Sequence[str] = DEFAULT_HELD_OUT_DIACHRONICA_CLADES,
+) -> dict[str, Any]:
     """Run all 5 checks and write all bundled prior JSONs + audit_summary.json."""
     PRIORS_OUT_DIR.mkdir(parents=True, exist_ok=True)
     EXTRACTIONS_DIR.mkdir(parents=True, exist_ok=True)
 
+    ds_tuple = tuple(dict.fromkeys(d.strip() for d in holdout_datasets if d and d.strip()))
+    clade_tuple = tuple(dict.fromkeys(c.strip() for c in holdout_clades if c and c.strip()))
+    holdout_spec = build_clade_holdout_spec(clade_tuple)
+
     glottolog_tree = _load_glottolog_tree()
-    verif = verify_and_load_diachronica()
-    diachronica_data, diach_diag = compile_diachronica_priors(verif)
-    inventory_data = compile_inventory_priors(glottolog_tree)
-    phonotactic_data = compile_phonotactic_priors()
-    concept_data = compile_concept_priors()
-    tonogenesis_data = compile_tonogenesis_priors(glottolog_tree)
+    verif = verify_and_load_diachronica(holdout_spec)
+    diachronica_data, diach_diag = compile_diachronica_priors(verif, holdout_spec)
+    inventory_data = compile_inventory_priors(glottolog_tree, holdout_spec)
+    phonotactic_data = compile_phonotactic_priors(ds_tuple, holdout_spec)
+    concept_data = compile_concept_priors(ds_tuple, holdout_spec)
+    tonogenesis_data = compile_tonogenesis_priors(glottolog_tree, holdout_spec)
 
     tables: list[tuple[str, dict[str, Any]]] = [
         ("diachronica_priors.json", diachronica_data),
@@ -2392,8 +2596,8 @@ def compile_all() -> dict[str, Any]:
     manifest_payload = {
         "schema_version": "priors-manifest-v1",
         "priors_license": "CC-BY-NC-SA-4.0",
-        "held_out_datasets": list(HELD_OUT_DATASETS),
-        "held_out_diachronica_clades": list(HELD_OUT_DIACHRONICA_CLADES),
+        "held_out_datasets": list(ds_tuple),
+        "held_out_diachronica_clades": list(clade_tuple),
         "sources": {
             "diachronica": diachronica_data["source"],
             "inventory": inventory_data["sources"],
@@ -2446,8 +2650,46 @@ def compile_all() -> dict[str, Any]:
     return audit_summary
 
 
-if __name__ == "__main__":
-    summary = compile_all()
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Compile and verify all 5 bundled SynthPhylo empirical prior tables. "
+            "Defaults to full cross-linguistic coverage (0 held-out clades/datasets; "
+            "non-family META_APPENDIX is always excluded)."
+        )
+    )
+    parser.add_argument(
+        "--holdout-datasets",
+        default="",
+        help="Comma-separated Lexibank dataset names recorded as held out (default: empty = 0 holdouts).",
+    )
+    parser.add_argument(
+        "--holdout-clades",
+        default="",
+        help="Comma-separated real-language clades to exclude across Diachronica/BDPROTO/PHOIBLE/tono_db (default: empty = 0 holdouts).",
+    )
+    parser.add_argument(
+        "--preset-holdouts",
+        choices=("benchmark-v1",),
+        default=None,
+        help="Optional named holdout preset ('benchmark-v1' reproduces the legacy 5-clade/5-dataset holdout).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = build_arg_parser().parse_args(list(argv) if argv is not None else None)
+    ds_list = list(parse_csv_arg(args.holdout_datasets))
+    clade_list = list(parse_csv_arg(args.holdout_clades))
+    if args.preset_holdouts == "benchmark-v1":
+        for d in LEGACY_HELD_OUT_DATASETS:
+            if d not in ds_list:
+                ds_list.append(d)
+        for c in LEGACY_HELD_OUT_DIACHRONICA_CLADES:
+            if c not in clade_list:
+                clade_list.append(c)
+
+    summary = compile_all(holdout_datasets=ds_list, holdout_clades=clade_list)
     print(
         json.dumps(
             {
@@ -2459,3 +2701,7 @@ if __name__ == "__main__":
             indent=2,
         )
     )
+
+
+if __name__ == "__main__":
+    main()

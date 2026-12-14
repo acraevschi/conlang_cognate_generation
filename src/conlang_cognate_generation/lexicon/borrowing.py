@@ -1131,7 +1131,7 @@ def execute_borrowing_event(
         etymon_id=metadata.exported_cognateset_id,
         is_loan=True,
         loan_event_id=loan_event_id,
-        has_noise=False,
+        has_noise=donor_form.has_noise,
     )
     adapted_tones = _nativize_stem_tones_for_recipient(
         base_stem=base_borrowed_stem,

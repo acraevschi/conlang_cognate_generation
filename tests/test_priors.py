@@ -1,4 +1,4 @@
-"""Tests for bundled empirical priors, SHA-256 verification, zero holdout leakage, and BIPA validity."""
+"""Tests for bundled empirical priors, SHA-256 verification, full-coverage default, optional holdouts, and BIPA validity."""
 
 from __future__ import annotations
 
@@ -103,55 +103,61 @@ def test_sha256_verification_and_manifest_integration(monkeypatch: pytest.Monkey
     load_bundled_priors.cache_clear()
 
 
-def test_zero_holdout_leakage() -> None:
+def test_full_coverage_default_and_meta_appendix_exclusion() -> None:
     priors = load_bundled_priors()
-    assert set(priors.manifest.held_out_datasets) == {
-        "walworthpolynesian",
-        "hillburmish",
-        "iecor",
-        "meloniromance",
-        "saenkoromance",
-    }
-    assert set(priors.manifest.held_out_diachronica_clades) >= {
-        "Indo-European",
-        "Romance",
-        "Polynesian",
-        "Burmish",
-        "Lolo-Burmese",
-        "META_APPENDIX",
-    }
+    # Default bundled priors use full cross-linguistic coverage (0 held-out datasets / clades)
+    assert priors.manifest.held_out_datasets == ()
+    assert priors.manifest.held_out_diachronica_clades == ()
 
     macros = priors.diachronica.dirichlet_rule_family.macro_families_used
-    assert len(macros) == 39
-    for forbidden in ("Indo-European", "META_APPENDIX", "Romance", "Polynesian", "Burmish"):
+    assert len(macros) == 40
+    assert "Indo-European" in macros
+    # Duplicate non-family META_APPENDIX must ALWAYS remain excluded even with 0 holdouts
+    for forbidden in ("META_APPENDIX", "Vowel Shifts", "Most-Wanted Sound Changes"):
         assert forbidden not in macros
 
     counts = priors.diachronica.counts
     assert counts["total_cascades_all"] == 714
-    assert counts["holdout_cascades_excluded"] >= 116
-    assert counts["non_holdout_cascades"] + counts["holdout_cascades_excluded"] == counts["total_cascades_all"]
+    assert counts["meta_appendix_cascades_excluded"] == 20
+    assert counts["holdout_cascades_excluded"] == 0
+    assert counts["non_holdout_cascades"] == 694
+    assert (
+        counts["non_holdout_cascades"]
+        + counts["meta_appendix_cascades_excluded"]
+        + counts["holdout_cascades_excluded"]
+        == counts["total_cascades_all"]
+    )
     assert counts["total_rules_all"] == 9201
-    assert counts["non_holdout_rules"] + counts["holdout_rules_excluded"] == counts["total_rules_all"]
+    assert counts["meta_appendix_rules_excluded"] == 131
+    assert counts["holdout_rules_excluded"] == 0
+    assert counts["non_holdout_rules"] == 9070
+    assert (
+        counts["non_holdout_rules"]
+        + counts["meta_appendix_rules_excluded"]
+        + counts["holdout_rules_excluded"]
+        == counts["total_rules_all"]
+    )
+    assert counts["natural_class_rules_matched"] == 1955
 
-    # Database non-holdout counts (verified via Glottolog ancestry + clade keywords across ALL 5 tables)
-    assert priors.inventory.bdproto.inventory_count == 193
-    assert priors.inventory.phoible.inventory_count == 2722
-    assert priors.phonotactic.dataset_count == 132
-    assert priors.phonotactic.clean_segmented_forms == 1_926_829
-    assert "Glottolog-filtered non-holdout" in priors.phonotactic.source
-    assert "holdout-clade forms excluded" in priors.phonotactic.source
-    assert priors.tonogenesis.event_count == 232
-    assert priors.tonogenesis.holdout_clade_events_excluded == 26
+    # Full cross-linguistic database counts across ALL 5 tables (with loan/doubt hygiene still active)
+    assert priors.inventory.bdproto.inventory_count == 226
+    assert priors.inventory.phoible.inventory_count == 3020
+    assert priors.phonotactic.dataset_count == 146
+    assert priors.phonotactic.clean_segmented_forms == 2_465_535
+    assert "full cross-linguistic" in priors.phonotactic.source
+    assert "0 holdout-clade forms excluded" in priors.phonotactic.source
+    assert priors.tonogenesis.event_count == 258
+    assert priors.tonogenesis.holdout_clade_events_excluded == 0
     assert "unknown" not in priors.tonogenesis.trigger_type_probs
     assert "Broad" not in priors.tonogenesis.ordering_probs
 
-    # Concept priors must have zero IE-only Pagel-2007 or unfiltered worldwide aggregate sources
+    # Concept priors use full WOLD (41 languages), full Lexibank turnover, and full CLICS3
     concept_sources_blob = " | ".join(priors.concept.sources)
     for forbidden_src in ("Pagel-2007", "Holman-2008", "Tadmor-2009"):
         assert forbidden_src not in concept_sources_blob
-    assert "WOLD Glottolog-filtered non-holdout (32 languages" in concept_sources_blob
-    assert "Lexibank Glottolog-filtered non-holdout cognacy turnover" in concept_sources_blob
-    assert "CLICS3 Glottolog-filtered non-holdout" in concept_sources_blob
+    assert "WOLD full cross-linguistic (41 languages" in concept_sources_blob
+    assert "Lexibank full cross-linguistic cognacy turnover" in concept_sources_blob
+    assert "CLICS3 full cross-linguistic" in concept_sources_blob
 
     # S3: Exposure-denominator monotonicity strictly holds for 100% of segments (changed <= exposed)
     assert priors.diachronica.counts["exposure_anomaly_count"] == 0
@@ -177,14 +183,184 @@ def test_zero_holdout_leakage() -> None:
     extracted_dir = REPO_ROOT / ".cache" / "extracted_sources"
     if (extracted_dir / "lexibank_phonotactics.json").exists():
         lex_raw = json.loads((extracted_dir / "lexibank_phonotactics.json").read_text(encoding="utf-8"))
-        assert lex_raw["stats"]["holdout_languages_excluded"] > 2000
-        assert lex_raw["stats"]["filtered_holdout_clade_forms"] > 400_000
-        assert lex_raw["stats"]["datasets_fully_excluded_by_glottolog"] >= 9
+        assert lex_raw["stats"]["holdout_datasets"] == []
+        assert lex_raw["stats"]["holdout_languages_excluded"] == 0
+        assert lex_raw["stats"]["filtered_holdout_clade_forms"] == 0
+        assert lex_raw["stats"]["datasets_fully_excluded_by_glottolog"] == 0
+        # Data-hygiene filters MUST remain active even with 0 holdouts
+        assert lex_raw["stats"]["filtered_loan_flag"] > 0
+        assert lex_raw["stats"]["filtered_slash_or_unk"] > 0
     if (extracted_dir / "concept_and_colex_priors.json").exists():
         con_raw = json.loads((extracted_dir / "concept_and_colex_priors.json").read_text(encoding="utf-8"))
-        assert con_raw["wold_non_holdout_languages"] == 32
-        assert len(con_raw["wold_holdout_languages_excluded"]) == 9
-        assert con_raw["clics3_summary"]["wofam_holdout_excluded"] > 10_000
+        assert con_raw["wold_non_holdout_languages"] == 41
+        assert con_raw["wold_holdout_languages_excluded"] == []
+        assert con_raw["clics3_summary"]["wofam_holdout_excluded"] == 0
+
+
+def test_optional_holdout_flags_filter_requested_clades() -> None:
+    """Verify optional --holdout-clades matchers still exclude requested clades cleanly."""
+    import importlib.util
+    from types import SimpleNamespace
+
+    compile_path = REPO_ROOT / "scripts" / "priors" / "compile_all_priors.py"
+    extract_path = REPO_ROOT / "scripts" / "priors" / "extract_lexibank_and_open_priors.py"
+    if not compile_path.is_file() or not extract_path.is_file():
+        pytest.skip("prior compiler/extractor scripts not shipped in wheel")
+
+    spec_c = importlib.util.spec_from_file_location("_test_compile_all_priors", compile_path)
+    assert spec_c is not None and spec_c.loader is not None
+    comp_mod = importlib.util.module_from_spec(spec_c)
+    import sys
+
+    sys.modules["_test_compile_all_priors"] = comp_mod
+    spec_c.loader.exec_module(comp_mod)
+
+    spec_e = importlib.util.spec_from_file_location("_test_extract_priors", extract_path)
+    assert spec_e is not None and spec_e.loader is not None
+    ext_mod = importlib.util.module_from_spec(spec_e)
+    sys.modules["_test_extract_priors"] = ext_mod
+    spec_e.loader.exec_module(ext_mod)
+
+    # 1. CLI parsers default to empty holdouts and accept --holdout-clades / --holdout-datasets
+    c_default = comp_mod.build_arg_parser().parse_args([])
+    assert c_default.holdout_clades == ""
+    assert c_default.holdout_datasets == ""
+    c_custom = comp_mod.build_arg_parser().parse_args(
+        ["--holdout-clades", "Indo-European,Polynesian", "--holdout-datasets", "iecor,walworthpolynesian"]
+    )
+    assert comp_mod.parse_csv_arg(c_custom.holdout_clades) == ("Indo-European", "Polynesian")
+    assert comp_mod.parse_csv_arg(c_custom.holdout_datasets) == ("iecor", "walworthpolynesian")
+
+    e_default = ext_mod.build_arg_parser().parse_args([])
+    assert e_default.holdout_clades == ""
+    assert e_default.holdout_datasets == ""
+
+    # 2. Empty holdout spec allows real clades (IE, Polynesian, Malayo-Polynesian) but ALWAYS flags META_APPENDIX
+    empty_spec = comp_mod.build_clade_holdout_spec(())
+    ie_casc = SimpleNamespace(
+        macro_family="Indo-European",
+        ancestor_stage="Latin",
+        daughter_stage="French",
+        subfamily_path=["Indo-European", "Romance"],
+    )
+    poly_casc = SimpleNamespace(
+        macro_family="Austronesian",
+        ancestor_stage="Proto-Polynesian",
+        daughter_stage="Hawaiian",
+        subfamily_path=["Austronesian", "Polynesian"],
+    )
+    mp_casc = SimpleNamespace(
+        macro_family="Austronesian",
+        ancestor_stage="Proto-Malayo-Polynesian",
+        daughter_stage="Malay",
+        subfamily_path=["Austronesian", "Malayo-Polynesian"],
+    )
+    meta_casc = SimpleNamespace(
+        macro_family="META_APPENDIX",
+        ancestor_stage="Vowel Shifts",
+        daughter_stage="Great Vowel Shift (English)",
+        subfamily_path=["Vowel Shifts", "Great Vowel Shift (English)"],
+    )
+
+    assert comp_mod._is_meta_appendix_cascade(meta_casc) is True
+    assert comp_mod._is_meta_appendix_cascade(ie_casc) is False
+    assert comp_mod._is_holdout_cascade(ie_casc, empty_spec) is False
+    assert comp_mod._is_holdout_cascade(poly_casc, empty_spec) is False
+    assert comp_mod._is_holdout_cascade(mp_casc, empty_spec) is False
+
+    # 3. Legacy 5-clade holdout spec excludes IE & Polynesian while preserving Malayo-Polynesian!
+    legacy_spec = comp_mod.build_clade_holdout_spec(comp_mod.LEGACY_HELD_OUT_DIACHRONICA_CLADES)
+    assert comp_mod._is_holdout_cascade(ie_casc, legacy_spec) is True
+    assert comp_mod._is_holdout_cascade(poly_casc, legacy_spec) is True
+    assert comp_mod._is_holdout_cascade(mp_casc, legacy_spec) is False
+
+    # 4. Extractor Glottolog ancestry check obeys empty vs. populated holdout spec
+    mini_tree = {
+        "ie00": ("", "Indo-European"),
+        "rom0": ("ie00", "Romance"),
+        "fren": ("rom0", "French"),
+        "ural": ("", "Uralic"),
+        "finn": ("ural", "Finnish"),
+    }
+    ext_empty = ext_mod.build_clade_holdout_spec(())
+    ext_ie = ext_mod.build_clade_holdout_spec(("Indo-European",))
+    assert ext_mod._is_holdout_language("fren", mini_tree, "French", holdout_spec=ext_empty) is False
+    assert ext_mod._is_holdout_language("fren", mini_tree, "French", holdout_spec=ext_ie) is True
+    assert ext_mod._is_holdout_language("finn", mini_tree, "Finnish", holdout_spec=ext_ie) is False
+
+    # 5. CLI _verify_priors_holdouts enforces declared holdouts dynamically and always rejects META_APPENDIX
+    from conlang_cognate_generation.cli import _verify_priors_holdouts
+
+    priors = load_bundled_priors()
+    assert _verify_priors_holdouts(priors) == []
+    fake_with_ie_holdout = SimpleNamespace(
+        manifest=SimpleNamespace(
+            held_out_diachronica_clades=("Indo-European",),
+            prior_table_sha256=priors.manifest.prior_table_sha256,
+        ),
+        diachronica=priors.diachronica,
+    )
+    leaks = _verify_priors_holdouts(fake_with_ie_holdout)
+    assert any("Indo-European" in msg for msg in leaks)
+
+    # 6. Stale extracted cache detection prevents resetting holdouts -> full coverage from reusing filtered caches
+    import tempfile
+
+    from conlang_cognate_generation.priors.loader import _extracted_cache_matches_holdouts
+
+    with tempfile.TemporaryDirectory() as tmpd:
+        tdir = Path(tmpd)
+        assert _extracted_cache_matches_holdouts(tdir) is False
+        (tdir / "lexibank_phonotactics.json").write_text(
+            json.dumps(
+                {
+                    "stats": {
+                        "holdout_datasets": ["iecor"],
+                        "holdout_clades": ["Indo-European"],
+                        "filtered_holdout_clade_forms": 123,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        (tdir / "concept_and_colex_priors.json").write_text(
+            json.dumps(
+                {
+                    "wold_holdout_languages_excluded": ["English"],
+                    "clics3_summary": {"wofam_holdout_excluded": 5},
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert _extracted_cache_matches_holdouts(tdir) is False
+        assert (
+            _extracted_cache_matches_holdouts(
+                tdir, holdout_datasets=("iecor",), holdout_clades=("Indo-European",)
+            )
+            is True
+        )
+        (tdir / "lexibank_phonotactics.json").write_text(
+            json.dumps(
+                {
+                    "stats": {
+                        "holdout_datasets": [],
+                        "holdout_clades": [],
+                        "filtered_holdout_clade_forms": 0,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        (tdir / "concept_and_colex_priors.json").write_text(
+            json.dumps(
+                {
+                    "wold_holdout_languages_excluded": [],
+                    "clics3_summary": {"wofam_holdout_excluded": 0},
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert _extracted_cache_matches_holdouts(tdir) is True
 
 
 def test_canonical_bipa_and_chao_tokens_across_all_priors() -> None:
@@ -252,8 +428,8 @@ def test_empirical_distributions_and_structural_coherence() -> None:
         assert math.isclose(sum(row.values()), 1.0, abs_tol=1e-4)
 
     # Phonotactics rates, normalized CV templates (S4), & O/M/N/C weights
-    assert math.isclose(priors.phonotactic.synonymy_rate, 0.06991, abs_tol=1e-4)
-    assert math.isclose(priors.phonotactic.split_cognate_rate, 0.08152, abs_tol=1e-4)
+    assert math.isclose(priors.phonotactic.synonymy_rate, 0.06880, abs_tol=1e-4)
+    assert math.isclose(priors.phonotactic.split_cognate_rate, 0.07150, abs_tol=1e-4)
     assert math.isclose(sum(t.prob for t in priors.phonotactic.word_cv_templates), 1.0, abs_tol=1e-5)
     assert math.isclose(sum(t.prob for t in priors.phonotactic.morpheme_cv_templates), 1.0, abs_tol=1e-5)
     assert "0" not in priors.phonotactic.word_cv_length["probs"]

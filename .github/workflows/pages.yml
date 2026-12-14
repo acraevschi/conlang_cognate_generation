@@ -47,13 +47,13 @@ jobs:
           bundle_dirs = [str(res_gold.bundle_root)]
 
           specs = [
-              ("SYNTH_OPEN_01", "open", 7, False),
-              ("SYNTH_OPEN_02", "open", 17, False),
-              ("SYNTH_STANDARD_01", "standard", 101, False),
-              ("SYNTH_ISOLATE_02", "icelandic_isolate", 202, False),
+              ("SYNTH_OPEN_01", "open", 7, True),
+              ("SYNTH_OPEN_02", "open", 17, True),
+              ("SYNTH_STANDARD_01", "standard", 101, True),
+              ("SYNTH_ISOLATE_02", "icelandic_isolate", 202, True),
               ("SYNTH_TONAL_03", "tonal_sinosphere", 303, False),
               ("SYNTH_FUSIONAL_04", "fusional_paradigmatic", 404, True),
-              ("SYNTH_SPRACHBUND_05", "high_contact_sprachbund", 505, False),
+              ("SYNTH_SPRACHBUND_05", "high_contact_sprachbund", 505, True),
           ]
           for fam_id, preset, seed, export_paradigms in specs:
               argv = [
