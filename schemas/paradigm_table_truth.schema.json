@@ -138,6 +138,12 @@
           "title": "Citation Cell Id",
           "type": "string"
         },
+        "class_id": {
+          "default": "default",
+          "minLength": 1,
+          "title": "Class Id",
+          "type": "string"
+        },
         "concept_id": {
           "minLength": 1,
           "title": "Concept Id",

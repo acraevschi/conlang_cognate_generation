@@ -74,6 +74,7 @@
             "tonogenesis",
             "tone_drift",
             "tone_loss",
+            "prosody_shift",
             "morphology",
             "semantic_shift",
             "borrowing",

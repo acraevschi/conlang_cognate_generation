@@ -21,6 +21,7 @@ from conlang_cognate_generation.schemas import (
 from conlang_cognate_generation.schemas.common import SAFE_IDENTIFIER_RE
 from conlang_cognate_generation.tree import (
     MAX_DT_KY,
+    BranchGeographyState,
     SimulatedGeography,
     SimulatedPhylogeny,
     simulate_geography,
@@ -629,4 +630,195 @@ def test_polytomy_retry_preserves_min_branch_length_and_degree_cap() -> None:
         assert phylo.max_out_degree() <= 3
         for edge in phylo.edges:
             assert edge.duration_ky >= cfg.min_branch_length_ky - 1e-9
+
+
+# ---------------------------------------------------------------------------
+# 9. v0.3 Bounded OU Prestige & Asymmetric Donor Contact Weights
+# ---------------------------------------------------------------------------
+
+
+def test_prestige_rng_isolation_preserves_xy_and_clock_rates_bit_for_bit() -> None:
+    tree_cfg = TreeConfig(num_leaves=12, root_depth_ky=4.0, polytomy_probability=0.10)
+    seed = SeedHierarchy(master_seed=202603)
+    phylo = simulate_phylogeny(tree_cfg, seed)
+
+    g_zero = simulate_geography(
+        phylo,
+        GeographyRateConfig(island_jump_probability=0.20, prestige_drift_sigma=0.0),
+        seed,
+    )
+    g_mid = simulate_geography(
+        phylo,
+        GeographyRateConfig(island_jump_probability=0.20, prestige_drift_sigma=0.45),
+        seed,
+    )
+    g_high = simulate_geography(
+        phylo,
+        GeographyRateConfig(island_jump_probability=0.20, prestige_drift_sigma=2.0),
+        seed,
+    )
+
+    for b0, bm, bh in zip(g_zero.branches, g_mid.branches, g_high.branches, strict=True):
+        assert b0.x_trajectory == bm.x_trajectory == bh.x_trajectory
+        assert b0.y_trajectory == bm.y_trajectory == bh.y_trajectory
+        assert b0.isolation_trajectory == bm.isolation_trajectory == bh.isolation_trajectory
+        assert b0.mean_isolation_score == bm.mean_isolation_score == bh.mean_isolation_score
+        assert b0.r_phon == bm.r_phon == bh.r_phon
+        assert b0.r_lex == bm.r_lex == bh.r_lex
+        assert b0.raw_r_phon == bm.raw_r_phon == bh.raw_r_phon
+        assert b0.raw_r_lex == bm.raw_r_lex == bh.raw_r_lex
+        assert b0.start_prestige == 0.0
+        assert b0.end_prestige == 0.0
+        assert b0.mean_prestige == 0.0
+
+    assert any(abs(b.end_prestige) > 1e-6 for b in g_mid.branches)
+    assert any(abs(b.end_prestige) > 1e-6 for b in g_high.branches)
+
+
+def test_prestige_split_inheritance_bounds_and_queries() -> None:
+    tree_cfg = TreeConfig(num_leaves=10, root_depth_ky=4.0, include_outgroup=True)
+    geo_cfg = GeographyRateConfig(prestige_drift_sigma=3.5)
+    seed = SeedHierarchy(master_seed=7171)
+    phylo = simulate_phylogeny(tree_cfg, seed)
+    geo = simulate_geography(phylo, geo_cfg, seed)
+
+    by_child = {b.child_id: b for b in geo.branches}
+    for b in geo.branches:
+        if b.parent_id == phylo.root_id:
+            assert b.start_prestige == 0.0
+        else:
+            parent_branch = by_child[b.parent_id]
+            assert b.start_prestige == parent_branch.end_prestige
+
+        assert len(b.prestige_trajectory) == len(b.time_grid_ky)
+        assert b.prestige_trajectory[0] == b.start_prestige
+        assert b.prestige_trajectory[-1] == b.end_prestige
+        assert -2.5 <= b.mean_prestige <= 2.5
+        for p in b.prestige_trajectory:
+            assert -2.5 <= p <= 2.5
+
+        mid_t = 0.5 * (b.t_start_ky + b.t_end_ky)
+        p_mid = geo.prestige_at(b.branch_id, mid_t)
+        assert -2.5 <= p_mid <= 2.5
+        assert math.isclose(geo.prestige_at(b.branch_id, b.t_start_ky), b.start_prestige, abs_tol=1e-12)
+        assert math.isclose(geo.prestige_at(b.branch_id, b.t_end_ky), b.end_prestige, abs_tol=1e-12)
+
+    with pytest.raises(ValueError, match="cannot query prestige"):
+        geo.prestige_at(geo.branches[0].branch_id, phylo.total_depth_ky + 1.0)
+
+
+def test_donor_contact_weights_prestige_asymmetry_and_zero_symmetry() -> None:
+    tree_cfg = TreeConfig(num_leaves=10, root_depth_ky=4.0, polytomy_probability=0.0)
+    geo_cfg = GeographyRateConfig(island_jump_probability=0.0, prestige_drift_sigma=0.8)
+    seed = SeedHierarchy(master_seed=9191)
+    phylo = simulate_phylogeny(tree_cfg, seed)
+
+    geo_sym = simulate_geography(
+        phylo,
+        geo_cfg,
+        seed,
+        borrowing_config=BorrowingConfig(prestige_asymmetry_strength=0.0, spatial_decay_scale=2.5),
+    )
+    alpha = 0.85
+    geo_asym = simulate_geography(
+        phylo,
+        geo_cfg,
+        seed,
+        borrowing_config=BorrowingConfig(prestige_asymmetry_strength=alpha, spatial_decay_scale=2.5),
+    )
+
+    t_query = phylo.total_depth_ky
+    active = phylo.active_branches_at(t_query)
+    assert len(active) >= 2
+
+    # Pick the highest-prestige and lowest-prestige extant lineages.
+    sorted_by_p = sorted(active, key=lambda e: geo_asym.prestige_at(e.branch_id, t_query))
+    low_b = sorted_by_p[0].branch_id
+    high_b = sorted_by_p[-1].branch_id
+    p_low = geo_asym.prestige_at(low_b, t_query)
+    p_high = geo_asym.prestige_at(high_b, t_query)
+    assert p_high > p_low + 0.1
+
+    # Symmetry when prestige_asymmetry_strength == 0.0 (matches raw contact_weight identically).
+    sym_for_low = geo_sym.donor_contact_weights(low_b, t_query)
+    sym_for_high = geo_sym.donor_contact_weights(high_b, t_query)
+    assert sym_for_low[high_b] == geo_sym.contact_weight(high_b, low_b, t_query)
+    assert sym_for_high[low_b] == geo_sym.contact_weight(low_b, high_b, t_query)
+    assert math.isclose(sym_for_low[high_b], sym_for_high[low_b], rel_tol=1e-12)
+
+    # Asymmetry when alpha > 0: higher-prestige donor exerts strictly higher effective weight.
+    asym_for_low = geo_asym.donor_contact_weights(low_b, t_query)
+    asym_for_high = geo_asym.donor_contact_weights(high_b, t_query)
+    w_spatial = geo_asym.contact_weight(high_b, low_b, t_query)
+    clipped_diff = min(2.5, max(-2.5, p_high - p_low))
+    assert math.isclose(asym_for_low[high_b], w_spatial * math.exp(alpha * clipped_diff), rel_tol=1e-12)
+    assert math.isclose(asym_for_high[low_b], w_spatial * math.exp(-alpha * clipped_diff), rel_tol=1e-12)
+    assert asym_for_low[high_b] > asym_for_high[low_b]
+
+
+def test_node_geography_truth_exports_prestige_score_and_fixture_backcompat() -> None:
+    tree_cfg = TreeConfig(num_leaves=8, root_depth_ky=3.5)
+    geo_cfg = GeographyRateConfig(prestige_drift_sigma=0.6)
+    seed = SeedHierarchy(master_seed=3030)
+    phylo = simulate_phylogeny(tree_cfg, seed)
+    geo = simulate_geography(phylo, geo_cfg, seed)
+
+    truth_rows = geo.to_geography_truth()
+    by_node = {row.node_id: row for row in truth_rows}
+    assert by_node[phylo.root_id].prestige_score == 0.0
+    for b in geo.branches:
+        assert by_node[b.child_id].prestige_score == round(b.end_prestige, 4)
+
+    # Manual BranchGeographyState fixture omitting prestige_trajectory must auto-populate cleanly.
+    fixture = BranchGeographyState(
+        branch_id="N00->L01",
+        parent_id="N00",
+        child_id="L01",
+        t_start_ky=0.0,
+        t_end_ky=1.0,
+        duration_ky=1.0,
+        start_x=0.0,
+        start_y=0.0,
+        end_x=0.5,
+        end_y=-0.2,
+        mean_isolation_score=0.4,
+        r_phon=1.0,
+        r_lex=1.0,
+        raw_r_phon=1.0,
+        raw_r_lex=1.0,
+        effective_phon_length_ky=1.0,
+        effective_lex_length_ky=1.0,
+        time_grid_ky=(0.0, 0.5, 1.0),
+        x_trajectory=(0.0, 0.25, 0.5),
+        y_trajectory=(0.0, -0.1, -0.2),
+        isolation_trajectory=(0.4, 0.4, 0.4),
+        start_prestige=0.75,
+    )
+    assert fixture.prestige_trajectory == (0.75, 0.75, 0.75)
+
+    with pytest.raises(ValueError, match="trajectories must share identical length"):
+        BranchGeographyState(
+            branch_id="N00->L01",
+            parent_id="N00",
+            child_id="L01",
+            t_start_ky=0.0,
+            t_end_ky=1.0,
+            duration_ky=1.0,
+            start_x=0.0,
+            start_y=0.0,
+            end_x=0.5,
+            end_y=-0.2,
+            mean_isolation_score=0.4,
+            r_phon=1.0,
+            r_lex=1.0,
+            raw_r_phon=1.0,
+            raw_r_lex=1.0,
+            effective_phon_length_ky=1.0,
+            effective_lex_length_ky=1.0,
+            time_grid_ky=(0.0, 0.5, 1.0),
+            x_trajectory=(0.0, 0.25, 0.5),
+            y_trajectory=(0.0, -0.1, -0.2),
+            isolation_trajectory=(0.4, 0.4, 0.4),
+            prestige_trajectory=(0.1, 0.2),
+        )
 

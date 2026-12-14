@@ -68,6 +68,7 @@ class GeographyRateConfig(SynthPhyloModel):
     piecewise_rate_epoch_ky: PosFloat = Field(default=1.25)
     mean_preserving_rate_norm: bool = True
     expose_geography_in_truth: bool = True
+    prestige_drift_sigma: NonNegFloat = Field(default=0.45)
 
 
 class PhonologyConfig(SynthPhyloModel):
@@ -90,6 +91,13 @@ class PhonologyConfig(SynthPhyloModel):
     homeostasis_max_inventory: int = Field(default=65, ge=15)
     chain_shift_probability: UnitFloat = Field(default=0.22)
     erosion_compounding_threshold_segments: float = Field(default=2.8, ge=1.5)
+    initial_max_onset: int | None = Field(default=None, ge=1, le=3)
+    initial_max_coda: int | None = Field(default=None, ge=0, le=3)
+    syllable_drift_rate_per_ky: NonNegFloat = Field(default=0.18)
+    areal_phon_coupling_strength: NonNegFloat = Field(default=0.35)
+    linkage_window_ky: NonNegFloat = Field(default=0.35)
+    linkage_radius: PosFloat = Field(default=2.5)
+    linkage_sharing_prob: UnitFloat = Field(default=0.35)
 
     @model_validator(mode="after")
     def _validate_bounds(self) -> PhonologyConfig:
@@ -146,6 +154,7 @@ class ProsodyToneConfig(SynthPhyloModel):
     max_targets_per_tbu: int = Field(default=3, ge=1, le=3)
     float_dock_direction: Literal["left", "right"] = "left"
     stress_system: Literal["initial", "penultimate", "final", "weight_sensitive", "none"] = "penultimate"
+    standalone_stress_shift_rate_per_ky: NonNegFloat = Field(default=0.14)
     enforce_ocp_and_sandhi: bool = True
     enforce_checked_syllable_licensing: bool = True
     enforce_contour_crowding_simplification: bool = True
@@ -305,11 +314,15 @@ class MorphologyConfig(SynthPhyloModel):
     profile: MorphologyProfile = MorphologyProfile.AGGLUTINATIVE
     noun_paradigm_cells: int = Field(default=4, ge=1, le=6)
     verb_paradigm_cells: int = Field(default=5, ge=1, le=6)
+    num_inflectional_classes: int = Field(default=2, ge=1, le=3)
     affix_innovation_rate_per_ky: NonNegFloat = Field(default=0.35)
     boundary_fusion_rate_per_ky: NonNegFloat = Field(default=0.30)
     analogical_leveling_rate_per_ky: NonNegFloat = Field(default=0.40)
     citation_shift_rate_per_ky: NonNegFloat = Field(default=0.12)
     reduplication_rate_per_ky: NonNegFloat = Field(default=0.08)
+    class_migration_rate_per_ky: NonNegFloat = Field(default=0.22)
+    class_contagion_strength: NonNegFloat = Field(default=1.5)
+    grammaticalization_probability: UnitFloat = Field(default=0.65)
     export_paradigms: bool = False
 
     @model_validator(mode="after")
@@ -318,6 +331,12 @@ class MorphologyConfig(SynthPhyloModel):
             if self.noun_paradigm_cells != 1 or self.verb_paradigm_cells != 1:
                 raise ValueError(
                     "MorphologyProfile.ISOLATING requires noun_paradigm_cells=1 and verb_paradigm_cells=1"
+                )
+            if "num_inflectional_classes" not in self.model_fields_set:
+                object.__setattr__(self, "num_inflectional_classes", 1)
+            elif self.num_inflectional_classes > 1:
+                raise ValueError(
+                    "MorphologyProfile.ISOLATING requires num_inflectional_classes=1"
                 )
         else:
             if not (4 <= self.noun_paradigm_cells <= 6):
@@ -345,6 +364,9 @@ class LexiconConfig(SynthPhyloModel):
     synonymy_rate: float = Field(default=0.0724, ge=0.0, le=0.5)
     prefer_stable_core_for_small_lexicons: bool = True
     debug_glosses: bool = False
+    initial_derivation_rate: UnitFloat = Field(default=0.0)
+    initial_colexification_rate: UnitFloat = Field(default=0.0)
+    core_colex_shift_fraction: UnitFloat = Field(default=0.12)
 
     @property
     def total_proto_lexemes(self) -> int:
@@ -374,6 +396,11 @@ class BorrowingConfig(SynthPhyloModel):
     cryptic_loan_age_fraction: UnitFloat = Field(default=0.35)
     shared_turnover_coupling: UnitFloat = Field(default=0.70)
     nativize_segments: bool = True
+    phonotactic_repair_mode: Literal["auto", "epenthesis", "deletion", "off"] = "auto"
+    marginal_phoneme_import_prob: UnitFloat = Field(default=0.18)
+    marginal_phonologization_threshold: int = Field(default=3, ge=1, le=20)
+    prestige_asymmetry_strength: NonNegFloat = Field(default=0.85)
+    wanderwort_relay_prob: UnitFloat = Field(default=0.22)
 
 
 class NoiseConfig(SynthPhyloModel):
@@ -558,6 +585,7 @@ def sample_open_simulation_config(
             profile=profile,
             noun_paradigm_cells=1,
             verb_paradigm_cells=1,
+            num_inflectional_classes=1,
             affix_innovation_rate_per_ky=_clip_lognormal(rng, 0.08, 0.35, 0.02, 0.25),
             boundary_fusion_rate_per_ky=_clip_lognormal(rng, 0.35, 0.35, 0.10, 0.75),
             analogical_leveling_rate_per_ky=_clip_lognormal(rng, 0.05, 0.35, 0.01, 0.15),
@@ -570,6 +598,7 @@ def sample_open_simulation_config(
             profile=profile,
             noun_paradigm_cells=int(rng.choice((4, 5))),
             verb_paradigm_cells=int(rng.choice((4, 5))),
+            num_inflectional_classes=int(rng.choice((2, 3), p=(0.65, 0.35))),
             affix_innovation_rate_per_ky=_clip_lognormal(rng, 0.35, 0.35, 0.12, 0.80),
             boundary_fusion_rate_per_ky=_clip_lognormal(rng, 0.28, 0.35, 0.08, 0.70),
             analogical_leveling_rate_per_ky=_clip_lognormal(rng, 0.35, 0.35, 0.10, 0.85),
@@ -582,6 +611,7 @@ def sample_open_simulation_config(
             profile=profile,
             noun_paradigm_cells=int(rng.choice((4, 5, 6))),
             verb_paradigm_cells=int(rng.choice((4, 5, 6))),
+            num_inflectional_classes=int(rng.choice((2, 3), p=(0.30, 0.70))),
             affix_innovation_rate_per_ky=_clip_lognormal(rng, 0.42, 0.35, 0.15, 0.90),
             boundary_fusion_rate_per_ky=_clip_lognormal(rng, 0.50, 0.35, 0.18, 1.00),
             analogical_leveling_rate_per_ky=_clip_lognormal(rng, 0.55, 0.35, 0.18, 1.10),
@@ -613,6 +643,14 @@ def sample_open_simulation_config(
         4,
     )
 
+    # 4. Syllable-template (WALS 12A), areal coupling, and dialect-linkage priors
+    syllable_templates = ((1, 0), (1, 1), (2, 1), (2, 2))
+    initial_max_onset, initial_max_coda = syllable_templates[
+        int(rng.choice(4, p=(0.18, 0.34, 0.26, 0.22)))
+    ]
+    areal_phon_coupling_strength = round(float(rng.uniform(0.15, 0.65)), 4)
+    linkage_sharing_prob = round(float(rng.uniform(0.20, 0.50)), 4)
+
     base_kwargs: dict[str, Any] = {
         "family_id": family_id if family_id is not None else f"SYNTH_OPEN_{seed:03d}",
         "seed": seed,
@@ -634,6 +672,10 @@ def sample_open_simulation_config(
             dirichlet_concentration=0.5,
             clade_dirichlet_drift_kappa=15.0,
             target_word_length_segments=5.0,
+            initial_max_onset=initial_max_onset,
+            initial_max_coda=initial_max_coda,
+            areal_phon_coupling_strength=areal_phon_coupling_strength,
+            linkage_sharing_prob=linkage_sharing_prob,
         ),
         "prosody_tone": ProsodyToneConfig(
             initial_tone_mode="prior",
@@ -645,6 +687,8 @@ def sample_open_simulation_config(
             num_core_concepts=100,
             latent_pool_multiplier=3,
             prefer_stable_core_for_small_lexicons=True,
+            initial_derivation_rate=0.06 if profile is not MorphologyProfile.ISOLATING else 0.0,
+            initial_colexification_rate=0.04,
         ),
         "borrowing": BorrowingConfig(
             enabled=True,
@@ -691,7 +735,11 @@ def _preset_icelandic_isolate() -> dict[str, Any]:
             sigma_clock=0.40,
             contact_bandwidth=2.2,
         ),
-        "phonology": PhonologyConfig(rule_rate_per_ky=3.2),
+        "phonology": PhonologyConfig(
+            rule_rate_per_ky=3.2,
+            areal_phon_coupling_strength=0.10,
+            linkage_sharing_prob=0.15,
+        ),
         "prosody_tone": ProsodyToneConfig(
             stress_system="initial",
             tonogenesis_probability=0.05,
@@ -776,7 +824,11 @@ def _preset_fusional_paradigmatic() -> dict[str, Any]:
         "seed": 303,
         "tree": TreeConfig(num_leaves=10, root_depth_ky=4.0),
         "geography_rate": GeographyRateConfig(),
-        "phonology": PhonologyConfig(rule_rate_per_ky=3.2),
+        "phonology": PhonologyConfig(
+            rule_rate_per_ky=3.2,
+            areal_phon_coupling_strength=0.10,
+            linkage_sharing_prob=0.15,
+        ),
         "prosody_tone": ProsodyToneConfig(
             stress_system="weight_sensitive",
             tonogenesis_probability=0.08,
@@ -788,13 +840,20 @@ def _preset_fusional_paradigmatic() -> dict[str, Any]:
             profile=MorphologyProfile.FUSIONAL,
             noun_paradigm_cells=6,
             verb_paradigm_cells=6,
+            num_inflectional_classes=3,
             affix_innovation_rate_per_ky=0.45,
             boundary_fusion_rate_per_ky=0.55,
             analogical_leveling_rate_per_ky=0.65,
             citation_shift_rate_per_ky=0.25,
+            class_migration_rate_per_ky=0.28,
+            class_contagion_strength=2.0,
             export_paradigms=True,
         ),
-        "lexicon": LexiconConfig(num_core_concepts=100, latent_pool_multiplier=3),
+        "lexicon": LexiconConfig(
+            num_core_concepts=100,
+            latent_pool_multiplier=3,
+            initial_derivation_rate=0.05,
+        ),
         "borrowing": BorrowingConfig(),
         "noise": NoiseConfig.for_level(NoiseLevel.LIGHT_DEFAULT),
         "oracle": OracleConfig(compute_paradigm_comparison=True),
@@ -814,7 +873,10 @@ def _preset_high_contact_sprachbund() -> dict[str, Any]:
             contact_bandwidth=3.5,
             beta_iso=0.20,
         ),
-        "phonology": PhonologyConfig(rule_rate_per_ky=3.0),
+        "phonology": PhonologyConfig(
+            rule_rate_per_ky=3.0,
+            areal_phon_coupling_strength=0.75,
+        ),
         "prosody_tone": ProsodyToneConfig(
             tonogenesis_probability=0.25,
             registrogenesis_probability=0.15,
@@ -834,6 +896,9 @@ def _preset_high_contact_sprachbund() -> dict[str, Any]:
             spatial_decay_scale=3.5,
             external_substrate_rate_per_100_ky=1.2,
             loan_cognacy_mode=LoanCognacyMode.STRATIFIED,
+            marginal_phoneme_import_prob=0.28,
+            prestige_asymmetry_strength=1.10,
+            wanderwort_relay_prob=0.35,
         ),
         "noise": NoiseConfig.for_level(NoiseLevel.LIGHT_DEFAULT),
         "oracle": OracleConfig(),

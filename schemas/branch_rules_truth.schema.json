@@ -10,6 +10,32 @@
           "title": "Affected Form Count",
           "type": "integer"
         },
+        "areal_source_branch_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Areal Source Branch Id"
+        },
+        "areal_source_rule_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Areal Source Rule Id"
+        },
         "branch_id": {
           "minLength": 1,
           "title": "Branch Id",
@@ -64,6 +90,32 @@
           },
           "title": "Left Context Predicate",
           "type": "object"
+        },
+        "linkage_group_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Linkage Group Id"
+        },
+        "linkage_origin_branch_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Linkage Origin Branch Id"
         },
         "referenced_class_ids": {
           "default": [],

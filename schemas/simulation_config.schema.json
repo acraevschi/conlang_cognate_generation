@@ -48,10 +48,41 @@
           "title": "Lognormal Sigma",
           "type": "number"
         },
+        "marginal_phoneme_import_prob": {
+          "default": 0.18,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Marginal Phoneme Import Prob",
+          "type": "number"
+        },
+        "marginal_phonologization_threshold": {
+          "default": 3,
+          "maximum": 20,
+          "minimum": 1,
+          "title": "Marginal Phonologization Threshold",
+          "type": "integer"
+        },
         "nativize_segments": {
           "default": true,
           "title": "Nativize Segments",
           "type": "boolean"
+        },
+        "phonotactic_repair_mode": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "epenthesis",
+            "deletion",
+            "off"
+          ],
+          "title": "Phonotactic Repair Mode",
+          "type": "string"
+        },
+        "prestige_asymmetry_strength": {
+          "default": 0.85,
+          "minimum": 0.0,
+          "title": "Prestige Asymmetry Strength",
+          "type": "number"
         },
         "shared_turnover_coupling": {
           "default": 0.7,
@@ -64,6 +95,13 @@
           "default": 2.5,
           "exclusiveMinimum": 0.0,
           "title": "Spatial Decay Scale",
+          "type": "number"
+        },
+        "wanderwort_relay_prob": {
+          "default": 0.22,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Wanderwort Relay Prob",
           "type": "number"
         }
       },
@@ -158,6 +196,12 @@
           "title": "Piecewise Rate Epoch Ky",
           "type": "number"
         },
+        "prestige_drift_sigma": {
+          "default": 0.45,
+          "minimum": 0.0,
+          "title": "Prestige Drift Sigma",
+          "type": "number"
+        },
         "sigma_clock": {
           "default": 0.35,
           "minimum": 0.0,
@@ -178,10 +222,31 @@
           "title": "Base Replacement Rate Per Ky",
           "type": "number"
         },
+        "core_colex_shift_fraction": {
+          "default": 0.12,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Core Colex Shift Fraction",
+          "type": "number"
+        },
         "debug_glosses": {
           "default": false,
           "title": "Debug Glosses",
           "type": "boolean"
+        },
+        "initial_colexification_rate": {
+          "default": 0.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Initial Colexification Rate",
+          "type": "number"
+        },
+        "initial_derivation_rate": {
+          "default": 0.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Initial Derivation Rate",
+          "type": "number"
         },
         "latent_pool_multiplier": {
           "default": 3,
@@ -273,16 +338,42 @@
           "title": "Citation Shift Rate Per Ky",
           "type": "number"
         },
+        "class_contagion_strength": {
+          "default": 1.5,
+          "minimum": 0.0,
+          "title": "Class Contagion Strength",
+          "type": "number"
+        },
+        "class_migration_rate_per_ky": {
+          "default": 0.22,
+          "minimum": 0.0,
+          "title": "Class Migration Rate Per Ky",
+          "type": "number"
+        },
         "export_paradigms": {
           "default": false,
           "title": "Export Paradigms",
           "type": "boolean"
+        },
+        "grammaticalization_probability": {
+          "default": 0.65,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Grammaticalization Probability",
+          "type": "number"
         },
         "noun_paradigm_cells": {
           "default": 4,
           "maximum": 6,
           "minimum": 1,
           "title": "Noun Paradigm Cells",
+          "type": "integer"
+        },
+        "num_inflectional_classes": {
+          "default": 2,
+          "maximum": 3,
+          "minimum": 1,
+          "title": "Num Inflectional Classes",
           "type": "integer"
         },
         "profile": {
@@ -415,6 +506,12 @@
       "additionalProperties": false,
       "description": "Root inventory bounds, per-family rule-family Dirichlet, and Wedel homeostasis.",
       "properties": {
+        "areal_phon_coupling_strength": {
+          "default": 0.35,
+          "minimum": 0.0,
+          "title": "Areal Phon Coupling Strength",
+          "type": "number"
+        },
         "chain_shift_probability": {
           "default": 0.22,
           "maximum": 1.0,
@@ -472,6 +569,53 @@
           "title": "Homeostasis Min Vowels",
           "type": "integer"
         },
+        "initial_max_coda": {
+          "anyOf": [
+            {
+              "maximum": 3,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Initial Max Coda"
+        },
+        "initial_max_onset": {
+          "anyOf": [
+            {
+              "maximum": 3,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Initial Max Onset"
+        },
+        "linkage_radius": {
+          "default": 2.5,
+          "exclusiveMinimum": 0.0,
+          "title": "Linkage Radius",
+          "type": "number"
+        },
+        "linkage_sharing_prob": {
+          "default": 0.35,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Linkage Sharing Prob",
+          "type": "number"
+        },
+        "linkage_window_ky": {
+          "default": 0.35,
+          "minimum": 0.0,
+          "title": "Linkage Window Ky",
+          "type": "number"
+        },
         "natural_class_rule_probability": {
           "default": 0.45,
           "maximum": 1.0,
@@ -509,6 +653,12 @@
           "default": 0.0,
           "minimum": 0.0,
           "title": "Rule Rate Sigma Log",
+          "type": "number"
+        },
+        "syllable_drift_rate_per_ky": {
+          "default": 0.18,
+          "minimum": 0.0,
+          "title": "Syllable Drift Rate Per Ky",
           "type": "number"
         },
         "target_word_length_segments": {
@@ -727,6 +877,12 @@
             }
           ],
           "default": null
+        },
+        "standalone_stress_shift_rate_per_ky": {
+          "default": 0.14,
+          "minimum": 0.0,
+          "title": "Standalone Stress Shift Rate Per Ky",
+          "type": "number"
         },
         "stress_system": {
           "default": "penultimate",

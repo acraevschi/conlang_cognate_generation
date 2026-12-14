@@ -1220,3 +1220,224 @@ def test_v02_remediation_b5_s10_m4_prosody_config_validation_and_scaling() -> No
         with pytest.raises(ValidationError):
             ProsodyToneConfig(**kwargs)
 
+
+def test_v03_schemas_config_validators_presets_and_schema_sync(tmp_path: Path) -> None:
+    # 1. Default values of all v0.3 config fields
+    geo = GeographyRateConfig()
+    assert geo.prestige_drift_sigma == pytest.approx(0.45)
+
+    phon = PhonologyConfig()
+    assert phon.initial_max_onset is None
+    assert phon.initial_max_coda is None
+    assert phon.syllable_drift_rate_per_ky == pytest.approx(0.18)
+    assert phon.areal_phon_coupling_strength == pytest.approx(0.35)
+    assert phon.linkage_window_ky == pytest.approx(0.35)
+    assert phon.linkage_radius == pytest.approx(2.5)
+    assert phon.linkage_sharing_prob == pytest.approx(0.35)
+
+    pros = ProsodyToneConfig()
+    assert pros.standalone_stress_shift_rate_per_ky == pytest.approx(0.14)
+
+    morph = MorphologyConfig()
+    assert morph.num_inflectional_classes == 2
+    assert morph.class_migration_rate_per_ky == pytest.approx(0.22)
+    assert morph.class_contagion_strength == pytest.approx(1.5)
+    assert morph.grammaticalization_probability == pytest.approx(0.65)
+
+    lex = LexiconConfig()
+    assert lex.initial_derivation_rate == pytest.approx(0.0)
+    assert lex.initial_colexification_rate == pytest.approx(0.0)
+    assert lex.core_colex_shift_fraction == pytest.approx(0.12)
+    assert lex.shift_prob_pool + lex.shift_prob_compound + lex.shift_prob_coinage == pytest.approx(1.0)
+
+    borr = BorrowingConfig()
+    assert borr.phonotactic_repair_mode == "auto"
+    assert borr.marginal_phoneme_import_prob == pytest.approx(0.18)
+    assert borr.marginal_phonologization_threshold == 3
+    assert borr.prestige_asymmetry_strength == pytest.approx(0.85)
+    assert borr.wanderwort_relay_prob == pytest.approx(0.22)
+
+    # 2. ISOLATING num_inflectional_classes coercion & validation
+    iso_auto = MorphologyConfig(
+        profile=MorphologyProfile.ISOLATING,
+        noun_paradigm_cells=1,
+        verb_paradigm_cells=1,
+    )
+    assert iso_auto.num_inflectional_classes == 1
+    assert MorphologyConfig.model_validate_json(iso_auto.model_dump_json()) == iso_auto
+
+    iso_explicit_1 = MorphologyConfig(
+        profile=MorphologyProfile.ISOLATING,
+        noun_paradigm_cells=1,
+        verb_paradigm_cells=1,
+        num_inflectional_classes=1,
+    )
+    assert iso_explicit_1.num_inflectional_classes == 1
+
+    with pytest.raises(ValidationError):
+        MorphologyConfig(
+            profile=MorphologyProfile.ISOLATING,
+            noun_paradigm_cells=1,
+            verb_paradigm_cells=1,
+            num_inflectional_classes=2,
+        )
+    with pytest.raises(ValidationError):
+        MorphologyConfig(
+            profile=MorphologyProfile.ISOLATING,
+            noun_paradigm_cells=1,
+            verb_paradigm_cells=1,
+            num_inflectional_classes=3,
+        )
+    with pytest.raises(ValidationError):
+        MorphologyConfig(num_inflectional_classes=4)
+    with pytest.raises(ValidationError):
+        PhonologyConfig(initial_max_onset=0)
+    with pytest.raises(ValidationError):
+        PhonologyConfig(initial_max_coda=4)
+    with pytest.raises(ValidationError):
+        BorrowingConfig(phonotactic_repair_mode="invalid")  # type: ignore[arg-type]
+
+    # 3. Preset tuning & JSON round-trip across all 7 presets + 30 open seeds
+    fus = SimulationConfig.from_preset(PresetName.FUSIONAL_PARADIGMATIC)
+    assert fus.morphology.num_inflectional_classes == 3
+    assert fus.morphology.class_contagion_strength == pytest.approx(2.0)
+    assert fus.morphology.class_migration_rate_per_ky == pytest.approx(0.28)
+    assert fus.lexicon.initial_derivation_rate == pytest.approx(0.05)
+
+    sprachbund = SimulationConfig.from_preset(PresetName.HIGH_CONTACT_SPRACHBUND)
+    assert sprachbund.phonology.areal_phon_coupling_strength == pytest.approx(0.75)
+    assert sprachbund.borrowing.wanderwort_relay_prob == pytest.approx(0.35)
+    assert sprachbund.borrowing.marginal_phoneme_import_prob == pytest.approx(0.28)
+    assert sprachbund.borrowing.prestige_asymmetry_strength == pytest.approx(1.10)
+
+    icelandic = SimulationConfig.from_preset(PresetName.ICELANDIC_ISOLATE)
+    assert icelandic.phonology.linkage_sharing_prob == pytest.approx(0.15)
+    assert icelandic.phonology.areal_phon_coupling_strength == pytest.approx(0.10)
+
+    for preset in PresetName:
+        cfg = SimulationConfig.from_preset(preset)
+        assert SimulationConfig.model_validate_json(cfg.model_dump_json()) == cfg
+
+    valid_syllable_pairs = {(1, 0), (1, 1), (2, 1), (2, 2)}
+    seen_syllable_pairs: set[tuple[int, int]] = set()
+    seen_classes: set[int] = set()
+    for s in range(1, 31):
+        cfg = sample_open_simulation_config(seed=s)
+        assert SimulationConfig.model_validate_json(cfg.model_dump_json()) == cfg
+        assert cfg.lexicon.initial_colexification_rate == pytest.approx(0.04)
+        expected_deriv = 0.0 if cfg.morphology.profile is MorphologyProfile.ISOLATING else 0.06
+        assert cfg.lexicon.initial_derivation_rate == pytest.approx(expected_deriv)
+        assert 0.15 <= cfg.phonology.areal_phon_coupling_strength <= 0.65
+        assert 0.20 <= cfg.phonology.linkage_sharing_prob <= 0.50
+        pair = (cfg.phonology.initial_max_onset, cfg.phonology.initial_max_coda)
+        assert pair in valid_syllable_pairs
+        seen_syllable_pairs.add((int(pair[0]), int(pair[1])))
+        if cfg.morphology.profile is MorphologyProfile.ISOLATING:
+            assert cfg.morphology.num_inflectional_classes == 1
+        else:
+            assert cfg.morphology.num_inflectional_classes in (2, 3)
+        seen_classes.add(cfg.morphology.num_inflectional_classes)
+    assert len(seen_syllable_pairs) >= 3
+    assert seen_classes == {1, 2, 3}
+
+    # 4. word_state & sidecars v0.3 extensions
+    form = WordForm(
+        form_id="F_N0_C001",
+        variety_id="N0",
+        concept_id="CONCEPT_001",
+        slots=(
+            SegSlot(slot_id="s0", symbol="p", morph_id="m_root"),
+            SegSlot(slot_id="s1", symbol="a", morph_id="m_root"),
+        ),
+        morphs=(Morph(morph_id="m_root", etymon_id="ETY_001", role=MorphRole.ROOT),),
+        etymon_id="ETY_001",
+    )
+    paradigm_default = InflectionalParadigm(
+        paradigm_id="PAR_1",
+        variety_id="N0",
+        concept_id="CONCEPT_001",
+        pos=PartOfSpeech.NOUN,
+        stem_etymon_id="ETY_001",
+        citation_cell_id="NOM.SG",
+        cells=(ParadigmCell(cell_id="NOM.SG", is_citation=True, form=form),),
+    )
+    assert paradigm_default.class_id == "default"
+    paradigm_archaic = InflectionalParadigm(
+        paradigm_id="PAR_2",
+        variety_id="N0",
+        concept_id="CONCEPT_001",
+        pos=PartOfSpeech.NOUN,
+        class_id="cls_archaic",
+        stem_etymon_id="ETY_001",
+        citation_cell_id="NOM.SG",
+        cells=(ParadigmCell(cell_id="NOM.SG", is_citation=True, form=form),),
+    )
+    assert paradigm_archaic.class_id == "cls_archaic"
+    assert InflectionalParadigm.model_validate_json(paradigm_archaic.model_dump_json()) == paradigm_archaic
+
+    geo_truth = NodeGeographyTruth(
+        node_id="N0",
+        time_from_root_ky=0.0,
+        x=0.1,
+        y=-0.2,
+        isolation_score=0.3,
+        branch_rate_multiplier=1.0,
+        prestige_score=1.25,
+    )
+    assert NodeGeographyTruth(
+        node_id="N1",
+        time_from_root_ky=1.0,
+        x=0.0,
+        y=0.0,
+        isolation_score=0.0,
+        branch_rate_multiplier=1.0,
+    ).prestige_score == 0.0
+    assert NodeGeographyTruth.model_validate_json(geo_truth.model_dump_json()) == geo_truth
+
+    rule_truth = ChronologicalRuleTruth(
+        rule_id="R_LINK_1",
+        branch_id="N0->N2",
+        step_order=0,
+        time_from_root_ky=0.25,
+        rule_family=RuleFamily.LENITION,
+        target_predicate={"voice": "-"},
+        feature_delta={"voice": "+"},
+        dsl_projection="$STOP > [+voice]",
+        areal_source_branch_id="N0->N1",
+        areal_source_rule_id="R_SRC_1",
+        linkage_group_id="LINK_N0",
+        linkage_origin_branch_id="N0->N1",
+    )
+    assert ChronologicalRuleTruth.model_validate_json(rule_truth.model_dump_json()) == rule_truth
+
+    prosody_ev = SimulationEventTruth(
+        event_id="EV_PROS_1",
+        branch_id="N0->N1",
+        step_order=2,
+        time_from_root_ky=0.9,
+        event_kind="prosody_shift",
+        details={"previous_stress_system": "penultimate", "reanalyzed_stress_system": "initial"},
+    )
+    assert SimulationEventTruth.model_validate_json(prosody_ev.model_dump_json()) == prosody_ev
+
+    proto_truth = ProtoLexiconTruthFile(
+        family_id="FAM_V03",
+        dataset_id="FAM_V03",
+        root_node_id="N0",
+        newick="(L1:1.0,L2:1.0)N0;",
+        node_geographies=(geo_truth,),
+        node_stress_systems={"N0": "penultimate", "L1": "initial"},
+        node_syllable_grammars={"N0": {"max_onset": 2, "max_coda": 1}},
+        node_marginal_inventories={"L1": ("f", "θ")},
+    )
+    assert ProtoLexiconTruthFile.model_validate_json(proto_truth.model_dump_json()) == proto_truth
+
+    # 5. Committed JSON schemas stay synchronized with Pydantic models
+    fresh = export_json_schemas(tmp_path / "fresh_schemas")
+    for name, fresh_path in fresh.items():
+        repo_schema_path = REPO_ROOT / "schemas" / f"{name}.schema.json"
+        assert repo_schema_path.exists()
+        assert json.loads(repo_schema_path.read_text(encoding="utf-8")) == json.loads(
+            fresh_path.read_text(encoding="utf-8")
+        )
+

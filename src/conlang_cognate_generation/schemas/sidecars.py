@@ -403,6 +403,7 @@ class NodeGeographyTruth(SynthPhyloModel):
     isolation_score: float
     branch_rate_multiplier: PosFloat
     island_jump: bool = False
+    prestige_score: float = 0.0
 
 
 class ChronologicalRuleTruth(SynthPhyloModel):
@@ -434,6 +435,10 @@ class ChronologicalRuleTruth(SynthPhyloModel):
     caused_merger: bool = False
     caused_split: bool = False
     caused_tonogenesis: bool = False
+    areal_source_branch_id: NonEmptyStr | None = None
+    areal_source_rule_id: NonEmptyStr | None = None
+    linkage_group_id: NonEmptyStr | None = None
+    linkage_origin_branch_id: NonEmptyStr | None = None
 
     @field_validator(
         "target_predicate",
@@ -465,6 +470,7 @@ class SimulationEventTruth(SynthPhyloModel):
         "tonogenesis",
         "tone_drift",
         "tone_loss",
+        "prosody_shift",
         "morphology",
         "semantic_shift",
         "borrowing",
@@ -493,6 +499,9 @@ class ProtoLexiconTruthFile(SynthPhyloModel):
     )
     node_tone_regimes: dict[NonEmptyStr, ToneRegime] = Field(default_factory=dict)
     node_tone_domains: dict[NonEmptyStr, ToneDomain] = Field(default_factory=dict)
+    node_stress_systems: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
+    node_syllable_grammars: dict[NonEmptyStr, dict[NonEmptyStr, int]] = Field(default_factory=dict)
+    node_marginal_inventories: dict[NonEmptyStr, tuple[NonEmptyStr, ...]] = Field(default_factory=dict)
     blind_cognateset_map: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
     blind_form_id_map: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
 

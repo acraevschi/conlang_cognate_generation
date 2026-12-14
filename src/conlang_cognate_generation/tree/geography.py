@@ -71,14 +71,25 @@ class BranchGeographyState(SynthPhyloModel):
     x_trajectory: tuple[float, ...] = Field(min_length=2)
     y_trajectory: tuple[float, ...] = Field(min_length=2)
     isolation_trajectory: tuple[float, ...] = Field(min_length=2)
+    start_prestige: float = 0.0
+    end_prestige: float = 0.0
+    mean_prestige: float = 0.0
+    prestige_trajectory: tuple[float, ...] = ()
 
     @model_validator(mode="after")
     def _validate_trajectories(self) -> BranchGeographyState:
         n_pts = len(self.time_grid_ky)
+        if not self.prestige_trajectory:
+            object.__setattr__(
+                self,
+                "prestige_trajectory",
+                (float(self.start_prestige),) * n_pts,
+            )
         if (
             len(self.x_trajectory) != n_pts
             or len(self.y_trajectory) != n_pts
             or len(self.isolation_trajectory) != n_pts
+            or len(self.prestige_trajectory) != n_pts
         ):
             raise ValueError(
                 f"BranchGeographyState {self.branch_id!r} trajectories must share identical length"
@@ -157,6 +168,7 @@ class SimulatedGeography:
     _x_arrays: dict[str, np.ndarray] = field(init=False, repr=False, compare=False)
     _y_arrays: dict[str, np.ndarray] = field(init=False, repr=False, compare=False)
     _iso_arrays: dict[str, np.ndarray] = field(init=False, repr=False, compare=False)
+    _prestige_arrays: dict[str, np.ndarray] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         by_branch = {b.branch_id: b for b in self.branches}
@@ -167,12 +179,16 @@ class SimulatedGeography:
         iso_arrays = {
             b.branch_id: np.asarray(b.isolation_trajectory, dtype=np.float64) for b in self.branches
         }
+        prestige_arrays = {
+            b.branch_id: np.asarray(b.prestige_trajectory, dtype=np.float64) for b in self.branches
+        }
         object.__setattr__(self, "_by_branch_id", by_branch)
         object.__setattr__(self, "_by_child_id", by_child)
         object.__setattr__(self, "_time_arrays", time_arrays)
         object.__setattr__(self, "_x_arrays", x_arrays)
         object.__setattr__(self, "_y_arrays", y_arrays)
         object.__setattr__(self, "_iso_arrays", iso_arrays)
+        object.__setattr__(self, "_prestige_arrays", prestige_arrays)
 
     def branch(self, branch_or_node_id: str) -> BranchGeographyState:
         """Resolve a ``BranchGeographyState`` by ``branch_id`` or child ``node_id``."""
@@ -222,6 +238,23 @@ class SimulatedGeography:
         )
         return min(1.0, max(0.0, val))
 
+    def prestige_at(self, branch_id: str, t_ky: float) -> float:
+        """Return interpolated prestige score in ``[-2.5, 2.5]`` at ``t_ky``."""
+        state = self.branch(branch_id)
+        if t_ky < state.t_start_ky - _TIME_EPS or t_ky > state.t_end_ky + _TIME_EPS:
+            raise ValueError(
+                f"Branch {state.branch_id!r} spans [{state.t_start_ky}, {state.t_end_ky}], "
+                f"cannot query prestige at t_ky={t_ky}"
+            )
+        val = float(
+            np.interp(
+                float(t_ky),
+                self._time_arrays[state.branch_id],
+                self._prestige_arrays[state.branch_id],
+            )
+        )
+        return min(2.5, max(-2.5, val))
+
     def effective_distance(self, branch_a: str, branch_b: str, t_ky: float) -> float:
         """Return barrier-adjusted effective spatial distance between two branches at ``t_ky``."""
         a = self.branch(branch_a)
@@ -267,16 +300,33 @@ class SimulatedGeography:
         recipient_branch_id: str,
         t_ky: float,
     ) -> dict[str, float]:
-        """Return ``{donor_branch_id: contact_weight}`` for all contemporaneous peers at ``t_ky``."""
+        """Return ``{donor_branch_id: contact_weight}`` for all contemporaneous peers at ``t_ky``.
+
+        Applies asymmetric donor-prestige modulation
+        ``exp(alpha_prestige * clip(P_D(t) - P_R(t), -2.5, 2.5))`` when
+        ``borrowing_config.prestige_asymmetry_strength > 0``.
+        """
         recipient = self.branch(recipient_branch_id)
         if not self._is_branch_active(recipient, t_ky):
             return {}
         active = self.phylogeny.active_branches_at(t_ky)
-        return {
-            edge.branch_id: self.contact_weight(edge.branch_id, recipient.branch_id, t_ky)
-            for edge in active
-            if edge.branch_id != recipient.branch_id
-        }
+        alpha_prestige = float(self.borrowing_config.prestige_asymmetry_strength)
+        if alpha_prestige == 0.0:
+            return {
+                edge.branch_id: self.contact_weight(edge.branch_id, recipient.branch_id, t_ky)
+                for edge in active
+                if edge.branch_id != recipient.branch_id
+            }
+        p_recip = self.prestige_at(recipient.branch_id, t_ky)
+        weights: dict[str, float] = {}
+        for edge in active:
+            if edge.branch_id == recipient.branch_id:
+                continue
+            w_spatial = self.contact_weight(edge.branch_id, recipient.branch_id, t_ky)
+            p_donor = self.prestige_at(edge.branch_id, t_ky)
+            diff = min(2.5, max(-2.5, p_donor - p_recip))
+            weights[edge.branch_id] = w_spatial * math.exp(alpha_prestige * diff)
+        return weights
 
     def normalized_contact_factor(self, branch_id: str, t_ky: float) -> float:
         """Scale-invariant contemporaneous contact modulation factor for ``ContacTrees`` borrowing.
@@ -349,6 +399,7 @@ class SimulatedGeography:
                         isolation_score=0.0,
                         branch_rate_multiplier=1.0,
                         island_jump=False,
+                        prestige_score=0.0,
                     )
                 )
             else:
@@ -362,6 +413,7 @@ class SimulatedGeography:
                         isolation_score=st.mean_isolation_score,
                         branch_rate_multiplier=st.r_phon,
                         island_jump=st.island_jump,
+                        prestige_score=round(st.end_prestige, 4),
                     )
                 )
         return tuple(records)
@@ -694,6 +746,40 @@ def simulate_geography(
         scale_phon = 1.0
         scale_lex = 1.0
 
+    # Step 4: Evolve bounded 1D OU prestige along each branch using a dedicated RNG stream.
+    sigma_p = float(geo_config.prestige_drift_sigma)
+    node_end_prestige: dict[str, float] = {phylogeny.root_id: 0.0}
+    prestige_traj_by_branch: dict[str, np.ndarray] = {}
+    mean_prestige_by_branch: dict[str, float] = {}
+
+    for edge in phylogeny.preorder_edges():
+        bid = edge.branch_id
+        t_grid = branch_t_grids[bid]
+        n_pts = len(t_grid)
+        n_steps = n_pts - 1
+        p = min(2.5, max(-2.5, float(node_end_prestige[edge.parent_id])))
+        rng_prestige = seed_hierarchy.branch_generator(
+            "geography",
+            branch_id=bid,
+            subkey="prestige",
+        )
+        z_p = rng_prestige.standard_normal(n_steps)
+        p_traj = np.empty(n_pts, dtype=np.float64)
+        p_traj[0] = p
+        for step_idx in range(n_steps):
+            dt = float(t_grid[step_idx + 1] - t_grid[step_idx])
+            p_next = p + (-0.30 * p) * dt + sigma_p * math.sqrt(dt) * float(z_p[step_idx])
+            p = min(2.5, max(-2.5, p_next))
+            p_traj[step_idx + 1] = p
+
+        prestige_traj_by_branch[bid] = p_traj
+        node_end_prestige[edge.child_id] = float(p_traj[-1])
+        if n_pts >= 2 and (t_grid[-1] - t_grid[0]) > _TIME_EPS:
+            mean_p = float(np.trapezoid(p_traj, t_grid) / (t_grid[-1] - t_grid[0]))
+        else:
+            mean_p = float(np.mean(p_traj))
+        mean_prestige_by_branch[bid] = min(2.5, max(-2.5, mean_p))
+
     branch_states: list[BranchGeographyState] = []
     for edge in phylogeny.preorder_edges():
         bid = edge.branch_id
@@ -701,6 +787,7 @@ def simulate_geography(
         xs = branch_x_trajs[bid]
         ys = branch_y_trajs[bid]
         iso_traj = iso_traj_by_branch[bid]
+        p_traj = prestige_traj_by_branch[bid]
         raw_r_phon = raw_phon_by_branch[bid]
         raw_r_lex = raw_lex_by_branch[bid]
         r_phon = raw_r_phon * scale_phon
@@ -733,6 +820,10 @@ def simulate_geography(
                 x_trajectory=tuple(float(v) for v in xs),
                 y_trajectory=tuple(float(v) for v in ys),
                 isolation_trajectory=tuple(float(v) for v in iso_traj),
+                start_prestige=float(p_traj[0]),
+                end_prestige=float(p_traj[-1]),
+                mean_prestige=mean_prestige_by_branch[bid],
+                prestige_trajectory=tuple(float(v) for v in p_traj),
             )
         )
 

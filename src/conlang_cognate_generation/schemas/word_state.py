@@ -399,6 +399,7 @@ class InflectionalParadigm(SynthPhyloModel):
     variety_id: NonEmptyStr
     concept_id: NonEmptyStr
     pos: PartOfSpeech
+    class_id: NonEmptyStr = "default"
     stem_etymon_id: NonEmptyStr
     citation_cell_id: NonEmptyStr
     cells: tuple[ParadigmCell, ...] = Field(min_length=1, max_length=6)

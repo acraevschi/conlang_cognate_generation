@@ -114,6 +114,11 @@
           "title": "Node Id",
           "type": "string"
         },
+        "prestige_score": {
+          "default": 0.0,
+          "title": "Prestige Score",
+          "type": "number"
+        },
         "time_from_root_ky": {
           "minimum": 0.0,
           "title": "Time From Root Ky",
@@ -350,6 +355,47 @@
         "minLength": 1
       },
       "title": "Node Inventories",
+      "type": "object"
+    },
+    "node_marginal_inventories": {
+      "additionalProperties": {
+        "items": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "propertyNames": {
+        "minLength": 1
+      },
+      "title": "Node Marginal Inventories",
+      "type": "object"
+    },
+    "node_stress_systems": {
+      "additionalProperties": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "propertyNames": {
+        "minLength": 1
+      },
+      "title": "Node Stress Systems",
+      "type": "object"
+    },
+    "node_syllable_grammars": {
+      "additionalProperties": {
+        "additionalProperties": {
+          "type": "integer"
+        },
+        "propertyNames": {
+          "minLength": 1
+        },
+        "type": "object"
+      },
+      "propertyNames": {
+        "minLength": 1
+      },
+      "title": "Node Syllable Grammars",
       "type": "object"
     },
     "node_tone_domains": {
