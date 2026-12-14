@@ -34,7 +34,11 @@ from conlang_cognate_generation.phonology.features import (
     validate_bipa_token,
 )
 from conlang_cognate_generation.phonology.prosody import chao_to_targets
-from conlang_cognate_generation.phonology.syllable import syllabify_word
+from conlang_cognate_generation.phonology.syllable import (
+    SyllabificationGrammar,
+    is_skeleton_licit_for_grammar,
+    syllabify_word,
+)
 from conlang_cognate_generation.priors.loader import BundledPriors
 from conlang_cognate_generation.schemas.common import (
     AffixTonePolicy,
@@ -107,6 +111,7 @@ def _attach_affix_to_word_form(
     checked_tone_categories: Sequence[str] = (),
     rng: np.random.Generator | None = None,
     syllabify_fn: SyllabifyFn | None = None,
+    grammar: SyllabificationGrammar | None = None,
 ) -> tuple[WordForm, tuple[str, ...]]:
     """Attach a ``-``-bounded prefix or suffix morph to ``form`` without clobbering existing morphs."""
     _ = rng
@@ -259,8 +264,112 @@ def _attach_affix_to_word_form(
     if syllabify_fn is not None:
         new_form = syllabify_fn(new_form)
     elif form.syllables:
-        new_form = syllabify_word(new_form)
+        new_form = syllabify_word(new_form, grammar=grammar)
     return new_form, tuple(s.slot_id for s in affix_slots)
+
+
+def _is_affix_skeleton_valid_for_grammar(
+    skeleton: str,
+    grammar: SyllabificationGrammar | None,
+    *,
+    role: Literal[MorphRole.PREFIX, MorphRole.SUFFIX],
+) -> bool:
+    """Return True iff an affix CV ``skeleton`` respects ``grammar`` bounds."""
+    if grammar is None:
+        return True
+    if "V" in skeleton:
+        if grammar.max_coda == 0 and not skeleton.endswith("V"):
+            return False
+        first_v = skeleton.find("V")
+        if first_v > grammar.max_onset:
+            return False
+        return is_skeleton_licit_for_grammar(skeleton, grammar)
+    return (
+        skeleton == "C"
+        and role is MorphRole.PREFIX
+        and grammar.max_onset >= 2
+        and grammar.max_coda >= 1
+    )
+
+
+def _erode_donor_to_affix_segments(
+    src_syms: Sequence[str],
+    *,
+    role: Literal[MorphRole.PREFIX, MorphRole.SUFFIX],
+    available_consonants: frozenset[str],
+    available_vowels: frozenset[str],
+    grammar: SyllabificationGrammar | None = None,
+) -> tuple[str, ...]:
+    """Deterministically erode a lexical donor root into a 1-syllable peripheral affix (1..3 segs)."""
+    if not src_syms:
+        return ()
+
+    canon_syms: list[str] = []
+    tags: list[str] = []
+    for raw in src_syms:
+        sym = validate_bipa_token(raw, allow_chao_tone=False)
+        canon_syms.append(sym)
+        fv = get_feature_vector(sym)
+        if fv["syllabic"] == "+" and sym in available_vowels:
+            tags.append("V")
+        elif fv["syllabic"] == "-" and sym in available_consonants:
+            tags.append("C")
+        else:
+            tags.append("?")
+
+    n = len(canon_syms)
+    candidates: list[tuple[int, int, str, tuple[str, ...]]] = []
+    for start in range(n):
+        for length in (1, 2, 3):
+            end = start + length
+            if end > n:
+                break
+            sub_tags = tags[start:end]
+            if "?" in sub_tags or sub_tags.count("V") != 1:
+                continue
+            pat = "".join(sub_tags)
+            if not _is_affix_skeleton_valid_for_grammar(pat, grammar, role=role):
+                continue
+            candidates.append((start, end, pat, tuple(canon_syms[start:end])))
+
+    if candidates:
+        if role is MorphRole.PREFIX:
+            pat_priority = {"CV": 0, "V": 1, "VC": 2, "CVC": 3, "CCV": 4, "VCC": 5}
+            best = min(
+                candidates,
+                key=lambda item: (
+                    0 if (item[0] == 0 and item[2] in {"CV", "V", "VC"}) else 1,
+                    pat_priority.get(item[2], 6),
+                    item[0],
+                    len(item[3]),
+                ),
+            )
+            return best[3]
+
+        pat_priority_suf = {"CV": 0, "VC": 1, "V": 2, "CVC": 3, "CCV": 4, "VCC": 5}
+        best = min(
+            candidates,
+            key=lambda item: (
+                pat_priority_suf.get(item[2], 6),
+                0 if item[1] == n else (1 if item[0] == 0 else 2),
+                -item[0],
+                len(item[3]),
+            ),
+        )
+        return best[3]
+
+    # Single-consonant fallback only when no valid vowel exists and grammar permits it.
+    if role is MorphRole.PREFIX:
+        if _is_affix_skeleton_valid_for_grammar("C", grammar, role=role):
+            for sym, tag in zip(canon_syms, tags, strict=True):
+                if tag == "C":
+                    return (sym,)
+    elif grammar is None or grammar.max_coda >= 2:
+        for sym, tag in zip(reversed(canon_syms), reversed(tags), strict=True):
+            if tag == "C":
+                return (sym,)
+
+    return ()
 
 
 def apply_clade_affixation(
@@ -288,6 +397,9 @@ def apply_clade_affixation(
     target_word_length_segments: float = 5.0,
     mean_length_override: float | None = None,
     syllabify_fn: SyllabifyFn | None = None,
+    grammaticalization_probability: float = 0.65,
+    donor_lexemes: Mapping[str, LexemeEntry] | None = None,
+    grammar: SyllabificationGrammar | None = None,
 ) -> ParadigmEvolutionResult:
     """Attach a clade-specific fossilized prefix or suffix across a semantic cluster or POS subset."""
     if not lexemes:
@@ -312,20 +424,82 @@ def apply_clade_affixation(
     else:
         chosen_role = MorphRole.PREFIX if float(rng.random()) < 0.45 else MorphRole.SUFFIX
 
+    grammaticalized = False
+    gram_src_etymon_id: str | None = None
+    gram_src_cid: str | None = None
+    gram_src_form: str | None = None
+
     if affix_segments is not None:
         segs = tuple(validate_bipa_token(s, allow_chao_tone=False) for s in affix_segments)
         if not segs:
             return ParadigmEvolutionResult(lexemes=dict(lexemes))
     else:
-        skels = ("CV", "C", "V") if chosen_role is MorphRole.PREFIX else ("V", "CV", "VC")
-        skel = skels[int(rng.integers(0, len(skels)))]
-        segs = generate_phonotactic_segments(
-            skel,
-            consonants,
-            vowels,
-            rng,
-            phonotactic=priors.phonotactic if priors is not None else None,
-        )
+        segs = ()
+        if (
+            donor_lexemes
+            and float(grammaticalization_probability) > 0.0
+            and float(rng.random()) < float(grammaticalization_probability)
+        ):
+            avail_c = frozenset(validate_bipa_token(c, allow_chao_tone=False) for c in consonants)
+            avail_v = frozenset(validate_bipa_token(v, allow_chao_tone=False) for v in vowels)
+            donor_keys = sorted(donor_lexemes)
+            donor_weights: list[float] = []
+            donor_extracts: list[tuple[tuple[str, ...], str, str]] = []
+            for d_cid in donor_keys:
+                d_entry = donor_lexemes[d_cid]
+                d_root_morph, d_root_slots = _extract_root_slots_for_reduplication(
+                    d_entry.citation_forms[0]
+                )
+                w = 1.0
+                if d_entry.pos is PartOfSpeech.FUNCTION:
+                    w *= 3.0
+                if len(d_root_slots) <= 4:
+                    w *= 2.0
+                donor_weights.append(w)
+                src_syms = tuple(
+                    validate_bipa_token(s.symbol, allow_chao_tone=False) for s in d_root_slots
+                )
+                donor_extracts.append((src_syms, d_root_morph.etymon_id, d_entry.concept_id))
+
+            probs = np.array(donor_weights, dtype=np.float64)
+            probs /= float(np.sum(probs))
+            picked_idx = int(rng.choice(len(donor_keys), p=probs))
+            src_syms, src_etymon_id, src_cid = donor_extracts[picked_idx]
+            eroded = _erode_donor_to_affix_segments(
+                src_syms,
+                role=chosen_role,
+                available_consonants=avail_c,
+                available_vowels=avail_v,
+                grammar=grammar,
+            )
+            if eroded:
+                segs = eroded
+                grammaticalized = True
+                gram_src_etymon_id = src_etymon_id
+                gram_src_cid = src_cid
+                gram_src_form = "".join(src_syms)
+
+        if not segs:
+            raw_skels = ("CV", "C", "V") if chosen_role is MorphRole.PREFIX else ("V", "CV", "VC")
+            if grammar is not None:
+                filtered_skels = tuple(
+                    s
+                    for s in raw_skels
+                    if _is_affix_skeleton_valid_for_grammar(s, grammar, role=chosen_role)
+                )
+                if not filtered_skels:
+                    filtered_skels = ("V",) if grammar.max_onset == 0 else ("CV", "V")
+                skels = filtered_skels
+            else:
+                skels = raw_skels
+            skel = skels[int(rng.integers(0, len(skels)))]
+            segs = generate_phonotactic_segments(
+                skel,
+                consonants,
+                vowels,
+                rng,
+                phonotactic=priors.phonotactic if priors is not None else None,
+            )
 
     # Select target subset: explicit IDs > explicit cluster > explicit POS > auto cluster/POS.
     scope_kind = "explicit"
@@ -422,6 +596,8 @@ def apply_clade_affixation(
     affected_forms: list[str] = []
     edge_counter = 0
 
+    gram_note_suffix = f":gram_from={gram_src_etymon_id}" if grammaticalized and gram_src_etymon_id else ""
+
     for cid in selected:
         entry = lexemes[cid]
         if entry.paradigm is not None:
@@ -442,6 +618,7 @@ def apply_clade_affixation(
                     checked_tone_categories=eff_checked,
                     rng=None,
                     syllabify_fn=syllabify_fn,
+                    grammar=grammar,
                 )
                 new_cells.append(cell.model_copy(update={"form": new_form}))
                 affected_forms.append(new_form.form_id)
@@ -455,7 +632,7 @@ def apply_clade_affixation(
                         target_form_id=new_form.form_id,
                         source_slot_ids=tuple(s.slot_id for s in cell.form.slots),
                         target_slot_ids=tuple(s.slot_id for s in new_form.slots),
-                        note=f"clade_{chosen_role.value}:{''.join(segs)}:added={','.join(added_sids)}",
+                        note=f"clade_{chosen_role.value}:{''.join(segs)}:added={','.join(added_sids)}{gram_note_suffix}",
                     )
                 )
                 edge_counter += 1
@@ -486,6 +663,7 @@ def apply_clade_affixation(
                 checked_tone_categories=eff_checked,
                 rng=None,
                 syllabify_fn=syllabify_fn,
+                grammar=grammar,
             )
             updated[cid] = entry.model_copy(
                 update={"citation_forms": (new_form,) + entry.citation_forms[1:]}
@@ -502,10 +680,24 @@ def apply_clade_affixation(
                     target_form_id=new_form.form_id,
                     source_slot_ids=tuple(s.slot_id for s in old_form.slots),
                     target_slot_ids=tuple(s.slot_id for s in new_form.slots),
-                    note=f"clade_{chosen_role.value}:{''.join(segs)}:added={','.join(added_sids)}",
+                    note=f"clade_{chosen_role.value}:{''.join(segs)}:added={','.join(added_sids)}{gram_note_suffix}",
                 )
             )
             edge_counter += 1
+
+    event_details: dict[str, str | int | float | bool | None] = {
+        "operation": "clade_affixation",
+        "role": chosen_role.value,
+        "affix_etymon_id": affix_etymon_id,
+        "affix_segments": " ".join(segs),
+        "scope_kind": scope_kind,
+        "affected_count": len(affected_concepts),
+        "grammaticalized": grammaticalized,
+    }
+    if grammaticalized:
+        event_details["grammaticalized_from_etymon_id"] = gram_src_etymon_id
+        event_details["grammaticalized_from_concept_id"] = gram_src_cid
+        event_details["grammaticalized_source_form"] = gram_src_form
 
     events = (
         SimulationEventTruth(
@@ -516,14 +708,7 @@ def apply_clade_affixation(
             event_kind="morphology",
             affected_concept_ids=tuple(affected_concepts),
             affected_form_ids=tuple(affected_forms),
-            details={
-                "operation": "clade_affixation",
-                "role": chosen_role.value,
-                "affix_etymon_id": affix_etymon_id,
-                "affix_segments": " ".join(segs),
-                "scope_kind": scope_kind,
-                "affected_count": len(affected_concepts),
-            },
+            details=event_details,
         ),
     )
     return ParadigmEvolutionResult(
@@ -574,6 +759,7 @@ def _reduplicate_word_form(
     mode: Literal["partial_cv", "full"],
     new_form_id: str,
     syllabify_fn: SyllabifyFn | None = None,
+    grammar: SyllabificationGrammar | None = None,
 ) -> tuple[WordForm, tuple[str, ...], tuple[str, ...]]:
     """Prepend a ``MorphRole.REDUPLICANT`` prefix copy of ``form``'s root stem."""
     root_morph, root_slots = _extract_root_slots_for_reduplication(form)
@@ -677,7 +863,11 @@ def _reduplicate_word_form(
     if syllabify_fn is not None:
         rebuilt = syllabify_fn(rebuilt)
     elif form.syllables:
-        rebuilt = syllabify_word(rebuilt)
+        rebuilt = (
+            syllabify_word(rebuilt, grammar=grammar)
+            if grammar is not None
+            else syllabify_word(rebuilt)
+        )
     return (
         rebuilt,
         tuple(s.slot_id for s in src_slots),
@@ -699,6 +889,9 @@ def apply_reduplication(
     target_word_length_segments: float = 5.0,
     mean_length_override: float | None = None,
     syllabify_fn: SyllabifyFn | None = None,
+    grammaticalization_probability: float = 0.65,
+    donor_lexemes: Mapping[str, LexemeEntry] | None = None,
+    grammar: SyllabificationGrammar | None = None,
 ) -> ParadigmEvolutionResult:
     """Apply partial (``CV-``) or full stem reduplication to selected lexemes."""
     if not lexemes:
@@ -763,6 +956,7 @@ def apply_reduplication(
                     mode=chosen_mode,
                     new_form_id=new_fid,
                     syllabify_fn=syllabify_fn,
+                    grammar=grammar,
                 )
                 new_cells.append(cell.model_copy(update={"form": new_form}))
                 affected_forms.append(new_form.form_id)
@@ -797,6 +991,7 @@ def apply_reduplication(
                 mode=chosen_mode,
                 new_form_id=new_fid,
                 syllabify_fn=syllabify_fn,
+                grammar=grammar,
             )
             updated[cid] = entry.model_copy(
                 update={"citation_forms": (new_form,) + entry.citation_forms[1:]}
@@ -853,6 +1048,7 @@ def fuse_word_form_boundaries(
     boundary_symbol: Literal["+", "-", "any"] = "any",
     new_form_id: str,
     syllabify_fn: SyllabifyFn | None = None,
+    grammar: SyllabificationGrammar | None = None,
 ) -> tuple[WordForm, tuple[BoundarySlot, ...]]:
     """Remove matching ``BoundarySlot``s from ``form`` while keeping ``SegSlot.morph_id`` intact."""
     if not form.boundaries:
@@ -898,7 +1094,11 @@ def fuse_word_form_boundaries(
     if syllabify_fn is not None:
         fused = syllabify_fn(fused)
     elif form.syllables:
-        fused = syllabify_word(fused)
+        fused = (
+            syllabify_word(fused, grammar=grammar)
+            if grammar is not None
+            else syllabify_word(fused)
+        )
     return fused, tuple(removed)
 
 
@@ -916,6 +1116,9 @@ def apply_boundary_fusion(
     target_word_length_segments: float = 5.0,
     mean_length_override: float | None = None,
     syllabify_fn: SyllabifyFn | None = None,
+    grammaticalization_probability: float = 0.65,
+    donor_lexemes: Mapping[str, LexemeEntry] | None = None,
+    grammar: SyllabificationGrammar | None = None,
 ) -> ParadigmEvolutionResult:
     """Fuse ``+`` or ``-`` boundaries on fossilized forms while keeping ``SegSlot.morph_id`` intact.
 
@@ -983,6 +1186,7 @@ def apply_boundary_fusion(
                     boundary_symbol=boundary_symbol,
                     new_form_id=new_fid,
                     syllabify_fn=syllabify_fn,
+                    grammar=grammar,
                 )
                 if removed:
                     fused_any = True
@@ -1024,6 +1228,7 @@ def apply_boundary_fusion(
                 boundary_symbol=boundary_symbol,
                 new_form_id=new_fid,
                 syllabify_fn=syllabify_fn,
+                grammar=grammar,
             )
             if removed:
                 for b in removed:

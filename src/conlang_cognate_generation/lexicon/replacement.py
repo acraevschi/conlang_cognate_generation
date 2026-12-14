@@ -39,8 +39,14 @@ from conlang_cognate_generation.lexicon.initializer import (
 from conlang_cognate_generation.morphology.paradigms import (
     ParadigmTemplateSet,
     inflect_stem,
+    resolve_policy_affix_tone,
 )
-from conlang_cognate_generation.priors.loader import BundledPriors, ConceptPriors
+from conlang_cognate_generation.phonology.features import (
+    get_feature_vector,
+    validate_bipa_token,
+)
+from conlang_cognate_generation.phonology.syllable import SyllabificationGrammar
+from conlang_cognate_generation.priors.loader import BundledPriors, ConceptPriors, PhonotacticPriors
 from conlang_cognate_generation.schemas.common import (
     AffixTonePolicy,
     NonEmptyStr,
@@ -492,6 +498,171 @@ def _build_compound_stem_form(
     return compound_form, left_src_ids, left_tgt_ids, right_src_ids, right_tgt_ids
 
 
+def _primary_root_etymon_id(form: WordForm) -> str:
+    """Return the primary ``MorphRole.ROOT`` etymon_id (falling back to ``form.etymon_id``)."""
+    for m in form.morphs:
+        if m.role is MorphRole.ROOT:
+            return m.etymon_id
+    return form.etymon_id
+
+
+def _select_core_colex_candidate(
+    target_concept_id: str,
+    target_profile: ConceptProfile,
+    old_entry: LexemeEntry,
+    core_lexicon: Mapping[str, LexemeEntry],
+    concept_profiles: Mapping[str, ConceptProfile],
+    concept_priors: ConceptPriors | None,
+    rng: np.random.Generator,
+) -> str | None:
+    """Sample a CLICS3-adjacent active core concept with distinct root etymon for core-to-core shift."""
+    old_form = old_entry.citation_forms[0]
+    old_root_ety = _primary_root_etymon_id(old_form)
+
+    cand_ids: list[str] = []
+    cand_weights: list[float] = []
+    for src_cid in sorted(core_lexicon):
+        if src_cid == target_concept_id:
+            continue
+        src_entry = core_lexicon[src_cid]
+        src_form = src_entry.citation_forms[0]
+        if src_form.has_noise:
+            continue
+        if src_form.etymon_id == old_form.etymon_id:
+            continue
+        if _primary_root_etymon_id(src_form) == old_root_ety:
+            continue
+        src_prof = concept_profiles.get(src_cid)
+        if src_prof is None:
+            continue
+        c_w = _cluster_adjacency_weight(
+            target_profile.semantic_cluster_id,
+            src_prof.semantic_cluster_id,
+            concept_priors,
+        )
+        if c_w <= 0.0:
+            continue
+        pos_w = 4.0 if src_entry.pos is old_entry.pos else 1.0
+        cand_ids.append(src_cid)
+        cand_weights.append(pos_w * c_w)
+
+    if not cand_ids:
+        return None
+    w = np.asarray(cand_weights, dtype=np.float64)
+    w /= float(np.sum(w))
+    return cand_ids[int(rng.choice(len(cand_ids), p=w))]
+
+
+def _build_derived_core_stem_form(
+    src_stem: WordForm,
+    *,
+    new_form_id: str,
+    variety_id: str,
+    concept_id: str,
+    deriv_etymon_id: str,
+    consonants: Sequence[str],
+    vowels: Sequence[str],
+    rng: np.random.Generator,
+    phonotactic: PhonotacticPriors | None = None,
+    affix_tone_policy: AffixTonePolicy | None = None,
+    tone_realization_map: Mapping[str, str] | None = None,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    checked_tone_categories: Sequence[str] = (),
+    syllabify_fn: SyllabifyFn | None = None,
+) -> WordForm:
+    """Attach a short ``-``-bounded derivational suffix (``CV``/``V``) onto ``src_stem``."""
+    cloned = _clone_form_for_concept(
+        src_stem,
+        new_form_id=new_form_id,
+        variety_id=variety_id,
+        concept_id=concept_id,
+        syllabify_fn=None,
+    )
+    safe_fid = sanitize_id_fragment(new_form_id)
+    skel = "CV" if (consonants and float(rng.random()) < 0.65) else "V"
+    aff_segs = generate_phonotactic_segments(
+        skel,
+        consonants,
+        vowels,
+        rng,
+        phonotactic=phonotactic,
+    )
+
+    deriv_mid = f"M_{safe_fid}_deriv"
+    deriv_morph = Morph(
+        morph_id=deriv_mid,
+        etymon_id=deriv_etymon_id,
+        role=MorphRole.SUFFIX,
+        is_borrowed=False,
+    )
+    deriv_slots = tuple(
+        SegSlot(
+            slot_id=f"S_{safe_fid}_d{idx}",
+            symbol=validate_bipa_token(sym, allow_chao_tone=False),
+            morph_id=deriv_mid,
+            origin_etymon_id=deriv_etymon_id,
+            is_borrowed=False,
+        )
+        for idx, sym in enumerate(aff_segs)
+    )
+    join_boundary = BoundarySlot(
+        boundary_id=f"B_{safe_fid}_deriv",
+        symbol="-",
+        after_slot_index=len(cloned.slots) - 1,
+        left_morph_id=cloned.slots[-1].morph_id,
+        right_morph_id=deriv_mid,
+    )
+
+    all_tones = list(cloned.tones)
+    if (
+        tone_realization_map
+        and affix_tone_policy is not None
+        and affix_tone_policy is not AffixTonePolicy.TONELESS
+    ):
+        deriv_v = next(
+            (s for s in deriv_slots if get_feature_vector(s.symbol)["syllabic"] == "+"),
+            None,
+        )
+        if deriv_v is not None:
+            tgts, chao, cat = resolve_policy_affix_tone(
+                affix_policy=affix_tone_policy,
+                tone_realization_map=tone_realization_map,
+                tone_targets_map=tone_targets_map,
+                stem_form=cloned,
+                affix_role=MorphRole.SUFFIX,
+                checked_tone_categories=checked_tone_categories,
+            )
+            if tgts is not None and chao is not None:
+                all_tones.append(
+                    ToneAuto(
+                        tone_id=f"T_{safe_fid}_deriv",
+                        targets=tgts,
+                        docked_nucleus_slot_id=deriv_v.slot_id,
+                        surface_chao=chao,
+                        tone_category=cat,
+                    )
+                )
+
+    derived = WordForm(
+        form_id=validate_safe_identifier(new_form_id, field_name="form_id"),
+        variety_id=validate_safe_identifier(variety_id, field_name="variety_id"),
+        concept_id=validate_safe_identifier(concept_id, field_name="concept_id"),
+        cell_id="citation",
+        slots=cloned.slots + deriv_slots,
+        boundaries=cloned.boundaries + (join_boundary,),
+        morphs=cloned.morphs + (deriv_morph,),
+        tones=tuple(all_tones),
+        syllables=(),
+        etymon_id=cloned.etymon_id,
+        is_loan=cloned.is_loan,
+        loan_event_id=cloned.loan_event_id,
+        has_noise=cloned.has_noise,
+    )
+    if syllabify_fn is not None:
+        derived = syllabify_fn(derived)
+    return derived
+
+
 def _select_pool_candidate(
     target_profile: ConceptProfile,
     latent_pool: Mapping[str, LexemeEntry],
@@ -562,6 +733,7 @@ def replace_single_concept(
     erosion_compounding_threshold_segments: float = 2.8,
     target_word_length_segments: float = 5.0,
     max_synonyms: int = 2,
+    grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> LexicalReplacementResult:
     """Replace one core concept via pool shift, compounding, or fresh coinage."""
@@ -624,11 +796,7 @@ def replace_single_concept(
     retired_pool_ids: list[str] = []
     edges: list[DerivationEdge] = []
     pool_exhaustion = False
-
-    # If pool_shift requested but pool is completely empty, fall back cleanly to compound/coinage.
-    if mechanism == "pool_shift" and not new_pool:
-        pool_exhaustion = True
-        mechanism = "compound" if len(new_core) >= 2 and lexicon_config.shift_prob_compound > 0.0 else "coinage"
+    core_colex_done = False
 
     new_paradigm: InflectionalParadigm | None = None
     new_primary_form: WordForm
@@ -637,6 +805,113 @@ def replace_single_concept(
         "old_etymon_id": old_entry.citation_forms[0].etymon_id,
         "erosion_compounding_boosted": erosion_boosted,
     }
+
+    # Diachronic core-to-core semantic shift / colexification (CLICS3-adjacent active core concepts).
+    if (
+        mechanism == "pool_shift"
+        and float(lexicon_config.core_colex_shift_fraction) > 0.0
+        and float(rng.random()) < float(lexicon_config.core_colex_shift_fraction)
+    ):
+        src_cid = _select_core_colex_candidate(
+            target_concept_id,
+            target_prof,
+            old_entry,
+            new_core,
+            concept_profiles,
+            priors.concept if priors is not None else None,
+            rng,
+        )
+        if src_cid is not None:
+            src_core_form = new_core[src_cid].citation_forms[0]
+            src_stem = _extract_stem_only_form(
+                src_core_form,
+                new_form_id=f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_cstem{step_order}",
+                variety_id=variety_id,
+                concept_id=target_concept_id,
+            )
+            use_colex = float(rng.random()) < 0.55
+            submode = "colexification" if use_colex else "derivation"
+            deriv_etymon_id: str | None = None
+            stem_fid = f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_colex{step_order}"
+
+            if use_colex:
+                adopted_stem = _clone_form_for_concept(
+                    src_stem,
+                    new_form_id=stem_fid,
+                    variety_id=variety_id,
+                    concept_id=target_concept_id,
+                    syllabify_fn=syllabify_fn if paradigm_templates is None else None,
+                )
+            else:
+                deriv_etymon_id = f"ETY_DERIV_{safe_branch}_{step_order}_{safe_cid}"
+                adopted_stem = _build_derived_core_stem_form(
+                    src_stem,
+                    new_form_id=stem_fid,
+                    variety_id=variety_id,
+                    concept_id=target_concept_id,
+                    deriv_etymon_id=deriv_etymon_id,
+                    consonants=consonants,
+                    vowels=vowels,
+                    rng=rng,
+                    phonotactic=priors.phonotactic if priors is not None else None,
+                    affix_tone_policy=eff_policy,
+                    tone_realization_map=eff_tone_map,
+                    tone_targets_map=tone_targets_map,
+                    checked_tone_categories=eff_checked,
+                    syllabify_fn=syllabify_fn if paradigm_templates is None else None,
+                )
+
+            if paradigm_templates is not None:
+                new_paradigm = inflect_stem(
+                    adopted_stem,
+                    paradigm_templates.for_pos(old_entry.pos),
+                    variety_id=variety_id,
+                    concept_id=target_concept_id,
+                    form_id_prefix=stem_fid,
+                    available_vowels=vowels,
+                    affix_tone_policy=eff_policy,
+                    tone_realization_map=eff_tone_map,
+                    tone_targets_map=tone_targets_map,
+                    checked_tone_categories=eff_checked,
+                    syllabify_fn=syllabify_fn,
+                )
+                cit_cell = next(
+                    c for c in new_paradigm.cells if c.cell_id == new_paradigm.citation_cell_id
+                )
+                new_primary_form = cit_cell.form
+            else:
+                new_primary_form = adopted_stem
+
+            edges.append(
+                DerivationEdge(
+                    edge_id=f"E_{safe_branch}_{step_order}_COLEX_{safe_cid}",
+                    branch_id=branch_id,
+                    event_id=event_id,
+                    tag=EdgeTag.SEM_SHIFT,
+                    source_form_id=src_core_form.form_id,
+                    target_form_id=new_primary_form.form_id,
+                    source_slot_ids=tuple(s.slot_id for s in src_stem.slots),
+                    target_slot_ids=tuple(s.slot_id for s in new_primary_form.slots),
+                    note=f"core_colex_shift:from={src_cid}:mode={submode}",
+                )
+            )
+            event_details.update(
+                {
+                    "mechanism": "core_colex_shift",
+                    "source_core_concept_id": src_cid,
+                    "colex_mode": submode,
+                    "source_etymon_id": src_stem.etymon_id,
+                    "pool_exhaustion": False,
+                }
+            )
+            if deriv_etymon_id is not None:
+                event_details["derivational_etymon_id"] = deriv_etymon_id
+            core_colex_done = True
+
+    # If pool_shift requested (and core_colex_shift did not fire) but pool is empty, fall back cleanly.
+    if mechanism == "pool_shift" and not core_colex_done and not new_pool:
+        pool_exhaustion = True
+        mechanism = "compound" if len(new_core) >= 2 and lexicon_config.shift_prob_compound > 0.0 else "coinage"
 
     if mechanism == "compound":
         # Prefer short (<= 6 stem slots) simplex stems to prevent >9-segment compound monsters.
@@ -824,7 +1099,7 @@ def replace_single_concept(
                     }
                 )
 
-    if mechanism == "pool_shift":
+    if mechanism == "pool_shift" and not core_colex_done:
         pool_id, cluster_exhausted = _select_pool_candidate(
             target_prof,
             new_pool,
@@ -922,7 +1197,9 @@ def replace_single_concept(
     if mechanism == "coinage":
         coin_etymon = f"ETY_COIN_{safe_branch}_{step_order}_{safe_cid}"
         phonotactic = priors.phonotactic if priors is not None else None
-        skel = sample_cv_skeleton(phonotactic, rng, min_length=2, max_length=6)
+        skel = sample_cv_skeleton(
+            phonotactic, rng, min_length=2, max_length=6, grammar=grammar
+        )
         segs = generate_phonotactic_segments(
             skel,
             consonants,
@@ -1062,6 +1339,7 @@ def trigger_lexical_replacement(
     contact_borrowing_hazard_offset: Mapping[str, float] | float | None = None,
     shared_turnover_coupling: float = 0.70,
     max_synonyms: int = 2,
+    grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> LexicalReplacementResult:
     """Sweep core concepts on one branch/interval and trigger replacements by concept stability.
@@ -1157,6 +1435,7 @@ def trigger_lexical_replacement(
             erosion_compounding_threshold_segments=erosion_compounding_threshold_segments,
             target_word_length_segments=target_word_length_segments,
             max_synonyms=max_synonyms,
+            grammar=grammar,
             syllabify_fn=syllabify_fn,
         )
         current_core = dict(res.core_lexicon)

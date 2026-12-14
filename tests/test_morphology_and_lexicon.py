@@ -26,6 +26,9 @@ from conlang_cognate_generation.lexicon import (
     simulate_time_slice_borrowing,
     trigger_lexical_replacement,
 )
+from conlang_cognate_generation.lexicon.borrowing import (
+    repair_borrowed_stem_phonotactics,
+)
 from conlang_cognate_generation.morphology import (
     apply_analogical_leveling,
     apply_boundary_fusion,
@@ -36,12 +39,21 @@ from conlang_cognate_generation.morphology import (
     initialize_paradigms,
     leveling_resistance_multiplier,
 )
+from conlang_cognate_generation.morphology.paradigms import (
+    adapt_paradigm_templates_to_inventory,
+)
 from conlang_cognate_generation.phonology.features import (
     feature_distance,
     get_feature_vector,
     is_boundary_token,
     is_chao_tone_token,
     is_valid_bipa_token,
+)
+from conlang_cognate_generation.phonology.inventory import PhonemeInventory
+from conlang_cognate_generation.phonology.syllable import (
+    SyllabificationGrammar,
+    find_phonotactic_violations,
+    syllabify_word,
 )
 from conlang_cognate_generation.priors.loader import load_bundled_priors
 from conlang_cognate_generation.rng import SeedHierarchy
@@ -2358,5 +2370,1178 @@ def test_minor_guards_zero_rates_empty_affix_ccv_redup_and_level_tones() -> None
     )
     core_pos = {p.pos for p in core_p}
     assert PartOfSpeech.NOUN in core_pos and PartOfSpeech.VERB in core_pos
+
+
+# ---------------------------------------------------------------------------
+# Stage 2 (SynthPhylo v0.3): Multi-Class Paradigms, Grammaticalization,
+# Root CV-Grammar / CLICS3 Init & Shift, Loan Repair, Marginal Phonemes,
+# and Multi-Hop Wanderwörter
+# ---------------------------------------------------------------------------
+
+
+def test_v03_multiclass_paradigms_b3_contagion_and_migration() -> None:
+    priors = load_bundled_priors()
+    cfg = SimulationConfig.from_preset(
+        PresetName.STANDARD,
+        morphology=MorphologyConfig(
+            profile=MorphologyProfile.AGGLUTINATIVE,
+            noun_paradigm_cells=5,
+            verb_paradigm_cells=5,
+            num_inflectional_classes=3,
+        ),
+        lexicon=LexiconConfig(num_core_concepts=120, latent_pool_multiplier=1),
+    )
+    init = initialize_proto_lexicon(
+        cfg,
+        priors,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        SeedHierarchy(301).generator("proto_lexicon"),
+    )
+    core, _, tmpls = initialize_paradigms(
+        init,
+        cfg.morphology,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        SeedHierarchy(301).generator("morphology"),
+        priors=priors,
+        syllabify_fn=_dummy_syllabify,
+    )
+    profiles = init.concept_profiles_by_id()
+
+    # 1. 3-class template generation for NOUN/VERB vs 1-class for ADJECTIVE/FUNCTION.
+    for pos in (PartOfSpeech.NOUN, PartOfSpeech.VERB):
+        pos_classes = tmpls.classes_for_pos(pos)
+        assert tuple(t.class_id for t in pos_classes) == ("cls_major", "cls_minor", "cls_archaic")
+        assert tmpls.for_pos(pos) == pos_classes[0]
+        assert tmpls.for_pos_and_class(pos, "cls_archaic") == pos_classes[2]
+        archaic_tpl = pos_classes[2]
+        assert any(c.fusional_metaphony != "none" for c in archaic_tpl.cells if not c.is_citation)
+        assert any(c.early_fuse for c in archaic_tpl.cells if not c.is_citation)
+        # Non-colliding non-empty affixes across classes.
+        affix_sets = [
+            {c.segments for c in t.cells if not c.is_citation and c.segments}
+            for t in pos_classes
+        ]
+        for i in range(len(affix_sets)):
+            for j in range(i + 1, len(affix_sets)):
+                assert affix_sets[i].isdisjoint(affix_sets[j])
+
+    assert tuple(t.class_id for t in tmpls.classes_for_pos(PartOfSpeech.ADJECTIVE)) == ("cls_major",)
+    assert tuple(t.class_id for t in tmpls.classes_for_pos(PartOfSpeech.FUNCTION)) == ("cls_major",)
+
+    # 2. Stability-biased archaic core assignment: mean stability_gamma increases archaic < minor < major.
+    gammas_by_cls: dict[str, list[float]] = {"cls_major": [], "cls_minor": [], "cls_archaic": []}
+    for cid, ent in core.items():
+        if ent.pos in (PartOfSpeech.NOUN, PartOfSpeech.VERB):
+            assert ent.paradigm is not None
+            assert ent.paradigm.class_id in gammas_by_cls
+            gammas_by_cls[ent.paradigm.class_id].append(profiles[cid].stability_gamma)
+
+    assert all(len(v) >= 5 for v in gammas_by_cls.values())
+    mean_archaic = sum(gammas_by_cls["cls_archaic"]) / len(gammas_by_cls["cls_archaic"])
+    mean_minor = sum(gammas_by_cls["cls_minor"]) / len(gammas_by_cls["cls_minor"])
+    mean_major = sum(gammas_by_cls["cls_major"]) / len(gammas_by_cls["cls_major"])
+    assert mean_archaic < mean_minor < mean_major
+
+    # 3. B3 extinct-affix segment nativization across ALL 3 classes.
+    # Inject an extinct consonant "q" and extinct vowel "y" into one oblique cell per class.
+    extinct_class_templates: dict[PartOfSpeech, tuple] = {}
+    extinct_templates: dict[PartOfSpeech, object] = {}
+    for pos, cls_tuple in tmpls.class_templates.items():
+        mutated_classes = []
+        for t in cls_tuple:
+            new_cells = list(t.cells)
+            if len(new_cells) >= 2:
+                new_cells[1] = new_cells[1].model_copy(update={"segments": ("q", "y")})
+            mutated_classes.append(t.model_copy(update={"cells": tuple(new_cells)}))
+        extinct_class_templates[pos] = tuple(mutated_classes)
+        extinct_templates[pos] = mutated_classes[0]
+
+    tmpls_with_extinct = tmpls.model_copy(
+        update={"templates": extinct_templates, "class_templates": extinct_class_templates}
+    )
+    live_inv = PhonemeInventory(
+        consonants=("p", "t", "k", "m", "n", "s"),
+        vowels=("a", "e", "i", "o", "u"),
+    )
+    adapted = adapt_paradigm_templates_to_inventory(tmpls_with_extinct, live_inv)
+    live_set = set(live_inv.consonants) | set(live_inv.vowels)
+    for pos in (PartOfSpeech.NOUN, PartOfSpeech.VERB):
+        adapted_classes = adapted.classes_for_pos(pos)
+        assert len(adapted_classes) == 3
+        assert adapted.for_pos(pos) == adapted_classes[0]
+        for cls_tpl in adapted_classes:
+            for cell in cls_tpl.cells:
+                for seg in cell.segments:
+                    assert seg in live_set
+            assert "q" not in cls_tpl.cells[1].segments
+            assert "y" not in cls_tpl.cells[1].segments
+            assert cls_tpl.cells[1].segments[0] == "k"  # nearest articulatory consonant to "q"
+
+    # 4. Class-contagion leveling boost (class_contagion_strength=3.0 > 0.0).
+    # Focus on a single large class (NOUN cls_major) with induced allomorphy and uniform gamma.
+    major_nouns = {
+        cid: _induce_oblique_stem_allomorphy(ent)
+        for cid, ent in core.items()
+        if ent.pos is PartOfSpeech.NOUN
+        and ent.paradigm is not None
+        and ent.paradigm.class_id == "cls_major"
+    }
+    assert len(major_nouns) >= 20
+    uniform_profiles = {
+        cid: profiles[cid].model_copy(update={"stability_gamma": 1.0})
+        for cid in major_nouns
+    }
+
+    leveled_zero = 0
+    leveled_boost = 0
+    contagion_events_seen = 0
+    contagion_notes_seen = 0
+    for trial in range(12):
+        r0 = apply_analogical_leveling(
+            major_nouns,
+            uniform_profiles,
+            branch_id="N00->N01",
+            step_order=trial,
+            time_from_root_ky=1.0,
+            rng=np.random.default_rng(700 + trial),
+            leveling_probability=0.30,
+            strategy="citation",
+            class_contagion_strength=0.0,
+        )
+        r3 = apply_analogical_leveling(
+            major_nouns,
+            uniform_profiles,
+            branch_id="N00->N01",
+            step_order=trial,
+            time_from_root_ky=1.0,
+            rng=np.random.default_rng(700 + trial),
+            leveling_probability=0.30,
+            strategy="citation",
+            class_contagion_strength=3.0,
+        )
+        leveled_zero += len(r0.affected_concept_ids)
+        leveled_boost += len(r3.affected_concept_ids)
+        if r3.events and int(r3.events[0].details["contagion_boosted_count"]) > 0:
+            contagion_events_seen += 1
+            assert "noun:cls_major" in str(r3.events[0].details["leveled_classes"])
+        contagion_notes_seen += sum(1 for e in r3.edges if ":contagion" in (e.note or ""))
+
+    assert leveled_boost > leveled_zero
+    assert contagion_events_seen >= 6
+    assert contagion_notes_seen >= 6
+
+    # 5. Inter-class productive migration (cls_minor -> cls_major and cls_archaic -> cls_major).
+    minor_or_archaic = {
+        cid: ent
+        for cid, ent in core.items()
+        if ent.pos in (PartOfSpeech.NOUN, PartOfSpeech.VERB)
+        and ent.paradigm is not None
+        and ent.paradigm.class_id in ("cls_minor", "cls_archaic")
+    }
+    mig_profiles = {
+        cid: profiles[cid].model_copy(update={"stability_gamma": 1.4})
+        for cid in minor_or_archaic
+    }
+    mig_res = apply_analogical_leveling(
+        minor_or_archaic,
+        mig_profiles,
+        branch_id="N00->N02",
+        step_order=99,
+        time_from_root_ky=2.0,
+        rng=np.random.default_rng(555),
+        leveling_probability=0.0,
+        templates=tmpls,
+        class_migration_rate_per_ky=8.0,
+        dt_effective_ky=1.0,
+        class_contagion_strength=2.0,
+        available_vowels=SAMPLE_VOWELS,
+        syllabify_fn=_dummy_syllabify,
+    )
+    assert len(mig_res.affected_concept_ids) >= 4
+    assert mig_res.events
+    assert int(mig_res.events[0].details["class_migrations_count"]) == len(mig_res.affected_concept_ids)
+
+    mig_notes = {e.note for e in mig_res.edges}
+    assert "class_migration:cls_minor->cls_major" in mig_notes
+    assert "class_migration:cls_archaic->cls_major" in mig_notes
+    assert all(e.tag is EdgeTag.ANALOGY for e in mig_res.edges)
+
+    for cid in mig_res.affected_concept_ids:
+        old_ent = minor_or_archaic[cid]
+        new_ent = mig_res.lexemes[cid]
+        assert old_ent.paradigm is not None and new_ent.paradigm is not None
+        assert new_ent.paradigm.class_id == "cls_major"
+        assert new_ent.paradigm.stem_etymon_id == old_ent.paradigm.stem_etymon_id
+        assert new_ent.citation_forms[0].etymon_id == old_ent.citation_forms[0].etymon_id
+        assert new_ent.paradigm.citation_cell_id == old_ent.paradigm.citation_cell_id
+
+
+def test_v03_grammaticalization_of_free_roots_into_clade_affixes() -> None:
+    priors = load_bundled_priors()
+    cfg = SimulationConfig.from_preset(
+        PresetName.STANDARD,
+        lexicon=LexiconConfig(num_core_concepts=24, latent_pool_multiplier=1),
+    )
+    init = initialize_proto_lexicon(
+        cfg,
+        priors,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        SeedHierarchy(302).generator("proto_lexicon"),
+    )
+    core, _, _ = initialize_paradigms(
+        init,
+        cfg.morphology,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        SeedHierarchy(302).generator("morphology"),
+        priors=priors,
+    )
+    profiles = init.concept_profiles_by_id()
+    cv_grammar = SyllabificationGrammar(max_onset=1, max_coda=0)
+
+    # Build explicit donor_lexemes with FUNCTION short root + NOUN longer root.
+    func_donor_form = build_stem_word_form(
+        form_id="F_DONOR_FUNC",
+        variety_id="N01",
+        concept_id="POOL_FUNC_01",
+        etymon_id="ETY_DONOR_FUNC",
+        segments=("k", "a", "t"),
+        rng=np.random.default_rng(1),
+    )
+    long_noun_form = build_stem_word_form(
+        form_id="F_DONOR_NOUN",
+        variety_id="N01",
+        concept_id="POOL_NOUN_02",
+        etymon_id="ETY_DONOR_NOUN",
+        segments=("p", "a", "t", "a", "k", "u"),
+        rng=np.random.default_rng(2),
+    )
+    donor_lexemes = {
+        "POOL_FUNC_01": LexemeEntry(
+            concept_id="POOL_FUNC_01",
+            pos=PartOfSpeech.FUNCTION,
+            is_latent=True,
+            citation_forms=(func_donor_form,),
+        ),
+        "POOL_NOUN_02": LexemeEntry(
+            concept_id="POOL_NOUN_02",
+            pos=PartOfSpeech.NOUN,
+            is_latent=True,
+            citation_forms=(long_noun_form,),
+        ),
+    }
+
+    target_cids = sorted(core)[:4]
+    for step_idx, role in enumerate((MorphRole.PREFIX, MorphRole.SUFFIX), start=1):
+        res = apply_clade_affixation(
+            core,
+            profiles,
+            SAMPLE_CONSONANTS,
+            SAMPLE_VOWELS,
+            branch_id="N00->N01",
+            step_order=step_idx,
+            time_from_root_ky=1.5,
+            rng=np.random.default_rng(400 + step_idx),
+            role=role,
+            target_concept_ids=target_cids,
+            grammaticalization_probability=1.0,
+            donor_lexemes=donor_lexemes,
+            grammar=cv_grammar,
+            syllabify_fn=syllabify_word,
+        )
+        assert res.events
+        ev = res.events[0]
+        assert ev.details["grammaticalized"] is True
+        src_ety = ev.details["grammaticalized_from_etymon_id"]
+        assert src_ety in ("ETY_DONOR_FUNC", "ETY_DONOR_NOUN")
+        assert ev.details["grammaticalized_from_concept_id"] in ("POOL_FUNC_01", "POOL_NOUN_02")
+        assert ev.details["grammaticalized_source_form"] in ("kat", "pataku")
+
+        expected_affix_etymon = f"ETY_CLADE_AFFIX_N00_to_N01_{step_idx}"
+        assert ev.details["affix_etymon_id"] == expected_affix_etymon
+
+        # Vowel-final open affix reduction under max_onset=1, max_coda=0.
+        affix_segs = tuple(str(ev.details["affix_segments"]).split())
+        assert 1 <= len(affix_segs) <= 2
+        assert get_feature_vector(affix_segs[-1])["syllabic"] == "+"
+        if len(affix_segs) == 2:
+            assert get_feature_vector(affix_segs[0])["syllabic"] == "-"
+
+        for edge in res.edges:
+            assert edge.tag is EdgeTag.AFFIX
+            assert f":gram_from={src_ety}" in (edge.note or "")
+
+        for cid in target_cids:
+            cit = res.lexemes[cid].citation_forms[0]
+            aff_morph = next(m for m in cit.morphs if m.role is role and m.etymon_id == expected_affix_etymon)
+            aff_slots = tuple(s for s in cit.slots if s.morph_id == aff_morph.morph_id)
+            assert tuple(s.symbol for s in aff_slots) == affix_segs
+
+    # Verify FUNCTION + short (<=4 slots) weighting (6x over long non-FUNCTION) across 100 draws.
+    func_picks = 0
+    for trial in range(100):
+        r_w = apply_clade_affixation(
+            core,
+            profiles,
+            SAMPLE_CONSONANTS,
+            SAMPLE_VOWELS,
+            branch_id="N00->N01",
+            step_order=10 + trial,
+            time_from_root_ky=1.5,
+            rng=np.random.default_rng(1000 + trial),
+            role=MorphRole.SUFFIX,
+            target_concept_ids=[target_cids[0]],
+            grammaticalization_probability=1.0,
+            donor_lexemes=donor_lexemes,
+            grammar=cv_grammar,
+        )
+        if r_w.events[0].details["grammaticalized_from_concept_id"] == "POOL_FUNC_01":
+            func_picks += 1
+    assert func_picks >= 75
+
+    # Out-of-inventory donor falls back cleanly to grammar-valid phonotactic sampling.
+    alien_form = build_stem_word_form(
+        form_id="F_DONOR_ALIEN",
+        variety_id="N01",
+        concept_id="POOL_ALIEN",
+        etymon_id="ETY_DONOR_ALIEN",
+        segments=("q", "y", "x"),
+        rng=np.random.default_rng(9),
+    )
+    res_fallback = apply_clade_affixation(
+        core,
+        profiles,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        branch_id="N00->N01",
+        step_order=200,
+        time_from_root_ky=1.5,
+        rng=np.random.default_rng(202),
+        role=MorphRole.SUFFIX,
+        target_concept_ids=[target_cids[0]],
+        grammaticalization_probability=1.0,
+        donor_lexemes={
+            "POOL_ALIEN": LexemeEntry(
+                concept_id="POOL_ALIEN",
+                pos=PartOfSpeech.FUNCTION,
+                is_latent=True,
+                citation_forms=(alien_form,),
+            )
+        },
+        grammar=cv_grammar,
+    )
+    assert res_fallback.events[0].details["grammaticalized"] is False
+    fb_segs = tuple(str(res_fallback.events[0].details["affix_segments"]).split())
+    assert 1 <= len(fb_segs) <= 2
+    assert get_feature_vector(fb_segs[-1])["syllabic"] == "+"
+
+
+def test_v03_cv_grammar_init_clics3_derivation_colex_and_core_colex_shift() -> None:
+    priors = load_bundled_priors()
+    cv_grammar = SyllabificationGrammar(max_onset=1, max_coda=0)
+
+    # 1. Root CV-grammar init produces zero cluster/coda violations across core + pool.
+    cfg_cv = SimulationConfig.from_preset(
+        PresetName.STANDARD,
+        lexicon=LexiconConfig(
+            num_core_concepts=40,
+            latent_pool_multiplier=2,
+            initial_derivation_rate=0.0,
+            initial_colexification_rate=0.0,
+        ),
+    )
+    init_cv = initialize_proto_lexicon(
+        cfg_cv,
+        priors,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        SeedHierarchy(303).generator("proto_lexicon"),
+        grammar=cv_grammar,
+        syllabify_fn=syllabify_word,
+    )
+    for ent in init_cv.all_lexemes().values():
+        f = ent.citation_forms[0]
+        assert find_phonotactic_violations(f.slots, f.boundaries, cv_grammar) == []
+        for syl in f.syllables:
+            assert len(syl.onset_slot_ids) <= 1
+            assert syl.coda_slot_ids == ()
+
+    # 2. initial_derivation_rate > 0: shared root etymon_id + '-' derivational affix, 100% distinct surfaces.
+    cfg_deriv = SimulationConfig.from_preset(
+        PresetName.STANDARD,
+        lexicon=LexiconConfig(
+            num_core_concepts=50,
+            latent_pool_multiplier=2,
+            initial_derivation_rate=0.18,
+            initial_colexification_rate=0.0,
+        ),
+    )
+    init_deriv = initialize_proto_lexicon(
+        cfg_deriv,
+        priors,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        SeedHierarchy(304).generator("proto_lexicon"),
+        grammar=cv_grammar,
+        syllabify_fn=syllabify_word,
+    )
+    all_surfaces = [ent.citation_forms[0].serialize_tokens() for ent in init_deriv.all_lexemes().values()]
+    assert len(all_surfaces) == len(set(all_surfaces))
+
+    root_etymon_counts: dict[str, int] = {}
+    for ent in init_deriv.core_lexicon.values():
+        ety = ent.citation_forms[0].etymon_id
+        root_etymon_counts[ety] = root_etymon_counts.get(ety, 0) + 1
+
+    derived_entries = [
+        ent
+        for ent in init_deriv.core_lexicon.values()
+        if any(m.etymon_id.startswith("ETY_DERIV_ROOT_") for m in ent.citation_forms[0].morphs)
+    ]
+    assert len(derived_entries) >= 5
+    for d_ent in derived_entries:
+        df = d_ent.citation_forms[0]
+        assert any(b.symbol == "-" for b in df.boundaries)
+        assert root_etymon_counts[df.etymon_id] >= 2
+        assert find_phonotactic_violations(df.slots, df.boundaries, cv_grammar) == []
+
+    # 3. initial_colexification_rate > 0: shared root etymon_id & stem across CLICS3-adjacent concepts + 100% coverage.
+    cfg_colex = SimulationConfig.from_preset(
+        PresetName.STANDARD,
+        lexicon=LexiconConfig(
+            num_core_concepts=50,
+            latent_pool_multiplier=2,
+            initial_derivation_rate=0.0,
+            initial_colexification_rate=0.16,
+        ),
+    )
+    init_colex = initialize_proto_lexicon(
+        cfg_colex,
+        priors,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        SeedHierarchy(305).generator("proto_lexicon"),
+        grammar=cv_grammar,
+    )
+    attested_segs = {
+        s.symbol
+        for ent in init_colex.all_lexemes().values()
+        for s in ent.citation_forms[0].slots
+    }
+    assert (set(SAMPLE_CONSONANTS) | set(SAMPLE_VOWELS)).issubset(attested_segs)
+
+    by_ety: dict[str, list[str]] = {}
+    for cid, ent in init_colex.core_lexicon.items():
+        by_ety.setdefault(ent.citation_forms[0].etymon_id, []).append(cid)
+    colex_groups = [cids for cids in by_ety.values() if len(cids) >= 2]
+    assert len(colex_groups) >= 4
+    colex_profiles = init_colex.concept_profiles_by_id()
+    for grp in colex_groups:
+        stem_seqs = {
+            tuple(s.symbol for s in init_colex.core_lexicon[cid].citation_forms[0].slots)
+            for cid in grp
+        }
+        assert len(stem_seqs) == 1
+        p0 = colex_profiles[grp[0]]
+        p1 = colex_profiles[grp[1]]
+        adj = priors.concept.cluster_adjacency.get(str(p0.semantic_cluster_id), {})
+        assert p0.semantic_cluster_id == p1.semantic_cluster_id or str(p1.semantic_cluster_id) in adj
+
+    # 4. replace_single_concept with core_colex_shift_fraction=1.0 executes both colexification & derivation without pool retirement.
+    core_p, pool_p, tmpls_p = initialize_paradigms(
+        init_cv,
+        cfg_cv.morphology,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        SeedHierarchy(303).generator("morphology"),
+        priors=priors,
+    )
+    cv_profiles = init_cv.concept_profiles_by_id()
+    # Pick a target concept guaranteed to have a CLICS3-adjacent peer in core_p.
+    adj_target = next(
+        cid
+        for cid, prof in sorted(cv_profiles.items())
+        if not prof.is_latent
+        and any(
+            other_cid != cid
+            and not other_prof.is_latent
+            and (
+                other_prof.semantic_cluster_id == prof.semantic_cluster_id
+                or str(other_prof.semantic_cluster_id)
+                in priors.concept.cluster_adjacency.get(str(prof.semantic_cluster_id), {})
+            )
+            for other_cid, other_prof in cv_profiles.items()
+        )
+    )
+    shift_cfg = cfg_cv.lexicon.model_copy(update={"core_colex_shift_fraction": 1.0, "synonymy_rate": 0.0})
+
+    observed_modes: set[str] = set()
+    for trial in range(25):
+        res = replace_single_concept(
+            adj_target,
+            core_p,
+            pool_p,
+            cv_profiles,
+            SAMPLE_CONSONANTS,
+            SAMPLE_VOWELS,
+            variety_id="N01",
+            branch_id="N00->N01",
+            step_order=trial + 1,
+            time_from_root_ky=1.0,
+            lexicon_config=shift_cfg,
+            rng=np.random.default_rng(800 + trial),
+            priors=priors,
+            paradigm_templates=tmpls_p,
+            forced_mechanism="pool_shift",
+            syllabify_fn=_dummy_syllabify,
+        )
+        assert res.events[0].details["mechanism"] == "core_colex_shift"
+        assert res.retired_pool_ids == ()
+        assert len(res.latent_pool) == len(pool_p)
+        assert len(res.edges) == 1
+        assert res.edges[0].tag is EdgeTag.SEM_SHIFT
+        assert "core_colex_shift:" in (res.edges[0].note or "")
+
+        mode = str(res.events[0].details["colex_mode"])
+        observed_modes.add(mode)
+        src_cid = str(res.events[0].details["source_core_concept_id"])
+        src_ety = str(res.events[0].details["source_etymon_id"])
+        new_cit = res.core_lexicon[adj_target].citation_forms[0]
+        assert new_cit.etymon_id == src_ety
+        assert src_cid != adj_target
+        if mode == "derivation":
+            deriv_ety = str(res.events[0].details["derivational_etymon_id"])
+            assert deriv_ety.startswith("ETY_DERIV_")
+            assert any(m.etymon_id == deriv_ety for m in new_cit.morphs)
+            assert any(b.symbol == "-" for b in new_cit.boundaries)
+
+    assert observed_modes == {"colexification", "derivation"}
+
+
+def test_v03_loan_phonotactic_repair_marginal_phonemes_and_wanderwort_cascade() -> None:
+    cv_grammar = SyllabificationGrammar(max_onset=1, max_coda=0)
+    ccvc_donor = WordForm(
+        form_id="F_DONOR_CCVC",
+        variety_id="N01",
+        concept_id="CONCEPT_001",
+        slots=(
+            SegSlot(slot_id="D0", symbol="p", morph_id="DM0", origin_etymon_id="ETY_CCVC"),
+            SegSlot(slot_id="D1", symbol="r", morph_id="DM0", origin_etymon_id="ETY_CCVC"),
+            SegSlot(slot_id="D2", symbol="a", morph_id="DM0", origin_etymon_id="ETY_CCVC"),
+            SegSlot(slot_id="D3", symbol="t", morph_id="DM0", origin_etymon_id="ETY_CCVC"),
+        ),
+        morphs=(Morph(morph_id="DM0", etymon_id="ETY_CCVC", role=MorphRole.ROOT),),
+        etymon_id="ETY_CCVC",
+    )
+    native_recip = LexemeEntry(
+        concept_id="CONCEPT_001",
+        pos=PartOfSpeech.NOUN,
+        citation_forms=(
+            build_stem_word_form(
+                form_id="F_RECIP_NAT",
+                variety_id="N02",
+                concept_id="CONCEPT_001",
+                etymon_id="ETY_RECIP",
+                segments=("m", "a"),
+                rng=np.random.default_rng(1),
+            ),
+        ),
+    )
+
+    # 1. CCVC borrowed into CV grammar repaired cleanly under "epenthesis" and "deletion" with contiguous slices.
+    for strategy in ("epenthesis", "deletion"):
+        b_cfg = BorrowingConfig(phonotactic_repair_mode=strategy)
+        ent, meta, edge, event = execute_borrowing_event(
+            concept_id="CONCEPT_001",
+            donor_form=ccvc_donor,
+            recipient_entry=native_recip,
+            recipient_variety_id="N02",
+            recipient_branch_id="N00->N02",
+            donor_branch_id="N00->N01",
+            donor_node_id="N01",
+            recipient_consonants=SAMPLE_CONSONANTS,
+            recipient_vowels=SAMPLE_VOWELS,
+            t_loan_ky=3.2,
+            total_depth_ky=4.0,
+            step_order=1,
+            borrowing_config=b_cfg,
+            recipient_grammar=cv_grammar,
+            syllabify_fn=syllabify_word,
+        )
+        repaired_f = ent.citation_forms[0]
+        assert find_phonotactic_violations(repaired_f.slots, repaired_f.boundaries, cv_grammar) == []
+        assert meta.phonotactic_repairs >= 2
+        assert meta.repair_strategy == strategy
+        assert event.details["repair_strategy"] == strategy
+        assert f"repaired={meta.phonotactic_repairs}:{strategy}" in (edge.note or "")
+        slices = repaired_f.compute_morpheme_slices()
+        assert len(slices) == 1
+        _, start, end, toks = slices[0]
+        assert (start, end) == (1, len(repaired_f.slots))
+        assert len(toks) == len(repaired_f.slots)
+
+    # Multi-morph CCVC + CVC repair preserves BoundarySlot indices and contiguous per-morph slices.
+    multi_slots = (
+        SegSlot(slot_id="MS0", symbol="p", morph_id="MM0", origin_etymon_id="ETY_L"),
+        SegSlot(slot_id="MS1", symbol="r", morph_id="MM0", origin_etymon_id="ETY_L"),
+        SegSlot(slot_id="MS2", symbol="a", morph_id="MM0", origin_etymon_id="ETY_L"),
+        SegSlot(slot_id="MS3", symbol="t", morph_id="MM0", origin_etymon_id="ETY_L"),
+        SegSlot(slot_id="MS4", symbol="k", morph_id="MM1", origin_etymon_id="ETY_R"),
+        SegSlot(slot_id="MS5", symbol="a", morph_id="MM1", origin_etymon_id="ETY_R"),
+        SegSlot(slot_id="MS6", symbol="n", morph_id="MM1", origin_etymon_id="ETY_R"),
+    )
+    multi_bounds = (
+        BoundarySlot(boundary_id="MB0", symbol="+", after_slot_index=3, left_morph_id="MM0", right_morph_id="MM1"),
+    )
+    rep_slots, rep_bounds, n_rep, strat = repair_borrowed_stem_phonotactics(
+        multi_slots,
+        multi_bounds,
+        cv_grammar,
+        SAMPLE_VOWELS,
+        form_id_fragment="F_MULTI",
+        repair_mode="epenthesis",
+    )
+    assert n_rep >= 3 and strat == "epenthesis"
+    assert find_phonotactic_violations(rep_slots, rep_bounds, cv_grammar) == []
+    rep_wf = WordForm(
+        form_id="F_MULTI_REPAIRED",
+        variety_id="N02",
+        concept_id="CONCEPT_001",
+        slots=rep_slots,
+        boundaries=rep_bounds,
+        morphs=(
+            Morph(morph_id="MM0", etymon_id="ETY_L", role=MorphRole.COMPOUND_STEM, is_borrowed=True),
+            Morph(morph_id="MM1", etymon_id="ETY_R", role=MorphRole.ROOT, is_borrowed=True),
+        ),
+        etymon_id="ETY_CMPD",
+    )
+    multi_slices = rep_wf.compute_morpheme_slices()
+    assert len(multi_slices) == 2
+    assert multi_slices[0][0] == "MM0" and multi_slices[1][0] == "MM1"
+
+    # 2. Prestige-gated marginal loan phoneme retention with strict per-word segment consistency.
+    repeated_foreign_donor = WordForm(
+        form_id="F_DONOR_QAQA",
+        variety_id="N01",
+        concept_id="CONCEPT_001",
+        slots=(
+            SegSlot(slot_id="Q0", symbol="q", morph_id="QM0", origin_etymon_id="ETY_QAQA"),
+            SegSlot(slot_id="Q1", symbol="a", morph_id="QM0", origin_etymon_id="ETY_QAQA"),
+            SegSlot(slot_id="Q2", symbol="q", morph_id="QM0", origin_etymon_id="ETY_QAQA"),
+            SegSlot(slot_id="Q3", symbol="a", morph_id="QM0", origin_etymon_id="ETY_QAQA"),
+        ),
+        morphs=(Morph(morph_id="QM0", etymon_id="ETY_QAQA", role=MorphRole.ROOT),),
+        etymon_id="ETY_QAQA",
+    )
+    marg_cfg = BorrowingConfig(nativize_segments=True, marginal_phoneme_import_prob=0.25)
+
+    def _run_prestige_trials(donor_p: float, recip_p: float) -> int:
+        imported_count = 0
+        for trial in range(120):
+            ent_m, meta_m, _, _ = execute_borrowing_event(
+                concept_id="CONCEPT_001",
+                donor_form=repeated_foreign_donor,
+                recipient_entry=native_recip,
+                recipient_variety_id="N02",
+                recipient_branch_id="N00->N02",
+                donor_branch_id="N00->N01",
+                donor_node_id="N01",
+                recipient_consonants=SAMPLE_CONSONANTS,
+                recipient_vowels=SAMPLE_VOWELS,
+                t_loan_ky=3.2,
+                total_depth_ky=4.0,
+                step_order=trial + 1,
+                borrowing_config=marg_cfg,
+                donor_prestige=donor_p,
+                recipient_prestige=recip_p,
+                contact_factor=1.0,
+                rng=np.random.default_rng(1200 + trial),
+            )
+            syms = tuple(s.symbol for s in ent_m.citation_forms[0].slots)
+            # Strict per-word consistency: either ("q","a","q","a") or ("k","a","k","a"), never mixed!
+            assert syms in (("q", "a", "q", "a"), ("k", "a", "k", "a"))
+            if syms == ("q", "a", "q", "a"):
+                assert meta_m.imported_marginal_segments == ("q",)
+                assert meta_m.nativized_segment_count == 0
+                imported_count += 1
+            else:
+                assert meta_m.imported_marginal_segments == ()
+                assert meta_m.nativized_segment_count == 2
+        return imported_count
+
+    high_prestige_imports = _run_prestige_trials(donor_p=3.0, recip_p=-1.0)
+    low_prestige_imports = _run_prestige_trials(donor_p=-2.0, recip_p=2.0)
+    assert high_prestige_imports >= 40
+    assert low_prestige_imports <= 12
+    assert high_prestige_imports > 3 * max(1, low_prestige_imports)
+
+    # 3. Multi-hop Wanderwörter cascade in simulate_time_slice_borrowing.
+    seed_h = SeedHierarchy(909)
+    tree_cfg = TreeConfig(num_leaves=5, root_depth_ky=4.0, polytomy_probability=0.0)
+    geo_cfg = GeographyRateConfig(
+        domain_radius=1.5,
+        island_jump_probability=0.0,
+        contact_bandwidth=6.0,
+    )
+    ww_cfg = BorrowingConfig(
+        enabled=True,
+        lognormal_mu=math.log(80.0),
+        lognormal_sigma=0.01,
+        spatial_decay_scale=8.0,
+        external_substrate_rate_per_100_ky=0.0,
+        wanderwort_relay_prob=1.0,
+        phonotactic_repair_mode="epenthesis",
+    )
+    phylo = simulate_phylogeny(tree_cfg, seed_h)
+    geo = simulate_geography(phylo, geo_cfg, seed_h, borrowing_config=ww_cfg)
+    t_start, t_end = 3.0, 4.0
+    causal_floor = 3.15
+    active_edges = phylo.active_branches_at(3.5)
+    assert len(active_edges) >= 3
+    rec_edge = active_edges[0]
+
+    ww_profiles: dict[str, ConceptProfile] = {}
+    contemp_lex: dict[str, dict[str, LexemeEntry]] = {e.branch_id: {} for e in active_edges}
+    for i in range(1, 21):
+        cid = f"CONCEPT_{i:03d}"
+        ww_profiles[cid] = ConceptProfile(
+            concept_id=cid,
+            pos=PartOfSpeech.NOUN,
+            stability_gamma=1.0,
+            borrowability_b=0.80,  # >= 0.30 enables Wanderwort cascade
+            semantic_cluster_id=1,
+        )
+        for b_idx, edge_b in enumerate(active_edges):
+            segs = ("p", "r", "a", "t") if b_idx > 0 else ("m", "a", "t", "a")
+            f_b = build_stem_word_form(
+                form_id=f"F_{edge_b.child_id}_{cid}",
+                variety_id=edge_b.child_id,
+                concept_id=cid,
+                etymon_id=f"ETY_{edge_b.child_id}_{cid}",
+                segments=segs,
+                rng=np.random.default_rng(100 * i + b_idx),
+            )
+            contemp_lex[edge_b.branch_id][cid] = LexemeEntry(
+                concept_id=cid,
+                pos=PartOfSpeech.NOUN,
+                citation_forms=(f_b,),
+            )
+
+    peer_grammars = {e.branch_id: cv_grammar for e in active_edges}
+    ww_res = simulate_time_slice_borrowing(
+        recipient_branch_id=rec_edge.branch_id,
+        recipient_variety_id=rec_edge.child_id,
+        recipient_lexicon=contemp_lex[rec_edge.branch_id],
+        contemporaneous_lexicons=contemp_lex,
+        concept_profiles=ww_profiles,
+        geography=geo,
+        borrowing_config=ww_cfg,
+        branch_baseline_b100=80.0,
+        t_start_ky=t_start,
+        t_end_ky=t_end,
+        step_order_start=1,
+        recipient_consonants=SAMPLE_CONSONANTS,
+        recipient_vowels=SAMPLE_VOWELS,
+        rng=np.random.default_rng(4242),
+        recipient_grammar=cv_grammar,
+        peer_grammars_by_branch=peer_grammars,
+        min_t_by_branch={rec_edge.branch_id: causal_floor},
+        syllabify_fn=syllabify_word,
+    )
+
+    assert len(ww_res.relayed_loan_records) >= 1
+    assert ww_res.all_loan_records == ww_res.loan_records + ww_res.relayed_loan_records
+    assert ww_res.all_edges == ww_res.edges + ww_res.relayed_edges
+    assert ww_res.all_events == ww_res.events + ww_res.relayed_events
+
+    hop0_by_chain = {
+        rec.wanderwort_chain_id: rec
+        for rec in ww_res.loan_records
+        if rec.wanderwort_chain_id is not None
+    }
+    assert len(hop0_by_chain) >= 1
+    for cid_chain, rec0 in hop0_by_chain.items():
+        assert rec0.wanderwort_hop == 0
+        assert rec0.t_loan_ky >= causal_floor
+        chain_relays = sorted(
+            (r for r in ww_res.relayed_loan_records if r.wanderwort_chain_id == cid_chain),
+            key=lambda r: r.wanderwort_hop,
+        )
+        assert len(chain_relays) >= 1
+        prev_t = rec0.t_loan_ky
+        prev_hop = 0
+        for r_hop in chain_relays:
+            assert r_hop.wanderwort_hop == prev_hop + 1
+            assert r_hop.t_loan_ky > prev_t
+            assert r_hop.t_loan_ky <= t_end
+            relayed_ent = ww_res.relayed_lexicon_updates[r_hop.recipient_branch_id][r_hop.concept_id]
+            relayed_f = relayed_ent.citation_forms[0]
+            assert relayed_f.is_loan is True
+            assert find_phonotactic_violations(relayed_f.slots, relayed_f.boundaries, cv_grammar) == []
+            prev_t = r_hop.t_loan_ky
+            prev_hop = r_hop.wanderwort_hop
+
+
+def test_v03_remediation_b1a_s1_s3_m6_m8_m9() -> None:
+    """v0.3 audit regressions: S1 pruned marginal segments, M6 noisy-donor guard, M9 epenthetic ID safety, S3 WORD_CULMINATIVE t=0 derivation, B1a CRN factory isolation, and M8 grammar fallback."""
+    from conlang_cognate_generation.schemas.common import AffixTonePolicy, ToneDomain
+
+    # --- S1: Deleted marginal loan phonemes pruned from metadata, edge.note, and event.details ---
+    donor_form = build_stem_word_form(
+        form_id="F_DONOR_S1",
+        variety_id="N02",
+        concept_id="CONCEPT_001",
+        etymon_id="ETY_D",
+        segments=("k", "a", "θ"),
+        rng=np.random.default_rng(1),
+    )
+    recip_form = build_stem_word_form(
+        form_id="F_RECIP_S1",
+        variety_id="N01",
+        concept_id="CONCEPT_001",
+        etymon_id="ETY_R",
+        segments=("p", "a"),
+        rng=np.random.default_rng(2),
+    )
+    recip_entry = LexemeEntry(
+        concept_id="CONCEPT_001",
+        pos=PartOfSpeech.NOUN,
+        citation_forms=(recip_form,),
+    )
+    cv_gram = SyllabificationGrammar(max_onset=1, max_coda=0)
+    bor_del_cfg = BorrowingConfig(
+        enabled=True,
+        marginal_phoneme_import_prob=0.75,
+        phonotactic_repair_mode="deletion",
+    )
+    upd_s1, meta_s1, edge_s1, ev_s1 = execute_borrowing_event(
+        concept_id="CONCEPT_001",
+        donor_form=donor_form,
+        recipient_entry=recip_entry,
+        recipient_variety_id="N01",
+        recipient_branch_id="N00->N01",
+        donor_branch_id="N00->N02",
+        donor_node_id="N02",
+        recipient_consonants=("p", "t", "k", "m", "n", "s"),
+        recipient_vowels=("a", "i", "u"),
+        t_loan_ky=1.5,
+        total_depth_ky=4.0,
+        step_order=1,
+        borrowing_config=bor_del_cfg,
+        recipient_grammar=cv_gram,
+        donor_prestige=2.5,
+        recipient_prestige=-2.0,
+        contact_factor=1.2,
+        rng=np.random.default_rng(7),
+        syllabify_fn=lambda f: syllabify_word(f, grammar=cv_gram),
+    )
+    final_syms = tuple(s.symbol for s in upd_s1.citation_forms[0].slots)
+    assert final_syms == ("k", "a")
+    assert meta_s1.imported_marginal_segments == ()
+    assert ev_s1.details["imported_marginal_segments"] is None
+    assert "marginal=" not in (edge_s1.note or "")
+
+    # Positive check: when repair is epenthesis, surviving marginal segment θ IS preserved.
+    bor_ep_cfg = BorrowingConfig(
+        enabled=True,
+        marginal_phoneme_import_prob=0.75,
+        phonotactic_repair_mode="epenthesis",
+    )
+    upd_ep, meta_ep, edge_ep, ev_ep = execute_borrowing_event(
+        concept_id="CONCEPT_001",
+        donor_form=donor_form,
+        recipient_entry=recip_entry,
+        recipient_variety_id="N01",
+        recipient_branch_id="N00->N01",
+        donor_branch_id="N00->N02",
+        donor_node_id="N02",
+        recipient_consonants=("p", "t", "k", "m", "n", "s"),
+        recipient_vowels=("a", "i", "u"),
+        t_loan_ky=1.5,
+        total_depth_ky=4.0,
+        step_order=2,
+        borrowing_config=bor_ep_cfg,
+        recipient_grammar=cv_gram,
+        donor_prestige=2.5,
+        recipient_prestige=-2.0,
+        contact_factor=1.2,
+        rng=np.random.default_rng(7),
+        syllabify_fn=lambda f: syllabify_word(f, grammar=cv_gram),
+    )
+    assert "θ" in tuple(s.symbol for s in upd_ep.citation_forms[0].slots)
+    assert meta_ep.imported_marginal_segments == ("θ",)
+    assert ev_ep.details["imported_marginal_segments"] == "θ"
+    assert "marginal=θ" in (edge_ep.note or "")
+
+    # --- M6: Noisy donor forms NEVER import marginal phonemes ---
+    noisy_donor = donor_form.model_copy(update={"has_noise": True})
+    for seed_m6 in range(10):
+        upd_m6, meta_m6, edge_m6, ev_m6 = execute_borrowing_event(
+            concept_id="CONCEPT_001",
+            donor_form=noisy_donor,
+            recipient_entry=recip_entry,
+            recipient_variety_id="N01",
+            recipient_branch_id="N00->N01",
+            donor_branch_id="N00->N02",
+            donor_node_id="N02",
+            recipient_consonants=("p", "t", "k", "m", "n", "s"),
+            recipient_vowels=("a", "i", "u"),
+            t_loan_ky=1.5,
+            total_depth_ky=4.0,
+            step_order=3 + seed_m6,
+            borrowing_config=bor_ep_cfg,
+            recipient_grammar=cv_gram,
+            donor_prestige=2.5,
+            recipient_prestige=-2.0,
+            contact_factor=1.5,
+            rng=np.random.default_rng(seed_m6),
+            syllabify_fn=lambda f: syllabify_word(f, grammar=cv_gram),
+        )
+        assert meta_m6.imported_marginal_segments == ()
+        assert ev_m6.details["imported_marginal_segments"] is None
+        assert "marginal=" not in (edge_m6.note or "")
+        assert "θ" not in tuple(s.symbol for s in upd_m6.citation_forms[0].slots)
+        assert upd_m6.citation_forms[0].has_noise is False
+
+    # --- M9: _insert_epenthetic guards against pre-existing S_<frag>_ep0 slot_id collisions ---
+    colliding_slots = (
+        SegSlot(slot_id="S_F_COLL_ep0", symbol="p", morph_id="M0", origin_etymon_id="ETY_0"),
+        SegSlot(slot_id="S_F_COLL_1", symbol="t", morph_id="M0", origin_etymon_id="ETY_0"),
+        SegSlot(slot_id="S_F_COLL_2", symbol="a", morph_id="M0", origin_etymon_id="ETY_0"),
+    )
+    rep_slots, _, rep_cnt, rep_strat = repair_borrowed_stem_phonotactics(
+        colliding_slots,
+        (),
+        cv_gram,
+        ("a", "i", "u"),
+        form_id_fragment="F_COLL",
+        repair_mode="epenthesis",
+    )
+    assert rep_cnt == 1
+    assert rep_strat == "epenthesis"
+    rep_ids = [s.slot_id for s in rep_slots]
+    assert len(rep_ids) == len(set(rep_ids))
+    assert "S_F_COLL_ep0" in rep_ids
+    assert "S_F_COLL_ep1" in rep_ids
+
+    # --- S3: t=0 CLICS3 derivation respects ToneDomain.WORD_CULMINATIVE & WORD_MELODY ---
+    priors = load_bundled_priors()
+    for dom in (ToneDomain.WORD_CULMINATIVE, ToneDomain.WORD_MELODY):
+        cfg_s3 = SimulationConfig(
+            seed=7,
+            lexicon=LexiconConfig(
+                num_core_concepts=30,
+                latent_pool_multiplier=1,
+                initial_derivation_rate=0.25,
+                initial_colexification_rate=0.0,
+            ),
+            prosody_tone=ProsodyToneConfig(
+                initial_tonal=True,
+                initial_tone_count=2,
+                affix_tone_policy=AffixTonePolicy.DEFAULT_LOW,
+            ),
+        )
+        inv_s3 = PhonemeInventory(
+            consonants=("p", "t", "k", "m", "n", "s", "l", "r"),
+            vowels=("a", "i", "u", "e", "o"),
+            is_tonal=True,
+            tone_categories=("H", "L"),
+            tone_realization_map={"H": "⁵", "L": "¹"},
+            tone_domain=dom,
+            affix_tone_policy=AffixTonePolicy.DEFAULT_LOW,
+        )
+        init_s3 = initialize_proto_lexicon(
+            cfg_s3,
+            priors,
+            inv_s3.consonants,
+            inv_s3.vowels,
+            np.random.default_rng(7),
+            root_variety_id="N00",
+            inventory=inv_s3,
+            syllabify_fn=syllabify_word,
+        )
+        derived_cids = [
+            cid
+            for cid, ent in init_s3.core_lexicon.items()
+            if any(
+                m.role in (MorphRole.PREFIX, MorphRole.SUFFIX)
+                for m in ent.citation_forms[0].morphs
+            )
+        ]
+        assert len(derived_cids) >= 1
+        if dom is ToneDomain.WORD_CULMINATIVE:
+            for cid, ent in init_s3.core_lexicon.items():
+                f0 = ent.citation_forms[0]
+                assert len(f0.tones) <= 1, (
+                    f"{cid} violated WORD_CULMINATIVE <=1 tone invariant: {f0.serialize_tokens()}"
+                )
+        else:
+            # WORD_MELODY: derived forms never append an extra derivational affix tone.
+            for ent in init_s3.core_lexicon.values():
+                f0 = ent.citation_forms[0]
+                assert not any(t.tone_id.endswith("_deriv") for t in f0.tones)
+
+    # --- B1a unit check: concept_rng_factory isolates Concept B from Concept A stem perturbation ---
+    seeds_b1a = SeedHierarchy(909)
+    morph_cfg = MorphologyConfig(
+        profile=MorphologyProfile.FUSIONAL,
+        num_inflectional_classes=2,
+        class_migration_rate_per_ky=0.5,
+    )
+    tpl_set = build_paradigm_templates(
+        morph_cfg,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        np.random.default_rng(11),
+        priors=priors,
+    )
+    init_b1a = initialize_proto_lexicon(
+        SimulationConfig(seed=11, lexicon=LexiconConfig(num_core_concepts=12, latent_pool_multiplier=1)),
+        priors,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        np.random.default_rng(11),
+        root_variety_id="N00",
+        syllabify_fn=syllabify_word,
+    )
+    core_a, _, tpl_set = initialize_paradigms(
+        init_b1a,
+        morph_cfg,
+        SAMPLE_CONSONANTS,
+        SAMPLE_VOWELS,
+        np.random.default_rng(12),
+        priors=priors,
+        syllabify_fn=syllabify_word,
+    )
+    profs_b1a = init_b1a.concept_profiles_by_id()
+    # Perturb ONE noun's first non-citation cell to create stem allomorphy on Concept A only.
+    noun_cids = sorted(
+        c for c, e in core_a.items() if e.pos is PartOfSpeech.NOUN and e.paradigm is not None and len(e.paradigm.cells) >= 2
+    )
+    assert len(noun_cids) >= 2
+    target_a = noun_cids[0]
+    core_b = dict(core_a)
+    ent_a = core_b[target_a]
+    assert ent_a.paradigm is not None
+    mut_cells = []
+    for c_idx, cell in enumerate(ent_a.paradigm.cells):
+        if c_idx == 1:
+            new_sl = tuple(
+                s.model_copy(update={"symbol": "b" if s.symbol == "p" else ("p" if i == 0 else s.symbol)})
+                for i, s in enumerate(cell.form.slots)
+            )
+            mut_cells.append(cell.model_copy(update={"form": cell.form.model_copy(update={"slots": new_sl})}))
+        else:
+            mut_cells.append(cell)
+    core_b[target_a] = ent_a.model_copy(
+        update={"paradigm": ent_a.paradigm.model_copy(update={"cells": tuple(mut_cells)})}
+    )
+
+    factory = lambda op_tag, cid: seeds_b1a.derive("morphology", "N00->N01", "lvl_0", op_tag, cid)
+    res_a = apply_analogical_leveling(
+        core_a,
+        profs_b1a,
+        branch_id="N00->N01",
+        step_order=1,
+        time_from_root_ky=1.0,
+        rng=seeds_b1a.branch_generator("morphology", "N00->N01", subkey="lvl_0"),
+        leveling_rate_per_ky=0.5,
+        dt_effective_ky=1.0,
+        templates=tpl_set,
+        class_migration_rate_per_ky=0.6,
+        class_contagion_strength=0.0,
+        syllabify_fn=syllabify_word,
+        concept_rng_factory=factory,
+    )
+    res_b = apply_analogical_leveling(
+        core_b,
+        profs_b1a,
+        branch_id="N00->N01",
+        step_order=1,
+        time_from_root_ky=1.0,
+        rng=seeds_b1a.branch_generator("morphology", "N00->N01", subkey="lvl_0"),
+        leveling_rate_per_ky=0.5,
+        dt_effective_ky=1.0,
+        templates=tpl_set,
+        class_migration_rate_per_ky=0.6,
+        class_contagion_strength=0.0,
+        syllabify_fn=syllabify_word,
+        concept_rng_factory=factory,
+    )
+    for other_cid in sorted(core_a):
+        if other_cid == target_a:
+            continue
+        assert res_a.lexemes[other_cid].citation_forms[0].serialize_tokens() == (
+            res_b.lexemes[other_cid].citation_forms[0].serialize_tokens()
+        )
+        par_a = res_a.lexemes[other_cid].paradigm
+        par_b = res_b.lexemes[other_cid].paradigm
+        assert (par_a.class_id if par_a else None) == (par_b.class_id if par_b else None)
+
+    # --- M8: apply_reduplication & apply_boundary_fusion forward grammar when syllabify_fn=None ---
+    strict_cv = SyllabificationGrammar(max_onset=2, max_coda=0, sonority_sequencing=False)
+    form_m8 = syllabify_word(
+        WordForm(
+            form_id="F_M8_BASE",
+            variety_id="N01",
+            concept_id="CONCEPT_001",
+            cell_id="citation",
+            slots=(
+                SegSlot(slot_id="S0", symbol="p", morph_id="M0", origin_etymon_id="E0"),
+                SegSlot(slot_id="S1", symbol="a", morph_id="M0", origin_etymon_id="E0"),
+                SegSlot(slot_id="S2", symbol="t", morph_id="M1", origin_etymon_id="E1"),
+                SegSlot(slot_id="S3", symbol="r", morph_id="M1", origin_etymon_id="E1"),
+                SegSlot(slot_id="S4", symbol="a", morph_id="M1", origin_etymon_id="E1"),
+            ),
+            boundaries=(
+                BoundarySlot(
+                    boundary_id="B0",
+                    symbol="-",
+                    after_slot_index=1,
+                    left_morph_id="M0",
+                    right_morph_id="M1",
+                ),
+            ),
+            morphs=(
+                Morph(morph_id="M0", etymon_id="E0", role=MorphRole.ROOT),
+                Morph(morph_id="M1", etymon_id="E1", role=MorphRole.SUFFIX),
+            ),
+            etymon_id="E0",
+        ),
+        grammar=strict_cv,
+    )
+    lex_m8 = {"CONCEPT_001": LexemeEntry(concept_id="CONCEPT_001", pos=PartOfSpeech.NOUN, citation_forms=(form_m8,))}
+    res_fus = apply_boundary_fusion(
+        lex_m8,
+        branch_id="N00->N01",
+        step_order=1,
+        time_from_root_ky=1.0,
+        rng=np.random.default_rng(1),
+        fusion_probability=1.0,
+        target_concept_ids=("CONCEPT_001",),
+        syllabify_fn=None,
+        grammar=strict_cv,
+    )
+    fused_f = res_fus.lexemes["CONCEPT_001"].citation_forms[0]
+    assert all(len(syl.coda_slot_ids) == 0 for syl in fused_f.syllables)
+
+    res_red = apply_reduplication(
+        lex_m8,
+        branch_id="N00->N01",
+        step_order=2,
+        time_from_root_ky=1.2,
+        rng=np.random.default_rng(2),
+        mode="partial_cv",
+        target_concept_ids=("CONCEPT_001",),
+        syllabify_fn=None,
+        grammar=strict_cv,
+    )
+    redup_f = res_red.lexemes["CONCEPT_001"].citation_forms[0]
+    assert all(len(syl.coda_slot_ids) == 0 for syl in redup_f.syllables)
+
+
 
 

@@ -16,9 +16,10 @@ Models contemporaneous lineage-to-lineage borrowing and external substrate loans
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 import math
-from typing import Any, Final
+from typing import Any, Final, Literal
+import zlib
 
 import numpy as np
 from pydantic import Field
@@ -51,6 +52,10 @@ from conlang_cognate_generation.phonology.features import (
     validate_bipa_token,
 )
 from conlang_cognate_generation.phonology.prosody import chao_to_targets
+from conlang_cognate_generation.phonology.syllable import (
+    SyllabificationGrammar,
+    find_phonotactic_violations,
+)
 from conlang_cognate_generation.priors.loader import BundledPriors
 from conlang_cognate_generation.rng import SeedHierarchy
 from conlang_cognate_generation.schemas.common import (
@@ -90,6 +95,7 @@ _SUBSTRATE_EXTRA_CONSONANTS: Final[tuple[str, ...]] = (
     "f", "θ", "s", "ʃ", "x", "h", "ts", "tʃ", "l", "r", "w", "j",
 )
 _SUBSTRATE_EXTRA_VOWELS: Final[tuple[str, ...]] = ("a", "e", "i", "o", "u", "y", "ə", "ɛ", "ɔ")
+_EPENTHETIC_VOWEL_PREFERENCE: Final[tuple[str, ...]] = ("ə", "i", "u", "e", "a")
 
 
 class LoanCognacyMetadata(SynthPhyloModel):
@@ -111,6 +117,11 @@ class LoanCognacyMetadata(SynthPhyloModel):
     loan_cognacy_mode: LoanCognacyMode
     nativized_segment_count: int = Field(default=0, ge=0)
     mean_nativization_distance: float = Field(default=0.0, ge=0.0)
+    phonotactic_repairs: int = Field(default=0, ge=0)
+    repair_strategy: str = "none"
+    imported_marginal_segments: tuple[NonEmptyStr, ...] = ()
+    wanderwort_chain_id: NonEmptyStr | None = None
+    wanderwort_hop: int = Field(default=0, ge=0)
 
 
 class BorrowingResult(SynthPhyloModel):
@@ -120,6 +131,27 @@ class BorrowingResult(SynthPhyloModel):
     loan_records: tuple[LoanCognacyMetadata, ...] = ()
     edges: tuple[DerivationEdge, ...] = ()
     events: tuple[SimulationEventTruth, ...] = ()
+    relayed_lexicon_updates: dict[NonEmptyStr, dict[NonEmptyStr, LexemeEntry]] = Field(
+        default_factory=dict
+    )
+    relayed_loan_records: tuple[LoanCognacyMetadata, ...] = ()
+    relayed_edges: tuple[DerivationEdge, ...] = ()
+    relayed_events: tuple[SimulationEventTruth, ...] = ()
+
+    @property
+    def all_loan_records(self) -> tuple[LoanCognacyMetadata, ...]:
+        """Return primary recipient loans plus any multi-hop Wanderwort relay loans."""
+        return self.loan_records + self.relayed_loan_records
+
+    @property
+    def all_edges(self) -> tuple[DerivationEdge, ...]:
+        """Return primary recipient loan edges plus any multi-hop Wanderwort relay edges."""
+        return self.edges + self.relayed_edges
+
+    @property
+    def all_events(self) -> tuple[SimulationEventTruth, ...]:
+        """Return primary recipient loan events plus any multi-hop Wanderwort relay events."""
+        return self.events + self.relayed_events
 
 
 def sample_branch_borrowing_baseline(
@@ -159,6 +191,11 @@ def assign_loan_cognacy_metadata(
     is_external_substrate: bool = False,
     nativized_segment_count: int = 0,
     mean_nativization_distance: float = 0.0,
+    phonotactic_repairs: int = 0,
+    repair_strategy: str = "none",
+    imported_marginal_segments: Sequence[str] = (),
+    wanderwort_chain_id: str | None = None,
+    wanderwort_hop: int = 0,
 ) -> LoanCognacyMetadata:
     """Assign exported cognateset ID, cryptic flag, and doubt flag per ``LoanCognacyMode``."""
     age_frac = min(1.0, max(0.0, (float(total_depth_ky) - float(t_loan_ky)) / float(total_depth_ky)))
@@ -214,6 +251,11 @@ def assign_loan_cognacy_metadata(
         loan_cognacy_mode=mode,
         nativized_segment_count=nativized_segment_count,
         mean_nativization_distance=mean_nativization_distance,
+        phonotactic_repairs=int(phonotactic_repairs),
+        repair_strategy=str(repair_strategy),
+        imported_marginal_segments=tuple(imported_marginal_segments),
+        wanderwort_chain_id=wanderwort_chain_id,
+        wanderwort_hop=int(wanderwort_hop),
     )
 
 
@@ -242,6 +284,210 @@ def nativize_segment(
     pool = same_class if same_class else clean_inv
     mapped = nearest_bipa_segment(src_fv, candidates=pool)
     return mapped, float(feature_distance(canon_sym, mapped))
+
+
+def _default_branch_repair_preference(branch_id: str) -> Literal["epenthesis", "deletion"]:
+    """Deterministic per-branch repair preference: 75% epenthesis, 25% deletion."""
+    bucket = zlib.crc32(branch_id.encode("utf-8")) % 100
+    return "epenthesis" if bucket < 75 else "deletion"
+
+
+def _safe_prestige_at(geography: SimulatedGeography, branch_id: str, t_ky: float) -> float:
+    """Safely query ``geography.prestige_at(branch_id, t_ky)``, defaulting to ``0.0``."""
+    prestige_fn = getattr(geography, "prestige_at", None)
+    if prestige_fn is None:
+        return 0.0
+    try:
+        return float(prestige_fn(branch_id, t_ky))
+    except (KeyError, ValueError):
+        return 0.0
+
+
+def _pick_epenthetic_vowel(recipient_vowels: Sequence[str]) -> str:
+    """Pick default epenthetic vowel preferring ``(ə, i, u, e, a)`` from ``recipient_vowels``."""
+    clean_v = tuple(
+        dict.fromkeys(validate_bipa_token(v, allow_chao_tone=False) for v in recipient_vowels)
+    )
+    v_set = set(clean_v)
+    for pref in _EPENTHETIC_VOWEL_PREFERENCE:
+        if pref in v_set:
+            return pref
+    return clean_v[0] if clean_v else "a"
+
+
+def repair_borrowed_stem_phonotactics(
+    slots: Sequence[SegSlot],
+    boundaries: Sequence[BoundarySlot],
+    recipient_grammar: SyllabificationGrammar | None,
+    recipient_vowels: Sequence[str],
+    *,
+    form_id_fragment: str,
+    repair_mode: Literal["auto", "epenthesis", "deletion", "off"] = "auto",
+    repair_preference: Literal["epenthesis", "deletion"] = "epenthesis",
+    max_passes: int = 3,
+) -> tuple[tuple[SegSlot, ...], tuple[BoundarySlot, ...], int, str]:
+    """Repair illicit borrowed consonant clusters/codas against ``recipient_grammar``.
+
+    Loops up to ``max_passes`` (default ``3``) using ``find_phonotactic_violations``:
+    - Under ``"epenthesis"``, inserts a minimal recipient vowel (``ə > i > u > e > a``)
+      inheriting the adjacent borrowed slot's ``morph_id`` and ``origin_etymon_id`` so
+      ``compute_morpheme_slices()`` stays contiguous, shifting ``BoundarySlot`` indices cleanly.
+    - Under ``"deletion"``, deletes an offending peripheral consonant slot while keeping
+      ``>= 1`` slot in its owning ``morph_id`` and ``>= 1`` vowel in the stem (falling back
+      to 1 epenthetic vowel if deletion would empty a morph).
+    """
+    if repair_mode == "off" or recipient_grammar is None or not slots:
+        return tuple(slots), tuple(boundaries), 0, "none"
+
+    eff_mode: Literal["epenthesis", "deletion"] = (
+        repair_preference if repair_mode == "auto" else repair_mode
+    )
+    ep_vowel = _pick_epenthetic_vowel(recipient_vowels)
+    cur_slots = list(slots)
+    cur_bounds = list(sorted(boundaries, key=lambda b: b.after_slot_index))
+    ep_count = 0
+    ep_id_seq = 0
+    del_count = 0
+    existing_slot_ids = {s.slot_id for s in cur_slots}
+
+    def _insert_epenthetic(insert_idx: int) -> None:
+        nonlocal cur_bounds, ep_count, ep_id_seq
+        clamped_idx = max(0, min(len(cur_slots), insert_idx))
+        anchor = cur_slots[clamped_idx - 1] if clamped_idx > 0 else cur_slots[0]
+        while f"S_{form_id_fragment}_ep{ep_id_seq}" in existing_slot_ids:
+            ep_id_seq += 1
+        ep_slot_id = f"S_{form_id_fragment}_ep{ep_id_seq}"
+        existing_slot_ids.add(ep_slot_id)
+        ep_id_seq += 1
+        ep_slot = SegSlot(
+            slot_id=ep_slot_id,
+            symbol=ep_vowel,
+            morph_id=anchor.morph_id,
+            origin_etymon_id=anchor.origin_etymon_id,
+            is_borrowed=True,
+        )
+        cur_slots.insert(clamped_idx, ep_slot)
+        shifted: list[BoundarySlot] = []
+        for b in cur_bounds:
+            new_after = b.after_slot_index + 1 if b.after_slot_index >= clamped_idx - 1 else b.after_slot_index
+            if 0 <= new_after < len(cur_slots) - 1:
+                shifted.append(
+                    b.model_copy(
+                        update={
+                            "after_slot_index": new_after,
+                            "left_morph_id": cur_slots[new_after].morph_id,
+                            "right_morph_id": cur_slots[new_after + 1].morph_id,
+                        }
+                    )
+                )
+        cur_bounds = shifted
+        ep_count += 1
+
+    def _try_delete_slot(drop_idx: int) -> bool:
+        nonlocal cur_bounds, del_count
+        if len(cur_slots) < 2 or not (0 <= drop_idx < len(cur_slots)):
+            return False
+        target = cur_slots[drop_idx]
+        if get_feature_vector(target.symbol)["syllabic"] == "+":
+            return False
+        morph_slot_count = sum(1 for s in cur_slots if s.morph_id == target.morph_id)
+        if morph_slot_count < 2:
+            return False
+        remaining_vowels = sum(
+            1
+            for i, s in enumerate(cur_slots)
+            if i != drop_idx and get_feature_vector(s.symbol)["syllabic"] == "+"
+        )
+        if remaining_vowels < 1:
+            return False
+
+        cur_slots.pop(drop_idx)
+        rebuilt: list[BoundarySlot] = []
+        seen_pos: set[int] = set()
+        for b in cur_bounds:
+            if b.after_slot_index < drop_idx - 1:
+                new_after = b.after_slot_index
+            elif b.after_slot_index == drop_idx - 1:
+                new_after = drop_idx - 1
+            elif b.after_slot_index == drop_idx:
+                new_after = drop_idx - 1
+            else:
+                new_after = b.after_slot_index - 1
+
+            if 0 <= new_after < len(cur_slots) - 1 and new_after not in seen_pos:
+                left_mid = cur_slots[new_after].morph_id
+                right_mid = cur_slots[new_after + 1].morph_id
+                if left_mid != right_mid:
+                    seen_pos.add(new_after)
+                    rebuilt.append(
+                        b.model_copy(
+                            update={
+                                "after_slot_index": new_after,
+                                "left_morph_id": left_mid,
+                                "right_morph_id": right_mid,
+                            }
+                        )
+                    )
+        cur_bounds = rebuilt
+        del_count += 1
+        return True
+
+    def _epenthesis_index(kind: str, v_indices: tuple[int, ...]) -> int:
+        if kind == "onset_cluster":
+            return (v_indices[0] + 1) if len(v_indices) >= 2 else v_indices[0]
+        if kind == "medial_cluster":
+            if len(v_indices) >= 2:
+                split_off = max(
+                    1,
+                    min(
+                        len(v_indices) - 1,
+                        recipient_grammar.max_coda if recipient_grammar.max_coda > 0 else 1,
+                    ),
+                )
+                return v_indices[split_off]
+            return v_indices[0] + 1
+        # coda_cluster
+        if recipient_grammar.max_coda == 0:
+            return v_indices[-1] + 1
+        return v_indices[-1] if len(v_indices) >= 2 else (v_indices[-1] + 1)
+
+    for _ in range(max(0, int(max_passes))):
+        violations = find_phonotactic_violations(cur_slots, cur_bounds, recipient_grammar)
+        if not violations:
+            break
+        viol = violations[0]
+        kind = str(viol["kind"])
+        v_indices = tuple(int(i) for i in viol["slot_indices"])
+        if not v_indices:
+            break
+
+        if eff_mode == "deletion":
+            if kind == "onset_cluster":
+                cand_order = [v_indices[0]] + [i for i in reversed(v_indices[1:])]
+            elif kind == "coda_cluster":
+                cand_order = [v_indices[-1]] + list(v_indices[:-1])
+            else:
+                cand_order = list(v_indices)
+            deleted = False
+            for c_idx in cand_order:
+                if _try_delete_slot(c_idx):
+                    deleted = True
+                    break
+            if not deleted:
+                _insert_epenthetic(_epenthesis_index(kind, v_indices))
+        else:
+            _insert_epenthetic(_epenthesis_index(kind, v_indices))
+
+    total_repairs = ep_count + del_count
+    if total_repairs == 0:
+        strategy = "none"
+    elif ep_count > 0 and del_count == 0:
+        strategy = "epenthesis"
+    elif del_count > 0 and ep_count == 0:
+        strategy = "deletion"
+    else:
+        strategy = "mixed"
+    return tuple(cur_slots), tuple(cur_bounds), total_repairs, strategy
 
 
 def _nativize_tone_for_recipient(
@@ -611,6 +857,14 @@ def execute_borrowing_event(
     recipient_checked_tone_categories: Sequence[str] = (),
     keep_reduced_presyllables_toneless: bool = True,
     recipient_inventory: Any | None = None,
+    recipient_grammar: SyllabificationGrammar | None = None,
+    donor_prestige: float = 0.0,
+    recipient_prestige: float = 0.0,
+    contact_factor: float = 1.0,
+    repair_preference: Literal["epenthesis", "deletion"] = "epenthesis",
+    rng: np.random.Generator | None = None,
+    wanderwort_chain_id: str | None = None,
+    wanderwort_hop: int = 0,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> tuple[LexemeEntry, LoanCognacyMetadata, DerivationEdge, SimulationEventTruth]:
     """Copy a donor citation stem, nativize out-of-inventory segments, and re-inflect in recipient."""
@@ -656,22 +910,62 @@ def execute_borrowing_event(
         variety_id=recipient_variety_id,
         concept_id=concept_id,
     )
-    recipient_inv = tuple(dict.fromkeys(list(recipient_consonants) + list(recipient_vowels)))
+    recipient_inv = tuple(
+        dict.fromkeys(
+            validate_bipa_token(s, allow_chao_tone=False)
+            for s in list(recipient_consonants) + list(recipient_vowels)
+        )
+    )
+    recipient_inv_set = set(recipient_inv)
 
-    # Map segments & compute nativization statistics.
+    # Map segments with prestige-gated marginal loan phoneme retention (consistent per foreign segment type).
     mapped_symbols: list[str] = []
     nativized_count = 0
     distances: list[float] = []
+    imported_marginal_list: list[str] = []
+    foreign_decisions: dict[str, tuple[str, float, bool]] = {}
+
     for slot in donor_stem.slots:
         if borrowing_config.nativize_segments:
-            mapped, dist = nativize_segment(slot.symbol, recipient_inv)
-            if mapped != canonicalize_bipa_token(slot.symbol):
-                nativized_count += 1
-                distances.append(dist)
-            mapped_symbols.append(mapped)
+            canon_sym = canonicalize_bipa_token(slot.symbol)
+            if canon_sym in recipient_inv_set:
+                mapped_symbols.append(canon_sym)
+            else:
+                if canon_sym not in foreign_decisions:
+                    imported = False
+                    if (
+                        rng is not None
+                        and not donor_form.has_noise
+                        and float(borrowing_config.marginal_phoneme_import_prob) > 0.0
+                    ):
+                        prestige_diff = float(donor_prestige) - float(recipient_prestige)
+                        prestige_sig = 2.0 / (1.0 + math.exp(-prestige_diff))
+                        c_scale = min(1.5, max(0.25, float(contact_factor)))
+                        p_imp = min(
+                            0.75,
+                            float(borrowing_config.marginal_phoneme_import_prob)
+                            * prestige_sig
+                            * c_scale,
+                        )
+                        if float(rng.random()) < p_imp:
+                            imported = True
+                    if imported:
+                        foreign_decisions[canon_sym] = (canon_sym, 0.0, True)
+                    else:
+                        mapped_sym, dist = nativize_segment(canon_sym, recipient_inv)
+                        foreign_decisions[canon_sym] = (mapped_sym, dist, False)
+
+                mapped, dist, was_imported = foreign_decisions[canon_sym]
+                mapped_symbols.append(mapped)
+                if was_imported:
+                    imported_marginal_list.append(canon_sym)
+                elif mapped != canon_sym:
+                    nativized_count += 1
+                    distances.append(dist)
         else:
             mapped_symbols.append(slot.symbol)
 
+    imported_marginal_segments = tuple(dict.fromkeys(imported_marginal_list))
     mean_dist = float(sum(distances) / len(distances)) if distances else 0.0
     true_donor_etymon_id = donor_form.etymon_id
 
@@ -688,6 +982,9 @@ def execute_borrowing_event(
         is_external_substrate=is_external_substrate,
         nativized_segment_count=nativized_count,
         mean_nativization_distance=mean_dist,
+        imported_marginal_segments=imported_marginal_segments,
+        wanderwort_chain_id=wanderwort_chain_id,
+        wanderwort_hop=wanderwort_hop,
     )
 
     stem_fid = validate_safe_identifier(
@@ -793,13 +1090,41 @@ def execute_borrowing_event(
                     )
                 )
 
+    repaired_slots, repaired_boundaries, repairs_count, repair_strategy = (
+        repair_borrowed_stem_phonotactics(
+            new_slots,
+            new_boundaries,
+            recipient_grammar,
+            recipient_vowels,
+            form_id_fragment=safe_fid,
+            repair_mode=borrowing_config.phonotactic_repair_mode,
+            repair_preference=repair_preference,
+        )
+    )
+    surviving_slot_ids = {s.slot_id for s in repaired_slots}
+    donor_tone_by_new_slot = {
+        sid: tone for sid, tone in donor_tone_by_new_slot.items() if sid in surviving_slot_ids
+    }
+    surviving_syms = {canonicalize_bipa_token(s.symbol) for s in repaired_slots}
+    imported_marginal_segments = tuple(
+        s for s in imported_marginal_segments if s in surviving_syms
+    )
+    if repairs_count > 0 or imported_marginal_segments != metadata.imported_marginal_segments:
+        metadata = metadata.model_copy(
+            update={
+                "phonotactic_repairs": repairs_count,
+                "repair_strategy": repair_strategy,
+                "imported_marginal_segments": imported_marginal_segments,
+            }
+        )
+
     base_borrowed_stem = WordForm(
         form_id=stem_fid,
         variety_id=validate_safe_identifier(recipient_variety_id, field_name="variety_id"),
         concept_id=validate_safe_identifier(concept_id, field_name="concept_id"),
         cell_id="citation",
-        slots=tuple(new_slots),
-        boundaries=tuple(new_boundaries),
+        slots=repaired_slots,
+        boundaries=repaired_boundaries,
         morphs=tuple(new_morphs),
         tones=(),
         syllables=(),
@@ -847,6 +1172,17 @@ def execute_borrowing_event(
         }
     )
 
+    note_parts = [
+        f"loan:donor={donor_node_id}:mode={metadata.loan_cognacy_mode.value}:"
+        f"cryptic={metadata.is_cryptic}:nativized={nativized_count}"
+    ]
+    if repairs_count > 0:
+        note_parts.append(f"repaired={repairs_count}:{repair_strategy}")
+    if imported_marginal_segments:
+        note_parts.append(f"marginal={','.join(imported_marginal_segments)}")
+    if wanderwort_chain_id is not None:
+        note_parts.append(f"wanderwort={wanderwort_chain_id}:hop={int(wanderwort_hop)}")
+
     edge = DerivationEdge(
         edge_id=f"E_{safe_branch}_{step_order}_LOAN_{safe_cid}",
         branch_id=recipient_branch_id,
@@ -856,10 +1192,7 @@ def execute_borrowing_event(
         target_form_id=final_form.form_id,
         source_slot_ids=tuple(s.slot_id for s in donor_stem.slots),
         target_slot_ids=tuple(s.slot_id for s in final_form.slots if s.is_borrowed),
-        note=(
-            f"loan:donor={donor_node_id}:mode={metadata.loan_cognacy_mode.value}:"
-            f"cryptic={metadata.is_cryptic}:nativized={nativized_count}"
-        ),
+        note=":".join(note_parts),
     )
 
     event = SimulationEventTruth(
@@ -882,6 +1215,13 @@ def execute_borrowing_event(
             "exported_cognateset_id": metadata.exported_cognateset_id,
             "nativized_segment_count": nativized_count,
             "mean_nativization_distance": round(mean_dist, 6),
+            "phonotactic_repairs": repairs_count,
+            "repair_strategy": repair_strategy,
+            "imported_marginal_segments": (
+                ",".join(imported_marginal_segments) if imported_marginal_segments else None
+            ),
+            "wanderwort_chain_id": wanderwort_chain_id,
+            "wanderwort_hop": int(wanderwort_hop),
         },
     )
 
@@ -968,8 +1308,19 @@ def simulate_time_slice_borrowing(
     recipient_checked_tone_categories: Sequence[str] = (),
     keep_reduced_presyllables_toneless: bool = True,
     recipient_inventory: Any | None = None,
+    recipient_grammar: SyllabificationGrammar | None = None,
+    repair_preference: Literal["epenthesis", "deletion"] | None = None,
+    peer_consonants_by_branch: Mapping[str, Sequence[str]] | None = None,
+    peer_vowels_by_branch: Mapping[str, Sequence[str]] | None = None,
+    peer_grammars_by_branch: Mapping[str, SyllabificationGrammar | None] | None = None,
+    peer_paradigm_templates_by_branch: Mapping[str, ParadigmTemplateSet | None] | None = None,
+    peer_inventories_by_branch: Mapping[str, Any | None] | None = None,
+    peer_syllabify_fns_by_branch: Mapping[str, SyllabifyFn | None] | None = None,
+    peer_step_cursors: Mapping[str, int] | None = None,
     collapse_donor_morphs: bool = True,
     min_t_by_branch: Mapping[str, float] | None = None,
+    skip_concepts: Collection[str] | None = None,
+    borrowed_in_slice_by_branch: Mapping[str, Collection[str]] | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> BorrowingResult:
     """Simulate ``ContacTrees`` horizontal borrowing on ``recipient_branch_id`` across ``[t_start_ky, t_end_ky]``."""
@@ -1023,9 +1374,33 @@ def simulate_time_slice_borrowing(
     loan_records: list[LoanCognacyMetadata] = []
     edges: list[DerivationEdge] = []
     events: list[SimulationEventTruth] = []
+    relayed_lexicon_updates: dict[str, dict[str, LexemeEntry]] = {}
+    relayed_loan_records: list[LoanCognacyMetadata] = []
+    relayed_edges: list[DerivationEdge] = []
+    relayed_events: list[SimulationEventTruth] = []
+    live_min_t: dict[str, float] = (
+        {k: float(v) for k, v in min_t_by_branch.items()} if min_t_by_branch is not None else {}
+    )
+    live_peer_step: dict[str, int] = (
+        {k: int(v) for k, v in peer_step_cursors.items()} if peer_step_cursors is not None else {}
+    )
+    eff_repair_pref: Literal["epenthesis", "deletion"] = (
+        repair_preference
+        if repair_preference is not None
+        else _default_branch_repair_preference(recipient_branch_id)
+    )
+    recip_prestige = _safe_prestige_at(geography, recipient_branch_id, t_mid)
     step_cursor = step_order_start
+    skip_set = set(skip_concepts) if skip_concepts is not None else set()
+    borrowed_by_branch: dict[str, set[str]] = (
+        {b: set(cs) for b, cs in borrowed_in_slice_by_branch.items()}
+        if borrowed_in_slice_by_branch is not None
+        else {}
+    )
 
     for cid in ordered_cids:
+        if cid in skip_set:
+            continue
         b_concept = raw_b_by_cid[cid]
         if b_concept <= 0.0:
             continue
@@ -1060,17 +1435,16 @@ def simulate_time_slice_borrowing(
             donor_form = donor_lex[cid].citation_forms[0]
             donor_geo = geography.branch(donor_bid)
             donor_node_id = donor_geo.child_id
+            donor_prestige = _safe_prestige_at(geography, donor_bid, t_mid)
             is_ext = False
             base_lo_t = max(float(t_start_ky), float(branch_geo.t_start_ky), float(donor_geo.t_start_ky))
             rec_floor = (
-                float(min_t_by_branch[recipient_branch_id]) + 1e-6
-                if (min_t_by_branch is not None and recipient_branch_id in min_t_by_branch)
+                float(live_min_t[recipient_branch_id]) + 1e-6
+                if recipient_branch_id in live_min_t
                 else 0.0
             )
             donor_floor = (
-                float(min_t_by_branch[donor_bid]) + 1e-6
-                if (min_t_by_branch is not None and donor_bid in min_t_by_branch)
-                else 0.0
+                float(live_min_t[donor_bid]) + 1e-6 if donor_bid in live_min_t else 0.0
             )
             lo_t = max(base_lo_t, rec_floor, donor_floor)
             hi_t = min(float(t_end_ky), float(branch_geo.t_end_ky), float(donor_geo.t_end_ky))
@@ -1083,6 +1457,7 @@ def simulate_time_slice_borrowing(
         else:
             donor_bid = None
             donor_node_id = EXTERNAL_SUBSTRATE_NODE_ID
+            donor_prestige = 0.0
             donor_form = _build_external_substrate_form(
                 concept_id=cid,
                 step_order=step_cursor,
@@ -1095,8 +1470,8 @@ def simulate_time_slice_borrowing(
             is_ext = True
             base_lo_t = max(float(t_start_ky), float(branch_geo.t_start_ky))
             rec_floor = (
-                float(min_t_by_branch[recipient_branch_id]) + 1e-6
-                if (min_t_by_branch is not None and recipient_branch_id in min_t_by_branch)
+                float(live_min_t[recipient_branch_id]) + 1e-6
+                if recipient_branch_id in live_min_t
                 else 0.0
             )
             lo_t = max(base_lo_t, rec_floor)
@@ -1107,6 +1482,11 @@ def simulate_time_slice_borrowing(
                 t_loan = hi_t
             else:
                 t_loan = t_mid
+
+        # Fixed-draw CRN child generators so donor segment composition or noise never shifts
+        # slice-level RNG draws for subsequent concepts (B1b).
+        loan_rng = np.random.default_rng(int(rng.integers(0, 2**63 - 1)))
+        relay_rng = np.random.default_rng(int(rng.integers(0, 2**63 - 1)))
 
         new_entry, meta, edge, event = execute_borrowing_event(
             concept_id=cid,
@@ -1132,9 +1512,196 @@ def simulate_time_slice_borrowing(
             recipient_checked_tone_categories=recipient_checked_tone_categories,
             keep_reduced_presyllables_toneless=keep_reduced_presyllables_toneless,
             recipient_inventory=recipient_inventory,
+            recipient_grammar=recipient_grammar,
+            donor_prestige=donor_prestige,
+            recipient_prestige=recip_prestige,
+            contact_factor=c_factor,
+            repair_preference=eff_repair_pref,
+            rng=loan_rng,
             syllabify_fn=syllabify_fn,
         )
         updated_lexicon[cid] = new_entry
+        borrowed_by_branch.setdefault(recipient_branch_id, set()).add(cid)
+        live_min_t[recipient_branch_id] = max(live_min_t.get(recipient_branch_id, 0.0), float(t_loan))
+        if donor_bid is not None:
+            live_min_t[donor_bid] = max(live_min_t.get(donor_bid, 0.0), float(t_loan))
+
+        # Multi-hop Wanderwoerter relay cascade (up to 2 hops on borrowable internal loans).
+        if (
+            not is_ext
+            and donor_bid is not None
+            and b_concept >= 0.30
+            and float(borrowing_config.wanderwort_relay_prob) > 0.0
+        ):
+            visited_branches: set[str] = {donor_bid, recipient_branch_id}
+            curr_donor_bid = recipient_branch_id
+            curr_donor_node_id = recipient_variety_id
+            curr_donor_entry = new_entry
+            curr_t = float(t_loan)
+            chain_id = f"WW_{sanitize_id_fragment(meta.loan_event_id)}"
+            hops_fired = 0
+
+            for hop in (1, 2):
+                p_relay = min(
+                    0.65,
+                    float(borrowing_config.wanderwort_relay_prob) * (0.5 + float(b_concept)),
+                )
+                if float(relay_rng.random()) >= p_relay:
+                    break
+
+                curr_geo = geography.branch(curr_donor_bid)
+                relay_cands: list[tuple[str, float, float, float, Any]] = []
+                for next_recip in sorted(active_ids):
+                    if next_recip in visited_branches:
+                        continue
+                    if cid in borrowed_by_branch.get(next_recip, ()):
+                        continue
+                    if next_recip not in contemporaneous_lexicons:
+                        continue
+                    if cid not in contemporaneous_lexicons[next_recip]:
+                        continue
+                    w_next = float(
+                        geography.donor_contact_weights(next_recip, curr_t).get(curr_donor_bid, 0.0)
+                    )
+                    if w_next <= 0.0:
+                        continue
+                    next_geo = geography.branch(next_recip)
+                    lo_next = max(
+                        curr_t + 1e-4,
+                        float(t_start_ky),
+                        float(next_geo.t_start_ky),
+                        float(live_min_t[next_recip]) + 1e-6 if next_recip in live_min_t else 0.0,
+                        float(live_min_t[curr_donor_bid]) + 1e-6
+                        if curr_donor_bid in live_min_t
+                        else 0.0,
+                    )
+                    hi_next = min(
+                        float(t_end_ky), float(next_geo.t_end_ky), float(curr_geo.t_end_ky)
+                    )
+                    if lo_next > hi_next - 1e-5:
+                        continue
+                    relay_cands.append((next_recip, w_next, lo_next, hi_next, next_geo))
+
+                if not relay_cands:
+                    break
+
+                w_arr = np.asarray([c[1] for c in relay_cands], dtype=np.float64)
+                w_arr /= float(np.sum(w_arr))
+                chosen_next, _, lo_next, hi_next, next_geo = relay_cands[
+                    int(relay_rng.choice(len(relay_cands), p=w_arr))
+                ]
+                t_next = lo_next + float(relay_rng.random()) * max(0.0, hi_next - lo_next)
+
+                next_inv = (
+                    peer_inventories_by_branch.get(chosen_next)
+                    if peer_inventories_by_branch is not None
+                    else None
+                )
+                next_cons = (
+                    peer_consonants_by_branch[chosen_next]
+                    if (
+                        peer_consonants_by_branch is not None
+                        and chosen_next in peer_consonants_by_branch
+                    )
+                    else (
+                        getattr(next_inv, "consonants", recipient_consonants)
+                        if next_inv is not None
+                        else recipient_consonants
+                    )
+                )
+                next_vows = (
+                    peer_vowels_by_branch[chosen_next]
+                    if (peer_vowels_by_branch is not None and chosen_next in peer_vowels_by_branch)
+                    else (
+                        getattr(next_inv, "vowels", recipient_vowels)
+                        if next_inv is not None
+                        else recipient_vowels
+                    )
+                )
+                next_gram = (
+                    peer_grammars_by_branch.get(chosen_next)
+                    if peer_grammars_by_branch is not None
+                    else recipient_grammar
+                )
+                next_tmpls = (
+                    peer_paradigm_templates_by_branch.get(chosen_next)
+                    if peer_paradigm_templates_by_branch is not None
+                    else None
+                )
+                next_syl = (
+                    peer_syllabify_fns_by_branch.get(chosen_next)
+                    if peer_syllabify_fns_by_branch is not None
+                    else syllabify_fn
+                )
+                next_entry_before = relayed_lexicon_updates.get(chosen_next, {}).get(
+                    cid, contemporaneous_lexicons[chosen_next][cid]
+                )
+                next_step = live_peer_step.get(
+                    chosen_next, max(step_cursor + 1, step_order_start + 1000)
+                )
+                live_peer_step[chosen_next] = next_step + 1
+                hop_rng = np.random.default_rng(int(relay_rng.integers(0, 2**63 - 1)))
+
+                relay_entry, relay_meta, relay_edge, relay_event = execute_borrowing_event(
+                    concept_id=cid,
+                    donor_form=curr_donor_entry.citation_forms[0],
+                    recipient_entry=next_entry_before,
+                    recipient_variety_id=next_geo.child_id,
+                    recipient_branch_id=chosen_next,
+                    donor_branch_id=curr_donor_bid,
+                    donor_node_id=curr_donor_node_id,
+                    recipient_consonants=next_cons,
+                    recipient_vowels=next_vows,
+                    t_loan_ky=t_next,
+                    total_depth_ky=total_depth,
+                    step_order=next_step,
+                    borrowing_config=borrowing_config,
+                    is_external_substrate=False,
+                    collapse_donor_morphs=collapse_donor_morphs,
+                    recipient_paradigm_templates=next_tmpls,
+                    keep_reduced_presyllables_toneless=keep_reduced_presyllables_toneless,
+                    recipient_inventory=next_inv,
+                    recipient_grammar=next_gram,
+                    donor_prestige=_safe_prestige_at(geography, curr_donor_bid, t_next),
+                    recipient_prestige=_safe_prestige_at(geography, chosen_next, t_next),
+                    contact_factor=geography.normalized_contact_factor(chosen_next, t_next),
+                    repair_preference=_default_branch_repair_preference(chosen_next),
+                    rng=hop_rng,
+                    wanderwort_chain_id=chain_id,
+                    wanderwort_hop=hop,
+                    syllabify_fn=next_syl,
+                )
+
+                relayed_lexicon_updates.setdefault(chosen_next, {})[cid] = relay_entry
+                borrowed_by_branch.setdefault(chosen_next, set()).add(cid)
+                relayed_loan_records.append(relay_meta)
+                relayed_edges.append(relay_edge)
+                relayed_events.append(relay_event)
+
+                live_min_t[chosen_next] = max(live_min_t.get(chosen_next, 0.0), float(t_next))
+                live_min_t[curr_donor_bid] = max(live_min_t.get(curr_donor_bid, 0.0), float(t_next))
+                visited_branches.add(chosen_next)
+                curr_donor_bid = chosen_next
+                curr_donor_node_id = next_geo.child_id
+                curr_donor_entry = relay_entry
+                curr_t = float(t_next)
+                hops_fired += 1
+
+            if hops_fired > 0:
+                meta = meta.model_copy(
+                    update={"wanderwort_chain_id": chain_id, "wanderwort_hop": 0}
+                )
+                edge_note = (
+                    f"{edge.note}:wanderwort={chain_id}:hop=0"
+                    if edge.note
+                    else f"wanderwort={chain_id}:hop=0"
+                )
+                edge = edge.model_copy(update={"note": edge_note})
+                updated_details = dict(event.details)
+                updated_details["wanderwort_chain_id"] = chain_id
+                updated_details["wanderwort_hop"] = 0
+                event = event.model_copy(update={"details": updated_details})
+
         loan_records.append(meta)
         edges.append(edge)
         events.append(event)
@@ -1145,6 +1712,10 @@ def simulate_time_slice_borrowing(
         loan_records=tuple(loan_records),
         edges=tuple(edges),
         events=tuple(events),
+        relayed_lexicon_updates=relayed_lexicon_updates,
+        relayed_loan_records=tuple(relayed_loan_records),
+        relayed_edges=tuple(relayed_edges),
+        relayed_events=tuple(relayed_events),
     )
 
 
@@ -1156,6 +1727,7 @@ __all__ = [
     "compute_expected_borrowing_rates_per_ky",
     "execute_borrowing_event",
     "nativize_segment",
+    "repair_borrowed_stem_phonotactics",
     "sample_branch_borrowing_baseline",
     "simulate_time_slice_borrowing",
 ]

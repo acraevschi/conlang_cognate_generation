@@ -30,6 +30,10 @@ from conlang_cognate_generation.phonology.features import (
     validate_bipa_token,
 )
 from conlang_cognate_generation.phonology.prosody import chao_to_targets
+from conlang_cognate_generation.phonology.syllable import (
+    SyllabificationGrammar,
+    is_skeleton_licit_for_grammar,
+)
 from conlang_cognate_generation.priors.loader import (
     BundledPriors,
     ConceptPriorEntry,
@@ -38,6 +42,7 @@ from conlang_cognate_generation.priors.loader import (
 )
 from conlang_cognate_generation.schemas.common import (
     AffixTonePolicy,
+    MorphologyProfile,
     NonEmptyStr,
     PartOfSpeech,
     PosFloat,
@@ -54,6 +59,7 @@ from conlang_cognate_generation.schemas.config import (
     SimulationConfig,
 )
 from conlang_cognate_generation.schemas.word_state import (
+    BoundarySlot,
     LexemeEntry,
     Morph,
     MorphRole,
@@ -280,21 +286,54 @@ def sample_cv_skeleton(
     *,
     min_length: int = 2,
     max_length: int = 8,
+    grammar: SyllabificationGrammar | None = None,
 ) -> str:
-    """Sample a CV morpheme template containing at least one vowel nucleus."""
+    """Sample a CV morpheme template containing at least one vowel nucleus.
+
+    When ``grammar`` is provided, restricts candidate templates to skeletons
+    satisfying ``is_skeleton_licit_for_grammar(skel, grammar)`` (falling back to
+    ``"CV"`` / ``"CVCV"`` if all templates are filtered out).
+    """
     if phonotactic is None or not phonotactic.morpheme_cv_templates:
-        fallback = ("CV", "CVCV", "CVC", "CVCVC", "VCV")
-        weights = np.array([0.28, 0.28, 0.22, 0.14, 0.08], dtype=np.float64)
-        idx = int(rng.choice(len(fallback), p=weights))
-        return fallback[idx]
+        fallback_pairs: tuple[tuple[str, float], ...] = (
+            ("CV", 0.28),
+            ("CVCV", 0.28),
+            ("CVC", 0.22),
+            ("CVCVC", 0.14),
+            ("VCV", 0.08),
+        )
+        if grammar is not None:
+            filtered = tuple(
+                (skel, w)
+                for skel, w in fallback_pairs
+                if is_skeleton_licit_for_grammar(skel, grammar)
+            )
+            if not filtered:
+                filtered = (("CV", 1.0),) if max_length < 4 else (("CV", 0.50), ("CVCV", 0.50))
+        else:
+            filtered = fallback_pairs
+        weights = np.array([w for _, w in filtered], dtype=np.float64)
+        weights /= float(np.sum(weights))
+        idx = int(rng.choice(len(filtered), p=weights))
+        return filtered[idx][0]
 
     eligible = [
         t
         for t in phonotactic.morpheme_cv_templates
-        if "V" in t.skeleton and min_length <= len(t.skeleton) <= max_length
+        if "V" in t.skeleton
+        and min_length <= len(t.skeleton) <= max_length
+        and (grammar is None or is_skeleton_licit_for_grammar(t.skeleton, grammar))
     ]
     if not eligible:
-        eligible = [t for t in phonotactic.morpheme_cv_templates if "V" in t.skeleton]
+        eligible = [
+            t
+            for t in phonotactic.morpheme_cv_templates
+            if "V" in t.skeleton
+            and (grammar is None or is_skeleton_licit_for_grammar(t.skeleton, grammar))
+        ]
+    if not eligible:
+        open_fallback = ("CV",) if max_length < 4 else ("CV", "CVCV")
+        return open_fallback[int(rng.integers(0, len(open_fallback)))]
     probs = np.array([float(t.prob) for t in eligible], dtype=np.float64)
     probs = probs / float(np.sum(probs))
     idx = int(rng.choice(len(eligible), p=probs))
@@ -1067,6 +1106,7 @@ def generate_unique_root_form(
     inventory: Any | None = None,
     min_skeleton_length: int = 2,
     max_skeleton_length: int = 8,
+    grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
     max_attempts: int = 96,
 ) -> WordForm:
@@ -1080,6 +1120,7 @@ def generate_unique_root_form(
                 rng,
                 min_length=min_skeleton_length,
                 max_length=max_skeleton_length,
+                grammar=grammar,
             )
         elif attempt < 72:
             skeleton = sample_cv_skeleton(
@@ -1087,6 +1128,7 @@ def generate_unique_root_form(
                 rng,
                 min_length=max(4, min_skeleton_length),
                 max_length=max(8, max_skeleton_length),
+                grammar=grammar,
             )
         else:
             # Progressive length escalation guarantees termination even on tiny inventories.
@@ -1261,6 +1303,450 @@ def ensure_inventory_coverage(
     return tuple(seeded)
 
 
+def _clics3_pair_weight(
+    prof_a: ConceptProfile,
+    prof_b: ConceptProfile,
+    concept_priors: ConceptPriors | None,
+) -> float:
+    """Return CLICS3 semantic-network weight (> 0 for same or adjacent clusters)."""
+    ca = int(prof_a.semantic_cluster_id)
+    cb = int(prof_b.semantic_cluster_id)
+    if ca < 0 or cb < 0:
+        return 0.0
+    if ca == cb:
+        return 6.0
+    if concept_priors is None:
+        return 0.0
+    a_key = str(ca)
+    b_key = str(cb)
+    adj_ab = float(concept_priors.cluster_adjacency.get(a_key, {}).get(b_key, 0.0))
+    adj_ba = float(concept_priors.cluster_adjacency.get(b_key, {}).get(a_key, 0.0))
+    adj = max(adj_ab, adj_ba)
+    return (1.0 + 12.0 * adj) if adj > 0.0 else 0.0
+
+
+def _can_safely_replace_form(
+    old_form: WordForm,
+    new_form: WordForm,
+    seg_counts: Counter[str],
+) -> bool:
+    """Return True iff replacing ``old_form`` with ``new_form`` keeps every segment attested (>= 1)."""
+    old_c = Counter(s.symbol for s in old_form.slots)
+    new_c = Counter(s.symbol for s in new_form.slots)
+    for sym, removed in old_c.items():
+        if seg_counts[sym] - removed + new_c.get(sym, 0) <= 0:
+            return False
+    return True
+
+
+def _clone_root_form_for_target(
+    base_form: WordForm,
+    *,
+    form_id: str,
+    variety_id: str,
+    concept_id: str,
+    syllabify_fn: SyllabifyFn | None = None,
+) -> WordForm:
+    """Clone ``base_form`` onto ``concept_id`` with distinct IDs while sharing ``etymon_id``."""
+    safe_fid = sanitize_id_fragment(form_id)
+    morph_map: dict[str, str] = {}
+    new_morphs: list[Morph] = []
+    for idx, m in enumerate(base_form.morphs):
+        nmid = f"M_{safe_fid}_{idx}"
+        morph_map[m.morph_id] = nmid
+        new_morphs.append(m.model_copy(update={"morph_id": nmid}))
+
+    slot_map: dict[str, str] = {}
+    new_slots: list[SegSlot] = []
+    for idx, s in enumerate(base_form.slots):
+        nsid = f"S_{safe_fid}_{idx}"
+        slot_map[s.slot_id] = nsid
+        new_slots.append(
+            s.model_copy(update={"slot_id": nsid, "morph_id": morph_map[s.morph_id]})
+        )
+
+    new_bounds = tuple(
+        BoundarySlot(
+            boundary_id=f"B_{safe_fid}_{idx}",
+            symbol=b.symbol,
+            after_slot_index=b.after_slot_index,
+            left_morph_id=new_slots[b.after_slot_index].morph_id,
+            right_morph_id=new_slots[b.after_slot_index + 1].morph_id,
+        )
+        for idx, b in enumerate(base_form.boundaries)
+        if 0 <= b.after_slot_index < len(new_slots) - 1
+    )
+
+    new_tones = tuple(
+        t.model_copy(
+            update={
+                "tone_id": f"T_{safe_fid}_{idx}",
+                "docked_nucleus_slot_id": (
+                    slot_map[t.docked_nucleus_slot_id]
+                    if t.docked_nucleus_slot_id is not None and t.docked_nucleus_slot_id in slot_map
+                    else None
+                ),
+            }
+        )
+        for idx, t in enumerate(base_form.tones)
+    )
+
+    cloned = WordForm(
+        form_id=validate_safe_identifier(form_id, field_name="form_id"),
+        variety_id=validate_safe_identifier(variety_id, field_name="variety_id"),
+        concept_id=validate_safe_identifier(concept_id, field_name="concept_id"),
+        cell_id=base_form.cell_id,
+        slots=tuple(new_slots),
+        boundaries=new_bounds,
+        morphs=tuple(new_morphs),
+        tones=new_tones,
+        syllables=(),
+        etymon_id=base_form.etymon_id,
+        is_loan=base_form.is_loan,
+        loan_event_id=base_form.loan_event_id,
+        has_noise=base_form.has_noise,
+    )
+    if syllabify_fn is not None:
+        cloned = syllabify_fn(cloned)
+    return cloned
+
+
+def _build_t0_derived_form(
+    base_form: WordForm,
+    *,
+    form_id: str,
+    variety_id: str,
+    target_concept_id: str,
+    affix_role: MorphRole,
+    affix_segments: Sequence[str],
+    tone_realization_map: Mapping[str, str],
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]],
+    tone_domain: ToneDomain,
+    affix_tone_policy: AffixTonePolicy,
+    checked_tone_categories: Sequence[str],
+    syllabify_fn: SyllabifyFn | None = None,
+) -> WordForm:
+    """Construct a ``t = 0`` derived stem sharing ``base_form``'s root ``etymon_id`` + ``-`` affix."""
+    cloned_base = _clone_root_form_for_target(
+        base_form,
+        form_id=form_id,
+        variety_id=variety_id,
+        concept_id=target_concept_id,
+        syllabify_fn=None,
+    )
+    safe_fid = sanitize_id_fragment(form_id)
+    safe_cid = sanitize_id_fragment(target_concept_id)
+    deriv_etymon_id = f"ETY_DERIV_ROOT_{safe_cid}"
+    deriv_mid = f"M_{safe_fid}_deriv"
+    deriv_morph = Morph(
+        morph_id=deriv_mid,
+        etymon_id=deriv_etymon_id,
+        role=affix_role,
+    )
+    deriv_slots = tuple(
+        SegSlot(
+            slot_id=f"S_{safe_fid}_d{idx}",
+            symbol=validate_bipa_token(sym, allow_chao_tone=False),
+            morph_id=deriv_mid,
+            origin_etymon_id=deriv_etymon_id,
+            is_borrowed=False,
+        )
+        for idx, sym in enumerate(affix_segments)
+    )
+
+    if affix_role is MorphRole.PREFIX:
+        all_morphs = (deriv_morph,) + cloned_base.morphs
+        all_slots = deriv_slots + cloned_base.slots
+        shift = len(deriv_slots)
+        all_boundaries = [
+            BoundarySlot(
+                boundary_id=f"B_{safe_fid}_deriv",
+                symbol="-",
+                after_slot_index=shift - 1,
+                left_morph_id=deriv_mid,
+                right_morph_id=cloned_base.slots[0].morph_id,
+            )
+        ]
+        for b in cloned_base.boundaries:
+            new_after = b.after_slot_index + shift
+            if 0 <= new_after < len(all_slots) - 1:
+                all_boundaries.append(
+                    b.model_copy(
+                        update={
+                            "after_slot_index": new_after,
+                            "left_morph_id": all_slots[new_after].morph_id,
+                            "right_morph_id": all_slots[new_after + 1].morph_id,
+                        }
+                    )
+                )
+    else:
+        all_morphs = cloned_base.morphs + (deriv_morph,)
+        all_slots = cloned_base.slots + deriv_slots
+        join_idx = len(cloned_base.slots) - 1
+        all_boundaries = list(cloned_base.boundaries)
+        all_boundaries.append(
+            BoundarySlot(
+                boundary_id=f"B_{safe_fid}_deriv",
+                symbol="-",
+                after_slot_index=join_idx,
+                left_morph_id=cloned_base.slots[-1].morph_id,
+                right_morph_id=deriv_mid,
+            )
+        )
+
+    all_tones: list[ToneAuto] = list(cloned_base.tones)
+    if (
+        tone_realization_map
+        and tone_domain
+        not in (ToneDomain.NONE, ToneDomain.WORD_CULMINATIVE, ToneDomain.WORD_MELODY)
+        and affix_tone_policy is not AffixTonePolicy.TONELESS
+    ):
+        deriv_vowel = next(
+            (s for s in deriv_slots if get_feature_vector(s.symbol)["syllabic"] == "+"),
+            None,
+        )
+        if deriv_vowel is not None:
+            all_cats = tuple(sorted(tone_realization_map))
+            checked_set = set(checked_tone_categories) & set(all_cats)
+            smooth_cats = tuple(c for c in all_cats if c not in checked_set) or all_cats
+            if affix_tone_policy is AffixTonePolicy.DEFAULT_LOW:
+                tgts, chao, cat = _resolve_single_level_tone(
+                    "L", smooth_cats, tone_realization_map, tone_targets_map
+                )
+            else:
+                # STEM_SPREAD / POLAR fallback: pick low/high relative to adjacent root tone
+                root_lvl: ToneLevelVal = "L"
+                if cloned_base.tones:
+                    edge_tone = (
+                        cloned_base.tones[0] if affix_role is MorphRole.PREFIX else cloned_base.tones[-1]
+                    )
+                    if edge_tone.targets:
+                        root_lvl = edge_tone.targets[0] if affix_role is MorphRole.PREFIX else edge_tone.targets[-1]
+                want_lvl: ToneLevelVal = (
+                    ("L" if root_lvl == "H" else "H")
+                    if affix_tone_policy is AffixTonePolicy.POLAR
+                    else root_lvl
+                )
+                tgts, chao, cat = _resolve_single_level_tone(
+                    want_lvl, smooth_cats, tone_realization_map, tone_targets_map
+                )
+            all_tones.append(
+                ToneAuto(
+                    tone_id=f"T_{safe_fid}_deriv",
+                    targets=tgts,
+                    docked_nucleus_slot_id=deriv_vowel.slot_id,
+                    surface_chao=chao,
+                    tone_category=cat,
+                )
+            )
+
+    derived = WordForm(
+        form_id=validate_safe_identifier(form_id, field_name="form_id"),
+        variety_id=validate_safe_identifier(variety_id, field_name="variety_id"),
+        concept_id=validate_safe_identifier(target_concept_id, field_name="concept_id"),
+        cell_id=cloned_base.cell_id,
+        slots=tuple(all_slots),
+        boundaries=tuple(sorted(all_boundaries, key=lambda b: b.after_slot_index)),
+        morphs=tuple(all_morphs),
+        tones=tuple(all_tones),
+        syllables=(),
+        etymon_id=cloned_base.etymon_id,
+        is_loan=False,
+        loan_event_id=None,
+        has_noise=False,
+    )
+    if syllabify_fn is not None:
+        derived = syllabify_fn(derived)
+    return derived
+
+
+def _apply_initial_clics3_links(
+    *,
+    config: SimulationConfig,
+    priors: BundledPriors,
+    core_profiles: Sequence[ConceptProfile],
+    core_lexicon: dict[str, LexemeEntry],
+    latent_pool: dict[str, LexemeEntry],
+    clean_c: Sequence[str],
+    clean_v: Sequence[str],
+    seen_surfaces: set[tuple[str, ...]],
+    root_variety_id: str,
+    tone_realization_map: Mapping[str, str],
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]],
+    tone_domain: ToneDomain,
+    affix_tone_policy: AffixTonePolicy,
+    checked_tone_categories: Sequence[str],
+    rng: np.random.Generator,
+    grammar: SyllabificationGrammar | None = None,
+    syllabify_fn: SyllabifyFn | None = None,
+) -> tuple[int, int]:
+    """Apply ``t = 0`` CLICS3 cross-concept derivation and colexification on ``core_lexicon``.
+
+    Strictly preserves 100% root-inventory segment attestation across ``core_lexicon ∪ latent_pool``,
+    guarantees 100% distinct surfaces for derived pairs, and skips ``-``-affix derivation on
+    ``MorphologyProfile.ISOLATING``.
+    """
+    is_isolating = config.morphology.profile is MorphologyProfile.ISOLATING
+    deriv_rate = 0.0 if is_isolating else float(config.lexicon.initial_derivation_rate)
+    colex_rate = float(config.lexicon.initial_colexification_rate)
+    if deriv_rate <= 0.0 and colex_rate <= 0.0:
+        return 0, 0
+
+    seg_counts: Counter[str] = Counter()
+    for lex in (core_lexicon, latent_pool):
+        for ent in lex.values():
+            for slot in ent.citation_forms[0].slots:
+                seg_counts[slot.symbol] += 1
+
+    prof_by_cid = {p.concept_id: p for p in core_profiles}
+    clustered_cids = [p.concept_id for p in core_profiles if p.semantic_cluster_id >= 0]
+    if len(clustered_cids) < 2:
+        return 0, 0
+
+    order_indices = rng.permutation(len(clustered_cids))
+    shuffled_cids = [clustered_cids[int(i)] for i in order_indices]
+    used_cids: set[str] = set()
+
+    # 1. t = 0 transparent derivation (100% distinct surfaces, shared root etymon_id).
+    deriv_done = 0
+    target_n_deriv = int(round(len(core_profiles) * deriv_rate)) if deriv_rate > 0.0 else 0
+    if target_n_deriv > 0:
+        raw_aff_skels = ("CV", "V", "VC")
+        if grammar is not None and grammar.max_coda == 0:
+            aff_skels: tuple[str, ...] = ("CV", "V")
+        elif grammar is not None:
+            aff_skels = tuple(
+                s for s in raw_aff_skels if is_skeleton_licit_for_grammar(s, grammar)
+            ) or ("CV", "V")
+        else:
+            aff_skels = raw_aff_skels
+
+        for target_cid in shuffled_cids:
+            if deriv_done >= target_n_deriv:
+                break
+            if target_cid in used_cids:
+                continue
+            t_prof = prof_by_cid[target_cid]
+            cand_bases: list[str] = []
+            cand_weights: list[float] = []
+            for base_cid in clustered_cids:
+                if base_cid == target_cid or base_cid in used_cids:
+                    continue
+                b_prof = prof_by_cid[base_cid]
+                cw = _clics3_pair_weight(t_prof, b_prof, priors.concept)
+                if cw > 0.0:
+                    pos_w = 2.0 if b_prof.pos is t_prof.pos else 1.0
+                    cand_bases.append(base_cid)
+                    cand_weights.append(pos_w * cw)
+            if not cand_bases:
+                continue
+
+            w_arr = np.asarray(cand_weights, dtype=np.float64)
+            w_arr /= float(np.sum(w_arr))
+            base_cid = cand_bases[int(rng.choice(len(cand_bases), p=w_arr))]
+            base_form = core_lexicon[base_cid].citation_forms[0]
+            old_entry = core_lexicon[target_cid]
+            old_form = old_entry.citation_forms[0]
+            old_surface = old_form.serialize_tokens()
+
+            aff_role = MorphRole.SUFFIX if float(rng.random()) < 0.75 else MorphRole.PREFIX
+            placed_form: WordForm | None = None
+            for _ in range(16):
+                skel = aff_skels[int(rng.integers(0, len(aff_skels)))]
+                segs = generate_phonotactic_segments(
+                    skel,
+                    clean_c,
+                    clean_v,
+                    rng,
+                    phonotactic=priors.phonotactic,
+                )
+                cand_form = _build_t0_derived_form(
+                    base_form,
+                    form_id=old_form.form_id,
+                    variety_id=root_variety_id,
+                    target_concept_id=target_cid,
+                    affix_role=aff_role,
+                    affix_segments=segs,
+                    tone_realization_map=tone_realization_map,
+                    tone_targets_map=tone_targets_map,
+                    tone_domain=tone_domain,
+                    affix_tone_policy=affix_tone_policy,
+                    checked_tone_categories=checked_tone_categories,
+                    syllabify_fn=syllabify_fn,
+                )
+                new_surface = cand_form.serialize_tokens()
+                if new_surface in seen_surfaces:
+                    continue
+                if not _can_safely_replace_form(old_form, cand_form, seg_counts):
+                    continue
+                placed_form = cand_form
+                break
+
+            if placed_form is not None:
+                seen_surfaces.discard(old_surface)
+                seen_surfaces.add(placed_form.serialize_tokens())
+                seg_counts.subtract(Counter(s.symbol for s in old_form.slots))
+                seg_counts.update(Counter(s.symbol for s in placed_form.slots))
+                core_lexicon[target_cid] = old_entry.model_copy(
+                    update={"citation_forms": (placed_form,) + old_entry.citation_forms[1:]}
+                )
+                used_cids.add(base_cid)
+                used_cids.add(target_cid)
+                deriv_done += 1
+
+    # 2. t = 0 synchronic colexification (disjoint from derived pairs, preserves 100% coverage).
+    colex_done = 0
+    target_n_colex = int(round(len(core_profiles) * colex_rate)) if colex_rate > 0.0 else 0
+    if target_n_colex > 0:
+        for target_cid in shuffled_cids:
+            if colex_done >= target_n_colex:
+                break
+            if target_cid in used_cids:
+                continue
+            t_prof = prof_by_cid[target_cid]
+            cand_bases = []
+            cand_weights = []
+            for base_cid in clustered_cids:
+                if base_cid == target_cid or base_cid in used_cids:
+                    continue
+                b_prof = prof_by_cid[base_cid]
+                cw = _clics3_pair_weight(t_prof, b_prof, priors.concept)
+                if cw > 0.0:
+                    pos_w = 2.5 if b_prof.pos is t_prof.pos else 1.0
+                    cand_bases.append(base_cid)
+                    cand_weights.append(pos_w * cw)
+            if not cand_bases:
+                continue
+
+            w_arr = np.asarray(cand_weights, dtype=np.float64)
+            w_arr /= float(np.sum(w_arr))
+            base_cid = cand_bases[int(rng.choice(len(cand_bases), p=w_arr))]
+            base_form = core_lexicon[base_cid].citation_forms[0]
+            old_entry = core_lexicon[target_cid]
+            old_form = old_entry.citation_forms[0]
+            cloned_form = _clone_root_form_for_target(
+                base_form,
+                form_id=old_form.form_id,
+                variety_id=root_variety_id,
+                concept_id=target_cid,
+                syllabify_fn=syllabify_fn,
+            )
+            if not _can_safely_replace_form(old_form, cloned_form, seg_counts):
+                continue
+
+            seen_surfaces.discard(old_form.serialize_tokens())
+            seg_counts.subtract(Counter(s.symbol for s in old_form.slots))
+            seg_counts.update(Counter(s.symbol for s in cloned_form.slots))
+            core_lexicon[target_cid] = old_entry.model_copy(
+                update={"citation_forms": (cloned_form,) + old_entry.citation_forms[1:]}
+            )
+            used_cids.add(base_cid)
+            used_cids.add(target_cid)
+            colex_done += 1
+
+    return deriv_done, colex_done
+
+
 def initialize_proto_lexicon(
     config: SimulationConfig,
     priors: BundledPriors,
@@ -1270,13 +1756,15 @@ def initialize_proto_lexicon(
     *,
     root_variety_id: str = "N00",
     inventory: Any | None = None,
+    grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> InitializedProtoLexicon:
     """Initialize the root proto-lexicon (``N_core`` + ``latent_pool_multiplier * N_core``).
 
-    Enforces strict surface non-homophony and 100% root-inventory attestation across
-    ``core_lexicon ∪ latent_pool`` at ``t = 0``, initializes domain-aware tones, and
-    stores debug glosses separately (populated only when ``debug_glosses=True``).
+    Enforces strict surface non-homophony (except intentional ``t = 0`` colexified pairs
+    when ``initial_colexification_rate > 0``) and 100% root-inventory attestation across
+    ``core_lexicon ∪ latent_pool`` at ``t = 0``, initializes domain-aware tones, respects
+    optional root ``SyllabificationGrammar``, and stores debug glosses separately.
     """
     validate_safe_identifier(root_variety_id, field_name="root_variety_id")
     clean_c, clean_v = _split_and_validate_inventory(consonants, vowels)
@@ -1323,6 +1811,7 @@ def initialize_proto_lexicon(
             tone_domain=tone_domain,
             checked_tone_categories=checked_tone_categories,
             keep_reduced_presyllables_toneless=keep_reduced,
+            grammar=grammar,
             syllabify_fn=syllabify_fn,
         )
         core_lexicon[prof.concept_id] = LexemeEntry(
@@ -1351,6 +1840,7 @@ def initialize_proto_lexicon(
             tone_domain=tone_domain,
             checked_tone_categories=checked_tone_categories,
             keep_reduced_presyllables_toneless=keep_reduced,
+            grammar=grammar,
             syllabify_fn=syllabify_fn,
         )
         latent_pool[prof.concept_id] = LexemeEntry(
@@ -1368,6 +1858,27 @@ def initialize_proto_lexicon(
         clean_c,
         clean_v,
         seen_surfaces,
+        syllabify_fn=syllabify_fn,
+    )
+
+    # Apply optional t = 0 CLICS3 cross-concept derivation and colexification links.
+    _apply_initial_clics3_links(
+        config=config,
+        priors=priors,
+        core_profiles=core_profiles,
+        core_lexicon=core_lexicon,
+        latent_pool=latent_pool,
+        clean_c=clean_c,
+        clean_v=clean_v,
+        seen_surfaces=seen_surfaces,
+        root_variety_id=root_variety_id,
+        tone_realization_map=tone_realization_map,
+        tone_targets_map=tone_targets_map,
+        tone_domain=tone_domain,
+        affix_tone_policy=affix_tone_policy,
+        checked_tone_categories=checked_tone_categories,
+        rng=rng,
+        grammar=grammar,
         syllabify_fn=syllabify_fn,
     )
 
