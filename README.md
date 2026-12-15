@@ -149,10 +149,24 @@ synthphylo inspect \
   ./out/SYNTH_GOLDEN_001 ./out/SYNTH_OPEN_001 \
   --output ./out/family_inspector.html \
   --export-json ./out/family_inspector.json \
+  --walkthrough-href ./index.html \
   --title "SynthPhylo Family Explorer"
 ```
 
-Pass `--antigravity-ui` when generating an HTML artifact for Antigravity's native themed side pane. You can also load any `--export-json` file directly inside the HTML explorer via the **Load JSON** button.
+Pass `--antigravity-ui` when generating an HTML artifact for Antigravity's native themed side pane, or `--walkthrough-href <url>` to render a top breadcrumb back to the visual walkthrough hub. You can also load any `--export-json` file directly inside the HTML explorer via the **Load JSON** button.
+
+### 7. Interactive Visual Walkthrough Hub (`synthphylo walkthrough`)
+
+Build the unified 2-part mobile- and desktop-ready visual walkthrough (**Part I:** Unsupervised comparative reconstruction via a tool-augmented LLM harness; **Part II:** De-contaminated root-to-tip language-family simulation in `SynthPhylo v0.4`), complete with interactive inline micro-sandboxes, a zero-dependency scannable projector QR code modal, and a direct bridge to the Family Inspector:
+
+```bash
+synthphylo walkthrough \
+  --output ./out/index.html \
+  --inspector-href inspector.html \
+  --public-url https://acraevschi.github.io/conlang_cognate_generation/
+```
+
+Pass `--no-inspector-link` / `--antigravity-ui` for standalone single-file embeds, or `--default-part part-2` to open directly on the `SynthPhylo v0.4` pipeline walkthrough.
 
 ---
 

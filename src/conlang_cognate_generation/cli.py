@@ -18,6 +18,9 @@ Subcommands
 - ``synthphylo inspect``: Build a self-contained interactive HTML explorer (and
   optional JSON payload) for inspecting one or more SynthPhylo bundles
   language-family by language-family.
+- ``synthphylo walkthrough``: Build the unified interactive 2-part visual walkthrough
+  (Part I: Unsupervised LLM Harness; Part II: SynthPhylo v0.4 Pipeline) with an
+  embedded projector QR code dialog and optional link to the Family Inspector.
 """
 
 from __future__ import annotations
@@ -448,6 +451,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         payload,
         title=args.title,
         antigravity_ui=bool(args.antigravity_ui),
+        walkthrough_href=args.walkthrough_href,
     )
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -479,6 +483,43 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         print(
             f"Wrote interactive inspector ({len(family_ids)} families: {', '.join(family_ids)}) "
             f"-> {out_path} ({out_path.stat().st_size:,} bytes)"
+        )
+    return 0
+
+
+def _cmd_walkthrough(args: argparse.Namespace) -> int:
+    from conlang_cognate_generation.viz import (
+        get_part1_chapters,
+        get_part2_chapters,
+        write_walkthrough_html,
+    )
+
+    inspector_href: str | None = None if args.no_inspector_link else (args.inspector_href or None)
+    out_path = write_walkthrough_html(
+        args.output,
+        title=args.title,
+        public_url=args.public_url,
+        inspector_href=inspector_href,
+        default_part=args.default_part,
+        antigravity_ui=bool(args.antigravity_ui),
+    )
+    summary = {
+        "command": "walkthrough",
+        "output_html": str(out_path),
+        "html_bytes": out_path.stat().st_size,
+        "public_url": args.public_url,
+        "inspector_href": inspector_href,
+        "default_part": args.default_part,
+        "antigravity_ui": bool(args.antigravity_ui),
+        "part1_chapters": len(get_part1_chapters()),
+        "part2_chapters": len(get_part2_chapters()),
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    else:
+        print(
+            f"Wrote interactive walkthrough (Part I: {summary['part1_chapters']} chapters, "
+            f"Part II: {summary['part2_chapters']} chapters) -> {out_path} ({summary['html_bytes']:,} bytes)"
         )
     return 0
 
@@ -782,8 +823,59 @@ def build_parser() -> argparse.ArgumentParser:
         default="SynthPhylo Language Family Inspector",
         help="Document title for the HTML inspector.",
     )
+    p_insp.add_argument(
+        "--walkthrough-href",
+        default=None,
+        help="Optional back-link URL to the unified visual walkthrough page (e.g. './').",
+    )
     p_insp.add_argument("--json", action="store_true", default=False, help="Emit JSON summary.")
     p_insp.set_defaults(func=_cmd_inspect)
+
+    # 7. walkthrough
+    p_wt = subparsers.add_parser(
+        "walkthrough",
+        help="Build the unified 2-part interactive visual walkthrough (LLM Harness + SynthPhylo v0.4).",
+    )
+    p_wt.add_argument(
+        "--output",
+        required=True,
+        help="Output HTML file path for the unified visual walkthrough.",
+    )
+    p_wt.add_argument(
+        "--public-url",
+        default="https://acraevschi.github.io/conlang_cognate_generation/",
+        help="Public HTTPS URL encoded into the scannable projector QR code modal.",
+    )
+    p_wt.add_argument(
+        "--inspector-href",
+        default="inspector.html",
+        help="Relative or absolute link to the 8-Family Inspector (default: inspector.html).",
+    )
+    p_wt.add_argument(
+        "--no-inspector-link",
+        action="store_true",
+        default=False,
+        help="Omit the external Family Inspector link (for standalone single-file embeds).",
+    )
+    p_wt.add_argument(
+        "--default-part",
+        choices=["part-1", "part-2"],
+        default="part-1",
+        help="Default walkthrough tab shown when no URL hash is supplied (default: part-1).",
+    )
+    p_wt.add_argument(
+        "--antigravity-ui",
+        action="store_true",
+        default=False,
+        help="Render strictly for Antigravity UI side-pane (zero standalone theme fallback injection).",
+    )
+    p_wt.add_argument(
+        "--title",
+        default="Comparative Reconstruction & SynthPhylo v0.4 — Interactive Visual Walkthrough",
+        help="Document title for the unified walkthrough page.",
+    )
+    p_wt.add_argument("--json", action="store_true", default=False, help="Emit JSON summary.")
+    p_wt.set_defaults(func=_cmd_walkthrough)
 
     return parser
 

@@ -3568,6 +3568,7 @@ def render_family_inspector_html(
     *,
     title: str = "SynthPhylo Language Family Inspector",
     antigravity_ui: bool = False,
+    walkthrough_href: str | None = None,
 ) -> str:
     """Render a self-contained interactive HTML explorer for one or more SynthPhylo families.
 
@@ -3581,11 +3582,24 @@ def render_family_inspector_html(
         When ``True``, omits standalone browser CSS-variable fallback injection so the
         artifact relies 100% on Antigravity's injected semantic tokens (with zero ``:root``
         blocks and zero ``var(--vscode-*)`` / ``var(--app-*)`` references in both modes).
+    walkthrough_href:
+        Optional URL back to the unified Part I & Part II Visual Walkthrough hub.
     """
     normalized = _normalize_payload(payload)
     embedded_data_tag = _serialize_embedded_payload(normalized)
     safe_title = html.escape(title, quote=True)
     fallback_tag = "" if antigravity_ui else f"<script>{_STANDALONE_THEME_FALLBACK_JS}</script>"
+    walkthrough_banner = ""
+    if walkthrough_href:
+        safe_wt = html.escape(walkthrough_href, quote=True)
+        walkthrough_banner = (
+            '    <nav aria-label="Walkthrough navigation" class="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-[var(--card)] border border-[var(--border)] text-xs">\n'
+            f'      <a href="{safe_wt}" class="inline-flex items-center gap-1.5 font-semibold text-[var(--link)] hover:underline">'
+            '<span aria-hidden="true">←</span> Visual Walkthrough: Part I (LLM Harness) &amp; Part II (SynthPhylo v0.4)'
+            "</a>\n"
+            '      <span class="text-[var(--muted-foreground)] hidden sm:inline">Part III · Live 8-Family Data Explorer</span>\n'
+            "    </nav>\n"
+        )
 
     return (
         "<!DOCTYPE html>\n"
@@ -3600,6 +3614,7 @@ def render_family_inspector_html(
         "</head>\n"
         '<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">\n'
         '  <div id="sp-shell" class="w-full max-w-[1920px] mx-auto px-4 xl:px-6 py-3 space-y-3 min-w-0">\n'
+        f"{walkthrough_banner}"
         '    <header id="sp-header" class="space-y-1"></header>\n'
         '    <main id="sp-content" role="tabpanel" aria-labelledby="sp-tab-phylo" class="min-w-0">\n'
         '      <div class="p-4 text-xs text-[var(--muted-foreground)]">Loading SynthPhylo Language Family Inspector…</div>\n'
@@ -3619,10 +3634,16 @@ def write_family_inspector(
     title: str = "SynthPhylo Language Family Inspector",
     antigravity_ui: bool = False,
     export_json_path: Path | str | None = None,
+    walkthrough_href: str | None = None,
 ) -> Path:
     """Extract one or more bundles and write the interactive HTML explorer (and optional JSON)."""
     payload = extract_multi_family_payload(bundle_dirs)
-    html_str = render_family_inspector_html(payload, title=title, antigravity_ui=antigravity_ui)
+    html_str = render_family_inspector_html(
+        payload,
+        title=title,
+        antigravity_ui=antigravity_ui,
+        walkthrough_href=walkthrough_href,
+    )
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(html_str, encoding="utf-8")
