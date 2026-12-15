@@ -166,6 +166,25 @@ def test_walkthrough_substantive_content_anchors() -> None:
     # Coarse-pointer segment chips remain compact rather than inflating to 44x44 squares
     assert "button:not(.wt1-seg-btn)" in doc
 
+    # Visual-first density contract: >=25 inline SVGs, zero consecutive <p> siblings, <=55 words per <p> in Part I & II
+    svg_count = len(re.findall(r"<svg\b", doc))
+    assert svg_count >= 25, svg_count
+    assert not re.search(r"</p>\s*<p\b", doc)
+
+    from conlang_cognate_generation.viz.walkthrough_generator import render_part2_html
+    from conlang_cognate_generation.viz.walkthrough_harness import render_part1_html
+
+    for label, part_html in (("part1", render_part1_html()), ("part2", render_part2_html())):
+        paragraphs = [
+            re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", raw_p)).strip()
+            for raw_p in re.findall(r"<p\b[^>]*>([\s\S]*?)</p>", part_html)
+        ]
+        assert paragraphs, label
+        for p_text in paragraphs:
+            words = p_text.split()
+            assert len(words) <= 55, (label, len(words), p_text)
+
+
 
 
 def test_cli_walkthrough_and_inspector_backlink(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

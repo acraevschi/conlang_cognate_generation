@@ -65,13 +65,7 @@ _SHELL_CSS = r"""
 
   .wt-chapter,
   [data-wt-chapter] {
-    scroll-margin-top: calc(var(--wt-topbar-h, 11.75rem) + 0.75rem);
-  }
-  @media (min-width: 640px) {
-    .wt-chapter,
-    [data-wt-chapter] {
-      scroll-margin-top: calc(var(--wt-topbar-h, 7.25rem) + 0.75rem);
-    }
+    scroll-margin-top: calc(var(--wt-topbar-h, 6.75rem) + 0.65rem);
   }
 
   .wt-part-tabs {
@@ -194,6 +188,43 @@ _SHELL_CSS = r"""
     border-color: var(--primary);
   }
 
+  @media (max-width: 400px) {
+    .wt-part-tab {
+      padding: 0.35rem 0.52rem;
+      font-size: 0.75rem;
+    }
+    .wt-action-btn {
+      padding: 0.35rem 0.48rem;
+      font-size: 0.74rem;
+    }
+  }
+
+  /* Subtle horizontal scroll cue for wide diagrams on mobile/tablet */
+  .wt-scroll-cue-wrap {
+    position: relative;
+  }
+  .wt-swipe-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    margin-bottom: 0.35rem;
+    padding: 0.12rem 0.5rem;
+    border-radius: 9999px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--primary);
+    background: color-mix(in srgb, var(--primary) 12%, var(--card));
+    border: 1px solid color-mix(in srgb, var(--primary) 35%, var(--border));
+    transition: opacity 0.2s ease;
+  }
+  .wt-swipe-pill[data-scrolled="1"] {
+    opacity: 0.45;
+  }
+  @media (min-width: 768px) {
+    .wt-swipe-pill {
+      display: none;
+    }
+  }
   /* Scroll progress hairline (progressive enhancement, compositor-only transform) */
   .wt-scroll-progress {
     height: 2px;
@@ -208,7 +239,8 @@ _SHELL_CSS = r"""
         from { transform: scaleX(0); }
         to { transform: scaleX(1); }
       }
-      .wt-scroll-progress {
+      /* Scroll progress hairline (progressive enhancement, compositor-only transform) */
+  .wt-scroll-progress {
         animation: wt-grow-progress auto linear both;
         animation-timeline: scroll(root block);
       }
@@ -239,13 +271,13 @@ _SHELL_CSS = r"""
 
   @media (pointer: coarse) {
     .wt-part-tab,
-    .wt-action-btn,
-    .wt-chapter-pill {
-      min-height: 44px;
+    .wt-action-btn {
+      min-height: 40px;
     }
     .wt-chapter-pill {
-      padding-left: 0.75rem;
-      padding-right: 0.75rem;
+      min-height: 36px;
+      padding-left: 0.65rem;
+      padding-right: 0.65rem;
     }
   }
 """
@@ -307,7 +339,8 @@ _SHELL_JS_TEMPLATE = r"""
   function syncThemeButton() {
     if (!themeBtn) return;
     const mode = currentTheme();
-    const nextLabel = mode === 'dark' ? '☀ Light' : '☾ Dark';
+    const isNarrow = window.innerWidth < 640;
+    const nextLabel = mode === 'dark' ? (isNarrow ? '☀' : '☀ Light') : (isNarrow ? '☾' : '☾ Dark');
     themeBtn.textContent = nextLabel;
     themeBtn.setAttribute('aria-label', mode === 'dark' ? 'Switch to light theme' : 'Switch to dark theme');
   }
@@ -406,6 +439,7 @@ _SHELL_JS_TEMPLATE = r"""
           '</button>'
       )
       .join('');
+    chapterStrip.scrollLeft = 0;
 
     chapterStrip.querySelectorAll('[data-wt-target-chapter]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -430,6 +464,28 @@ _SHELL_JS_TEMPLATE = r"""
     observeActivePartChapters();
   }
 
+  function syncMobileSwipeCues() {
+    const scrollers = document.querySelectorAll('.wt1-svg-scroll, .wt2-svg-scroll, .wt1-table-wrap');
+    scrollers.forEach(box => {
+      if (box.offsetParent === null) return;
+      const needsScroll = box.scrollWidth > box.clientWidth + 10;
+      let pill = box.previousElementSibling;
+      const hasPill = pill && pill.classList && pill.classList.contains('wt-swipe-pill');
+      if (needsScroll && !hasPill) {
+        pill = document.createElement('div');
+        pill.className = 'wt-swipe-pill';
+        pill.setAttribute('aria-hidden', 'true');
+        pill.textContent = '↔ Swipe diagram';
+        box.parentNode.insertBefore(pill, box);
+        box.addEventListener('scroll', () => {
+          if (box.scrollLeft > 16) pill.setAttribute('data-scrolled', '1');
+        }, { passive: true });
+      } else if (!needsScroll && hasPill) {
+        pill.remove();
+      }
+    });
+  }
+
   function applyPartSelection(part, opts) {
     const options = opts || {};
     const normalized = part === 'part-2' ? 'part-2' : 'part-1';
@@ -448,6 +504,7 @@ _SHELL_JS_TEMPLATE = r"""
     if (panelPart2) panelPart2.hidden = isPart1;
 
     renderChapterPills();
+    requestAnimationFrame(syncMobileSwipeCues);
 
     if (options.updateHash && window.history && typeof window.history.replaceState === 'function') {
       window.history.replaceState(null, '', '#' + normalized);
@@ -596,6 +653,7 @@ _SHELL_JS_TEMPLATE = r"""
     }
   }
 
+  window.addEventListener('resize', () => requestAnimationFrame(syncMobileSwipeCues), { passive: true });
   window.addEventListener('hashchange', () => resolveHashState(window.location.hash, false));
   resolveHashState(window.location.hash, true);
 })();
@@ -658,7 +716,7 @@ def render_walkthrough_html(
         inspector_nav_html = (
             f'<a id="wt-inspector-link" href="{safe_insp}" class="wt-action-btn" '
             'title="Open the interactive 8-Family Language Data Explorer">'
-            '<span class="sm:hidden">3. Explorer <span aria-hidden="true">↗</span></span>'
+            '<span class="sm:hidden">Data <span aria-hidden="true">↗</span></span>'
             '<span class="hidden sm:inline">3. Live 8-Family Explorer <span aria-hidden="true">↗</span></span>'
             "</a>"
         )
@@ -666,7 +724,7 @@ def render_walkthrough_html(
     theme_btn_html = (
         ""
         if antigravity_ui
-        else '<button type="button" id="wt-theme-btn" class="wt-action-btn" aria-label="Toggle color theme">☾ Dark</button>'
+        else '<button type="button" id="wt-theme-btn" class="wt-action-btn" aria-label="Toggle color theme">☾</button>'
     )
 
     shell_js = (
@@ -707,20 +765,20 @@ def render_walkthrough_html(
         '<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">\n'
         '  <header id="wt-topbar" class="sticky top-0 z-30 border-b border-[var(--border)]">\n'
         '    <div class="max-w-6xl mx-auto">\n'
-        '      <div class="flex flex-wrap items-center justify-between gap-2 py-1.5">\n'
+        '      <div class="flex items-center justify-between gap-1.5 py-1">\n'
         '        <div class="wt-part-tabs" role="tablist" aria-label="Visual Walkthrough Parts">\n'
         f'          <button type="button" role="tab" id="wt-tab-part-1" aria-controls="wt-panel-part-1" aria-selected="{part1_selected}" data-wt-part-tab="part-1" class="wt-part-tab">'
-        '<span class="sm:hidden">1. LLM Harness</span>'
+        '<span class="sm:hidden">1. Harness</span>'
         '<span class="hidden sm:inline">Part I · Unsupervised LLM Harness</span>'
         "</button>\n"
         f'          <button type="button" role="tab" id="wt-tab-part-2" aria-controls="wt-panel-part-2" aria-selected="{part2_selected}" data-wt-part-tab="part-2" class="wt-part-tab">'
-        '<span class="sm:hidden">2. SynthPhylo</span>'
+        '<span class="sm:hidden">2. Conlangs</span>'
         '<span class="hidden sm:inline">Part II · SynthPhylo v0.4 Pipeline</span>'
         "</button>\n"
         "        </div>\n"
-        '        <div class="flex flex-wrap items-center gap-1.5">\n'
+        '        <div class="flex items-center gap-1 shrink-0">\n'
         f"          {inspector_nav_html}\n"
-        '          <button type="button" id="wt-qr-open-btn" data-wt-open-qr="true" class="wt-action-btn" aria-haspopup="dialog" title="Show scannable QR code for phones and laptops">'
+        '          <button type="button" id="wt-qr-open-btn" data-wt-open-qr="true" class="wt-action-btn" aria-haspopup="dialog" aria-label="Show scannable QR code" title="Show scannable QR code for phones and laptops">'
         '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">'
         '<rect x="1.5" y="1.5" width="5" height="5" rx="0.75" stroke="currentColor" stroke-width="1.5"/>'
         '<rect x="9.5" y="1.5" width="5" height="5" rx="0.75" stroke="currentColor" stroke-width="1.5"/>'
@@ -730,7 +788,7 @@ def render_walkthrough_html(
         '<rect x="3.25" y="11.25" width="1.5" height="1.5" fill="currentColor"/>'
         '<path d="M9.5 9.5h2v2h-2zM12.5 9.5h2v2h-2zM9.5 12.5h2v2h-2zM12.5 12.5h2v2h-2z" fill="currentColor"/>'
         "</svg>"
-        "<span>QR</span>"
+        '<span class="hidden min-[400px]:inline">QR</span>'
         "</button>\n"
         f"          {theme_btn_html}\n"
         "        </div>\n"
@@ -739,16 +797,10 @@ def render_walkthrough_html(
         "    </div>\n"
         '    <div class="wt-scroll-progress" aria-hidden="true"></div>\n'
         "  </header>\n"
-        '  <div id="wt-shell" class="max-w-6xl mx-auto pt-5 sm:pt-8 space-y-6 min-w-0">\n'
-        '    <section aria-label="Walkthrough overview" class="rounded-2xl border border-[var(--border)] bg-[var(--card)] p-4 sm:p-6 space-y-3">\n'
-        '      <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted-foreground)]">\n'
-        '        <span class="inline-flex items-center gap-1.5 font-mono uppercase tracking-wider text-[var(--primary)] font-semibold">Computational Historical Linguistics · Interactive Field Guide</span>\n'
-        '        <span>Phone &amp; Desktop · Tap diagrams to test mechanisms</span>\n'
-        "      </div>\n"
-        '      <h1 class="text-xl sm:text-3xl font-bold tracking-tight text-[var(--foreground)]">Unsupervised Comparative Reconstruction &amp; De-Contaminated Synthetic Phylogenies</h1>\n'
-        '      <p class="text-sm sm:text-base text-[var(--muted-foreground)] max-w-4xl leading-relaxed">'
-        "How can a language model reconstruct ancestral proto-languages <em>without</em> supervised proto-form training labels or word-by-word hallucination—and why must we evolve brand-new, typologically grounded language families from scratch to evaluate it honestly?"
-        "</p>\n"
+        '  <div id="wt-shell" class="max-w-6xl mx-auto pt-3 sm:pt-5 space-y-4 sm:space-y-6 min-w-0">\n'
+        '    <section aria-label="Walkthrough overview" class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 pb-2 border-b border-[var(--card-border)]">\n'
+        '      <h1 class="text-base sm:text-2xl font-bold tracking-tight text-[var(--foreground)]">Reconstructing Ancestors &amp; Evolving Synthetic Language Families</h1>\n'
+        '      <span class="text-xs text-[var(--muted-foreground)]">Visual Walkthrough · Tap diagrams to interact</span>\n'
         "    </section>\n"
         f'    <main id="wt-panel-part-1" role="tabpanel" aria-labelledby="wt-tab-part-1" class="min-w-0"{part1_hidden_attr}>\n'
         f"{part1_html}\n"
@@ -759,7 +811,7 @@ def render_walkthrough_html(
         '    <footer class="pt-6 pb-4 border-t border-[var(--card-border)] flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--muted-foreground)]">\n'
         "      <span>Comparative Reconstruction Workbench &amp; SynthPhylo v0.4 · Interactive Departmental Walkthrough</span>\n"
         '      <div class="flex flex-wrap items-center gap-3">\n'
-        '        <button type="button" data-wt-open-qr="true" class="underline hover:text-[var(--foreground)] cursor-pointer bg-transparent border-0 py-2 px-1 text-xs text-[var(--link)]">Share QR Code</button>\n'
+        '        <button type="button" data-wt-open-qr="true" class="wt-action-btn">Share QR Code</button>\n'
         + (
             f'        <a href="{html.escape(inspector_href, quote=True)}" class="underline text-[var(--link)]">8-Family Data Explorer ↗</a>\n'
             if inspector_href
