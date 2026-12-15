@@ -1,6 +1,6 @@
 """Part I walkthrough renderer: Reconstructing Unwritten Ancestors — The Unsupervised LLM Harness.
 
-Self-contained scrollytelling module for historical and quantitative linguists.
+Visual-first scrollytelling infographic for historical and quantitative linguists.
 Uses ONLY Python standard library modules (`html`, `json`) and semantic theme
 CSS custom properties inherited from `html_renderer.py`. Zero runtime coupling
 to `cognate_reconstruction`, `lingpy`, `scipy`, `matplotlib`, or `PIL`.
@@ -17,31 +17,31 @@ PART1_CHAPTERS: tuple[dict[str, str], ...] = (
         "id": "wt1-ch1",
         "number": "01",
         "short_label": "Comparative Method",
-        "title": "The Comparative Method: Why Regularity Beats Surface Similarity",
+        "title": "The Comparative Method: Regularity Beats Surface Similarity",
     },
     {
         "id": "wt1-ch2",
         "number": "02",
-        "short_label": "The Hard Problem",
-        "title": "Why Automating It Is Hard (And What Supervised Neural Models Achieved)",
+        "short_label": "Hard Problem & Seq2Seq",
+        "title": "Why Modeling It Is Hard & Supervised Neural Models",
     },
     {
         "id": "wt1-ch3",
         "number": "03",
         "short_label": "Supervised Catch-22",
-        "title": "The Supervised Catch-22: Accurate Where We Don't Need It",
+        "title": "The Supervised Catch-22: Circular When Solved",
     },
     {
         "id": "wt1-ch4",
         "number": "04",
         "short_label": "LLM + Harness",
-        "title": "The Unsupervised LLM + Deterministic Harness",
+        "title": "Unsupervised LLM + Deterministic Harness",
     },
     {
         "id": "wt1-ch5",
         "number": "05",
         "short_label": "Contamination Trap",
-        "title": "The Pretraining Contamination Trap (And Why We Needed SynthPhylo)",
+        "title": "The Pretraining Contamination Trap",
     },
 )
 
@@ -63,9 +63,10 @@ _POLY_MINI_ROWS: tuple[dict[str, Any], ...] = (
         "gloss": "HOUSE",
         "cog_id": "walworthpolynesian:342",
         "gold_ppn": "*f a l e",
+        "comp_tag": "✓ Regular vector",
         "majority_guess": "*f a l e",
         "majority_verdict": "ok_coincidental",
-        "majority_note": "3/4 daughters keep f and l, so majority agrees here by luck.",
+        "majority_tag": "✓ Luck (3/4 keep f, l)",
         "forms": {
             "Tongan": [
                 {"tok": "f", "corr": "f_initial"},
@@ -98,9 +99,10 @@ _POLY_MINI_ROWS: tuple[dict[str, Any], ...] = (
         "gloss": "FIRE",
         "cog_id": "walworthpolynesian:29",
         "gold_ppn": "*a f i",
+        "comp_tag": "✓ *f > h / _{i,o,u}",
         "majority_guess": "*a [f / h] i",
         "majority_verdict": "tie",
-        "majority_note": "2-vs-2 split (f, f, h, h): majority vote cannot separate *f from *h.",
+        "majority_tag": "⚠ 2-vs-2 split (f vs h)",
         "forms": {
             "Tongan": [
                 {"tok": "a", "corr": None},
@@ -129,9 +131,10 @@ _POLY_MINI_ROWS: tuple[dict[str, Any], ...] = (
         "gloss": "NOSE",
         "cog_id": "walworthpolynesian:55",
         "gold_ppn": "*i s u",
+        "comp_tag": "✓ (h,s,h,h) → *s",
         "majority_guess": "*i h u",
         "majority_verdict": "wrong",
-        "majority_note": "3 of 4 daughters (75%) innovated *s > h; naive majority picks *ihu and loses!",
+        "majority_tag": "✗ 3 h outvotes 1 s",
         "forms": {
             "Tongan": [
                 {"tok": "i", "corr": None},
@@ -160,9 +163,10 @@ _POLY_MINI_ROWS: tuple[dict[str, Any], ...] = (
         "gloss": "LOUSE",
         "cog_id": "walworthpolynesian:46",
         "gold_ppn": "*k u t u",
+        "comp_tag": "✓ Drag chain *k>ʔ, *t>k",
         "majority_guess": "*[k / ʔ] u t u",
         "majority_verdict": "tie",
-        "majority_note": "2-vs-2 tie on onset (k, ʔ, k, ʔ), plus Hawaiian shifted *t > k in slot 3!",
+        "majority_tag": "⚠ Tie + *t>k trap",
         "forms": {
             "Tongan": [
                 {"tok": "k", "corr": "k_glottal"},
@@ -195,9 +199,10 @@ _POLY_MINI_ROWS: tuple[dict[str, Any], ...] = (
         "gloss": "HEAR",
         "cog_id": "walworthpolynesian:90",
         "gold_ppn": "*r o ŋ o",
+        "comp_tag": "✓ Strip +; (n,l,r,l)→*r",
         "majority_guess": "*[fe/faʔa+] l o ŋ o",
         "majority_verdict": "wrong",
-        "majority_note": "Majority votes l (2/4) and chokes on misaligned causative prefixes fe+ / faʔa+ / hoʔo+.",
+        "majority_tag": "✗ Prefix + l/r collapse",
         "forms": {
             "Tongan": [
                 {"tok": "fe+", "corr": "prefix_seam", "is_prefix": True},
@@ -235,412 +240,328 @@ _POLY_CORRESPONDENCES: dict[str, dict[str, str]] = {
         "vector": "(h, s, h, h)",
         "proto": "*s",
         "label": "Merger Disambiguation (*s > h)",
-        "majority_trap": "Majority vote picks *h (3 vs. 1), yielding wrong *ihu for NOSE.",
-        "comparative_logic": (
-            "Although 3 of 4 languages have h, the correspondence vector (h, s, h, h) is distinct "
-            "from both (f, f, f, h) in HOUSE and (f, f, h, h) in FIRE. Typologically, debuccalization "
-            "*s > h occurs repeatedly across languages, whereas spontaneous s-fortition h > s in "
-            "a single daughter (Samoan) is rare."
-        ),
+        "trap_chip": "3 h vs 1 s → wrong *ihu",
+        "rule_chip": "Distinct from FIRE (f,f,h,h); *s > h beats h > s",
+        "caption": "Three sisters innovated *s > h while Samoan preserved s.",
     },
     "f_initial": {
         "vector": "(f, f, f, h)",
         "proto": "*f",
-        "label": "Labial Fricative Retention (*f > h in Hawaiian)",
-        "majority_trap": "Coincidentally gets *f right on HOUSE, but cannot link it to FIRE.",
-        "comparative_logic": (
-            "Tongan, Samoan, and Maori preserve f before low vowel a (fale), while Hawaiian "
-            "lenited *f > h unconditionally (hale). Compare directly with (f, f, h, h) in FIRE."
-        ),
+        "label": "Unconditional Lenition (*f > h in Hawaiian)",
+        "trap_chip": "Right by luck on HOUSE only",
+        "rule_chip": "Links directly to FIRE (f,f,h,h) under vowel conditioning",
+        "caption": "Tongan, Samoan, and Maori keep f; Hawaiian shifts *f > h.",
     },
     "f_before_i": {
         "vector": "(f, f, h, h)",
         "proto": "*f / _ {i, o, u}",
-        "label": "Conditioned Split in Maori (*f > h before i, o, u)",
-        "majority_trap": "2-vs-2 tie (f, f, h, h) leaves majority vote unable to decide.",
-        "comparative_logic": (
-            "Maori keeps f before a, e (fare, fetuː) and shifts *f > h before i, o, u (ahi, niho). "
-            "Both (f, f, f, h) and (f, f, h, h) belong to the same proto-phoneme *f once "
-            "complementary vowel conditioning is accounted for."
-        ),
+        "label": "Conditioned Split in Maori (*f > h / _{i,o,u})",
+        "trap_chip": "2-vs-2 tie leaves majority stuck",
+        "rule_chip": "Maori splits *f before {i,o,u}; merges with HOUSE as *f",
+        "caption": "Complementary vowel contexts unite HOUSE and FIRE into single *f.",
     },
     "k_glottal": {
         "vector": "(k, ʔ, k, ʔ)",
         "proto": "*k",
-        "label": "Velar Stop Debuccalization (*k > ʔ)",
-        "majority_trap": "Exact 2-vs-2 tie; majority vote flips a coin.",
-        "comparative_logic": (
-            "Samoan and Hawaiian regularly shift *k > ʔ (ʔutu, ʔuku). Because *k > ʔ is an "
-            "asymmetric lenition pathway (glottal stop rarely reconstructs back to velar k "
-            "independently in Tongan and Maori), the column resolves cleanly to *k."
-        ),
+        "label": "Velar Debuccalization (*k > ʔ)",
+        "trap_chip": "Exact 2-vs-2 coin flip",
+        "rule_chip": "Natural *k > ʔ lenition beats spontaneous ʔ > k",
+        "caption": "Samoan and Hawaiian independently weaken velar *k to glottal ʔ.",
     },
     "t_shift": {
         "vector": "(t, t, t, k)",
         "proto": "*t",
         "label": "Drag-Chain Shift (*t > k in Hawaiian)",
-        "majority_trap": "A naive segment matcher mistakes Hawaiian final k for *k.",
-        "comparative_logic": (
-            "After Hawaiian emptied its *k slot via *k > ʔ, *t shifted into k (ʔuku < *kutu). "
-            "Position-aligned correspondence vectors keep slot-3 (t, t, t, k) -> *t cleanly "
-            "separated from slot-1 (k, ʔ, k, ʔ) -> *k."
-        ),
+        "trap_chip": "Mistakes Hawaiian final k for *k",
+        "rule_chip": "Slot-3 (t,t,t,k) stays distinct from slot-1 (k,ʔ,k,ʔ)",
+        "caption": "After *k > ʔ emptied velar slot, Hawaiian shifted *t > k.",
     },
     "l_medial": {
         "vector": "(l, l, r, l)",
         "proto": "*l",
-        "label": "Lateral Liquid (*l > r in Maori)",
-        "majority_trap": "Cannot distinguish *l from *r in HEAR when looking word-by-word.",
-        "comparative_logic": (
-            "In HOUSE, Tongan, Samoan, and Hawaiian have l while Maori has r: vector (l, l, r, l) "
-            "maps to *l, contrasting directly with HEAR's onset vector (n, l, r, l) -> *r."
-        ),
+        "label": "Lateral Retention (*l > r in Maori)",
+        "trap_chip": "Cannot separate *l from *r",
+        "rule_chip": "Contrasts cleanly with HEAR onset vector (n,l,r,l) → *r",
+        "caption": "Only Maori taps *l > r; three sisters retain lateral l.",
     },
     "r_liquid": {
         "vector": "(n, l, r, l)",
         "proto": "*r",
-        "label": "Rhotic Merger (*r > l in Samoan/Hawaiian; n in Tongan)",
-        "majority_trap": "Majority votes *l (2 of 4), masking the *l vs. *r contrast.",
-        "comparative_logic": (
-            "Notice the clean contrast with HOUSE: Tongan n + Samoan l + Maori r + Hawaiian l "
-            "is a distinct vector from (l, l, r, l), recovering Proto-Polynesian *r (*roŋo) in "
-            "this dataset—which becomes our key diagnostic clue in Chapter 5."
-        ),
+        "label": "Rhotic Merger (*r > l / n)",
+        "trap_chip": "Majority votes *l (2/4)",
+        "rule_chip": "Tongan n + Samoan l + Maori r + Hawaiian l → *r",
+        "caption": "Separate column signature recovers *roŋo—an iconic clue for Scene 05.",
     },
     "ng_nasal": {
         "vector": "(ŋ, ŋ, ŋ, n)",
         "proto": "*ŋ",
-        "label": "Velar Nasal Fronting (*ŋ > n in Hawaiian)",
-        "majority_trap": "Consistent in HEAR, but splits across PERSON (taŋata / kanaka).",
-        "comparative_logic": (
-            "Tongan, Samoan, and Maori preserve velar nasal ŋ while Hawaiian systematically "
-            "fronts *ŋ > n across the lexicon (lono, kanaka)."
-        ),
+        "label": "Velar Nasal Fronting (*ŋ > n)",
+        "trap_chip": "Hawaiian n hides velar *ŋ",
+        "rule_chip": "3/4 retain velar ŋ while Hawaiian fronts *ŋ > n",
+        "caption": "Hawaiian shifts *ŋ > n everywhere (lono < *roŋo).",
     },
     "prefix_seam": {
         "vector": "(fe+, faʔa+, Ø, hoʔo+)",
-        "proto": "Ø (peripheral affix)",
-        "label": "Outer Causative Prefix Seam (+ Boundary)",
-        "majority_trap": "Unstripped prefixes shift alignment indices and pollute root reconstruction.",
-        "comparative_logic": (
-            "Only 3 of 4 languages carry the causative prefix before the stem in HEAR (Maori "
-            "retains simplex roŋo). Stripping material left of the + boundary aligns the shared "
-            "root (n/l/r, o, ŋ/n, o) identically across all 4 daughters."
-        ),
+        "proto": "Ø (affix)",
+        "label": "Causative Prefix Seam (+ Boundary)",
+        "trap_chip": "Affixes misalign stem columns",
+        "rule_chip": "Strip tokens left of + before aligning stem",
+        "caption": "Peeling uneven causative prefixes aligns all four stems cleanly.",
     },
 }
 
-# 4B. Harness tools data (exact repository names & verified payloads)
-_HARNESS_TOOLS: dict[str, dict[str, str]] = {
+# 4A/4B. Harness tools data (exact repository names & verified payloads)
+_HARNESS_TOOLS: dict[str, dict[str, Any]] = {
     "summarize_correspondences": {
+        "step": "01",
         "title": "summarize_correspondences",
-        "role": "Statistical Correspondence & Conditioning Screener",
-        "plain_english": (
-            "Tabulates every aligned segment vector across the active children, assigns deterministic "
-            "IDs (`csu-*` per word unit, `csp-*` across the whole lexicon), and runs two-sided Fisher "
-            "exact tests (alpha = 0.05) over single tokens and 19 built-in IPA natural classes to spot "
-            "statistically significant conditioned splits."
-        ),
-        "why_harness": (
-            "An LLM browsing raw wordlists easily misses subtle distributional splits or hallucinates "
-            "counts. Here, support counts and exact p-values are computed deterministically."
-        ),
-        "preview": (
-            '{\n'
-            '  "count_semantics": "independent-etyma-v1",\n'
-            '  "sets": [\n'
-            '    {"set_id": "csp-8a1f...", "segments": ["k", "tʃ", "k"], "etymon_count": 3, "right_ctx": ["i", "e"]},\n'
-            '    {"set_id": "csp-4b2c...", "segments": ["k", "k", "k"], "etymon_count": 2, "right_ctx": ["a", "u"]}\n'
-            '  ],\n'
-            '  "context_association_pairs": [\n'
-            '    {"left": "csp-8a1f...", "right": "csp-4b2c...", "side": "right", "context": "$FRONT_VOWEL", "fisher_exact_p": 0.0476}\n'
-            '  ]\n'
-            '}'
-        ),
+        "role": "Exact Conditioning Screener",
+        "in_label": "Aligned Daughter Columns",
+        "in_chips": ["(k, tʃ, k) × 3 / _{i,e}", "(k, k, k) × 2 / _{a,u}"],
+        "op_label": "Fisher Exact (α = 0.05) × 19 IPA Classes",
+        "out_label": "Verified IDs + Split Signal",
+        "out_chips": ["csp-8a1f vs csp-4b2c", "$FRONT_VOWEL", "p = 0.0476 ✓"],
+        "caption": "Computes deterministic support counts and exact p-values so splits never go missed.",
     },
     "get_alignments": {
+        "step": "02",
         "title": "get_alignments & segment_morphemes",
-        "role": "Multi-Way Alignment & Boundary Overlay Tools",
-        "plain_english": (
-            "Inspects exact column-by-column alignments across daughter forms (including top-1 or "
-            "child beam rank-k candidates) and lets the analyst create non-destructive morpheme-boundary "
-            "overlays (`seg-*`) or alignment overrides (`aln-*`) when an affix masks a stem."
-        ),
-        "why_harness": (
-            "Instead of silently dropping awkward prefixes or editing strings in prose, every split "
-            "or realignment is recorded as an immutable overlay ID attached to the session."
-        ),
-        "preview": (
-            '{\n'
-            '  "segmentation_overlay_id": "seg-91d4a...",\n'
-            '  "evidence_columns": [\n'
-            '    {"col": 0, "tokens": ["m", "Ø", "Ø"], "role": "prefix"},\n'
-            '    {"col": 1, "tokens": ["-", "Ø", "Ø"], "role": "boundary"},\n'
-            '    {"col": 2, "tokens": ["p", "f", "p"], "role": "root"},\n'
-            '    {"col": 3, "tokens": ["i", "i", "i"], "role": "root"}\n'
-            '  ]\n'
-            '}'
-        ),
+        "role": "Column & Morpheme Seam Overlay",
+        "in_label": "Mismatched Affix Word",
+        "in_chips": ["Lang A: m-piki", "Lang B: fitʃi", "Lang C: piki"],
+        "op_label": "Immutable seg-* / aln-* Overlay",
+        "out_label": "Aligned Root + Peripheral Seam",
+        "out_chips": ["[m][-] prefix (seg-91d4a)", "[p, f, p] root col", "[i, i, i]"],
+        "caption": "Inspects column alignments and isolates uneven affixes via auditable overlay handles.",
     },
     "polarize": {
+        "step": "03",
         "title": "polarize",
         "role": "Scoped Outgroup Witness Lookup",
-        "plain_english": (
-            "Given a candidate correspondence tuple like (h, s, h) inside an internal clade, looks up "
-            "homologous columns in available outgroups (such as Tongic or Samoan when reconstructing "
-            "Central-Eastern Polynesian) and reports observed vs. reconstructed witness frequencies."
-        ),
-        "why_harness": (
-            "The harness retrieves outgroup witnesses safely within the node's permitted tree scope "
-            "and explicitly refuses to auto-decide polarity—forcing the LLM to justify directionality."
-        ),
-        "preview": (
-            '{\n'
-            '  "child_ids": ["marquesic", "tahitic"],\n'
-            '  "correspondence": ["h", "h"],\n'
-            '  "columns_matched": 3,\n'
-            '  "candidates": [\n'
-            '    {"segment": "s", "observed_node_ids": ["Samoan", "EastFutuna"]},\n'
-            '    {"segment": "h", "observed_node_ids": ["Tongan", "EastUvea"]}\n'
-            '  ],\n'
-            '  "note": "Outgroup lookup only; polarity remains an explicit model judgment."\n'
-            '}'
-        ),
+        "in_label": "Ambiguous Internal Tuple",
+        "in_chips": ["marquesic + tahitic", "vector: (h, h)", "3 cols matched"],
+        "op_label": "Read Permitted Outgroups Only",
+        "out_label": "Witness Counts (No Auto-Vote)",
+        "out_chips": ["Samoan: s", "Tongan: h", "Model must justify polarity"],
+        "caption": "Fetches safe outgroup reflexes within tree scope without deciding directionality automatically.",
     },
     "test_proto_assembly": {
+        "step": "04",
         "title": "test_proto_assembly",
-        "role": "Dry-Run Neogrammarian Compiler & Guardrail Check",
-        "plain_english": (
-            "Compiles the LLM's proposed correspondence commitments and P2-Slim conditioned rules over "
-            "every aligned cognate set, checks the >5% unaccounted-column guard (`residue_policy='drop'`), "
-            "solves Strict Elsewhere precedence, and returns an immutable `hyp-*` snapshot handle."
-        ),
-        "why_harness": (
-            "Tests whether the proposed rule system actually reconstructs the lexicon without blowing "
-            "the 5% residue budget before anything can be committed."
-        ),
-        "preview": (
-            '{\n'
-            '  "hypothesis_id": "hyp-7f3a91c2...",\n'
-            '  "executable": true,\n'
-            '  "commit_ready": true,\n'
-            '  "unaccounted_column_rate": 0.0,\n'
-            '  "missing_commit_requirements": [],\n'
-            '  "sample_assembly": {\n'
-            '    "w02": [{"proto": "*k i m u", "log_score": 0.0, "prob": 1.0}],\n'
-            '    "w05": [\n'
-            '      {"proto": "*p i k i",   "log_score": -0.6931, "prob": 0.5},\n'
-            '      {"proto": "*m - p i k i", "log_score": -0.6931, "prob": 0.5}\n'
-            '    ]\n'
-            '  }\n'
-            '}'
-        ),
+        "role": "Dry-Run Compiler & >5% Residue Guard",
+        "in_label": "Proposed P2-Slim Rules",
+        "in_chips": ["csu-02 → *k / _{i,e}", "csu-03 → *k (Elsewhere)"],
+        "op_label": "Compile Lexicon + Check <= 5% Guard",
+        "out_label": "Immutable hyp-* Snapshot",
+        "out_chips": ["hyp-7f3a91c2", "Unaccounted: 0.0% ≤ 5%", "commit_ready: true ✓"],
+        "caption": "Compiles every cognate set dry-run and blocks >5% unaccounted columns before commit.",
     },
     "commit_reconstruction": {
+        "step": "05",
         "title": "commit_reconstruction",
         "role": "Verified Node Commit & Beam Seal",
-        "plain_english": (
-            "Accepts a verified `hyp-*` handle, checks cryptographic digest parity against the active "
-            "node's evidence revision, rejects commits if `commit_ready` is False, and seals the "
-            "normalized top-k proto-beam (`ln p <= 0`) to pass upward to the parent node."
-        ),
-        "why_harness": (
-            "Prevents hand-wavy final answers: no proto-form can enter the tree unless it compiled "
-            "cleanly from explicit, auditable rules."
-        ),
-        "preview": (
-            '{\n'
-            '  "status": "committed",\n'
-            '  "node_id": "internal_n1",\n'
-            '  "hypothesis_id": "hyp-7f3a91c2...",\n'
-            '  "beam_candidates_total": 6,\n'
-            '  "max_log_score": 0.0,\n'
-            '  "commit_ready": true\n'
-            '}'
-        ),
+        "in_label": "Verified hyp-* Digest",
+        "in_chips": ["hyp-7f3a91c2", "commit_ready == true"],
+        "op_label": "Digest Parity + LogSumExp Normalize",
+        "out_label": "Sealed Parent Beam (ln p ≤ 0)",
+        "out_chips": ["node: internal_n1", "6 beam cands", "max ln p = 0.0 ✓"],
+        "caption": "Rejects unverified guesses and seals normalized top-k candidate beams upward.",
     },
 }
 
-# 4C. Interactive Rule-Assembly Sandbox (5 blind items modeled on R04/R06 DSL)
-_ASSEMBLY_WORDS: tuple[dict[str, str], ...] = (
-    {"id": "w01", "gloss": "WATER", "lang_a": "p i k a", "lang_b": "f i k a", "lang_c": "p i k a", "true_proto": "*p i k a"},
-    {"id": "w02", "gloss": "ASH", "lang_a": "k i m u", "lang_b": "tʃ i m u", "lang_c": "k i m u", "true_proto": "*k i m u"},
-    {"id": "w03", "gloss": "LEAF", "lang_a": "k e l a", "lang_b": "tʃ e l a", "lang_c": "k e r a", "true_proto": "*k e l a"},
-    {"id": "w04", "gloss": "STONE", "lang_a": "k a p u", "lang_b": "k a f u", "lang_c": "k a p u", "true_proto": "*k a p u"},
-    {"id": "w05", "gloss": "HEAR", "lang_a": "m - p i k i", "lang_b": "f i tʃ i", "lang_c": "p i k i", "true_proto": "*p i k i"},
+# 4B. Interactive Rule-Assembly Sandbox (5 blind items modeled on R04/R06 DSL)
+_ASSEMBLY_WORDS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "w01",
+        "gloss": "WATER",
+        "lang_a": [{"t": "p"}, {"t": "i"}, {"t": "k", "k": "slot"}, {"t": "a", "k": "ctx_back"}],
+        "lang_b": [{"t": "f"}, {"t": "i"}, {"t": "k", "k": "slot"}, {"t": "a", "k": "ctx_back"}],
+        "lang_c": [{"t": "p"}, {"t": "i"}, {"t": "k", "k": "slot"}, {"t": "a", "k": "ctx_back"}],
+    },
+    {
+        "id": "w02",
+        "gloss": "ASH",
+        "lang_a": [{"t": "k", "k": "slot"}, {"t": "i", "k": "ctx_front"}, {"t": "m"}, {"t": "u"}],
+        "lang_b": [{"t": "tʃ", "k": "slot_shift"}, {"t": "i", "k": "ctx_front"}, {"t": "m"}, {"t": "u"}],
+        "lang_c": [{"t": "k", "k": "slot"}, {"t": "i", "k": "ctx_front"}, {"t": "m"}, {"t": "u"}],
+    },
+    {
+        "id": "w03",
+        "gloss": "LEAF",
+        "lang_a": [{"t": "k", "k": "slot"}, {"t": "e", "k": "ctx_front"}, {"t": "l"}, {"t": "a"}],
+        "lang_b": [{"t": "tʃ", "k": "slot_shift"}, {"t": "e", "k": "ctx_front"}, {"t": "l"}, {"t": "a"}],
+        "lang_c": [{"t": "k", "k": "slot"}, {"t": "e", "k": "ctx_front"}, {"t": "r"}, {"t": "a"}],
+    },
+    {
+        "id": "w04",
+        "gloss": "STONE",
+        "lang_a": [{"t": "k", "k": "slot"}, {"t": "a", "k": "ctx_back"}, {"t": "p"}, {"t": "u"}],
+        "lang_b": [{"t": "k", "k": "slot"}, {"t": "a", "k": "ctx_back"}, {"t": "f"}, {"t": "u"}],
+        "lang_c": [{"t": "k", "k": "slot"}, {"t": "a", "k": "ctx_back"}, {"t": "p"}, {"t": "u"}],
+    },
+    {
+        "id": "w05",
+        "gloss": "HEAR",
+        "lang_a": [{"t": "m-", "k": "prefix"}, {"t": "p"}, {"t": "i"}, {"t": "k", "k": "slot"}, {"t": "i", "k": "ctx_front"}],
+        "lang_b": [{"t": "f"}, {"t": "i"}, {"t": "tʃ", "k": "slot_shift"}, {"t": "i", "k": "ctx_front"}],
+        "lang_c": [{"t": "p"}, {"t": "i"}, {"t": "k", "k": "slot"}, {"t": "i", "k": "ctx_front"}],
+    },
 )
 
 _ASSEMBLY_MODES: dict[str, dict[str, Any]] = {
     "conditioned": {
-        "label": "1. Conditioned Split (_ {i, e})",
+        "label": "1. Conditioned: *k > tʃ / _{i,e}",
         "badge": "COMMIT READY",
         "badge_tone": "success",
-        "unaccounted_rate": "0.0% (0 / 22 cols)",
-        "guard_status": "PASS (<= 5.0% limit)",
-        "traceability": "100% Rule-Bound · Strict Elsewhere + P3 Cladistic Tie",
-        "summary": (
-            "A P2-Slim conditioned rule resolves (k, tʃ, k) -> *k strictly before $FRONT_VOWEL {i, e} "
-            "(Fisher p = 0.048), while unconditioned (k, k, k) -> *k applies elsewhere. P3 peripheral "
-            "handling splits the single-witness m- prefix 0.50 / 0.50 (unaffixed stem wins rank 1)."
-        ),
+        "reg_pct": 100,
+        "reg_text": "100% Rule-Bound",
+        "unacc_pct": 0,
+        "unacc_text": "0.0% (0/22)",
+        "vowel_flag": "0 Hallucinated · P3 m- 0.50/0.50",
+        "vowel_tone": "ok",
+        "summary": "Strict Elsewhere + P2-Slim front-vowel split compiles all 5 words cleanly.",
         "rules": [
-            "csp-01: (p, f, p) -> *p  [conf=0.95, unconditioned]",
-            "csu-02: (k, tʃ, k) -> *k / _ {i, e}  [conf=0.95, P2-Slim, p=0.048]",
-            "csu-03: (k, k, k) -> *k  [conf=1.00, Strict Elsewhere]",
-            "csu-04: (l, l, r) -> *l  [conf=0.90, unconditioned]",
-            "pspan-05: (m -, Ø, Ø) -> P3 cladistic_tie [0.5000 / 0.5000]",
+            "csp-01: (p,f,p)→*p",
+            "csu-02: (k,tʃ,k)→*k / _{i,e} [p=0.048]",
+            "csu-03: (k,k,k)→*k [Elsewhere]",
+            "csu-04: (l,l,r)→*l",
+            "pspan-05: (m-,Ø,Ø)→P3 [0.50/0.50]",
         ],
         "outputs": [
-            {"id": "w01", "top1": "*p i k a", "lnp": "0.00", "alt": "—", "ok": True},
-            {"id": "w02", "top1": "*k i m u", "lnp": "0.00", "alt": "—", "ok": True},
-            {"id": "w03", "top1": "*k e l a", "lnp": "0.00", "alt": "—", "ok": True},
-            {"id": "w04", "top1": "*k a p u", "lnp": "0.00", "alt": "—", "ok": True},
-            {"id": "w05", "top1": "*p i k i", "lnp": "-0.69", "alt": "*m - p i k i (ln p = -0.69)", "ok": True},
+            {"id": "w01", "top1": "*p i k a", "lnp": "0.00", "flag": "✓", "ok": True},
+            {"id": "w02", "top1": "*k i m u", "lnp": "0.00", "flag": "✓ / _i", "ok": True},
+            {"id": "w03", "top1": "*k e l a", "lnp": "0.00", "flag": "✓ / _e", "ok": True},
+            {"id": "w04", "top1": "*k a p u", "lnp": "0.00", "flag": "✓ Elsewhere", "ok": True},
+            {"id": "w05", "top1": "*p i k i", "lnp": "-0.69", "flag": "P3 tie: *m-piki (-0.69)", "ok": True},
         ],
     },
     "unconditioned_drop": {
-        "label": "2. Unconditioned Merger (Omit {i, e})",
-        "badge": "BLOCKED BY GUARD",
+        "label": "2. Unconditioned *k (Omit _{i,e})",
+        "badge": "BLOCKED >5% GUARD",
         "badge_tone": "error",
-        "unaccounted_rate": "13.6% (3 / 22 cols)",
-        "guard_status": "FAIL: excessive-unaccounted-residue-drop (> 5.0%)",
-        "traceability": "Blocked at test_proto_assembly (commit_ready = False)",
-        "summary": (
-            "Without a conditioning environment, (k, tʃ, k) cannot share a rule with (k, k, k). "
-            "Leaving those 3 columns uncommitted under residue_policy='drop' drives unaccounted "
-            "columns to 13.6%, tripping the >5% guard and blocking commit_reconstruction."
-        ),
+        "reg_pct": 86,
+        "reg_text": "86% (3 cols dropped)",
+        "unacc_pct": 100,
+        "unacc_text": "13.6% (3/22) > 5%!",
+        "vowel_flag": "3 k-slots dropped (residue guard tripped)",
+        "vowel_tone": "bad",
+        "summary": "Omitting the front-vowel context drops 3 columns and trips the >5% commit guard.",
         "rules": [
-            "csp-01: (p, f, p) -> *p  [conf=0.95]",
-            "csu-02: (k, tʃ, k) -> UNCOMMITTED (dropped under residue_policy='drop')",
-            "csu-03: (k, k, k) -> *k  [conf=1.00]",
-            "csu-04: (l, l, r) -> *l  [conf=0.90]",
+            "csp-01: (p,f,p)→*p",
+            "csu-02: (k,tʃ,k)→DROPPED",
+            "csu-03: (k,k,k)→*k",
+            "csu-04: (l,l,r)→*l",
         ],
         "outputs": [
-            {"id": "w01", "top1": "*p i k a", "lnp": "0.00", "alt": "—", "ok": True},
-            {"id": "w02", "top1": "*i m u (dropped k)", "lnp": "-1.39", "alt": "RESIDUE PENALTY", "ok": False},
-            {"id": "w03", "top1": "*e l a (dropped k)", "lnp": "-1.39", "alt": "RESIDUE PENALTY", "ok": False},
-            {"id": "w04", "top1": "*k a p u", "lnp": "0.00", "alt": "—", "ok": True},
-            {"id": "w05", "top1": "*p i i (dropped k)", "lnp": "-2.08", "alt": "RESIDUE PENALTY", "ok": False},
+            {"id": "w01", "top1": "*p i k a", "lnp": "0.00", "flag": "✓", "ok": True},
+            {"id": "w02", "top1": "*i m u", "lnp": "-1.39", "flag": "✗ Dropped k", "ok": False},
+            {"id": "w03", "top1": "*e l a", "lnp": "-1.39", "flag": "✗ Dropped k", "ok": False},
+            {"id": "w04", "top1": "*k a p u", "lnp": "0.00", "flag": "✓", "ok": True},
+            {"id": "w05", "top1": "*p i i", "lnp": "-2.08", "flag": "✗ Dropped k", "ok": False},
         ],
     },
     "flipped": {
-        "label": "3. Flipped Directionality (*tʃ > k)",
+        "label": "3. Reversed *tʃ > k",
         "badge": "AUDITABLE ERROR",
         "badge_tone": "warning",
-        "unaccounted_rate": "0.0% (0 / 22 cols)",
-        "guard_status": "PASS (consistent rule, wrong diachronic direction)",
-        "traceability": "100% Inspectable: fault pinpointed to csu-02 -> *tʃ",
-        "summary": (
-            "The model commits an unnatural reversal (*tʃ > k in A & C before {i, e}). Because "
-            "the assembler enforces Neogrammarian regularity, EVERY matching word systematically "
-            "emits *tʃ. Linguists can audit and reject the single faulty rule instead of hunting bugs."
-        ),
+        "reg_pct": 100,
+        "reg_text": "100% Regular (Wrong Law)",
+        "unacc_pct": 0,
+        "unacc_text": "0.0% (0/22)",
+        "vowel_flag": "0 Hallucinated · Fault isolated to csu-02",
+        "vowel_tone": "warn",
+        "summary": "Regularity lock makes every matching word emit *tʃ, isolating the bad rule instantly.",
         "rules": [
-            "csp-01: (p, f, p) -> *p  [conf=0.95]",
-            "csu-02: (k, tʃ, k) -> *tʃ / _ {i, e}  [conf=0.60, unnatural reversal!]",
-            "csu-03: (k, k, k) -> *k  [conf=1.00]",
-            "csu-04: (l, l, r) -> *l  [conf=0.90]",
+            "csp-01: (p,f,p)→*p",
+            "csu-02: (k,tʃ,k)→*tʃ / _{i,e} [REVERSED]",
+            "csu-03: (k,k,k)→*k",
+            "csu-04: (l,l,r)→*l",
         ],
         "outputs": [
-            {"id": "w01", "top1": "*p i k a", "lnp": "0.00", "alt": "—", "ok": True},
-            {"id": "w02", "top1": "*tʃ i m u", "lnp": "0.00", "alt": "Regular error from csu-02", "ok": False},
-            {"id": "w03", "top1": "*tʃ e l a", "lnp": "0.00", "alt": "Regular error from csu-02", "ok": False},
-            {"id": "w04", "top1": "*k a p u", "lnp": "0.00", "alt": "—", "ok": True},
-            {"id": "w05", "top1": "*p i tʃ i", "lnp": "-0.69", "alt": "*m - p i tʃ i (ln p = -0.69)", "ok": False},
+            {"id": "w01", "top1": "*p i k a", "lnp": "0.00", "flag": "✓", "ok": True},
+            {"id": "w02", "top1": "*tʃ i m u", "lnp": "0.00", "flag": "⚠ From csu-02", "ok": False},
+            {"id": "w03", "top1": "*tʃ e l a", "lnp": "0.00", "flag": "⚠ From csu-02", "ok": False},
+            {"id": "w04", "top1": "*k a p u", "lnp": "0.00", "flag": "✓", "ok": True},
+            {"id": "w05", "top1": "*p i tʃ i", "lnp": "-0.69", "flag": "⚠ From csu-02", "ok": False},
         ],
     },
     "naked": {
-        "label": "4. Naked LLM (Direct Words, No Harness)",
+        "label": "4. Naked LLM Word Guess",
         "badge": "BLACK-BOX RISK",
         "badge_tone": "error",
-        "unaccounted_rate": "Unmeasured (0 rules committed)",
-        "guard_status": "BYPASSED (no alignment or residue accounting)",
-        "traceability": "Non-Neogrammarian: contradicts itself across w02 vs w03",
-        "summary": (
-            "When asked to output *proto-forms directly, an unharnessed LLM has no regularity lock: "
-            "it guesses *tʃimu on w02 yet *kela on w03 (same conditioning vowel class!), and "
-            "copies the single-witness prefix *mpiki without assigning uncertainty."
-        ),
+        "reg_pct": 0,
+        "reg_text": "0% (No rules)",
+        "unacc_pct": 100,
+        "unacc_text": "Unmeasured",
+        "vowel_flag": "Clashes w02/w03 + copies ungrounded m-",
+        "vowel_tone": "bad",
+        "summary": "Without rule compilation, the LLM flips *tʃ vs *k across identical vowels.",
         "rules": [
-            "No correspondence rules committed (free-text generation only).",
+            "No rules committed (free-text word prediction)",
         ],
         "outputs": [
-            {"id": "w01", "top1": "*p i k a", "lnp": "n/a", "alt": "—", "ok": True},
-            {"id": "w02", "top1": "*tʃ i m u", "lnp": "n/a", "alt": "Contradicts w03 *kela!", "ok": False},
-            {"id": "w03", "top1": "*k e l a", "lnp": "n/a", "alt": "Contradicts w02 *tʃimu!", "ok": False},
-            {"id": "w04", "top1": "*k a p u", "lnp": "n/a", "alt": "—", "ok": True},
-            {"id": "w05", "top1": "*m p i k i", "lnp": "n/a", "alt": "Keeps ungrounded prefix", "ok": False},
+            {"id": "w01", "top1": "*p i k a", "lnp": "n/a", "flag": "✓", "ok": True},
+            {"id": "w02", "top1": "*tʃ i m u", "lnp": "n/a", "flag": "✗ Clashes w03", "ok": False},
+            {"id": "w03", "top1": "*k e l a", "lnp": "n/a", "flag": "✗ Clashes w02", "ok": False},
+            {"id": "w04", "top1": "*k a p u", "lnp": "n/a", "flag": "✓", "ok": True},
+            {"id": "w05", "top1": "*m p i k i", "lnp": "n/a", "flag": "✗ Keeps affix", "ok": False},
         ],
     },
 }
 
-# 4D. Bottom-up tree traversal stages (modeled on Polynesian benchmark tree)
+# 4C. Bottom-up tree traversal stages (modeled on Polynesian benchmark tree)
 _TREE_STAGES: dict[str, dict[str, Any]] = {
     "stage1": {
-        "label": "Stage 1: Tips -> Lower Clades (top-k = 3)",
+        "label": "1. Tips → Lower Clades (k=3)",
         "active_nodes": ["marquesic", "tahitic"],
         "children": ["Hawaiian", "NorthMarquesan", "Maori", "Tahitian"],
         "outgroups": ["Samoan", "Tongan", "Niuean"],
-        "headline": "Leaf taxa feed lower clades; each clade runs in its own clean session.",
-        "detail": (
-            "At `marquesic` (Hawaiian hoʔo+lono + NorthMarquesan ʔono), the model only observes "
-            "its two active children plus optional outgroups via `polarize`. Using `--survey-child-beam-top-k 3`, "
-            "it emits a normalized candidate distribution (ln p <= 0) for the parent node instead of a brittle 1-best string."
-        ),
+        "headline": "Lower clades emit normalized top-3 beams",
+        "detail": "Each clade runs in a fresh session seeing only its leaves and scoped outgroups.",
         "beam": [
-            {"cand": "*l o ŋ o", "prob": "0.68", "lnp": "-0.39"},
-            {"cand": "*r o ŋ o", "prob": "0.27", "lnp": "-1.31"},
-            {"cand": "*ʔ o n o", "prob": "0.05", "lnp": "-3.00"},
+            {"cand": "*l o ŋ o", "prob": "0.68", "pct": 68, "lnp": "-0.39"},
+            {"cand": "*r o ŋ o", "prob": "0.27", "pct": 27, "lnp": "-1.31"},
+            {"cand": "*ʔ o n o", "prob": "0.05", "pct": 5, "lnp": "-3.00"},
         ],
-        "isolation": [
-            "Fresh `AgentContext`: 0 chat turns shared with `tahitic` or `tongic`.",
-            "Leaf synonyms uncapped; internal child beams capped at rank <= 3.",
-            "All `csu-*`, `seg-*`, and `hyp-*` handles stay strictly node-local.",
+        "scope_chips": [
+            "0 shared chat turns",
+            "Child beam cap k = 3",
+            "Node-local IDs only",
         ],
     },
     "stage2": {
-        "label": "Stage 2: Intermediate Node + Outgroup polarize",
+        "label": "2. Mid-Clade + Outgroup polarize",
         "active_nodes": ["central_eastern"],
         "children": ["marquesic", "tahitic"],
         "outgroups": ["Samoan", "Tongan", "Niuean"],
-        "headline": "`central_eastern` reads child beams (k=3) and queries `polarize` on outgroups.",
-        "detail": (
-            "`central_eastern` receives ONLY the top-3 beams from `marquesic` and `tahitic` (with "
-            "internal `set_id`s stripped from `PriorNodeInventory`). To resolve Hawaiian/Marquesan l/ʔ "
-            "against Tahitic r (*r vs *l), it calls `polarize` on external outgroups Samoan and Tongic."
-        ),
+        "headline": "Mid-clade combines child beams + polarize",
+        "detail": "Reads stripped top-3 child beams and queries polarize on Samoan and Tongic outgroups.",
         "beam": [
-            {"cand": "*r o ŋ o", "prob": "0.74", "lnp": "-0.30"},
-            {"cand": "*l o ŋ o", "prob": "0.24", "lnp": "-1.43"},
-            {"cand": "*ʔ o n o", "prob": "0.02", "lnp": "-3.91"},
+            {"cand": "*r o ŋ o", "prob": "0.74", "pct": 74, "lnp": "-0.30"},
+            {"cand": "*l o ŋ o", "prob": "0.24", "pct": 24, "lnp": "-1.43"},
+            {"cand": "*ʔ o n o", "prob": "0.02", "pct": 2, "lnp": "-3.91"},
         ],
-        "isolation": [
-            "New session starts from scratch: cannot peek at unvisited root or `marquesic` chat history.",
-            "`get_node_reconstruction` exposes `PriorNodeInventory` with `set_id`s explicitly stripped.",
-            "`polarize` reports outgroup reflexes without forcing an automatic decision.",
+        "scope_chips": [
+            "set_id stripped upward",
+            "Outgroup polarize lookup",
+            "Root remains hidden",
         ],
     },
     "stage3": {
-        "label": "Stage 3: Child Beams -> Root (0.50 / 0.50 Cladistic Tie)",
+        "label": "3. Child Beams → Proto-Root",
         "active_nodes": ["proto_polynesian"],
         "children": ["tongic", "nuclear_polynesian"],
         "outgroups": [],
-        "headline": "At a binary root (d = 2), single-branch affixes become principled 0.50 / 0.50 ties.",
-        "detail": (
-            "At `proto_polynesian` (binary split between `tongic` and `nuclear_polynesian`), no external "
-            "outgroup exists! When an outer affix like `fe+` / `faʔa+` appears as unresolved peripheral "
-            "residue on one branch, P3 `cladistic_tie` splits probability mass 0.5000 / 0.5000 (ln p = -0.69), "
-            "placing the bare stem `*r o ŋ o` at rank 1 via `STEM_FIRST_TIE_BREAK_EPSILON = 1e-4`."
-        ),
+        "headline": "Binary root resolves single-branch affixes via P3",
+        "detail": "With zero outgroups left, P3 cladistic_tie splits unresolved affixes 0.50 / 0.50 (stem rank 1).",
         "beam": [
-            {"cand": "*r o ŋ o", "prob": "0.5000", "lnp": "-0.69"},
-            {"cand": "*f e + r o ŋ o", "prob": "0.5000", "lnp": "-0.69"},
+            {"cand": "*r o ŋ o", "prob": "0.50", "pct": 50, "lnp": "-0.69"},
+            {"cand": "*f e + r o ŋ o", "prob": "0.50", "pct": 50, "lnp": "-0.69"},
         ],
-        "isolation": [
-            "Combines `tongic` & `nuclear_polynesian` beams via LogSumExp normalization.",
-            "Normalized beam scores strictly obey ln(p) <= 0 (0 / 1,803 positive scores in B10b).",
-            "No outgroups left at root: P3 avoids arbitrary Unicode tie-breaking.",
+        "scope_chips": [
+            "LogSumExp ln(p) ≤ 0",
+            "0/1,803 positive scores",
+            "Stem-first tie-break",
         ],
     },
 }
@@ -650,101 +571,63 @@ _B10B_EXHIBITS: dict[str, dict[str, str]] = {
     "ppn_longo": {
         "pill": "PPn *loŋo Leak",
         "scope": "Polynesian · marquesic · Concept 1408 HEAR",
-        "defect_tag": "Memorized Proto-Form (Contradicts Dataset Gold *roŋo!)",
-        "quote": (
-            "\"Hawaiian ho'o+ is a causative prefix; the root lono aligns with "
-            "North Marquesan 'ono (PPn *loŋo).\""
-        ),
-        "explanation": (
-            "In `realign` and `commit_reconstruction`, `gemini-3.8-flash` cited textbook `PPn *loŋo` "
-            "and Hawaiian causative morphology `ho'o-` (`*faka-loŋo`). Ironically, the benchmark's "
-            "verified dataset target is `*roŋo` (`['r', 'o', 'ŋ', 'o']`)—proving the model recited "
-            "standard literature from memory rather than deriving the form strictly from input columns."
-        ),
+        "defect_tag": "Memorized Textbook Form (Clashes with Gold *roŋo)",
+        "input_box": "Hawaiian ho'o+lono · N. Marquesan 'ono · Dataset target: *roŋo",
+        "leaked_box": "\"root lono aligns with N. Marquesan 'ono (PPn *loŋo)\"",
+        "caption": "LLM recited textbook PPn *loŋo from pretraining—contradicting the benchmark's own *roŋo target.",
     },
     "ethnonyms": {
-        "pill": "Alternate Ethnonyms",
-        "scope": "Burmish · maruic · Node Summary",
-        "defect_tag": "Unprovided Glottonym Lookup (34.6% Leakage Family)",
-        "quote": (
-            "\"Reconstruction of Proto-Maruic from its four active direct daughters: "
-            "Atsi (Zaiwa), Bola, Lashi (Leqi), and Maru (Langsu).\""
-        ),
-        "explanation": (
-            "The input JSON contains only `Atsi`, `Bola`, `Lashi`, and `Maru`. The parenthetical "
-            "alternate ethnonyms `Zaiwa`, `Leqi`, and `Langsu`—along with textbook labels like "
-            "`Proto-Burmish tone 1` / `Tone 2`—were pulled straight from pretraining weights. Across "
-            "Burmish, 47 of 136 committed shared claims (34.6%) contained explicit external leakage."
-        ),
+        "pill": "Atsi (Zaiwa) Names",
+        "scope": "Burmish · maruic · 34.6% Leakage Family",
+        "defect_tag": "Unprovided Glottonym Lookup (47 / 136 Claims)",
+        "input_box": "JSON node labels only: Atsi, Bola, Lashi, Maru",
+        "leaked_box": "\"Atsi (Zaiwa), Bola, Lashi (Leqi), Maru (Langsu)\" + Tone 1/2",
+        "caption": "47 of 136 Burmish claims (34.6%) injected parenthetical names absent from input.",
     },
     "contact": {
-        "pill": "Contact & Borrowing",
-        "scope": "Polynesian · futunic · lima & *s Claims",
-        "defect_tag": "External Borrowing History Absent from Input",
-        "quote": (
-            "\"Proto-Polynesian *lima 'five' is retained in East Futuna ... East Uvea "
-            "borrowed nima from Tongan.\" / \"*s > h (reinforced by Tongan contact).\""
-        ),
-        "explanation": (
-            "The model cited Tongan contact reinforcement and specific East Uvea borrowing events that "
-            "appear nowhere in the input wordlist. Worse, at `nuclear_polynesian` it triggered 7 "
-            "`unanimous_outgroup_contradiction` hard defects—overriding unanimous Tongic `h` reflexes "
-            "to assert textbook `*s`."
-        ),
+        "pill": "Tongan Loan History",
+        "scope": "Polynesian · futunic / nuclear_pn · 7 Hard Defects",
+        "defect_tag": "External Borrowing History Absent From Input",
+        "input_box": "Wordlists only · Unanimous Tongic h reflexes in outgroup",
+        "leaked_box": "\"East Uvea borrowed nima from Tongan\" / overrides Tongic h → *s",
+        "caption": "Recited external Tongan contact history and triggered 7 unanimous_outgroup_contradiction defects.",
     },
     "marquesic_defects": {
-        "pill": "4 Marquesic Hard Defects",
+        "pill": "Uninspected Outgroups",
         "scope": "Polynesian · marquesic · Concepts 763, 1203, 628, 1217",
         "defect_tag": "4 uninspected_outgroup_citation Hard Defects",
-        "quote": (
-            "\"Outgroups show *l in Western Polynesian (Futunic, Tongic, Samoan) and *r in "
-            "Tahitic (Maori, Rarotongan, Tahitian)...\" [while concept_outgroup_forms_seen == False]"
-        ),
-        "explanation": (
-            "During the `marquesic` session, the model never queried outgroup forms for concepts 763 "
-            "(SKIN), 1203 (LONG), 628 (LEAF), or 1217 (FATHER). Yet its committed rationales cited "
-            "specific Maori, Rarotongan, Tahitian, Samoan, and `PPn *matua` forms from memory. On "
-            "blind synthetic trees, fabricating uninspected outgroups breaks provenance completely."
-        ),
+        "input_box": "concept_outgroup_forms_seen == False (polarize never called)",
+        "leaked_box": "Cites unseen Maori, Tahitian, Samoan & \"PPn *matua\" from memory",
+        "caption": "Fabricated uninspected outgroup citations from memory across four concepts.",
     },
 }
 
 _CONFIDENCE_COMPARISON: dict[str, dict[str, Any]] = {
     "b10b_vs_r04": {
-        "label": "B10b Real (N=1,640) vs. Blind R04 (gemini-3.8-flash, N=57)",
-        "caption": (
-            "Real families (`B10b`: Burmish + Polynesian, N = 1,640 commitments) vs. anonymized "
-            "synthetic Stage C tree (`R04`, N = 57 commitments), both run on `gemini-3.8-flash`. "
-            "On familiar families, 0.0% of commitments drop below 0.90; on blind trees, true "
-            "unresolved ties separate cleanly at 0.50 (4/57 = 7.0%)."
-        ),
-        "series_b_name": "Blind Synthetic R04 (gemini-3.8-flash, N=57)",
+        "label": "Real B10b vs. Blind R04 (gemini-3.8-flash)",
+        "caption": "Real B10b (N=1,640) jams 100% ≥0.90; blind R04 (N=57) separates unresolved ties at 0.50.",
+        "series_b_name": "Blind R04 (gemini-3.8-flash, N=57)",
         "bins": [
-            {"bin": "0.50", "real_pct": 0.0, "real_n": "0", "synth_pct": 7.0, "synth_n": "4"},
-            {"bin": "0.65–0.70", "real_pct": 0.0, "real_n": "0", "synth_pct": 0.0, "synth_n": "0*"},
-            {"bin": "0.85–0.90", "real_pct": 4.6, "real_n": "76", "synth_pct": 33.3, "synth_n": "19"},
-            {"bin": "0.95", "real_pct": 28.8, "real_n": "473", "synth_pct": 0.0, "synth_n": "0"},
-            {"bin": "1.00", "real_pct": 66.5, "real_n": "1,091", "synth_pct": 59.6, "synth_n": "34"},
+            {"bin": "0.50", "real_pct": 0.0, "synth_pct": 7.0},
+            {"bin": "0.65–0.70", "real_pct": 0.0, "synth_pct": 0.0},
+            {"bin": "0.85–0.90", "real_pct": 4.6, "synth_pct": 33.3},
+            {"bin": "0.95", "real_pct": 28.8, "synth_pct": 0.0},
+            {"bin": "1.00", "real_pct": 66.5, "synth_pct": 59.6},
         ],
-        "footnote": "*In R03 Stage A (`gemini-3.8-flash`, N=10 claims), 70.0% (7/10) landed at 0.70 and 30.0% (3/10) at 0.90.",
+        "footnote": "R03 Stage A (N=10): 70% at 0.70, 30% at 0.90.",
     },
     "b10b_vs_r04b": {
-        "label": "B10b Real (N=1,640) vs. Blind R04b (qwen3.8-27b, N=57)",
-        "caption": (
-            "Comparing `B10b` real-family overconfidence (N = 1,640) against an open-weight model "
-            "(`qwen3.8-27b-splash`) on anonymized `R04b` (N = 57). Without memorized family names, "
-            "confidence grades smoothly across outgroup strength: 0.50 (ties), 0.65–0.70 (weak), "
-            "0.85–0.90 (3-of-3 outgroups & unanimous sets)."
-        ),
-        "series_b_name": "Blind Synthetic R04b (qwen3.8-27b, N=57)",
+        "label": "Real B10b vs. Blind R04b (qwen3.8-27b)",
+        "caption": "Blind R04b (N=57) grades uncertainty smoothly across 0.50, 0.65–0.70, and 0.85–0.90.",
+        "series_b_name": "Blind R04b (qwen3.8-27b, N=57)",
         "bins": [
-            {"bin": "0.50", "real_pct": 0.0, "real_n": "0", "synth_pct": 7.0, "synth_n": "4"},
-            {"bin": "0.65–0.70", "real_pct": 0.0, "real_n": "0", "synth_pct": 29.8, "synth_n": "17"},
-            {"bin": "0.85–0.90", "real_pct": 4.6, "real_n": "76", "synth_pct": 63.2, "synth_n": "36"},
-            {"bin": "0.95", "real_pct": 28.8, "real_n": "473", "synth_pct": 0.0, "synth_n": "0"},
-            {"bin": "1.00", "real_pct": 66.5, "real_n": "1,091", "synth_pct": 0.0, "synth_n": "0"},
+            {"bin": "0.50", "real_pct": 0.0, "synth_pct": 7.0},
+            {"bin": "0.65–0.70", "real_pct": 0.0, "synth_pct": 29.8},
+            {"bin": "0.85–0.90", "real_pct": 4.6, "synth_pct": 63.2},
+            {"bin": "0.95", "real_pct": 28.8, "synth_pct": 0.0},
+            {"bin": "1.00", "real_pct": 66.5, "synth_pct": 0.0},
         ],
-        "footnote": "R04b exact counts (N=57): 4 at 0.50, 11 at 0.65, 6 at 0.70, 2 at 0.85, 34 at 0.90, 0 at 1.00.",
+        "footnote": "R04b exact (N=57): 4@0.50 · 17@0.65–0.70 · 36@0.85–0.90 · 0@1.00.",
     },
 }
 
@@ -758,12 +641,72 @@ def _esc(text: object) -> str:
     return html.escape(str(text), quote=True)
 
 
+def _render_ch1_tree_svg() -> str:
+    """Visual 1A: Crisp SVG mini-tree divergence diagram for *isu ('NOSE')."""
+    return """
+    <figure class="wt1-figure wt1-reveal">
+      <div class="wt1-card-head wt1-fig-head">
+        <h3 class="wt1-card-title">Why 3-vs-1 Majority Voting Gets *isu ("NOSE") Backwards</h3>
+      </div>
+      <div class="wt1-svg-scroll" tabindex="0" role="region" aria-label="Divergence tree of Proto-Polynesian *isu">
+        <svg viewBox="0 0 560 222" class="wt1-svg wt1-svg-wide" role="img" aria-labelledby="wt1-ch1-tree-title">
+          <title id="wt1-ch1-tree-title">*isu splits into conservative Samoan isu and three innovating daughters ihu</title>
+
+          <!-- Tree branches -->
+          <path d="M 106 88 H 168 V 36 H 296" class="wt1-svg-line-ok" fill="none" />
+          <path d="M 168 88 V 136 H 214" class="wt1-svg-line-bad" fill="none" />
+          <path d="M 214 136 V 92 H 296" class="wt1-svg-line-bad" fill="none" />
+          <path d="M 214 136 H 296" class="wt1-svg-line-bad" fill="none" />
+          <path d="M 214 136 V 178 H 296" class="wt1-svg-line-bad" fill="none" />
+
+          <!-- Root Node -->
+          <rect x="12" y="64" width="96" height="48" rx="8" class="wt1-svg-box-focus" />
+          <text x="60" y="85" text-anchor="middle" font-size="14" font-weight="700" class="wt1-svg-primary wt1-svg-mono">*i s u</text>
+          <text x="60" y="103" text-anchor="middle" font-size="12" class="wt1-svg-muted">"NOSE"</text>
+
+          <!-- Shared Innovation Pill on Internal Branch -->
+          <rect x="126" y="118" width="84" height="26" rx="13" class="wt1-svg-box-bad" />
+          <text x="168" y="135" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-bad wt1-svg-mono">*s &gt; h</text>
+
+          <!-- Samoan (Conservative) -->
+          <rect x="298" y="20" width="120" height="32" rx="6" class="wt1-svg-box-ok" />
+          <text x="358" y="40" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-fg">Samoan <tspan class="wt1-svg-ok wt1-svg-mono">i [s] u</tspan></text>
+
+          <!-- 3 Innovating Daughters -->
+          <rect x="298" y="76" width="120" height="32" rx="6" class="wt1-svg-box-bad" />
+          <text x="358" y="96" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-fg">Tongan <tspan class="wt1-svg-bad wt1-svg-mono">i [h] u</tspan></text>
+
+          <rect x="298" y="120" width="120" height="32" rx="6" class="wt1-svg-box-bad" />
+          <text x="358" y="140" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-fg">Maori <tspan class="wt1-svg-bad wt1-svg-mono">i [h] u</tspan></text>
+
+          <rect x="298" y="162" width="120" height="32" rx="6" class="wt1-svg-box-bad" />
+          <text x="358" y="182" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-fg">Hawaiian <tspan class="wt1-svg-bad wt1-svg-mono">i [h] u</tspan></text>
+
+          <!-- Verdict Boxes on Right -->
+          <rect x="430" y="22" width="122" height="66" rx="8" class="wt1-svg-box-ok" />
+          <text x="491" y="42" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-ok">1 Innovation ✓</text>
+          <text x="491" y="60" text-anchor="middle" font-size="12" class="wt1-svg-fg wt1-svg-mono">*s &gt; h → *isu</text>
+          <text x="491" y="77" text-anchor="middle" font-size="12" class="wt1-svg-muted">Natural lenition</text>
+
+          <rect x="430" y="114" width="122" height="78" rx="8" class="wt1-svg-box-bad" />
+          <text x="491" y="135" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-bad">Majority Vote ✗</text>
+          <text x="491" y="153" text-anchor="middle" font-size="12" class="wt1-svg-fg">3 h vs 1 s</text>
+          <text x="491" y="170" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-bad wt1-svg-mono">→ *ihu (wrong!)</text>
+        </svg>
+      </div>
+      <figcaption class="wt1-figcaption">
+        <strong>Figure 1.1</strong> — Three daughters share one <span class="font-mono">*s &gt; h</span> innovation, outvoting conservative Samoan <span class="font-mono">isu</span> under surface counting.
+      </figcaption>
+    </figure>
+    """
+
+
 def _render_ch1_table() -> str:
     daughters = ("Tongan", "Samoan", "Maori", "Hawaiian")
     header_cells = (
         '<th scope="col" class="wt1-th-sticky">Concept</th>'
         + "".join(f'<th scope="col">{_esc(d)}</th>' for d in daughters)
-        + '<th scope="col" id="wt1-ch1-proto-col">Inferred *Proto-Form</th>'
+        + '<th scope="col" id="wt1-ch1-proto-col">Naive Majority Guess</th>'
     )
 
     body_rows = []
@@ -785,14 +728,12 @@ def _render_ch1_table() -> str:
                     cls = "wt1-seg-btn wt1-seg-prefix" if item.get("is_prefix") else "wt1-seg-btn"
                     seg_html.append(
                         f'<button type="button" class="{cls}" data-wt1-corr="{_esc(corr)}" '
-                        f'aria-pressed="false" title="Inspect correspondence for {_esc(tok)}">'
-                        f"{_esc(tok)}</button>"
+                        f'aria-pressed="false" title="Inspect {_esc(tok)}">{_esc(tok)}</button>'
                     )
                 else:
                     seg_html.append(f'<span class="wt1-seg-vowel">{_esc(tok)}</span>')
             cells.append(f'<td><div class="wt1-seg-row">{"".join(seg_html)}</div></td>')
 
-        # Initial proto cell defaults to "majority" mode so user immediately feels the trap
         verdict = row["majority_verdict"]
         verdict_cls = (
             "wt1-proto-ok"
@@ -802,7 +743,7 @@ def _render_ch1_table() -> str:
         cells.append(
             f'<td class="wt1-proto-cell" data-wt1-concept="{_esc(row["concept_id"])}">'
             f'<span class="wt1-proto-chip {verdict_cls}">{_esc(row["majority_guess"])}</span>'
-            f'<span class="wt1-proto-note">{_esc(row["majority_note"])}</span>'
+            f'<span class="wt1-proto-note">{_esc(row["majority_tag"])}</span>'
             f"</td>"
         )
         body_rows.append(f"<tr>{''.join(cells)}</tr>")
@@ -821,21 +762,20 @@ def _render_ch1_table() -> str:
 
     init_corr = _POLY_CORRESPONDENCES["s_debucc"]
     return f"""
-    <div class="wt1-card space-y-4">
+    <div class="wt1-card space-y-3">
       <div class="wt1-card-head">
         <div>
-          <h3 class="wt1-card-title">Interactive Micro-Sandbox 1: String Majority Vote vs. Comparative Correspondences</h3>
-          <p class="wt1-card-sub">
-            Five real Polynesian cognate sets (<span class="font-mono">benchmarks/polynesian.json</span>,
-            <em>Lexibank</em>). Switch estimation modes or tap any consonant or correspondence pill.
-          </p>
+          <h3 class="wt1-card-title">5-Word Polynesian Alignment Board</h3>
+          <div class="wt1-card-sub">
+            Real data (<span class="font-mono">polynesian.json</span>). Toggle modes or tap any consonant or vector pill.
+          </div>
         </div>
         <div class="wt1-seg-toggle" role="group" aria-label="Reconstruction mode">
           <button type="button" class="wt1-toggle-btn" data-wt1-ch1-mode="majority" aria-pressed="true">
-            Naive String Majority
+            Naive Majority
           </button>
           <button type="button" class="wt1-toggle-btn" data-wt1-ch1-mode="comparative" aria-pressed="false">
-            Comparative Correspondence System
+            Comparative Correspondences
           </button>
         </div>
       </div>
@@ -847,387 +787,384 @@ def _render_ch1_table() -> str:
         </table>
       </div>
 
-      <div class="space-y-2">
-        <div class="wt1-micro-label">Select a recurrent correspondence column to trace across the table:</div>
-        <div class="wt1-pill-strip" role="group" aria-label="Correspondence classes">
-          {"".join(corr_pills)}
-        </div>
+      <div class="wt1-pill-strip" role="group" aria-label="Correspondence classes">
+        {"".join(corr_pills)}
       </div>
 
-      <div id="wt1-ch1-inspector" class="wt1-callout" aria-live="polite">
+      <div id="wt1-ch1-inspector" class="wt1-callout space-y-2" aria-live="polite">
         <div class="wt1-callout-head">
           <span class="wt1-badge wt1-badge-primary font-mono" id="wt1-ch1-corr-vec">{_esc(init_corr["vector"])} &#8594; {_esc(init_corr["proto"])}</span>
           <strong class="text-sm" id="wt1-ch1-corr-label">{_esc(init_corr["label"])}</strong>
         </div>
-        <p class="text-sm wt1-muted" id="wt1-ch1-corr-body">{_esc(init_corr["majority_trap"])} {_esc(init_corr["comparative_logic"])}</p>
+        <div class="wt1-chip-pair">
+          <div class="wt1-status-chip wt1-chip-bad">
+            <span class="wt1-chip-k">Majority Trap</span>
+            <span class="wt1-chip-v" id="wt1-ch1-trap">{_esc(init_corr["trap_chip"])}</span>
+          </div>
+          <div class="wt1-status-chip wt1-chip-ok">
+            <span class="wt1-chip-k">Comparative Law</span>
+            <span class="wt1-chip-v" id="wt1-ch1-rule">{_esc(init_corr["rule_chip"])}</span>
+          </div>
+        </div>
+        <div class="text-xs wt1-muted" id="wt1-ch1-corr-body">{_esc(init_corr["caption"])}</div>
       </div>
 
-      <p class="wt1-wink">
-        <em>Side note:</em> If you already recognized these five Polynesian words from memory, hold onto that exact feeling—we will put it under a microscope in Chapter 5.
-      </p>
+      <div class="wt1-wink">
+        Recognize Polynesian? Hold that thought for Scene 05.
+      </div>
     </div>
     """
 
 
 def _render_ch1() -> str:
     return f"""
-    <article id="wt1-ch1" data-wt-chapter="wt1-ch1" class="wt-chapter wt1-chapter space-y-5">
+    <article id="wt1-ch1" data-wt-chapter="wt1-ch1" class="wt-chapter wt1-chapter space-y-4">
       <header class="wt1-ch-header">
         <span class="wt1-ch-num">Chapter 01</span>
-        <h2 class="wt1-ch-title">The Comparative Method: Why Regularity Beats Surface Similarity</h2>
+        <h2 class="wt1-ch-title">The Comparative Method: Regularity Beats Surface Similarity</h2>
       </header>
 
-      <div class="wt1-prose space-y-3">
-        <p>
-          Historical linguistics already possesses one of science's sharpest discrete inference engines.
-          Without observing a single audio recording of an ancestral speech community, the comparative
-          method reconstructs unwritten proto-languages from one structural asymmetry:
-          <strong>sound change is regular across the lexicon</strong>.
-        </p>
-        <p>
-          Suppose three out of four Polynesian daughters share <span class="font-mono">h</span> in the
-          word for <em>NOSE</em> (<span class="font-mono">i h u</span> vs. Samoan <span class="font-mono">i s u</span>).
-          If you average strings slot-by-slot or take a majority vote, the three innovating daughters
-          outvote the single conservative witness and reconstruct <span class="font-mono">*i h u</span>—which
-          is backwards. Instead, a comparative linguist tracks <strong>positional correspondence vectors</strong>
-          across every word, separating shared innovations from retentions and distinguishing
-          <span class="font-mono">(h, s, h, h) &#8594; *s</span> from <span class="font-mono">(f, f, h, h) &#8594; *f</span>.
-        </p>
-      </div>
+      <p class="wt1-prose-p">
+        Sound change rewrites entire environments across a language, leaving systematic correspondences across sister tongues.
+        Naive string voting fails whenever innovating daughters outnumber a conservative sister.
+      </p>
 
+      {_render_ch1_tree_svg()}
       {_render_ch1_table()}
-
-      <details class="wt1-details">
-        <summary class="wt1-details-summary">Under the Hood: Correspondence Vectors vs. Surface Majority</summary>
-        <div class="wt1-details-body space-y-2">
-          <p>
-            Mathematically, naive consensus operates independently on one row at a time:
-            <span class="font-mono">argmax_c count(x_i = c)</span> treats each word as an isolated urn.
-            By contrast, partitioning the lexicon by <strong>alignment column tuple</strong>
-            <span class="font-mono">(x_Tongan, x_Samoan, x_Maori, x_Hawaiian)</span> preserves joint covariation:
-          </p>
-          <ul class="wt1-list">
-            <li><strong>Split detection:</strong> Maori shows <span class="font-mono">f</span> in <em>HOUSE</em> (<span class="font-mono">fare</span>) and <span class="font-mono">h</span> in <em>FIRE</em> (<span class="font-mono">ahi</span>), creating two tuples <span class="font-mono">(f,f,f,h)</span> and <span class="font-mono">(f,f,h,h)</span> that collapse back into one proto-phoneme <span class="font-mono">*f</span> once vowel context <span class="font-mono">_ &#123;i, o, u&#125;</span> is checked.</li>
-            <li><strong>Merger disambiguation:</strong> Both <em>FIRE</em> and <em>NOSE</em> end up as <span class="font-mono">h</span> in Maori and Hawaiian, yet their column tuples <span class="font-mono">(f,f,h,h)</span> vs. <span class="font-mono">(h,s,h,h)</span> never collide.</li>
-            <li><strong>Asymmetric directionality:</strong> Debuccalizations (<span class="font-mono">*k &gt; ʔ</span>, <span class="font-mono">*s &gt; h</span>) recur cross-linguistically far more often than unconditioned fortitions (<span class="font-mono">*ʔ &gt; k</span>, <span class="font-mono">*h &gt; s</span>), breaking 2-vs-2 ties like <em>LOUSE</em> (<span class="font-mono">*kutu</span>).</li>
-          </ul>
-        </div>
-      </details>
     </article>
     """
 
 
 def _render_ch2() -> str:
-    svg_schematic = """
-    <div class="wt1-figure wt1-reveal">
-      <div class="wt1-svg-scroll" tabindex="0" role="region" aria-label="Diagram of coupled phonological ambiguities">
-        <svg viewBox="0 0 580 198" class="wt1-svg wt1-svg-wide" role="img" aria-labelledby="wt1-ch2-svg-title">
-          <title id="wt1-ch2-svg-title">Many-to-one mergers and context erosion make sound-law inversion a joint search</title>
-          <defs>
-            <marker id="wt1-arr-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-              <path d="M 0 1 L 9 5 L 0 9 z" class="wt1-svg-arrow-muted" />
-            </marker>
-            <marker id="wt1-arr-primary" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-              <path d="M 0 1 L 9 5 L 0 9 z" class="wt1-svg-arrow-primary" />
-            </marker>
-          </defs>
+    puzzle_strip = """
+    <div class="wt1-card space-y-3 wt1-reveal">
+      <h3 class="wt1-card-title">Four Coupled Reconstruction Puzzles</h3>
+      <div class="wt1-grid-4">
+        <!-- Puzzle 1: Alignment Shift -->
+        <figure class="wt1-mini-fig">
+          <svg viewBox="0 0 220 124" class="wt1-svg" role="img" aria-label="Alignment shift caused by causative prefix">
+            <text x="10" y="18" font-size="12" font-weight="700" class="wt1-svg-primary">1. Alignment Shift</text>
+            <rect x="10" y="30" width="38" height="24" rx="4" class="wt1-svg-box-ok" />
+            <text x="29" y="46" text-anchor="middle" font-size="12" class="wt1-svg-fg wt1-svg-mono">f</text>
+            <rect x="52" y="30" width="38" height="24" rx="4" class="wt1-svg-box-muted" />
+            <text x="71" y="46" text-anchor="middle" font-size="12" class="wt1-svg-fg wt1-svg-mono">a</text>
+            <rect x="94" y="30" width="38" height="24" rx="4" class="wt1-svg-box-muted" />
+            <text x="113" y="46" text-anchor="middle" font-size="12" class="wt1-svg-fg wt1-svg-mono">l</text>
+            <rect x="136" y="30" width="38" height="24" rx="4" class="wt1-svg-box-muted" />
+            <text x="155" y="46" text-anchor="middle" font-size="12" class="wt1-svg-fg wt1-svg-mono">e</text>
 
-          <!-- Column Headers -->
-          <text x="86" y="22" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-muted">Proto-States (Latent)</text>
-          <text x="290" y="22" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-muted">Coupled Mechanisms</text>
-          <text x="494" y="22" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-muted">Daughter Reflexes</text>
+            <rect x="10" y="64" width="60" height="24" rx="4" class="wt1-svg-box-warn" />
+            <text x="40" y="80" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-warn wt1-svg-mono">faʔa+</text>
+            <line x1="74" y1="58" x2="74" y2="94" class="wt1-svg-line-warn" stroke-dasharray="3 2" />
+            <rect x="78" y="64" width="30" height="24" rx="4" class="wt1-svg-box-focus" />
+            <text x="93" y="80" text-anchor="middle" font-size="12" class="wt1-svg-fg wt1-svg-mono">l</text>
+            <rect x="112" y="64" width="30" height="24" rx="4" class="wt1-svg-box-muted" />
+            <text x="127" y="80" text-anchor="middle" font-size="12" class="wt1-svg-fg wt1-svg-mono">o</text>
+            <rect x="146" y="64" width="30" height="24" rx="4" class="wt1-svg-box-muted" />
+            <text x="161" y="80" text-anchor="middle" font-size="12" class="wt1-svg-fg wt1-svg-mono">ŋ</text>
+            <rect x="180" y="64" width="30" height="24" rx="4" class="wt1-svg-box-muted" />
+            <text x="195" y="80" text-anchor="middle" font-size="12" class="wt1-svg-fg wt1-svg-mono">o</text>
+            <text x="10" y="112" font-size="12" class="wt1-svg-muted">Strip affixes before align</text>
+          </svg>
+        </figure>
 
-          <!-- Left Proto Nodes -->
-          <rect x="14" y="42" width="144" height="36" rx="6" class="wt1-svg-box-latent" />
-          <text x="86" y="65" text-anchor="middle" font-size="14" font-weight="700" class="wt1-svg-fg wt1-svg-mono">*f</text>
+        <!-- Puzzle 2: Conditioned Split -->
+        <figure class="wt1-mini-fig">
+          <svg viewBox="0 0 220 124" class="wt1-svg" role="img" aria-label="Conditioned phonological split">
+            <text x="10" y="18" font-size="12" font-weight="700" class="wt1-svg-primary">2. Conditioned Split</text>
+            <rect x="10" y="48" width="44" height="32" rx="6" class="wt1-svg-box-focus" />
+            <text x="32" y="69" text-anchor="middle" font-size="14" font-weight="700" class="wt1-svg-primary wt1-svg-mono">*f</text>
 
-          <rect x="14" y="96" width="144" height="36" rx="6" class="wt1-svg-box-latent" />
-          <text x="86" y="119" text-anchor="middle" font-size="14" font-weight="700" class="wt1-svg-fg wt1-svg-mono">*s</text>
+            <path d="M 56 58 L 96 40" class="wt1-svg-line-primary" fill="none" />
+            <path d="M 56 70 L 96 86" class="wt1-svg-line-muted" fill="none" />
 
-          <rect x="14" y="150" width="144" height="36" rx="6" class="wt1-svg-box-latent" />
-          <text x="86" y="173" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-fg wt1-svg-mono">*k, *t + affix</text>
+            <rect x="98" y="26" width="112" height="26" rx="5" class="wt1-svg-box-focus" />
+            <text x="154" y="43" text-anchor="middle" font-size="12" class="wt1-svg-fg wt1-svg-mono">h / _{i,o,u}</text>
 
-          <!-- Middle Mechanism Pills -->
-          <rect x="212" y="42" width="156" height="36" rx="6" class="wt1-svg-box-muted" />
-          <text x="290" y="65" text-anchor="middle" font-size="12" class="wt1-svg-fg">Split: _ &#123;i, o, u&#125;</text>
+            <rect x="98" y="72" width="112" height="26" rx="5" class="wt1-svg-box-muted" />
+            <text x="154" y="89" text-anchor="middle" font-size="12" class="wt1-svg-fg wt1-svg-mono">f / elsewhere</text>
+            <text x="10" y="114" font-size="12" class="wt1-svg-muted">Context may erode later</text>
+          </svg>
+        </figure>
 
-          <rect x="212" y="96" width="156" height="36" rx="6" class="wt1-svg-box-focus" />
-          <text x="290" y="119" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-primary">Merger into /h/</text>
+        <!-- Puzzle 3: Chain Shift -->
+        <figure class="wt1-mini-fig">
+          <svg viewBox="0 0 220 124" class="wt1-svg" role="img" aria-label="Drag chain shift from *k to glottal and *t to k">
+            <text x="10" y="18" font-size="12" font-weight="700" class="wt1-svg-primary">3. Chain Shift</text>
+            <rect x="14" y="32" width="46" height="26" rx="5" class="wt1-svg-box-latent" />
+            <text x="37" y="49" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-fg wt1-svg-mono">*k</text>
+            <text x="86" y="49" text-anchor="middle" font-size="12" class="wt1-svg-primary wt1-svg-mono">──►</text>
+            <rect x="112" y="32" width="46" height="26" rx="5" class="wt1-svg-box-obs" />
+            <text x="135" y="49" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-fg wt1-svg-mono">ʔ</text>
 
-          <rect x="212" y="150" width="156" height="36" rx="6" class="wt1-svg-box-muted" />
-          <text x="290" y="173" text-anchor="middle" font-size="12" class="wt1-svg-fg">Chain shift + seam</text>
+            <rect x="14" y="68" width="46" height="26" rx="5" class="wt1-svg-box-latent" />
+            <text x="37" y="85" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-fg wt1-svg-mono">*t</text>
+            <text x="86" y="85" text-anchor="middle" font-size="12" class="wt1-svg-warn wt1-svg-mono">──►</text>
+            <rect x="112" y="68" width="46" height="26" rx="5" class="wt1-svg-box-warn" />
+            <text x="135" y="85" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-warn wt1-svg-mono">k</text>
+            <text x="168" y="85" font-size="12" font-weight="700" class="wt1-svg-warn">!= *k</text>
+            <text x="10" y="114" font-size="12" class="wt1-svg-muted">Empty velar slot pulls *t</text>
+          </svg>
+        </figure>
 
-          <!-- Right Observed Nodes -->
-          <rect x="422" y="42" width="144" height="36" rx="6" class="wt1-svg-box-obs" />
-          <text x="494" y="65" text-anchor="middle" font-size="13" font-weight="600" class="wt1-svg-fg wt1-svg-mono">f / h</text>
+        <!-- Puzzle 4: Merger Funnel -->
+        <figure class="wt1-mini-fig">
+          <svg viewBox="0 0 220 124" class="wt1-svg" role="img" aria-label="Many-to-one phonological merger">
+            <text x="10" y="18" font-size="12" font-weight="700" class="wt1-svg-primary">4. Merger Funnel</text>
+            <rect x="14" y="30" width="46" height="26" rx="5" class="wt1-svg-box-latent" />
+            <text x="37" y="47" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-fg wt1-svg-mono">*l</text>
+            <rect x="14" y="68" width="46" height="26" rx="5" class="wt1-svg-box-latent" />
+            <text x="37" y="85" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-fg wt1-svg-mono">*r</text>
 
-          <rect x="422" y="96" width="144" height="36" rx="6" class="wt1-svg-box-obs-focus" />
-          <text x="494" y="119" text-anchor="middle" font-size="14" font-weight="700" class="wt1-svg-primary wt1-svg-mono">h (merged)</text>
+            <path d="M 64 43 L 116 60" class="wt1-svg-line-primary" fill="none" />
+            <path d="M 64 81 L 116 64" class="wt1-svg-line-primary" fill="none" />
 
-          <rect x="422" y="150" width="144" height="36" rx="6" class="wt1-svg-box-obs" />
-          <text x="494" y="173" text-anchor="middle" font-size="12" font-weight="600" class="wt1-svg-fg wt1-svg-mono">ʔ / k / faʔa+</text>
-
-          <!-- Paths -->
-          <line x1="160" y1="60" x2="208" y2="60" class="wt1-svg-line-muted" marker-end="url(#wt1-arr-muted)" />
-          <line x1="370" y1="60" x2="418" y2="60" class="wt1-svg-line-muted" marker-end="url(#wt1-arr-muted)" />
-
-          <line x1="160" y1="68" x2="208" y2="106" class="wt1-svg-line-primary" marker-end="url(#wt1-arr-primary)" />
-          <line x1="160" y1="114" x2="208" y2="114" class="wt1-svg-line-primary" marker-end="url(#wt1-arr-primary)" />
-          <line x1="370" y1="114" x2="418" y2="114" class="wt1-svg-line-primary" marker-end="url(#wt1-arr-primary)" />
-
-          <line x1="160" y1="168" x2="208" y2="168" class="wt1-svg-line-muted" marker-end="url(#wt1-arr-muted)" />
-          <line x1="370" y1="168" x2="418" y2="168" class="wt1-svg-line-muted" marker-end="url(#wt1-arr-muted)" />
-        </svg>
+            <rect x="120" y="46" width="52" height="32" rx="6" class="wt1-svg-box-obs-focus" />
+            <text x="146" y="67" text-anchor="middle" font-size="14" font-weight="700" class="wt1-svg-primary wt1-svg-mono">l</text>
+            <text x="182" y="67" font-size="13" font-weight="700" class="wt1-svg-bad">?</text>
+            <text x="10" y="114" font-size="12" class="wt1-svg-muted">Collapses contrast on leaf</text>
+          </svg>
+        </figure>
       </div>
-      <figcaption class="wt1-figcaption">
-        <strong>Figure 2.1 — One reflex, multiple histories.</strong> Dashed boxes mark latent proto-phonemes; solid blue arrows trace non-invertible merger ambiguity where <span class="font-mono">*f</span> and <span class="font-mono">*s</span> collapse into <span class="font-mono">/h/</span>.
-      </figcaption>
     </div>
     """
 
+    seq2seq_svg = """
+    <figure class="wt1-figure wt1-reveal">
+      <h3 class="wt1-card-title mb-2">Supervised Neural Seq2Seq Training Loop</h3>
+      <div class="wt1-svg-scroll" tabindex="0" role="region" aria-label="Supervised neural seq2seq training diagram">
+        <svg viewBox="0 0 560 176" class="wt1-svg wt1-svg-wide" role="img" aria-labelledby="wt1-ch2b-svg-title">
+          <title id="wt1-ch2b-svg-title">Neural Seq2Seq trained on hundreds of human-reconstructed gold proto-words</title>
+          <defs>
+            <marker id="wt1-arr-ch2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0 1 L 9 5 L 0 9 z" class="wt1-svg-arrow-primary" />
+            </marker>
+            <marker id="wt1-arr-ch2-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0 1 L 9 5 L 0 9 z" class="wt1-svg-arrow-ok" />
+            </marker>
+          </defs>
+
+          <!-- Top Row -->
+          <rect x="14" y="22" width="152" height="58" rx="8" class="wt1-svg-box-obs" />
+          <text x="90" y="45" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-fg">Daughter Reflexes</text>
+          <text x="90" y="64" text-anchor="middle" font-size="12" class="wt1-svg-muted wt1-svg-mono">fale · fale · fare · hale</text>
+
+          <line x1="168" y1="51" x2="202" y2="51" class="wt1-svg-line-primary" marker-end="url(#wt1-arr-ch2)" />
+
+          <rect x="206" y="18" width="154" height="66" rx="8" class="wt1-svg-box-focus" />
+          <text x="283" y="42" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-primary">Neural Seq2Seq</text>
+          <text x="283" y="60" text-anchor="middle" font-size="12" class="wt1-svg-fg wt1-svg-mono">P_θ(*proto | x₁..ₖ)</text>
+          <text x="283" y="75" text-anchor="middle" font-size="12" class="wt1-svg-muted">Opaque weights θ</text>
+
+          <line x1="362" y1="51" x2="396" y2="51" class="wt1-svg-line-primary" marker-end="url(#wt1-arr-ch2)" />
+
+          <rect x="400" y="22" width="146" height="58" rx="8" class="wt1-svg-box-muted" />
+          <text x="473" y="45" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-fg">Predicted *Proto</text>
+          <text x="473" y="65" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-primary wt1-svg-mono">*f a l e</text>
+
+          <!-- Gold Supervision Box & Loss Arrow -->
+          <rect x="246" y="114" width="298" height="46" rx="8" class="wt1-svg-box-ok" />
+          <text x="395" y="135" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-ok">Hundreds of Human-Solved Gold *Proto-Words</text>
+          <text x="395" y="151" text-anchor="middle" font-size="12" class="wt1-svg-muted">80% training split from already-reconstructed family</text>
+
+          <path d="M 473 82 V 110" class="wt1-svg-line-ok" fill="none" stroke-dasharray="4 3" />
+          <path d="M 244 137 H 212 Q 190 137 190 112 V 76 H 202" class="wt1-svg-line-ok" fill="none" stroke-dasharray="4 3" marker-end="url(#wt1-arr-ch2-ok)" />
+          <text x="112" y="132" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-ok">Cross-Entropy</text>
+          <text x="112" y="149" text-anchor="middle" font-size="12" class="wt1-svg-muted">Loss updates θ</text>
+        </svg>
+      </div>
+      <figcaption class="wt1-figcaption">
+        <strong>Figure 2.1</strong> — High accuracy on held-out cognate sets, zero explicit sound laws, and requires pre-solved gold labels.
+      </figcaption>
+    </figure>
+    """
+
     return f"""
-    <article id="wt1-ch2" data-wt-chapter="wt1-ch2" class="wt-chapter wt1-chapter space-y-5">
+    <article id="wt1-ch2" data-wt-chapter="wt1-ch2" class="wt-chapter wt1-chapter space-y-4">
       <header class="wt1-ch-header">
         <span class="wt1-ch-num">Chapter 02</span>
-        <h2 class="wt1-ch-title">Why Automating It Is Hard (And What Supervised Neural Models Achieved)</h2>
+        <h2 class="wt1-ch-title">Why Modeling It Is Hard &amp; Supervised Neural Models</h2>
       </header>
 
-      <div class="wt1-prose space-y-3">
-        <p>
-          If the comparative method works so cleanly by hand, why has automating it remained hard for
-          decades? Because a working linguist rarely solves alignment, morphology, and sound laws one at
-          a time. Instead, all five pieces are coupled inside a single joint inference problem:
-        </p>
-        <ul class="wt1-list">
-          <li><strong>Multi-way phonetic alignment:</strong> Inserting deletion gaps across <em>K</em> daughters simultaneously without misaligning epenthetic vowels.</li>
-          <li><strong>Conditioned splits &amp; counterbled triggers:</strong> Recognizing <span class="font-mono">*k &gt; tʃ / _ &#123;i, e&#125;</span> even when a later sound change (<span class="font-mono">*i &gt; e / _ #</span> or vowel loss) blurs or hides the original trigger.</li>
-          <li><strong>Morpheme seams (<span class="font-mono">+</span> / <span class="font-mono">-</span>):</strong> Separating uneven prefixes (<span class="font-mono">faʔa+</span>, <span class="font-mono">hoʔo+</span>) and compounds so affixes do not shift stem columns out of register.</li>
-          <li><strong>Chain shifts:</strong> Hawaiian <span class="font-mono">*k &gt; ʔ</span> followed by <span class="font-mono">*t &gt; k</span> breaks naive surface matching because daughter <span class="font-mono">k</span> reflects two different ancestors depending on position.</li>
-          <li><strong>Lexical turnover &amp; cryptic loans:</strong> Separating genuine vertical cognates from horizontal borrowings (such as East Uvea borrowing <span class="font-mono">nima</span> from Tongan).</li>
-        </ul>
-      </div>
+      <p class="wt1-prose-p">
+        Reconstructing a proto-language requires untangling alignments, conditioned splits, morpheme seams, and mergers simultaneously.
+        Supervised neural transducers perform well here—provided hundreds of solved proto-words already exist for training.
+      </p>
 
-      {svg_schematic}
-
-      <div class="wt1-grid-2">
-        <div class="wt1-card wt1-card-soft space-y-2">
-          <div class="wt1-badge wt1-badge-success">What Supervised Neural Models Achieved</div>
-          <h3 class="wt1-card-title">Strong Function Approximators When Labels Exist</h3>
-          <p class="text-sm wt1-muted">
-            Sequence-to-sequence RNNs and Transformers changed the landscape on benchmarked families.
-            Given hundreds of attested <span class="font-mono">(daughter_1, ..., daughter_K) -&gt; *proto</span>
-            training pairs from the <em>same</em> family, cross-entropy training directly fits the conditional
-            mapping, achieving low normalized edit distance and strong exact-form accuracy on held-out cognate sets.
-          </p>
-        </div>
-        <div class="wt1-card wt1-card-soft space-y-2">
-          <div class="wt1-badge wt1-badge-warning">Where They Hit a Wall</div>
-          <h3 class="wt1-card-title">Implicit Mapping, Zero Family-Specific Generalization</h3>
-          <p class="text-sm wt1-muted">
-            A supervised Transformer learns an opaque statistical mapping tuned to the sound laws of its
-            training family. It does not emit explicit, inspectable sound laws, and—crucially—it still
-            depends on human linguists having already reconstructed the training set.
-          </p>
-        </div>
-      </div>
-
-      <details class="wt1-details">
-        <summary class="wt1-details-summary">Under the Hood: Why Joint Combinatorial Search Explodes</summary>
-        <div class="wt1-details-body space-y-2">
-          <p>
-            Consider aligning just <span class="font-mono">K = 10</span> daughters over words of length
-            <span class="font-mono">L = 6</span>, choosing morpheme split points, and partitioning
-            each column into conditioned vs. unconditioned correspondence sets. Even before testing
-            rule orderings (feeding vs. counterbleeding cascades), the number of valid multi-way
-            gap placements and candidate splits grows super-exponentially with <span class="font-mono">K</span>.
-          </p>
-          <p>
-            Supervised neural models sidestep this combinatorial explosion by memorizing the target family's
-            reflex-to-proto map directly from gold pairs—which brings us straight to the catch.
-          </p>
-        </div>
-      </details>
+      {puzzle_strip}
+      {seq2seq_svg}
     </article>
     """
 
 
 def _render_ch3() -> str:
     return """
-    <article id="wt1-ch3" data-wt-chapter="wt1-ch3" class="wt-chapter wt1-chapter space-y-5">
+    <article id="wt1-ch3" data-wt-chapter="wt1-ch3" class="wt-chapter wt1-chapter space-y-4">
       <header class="wt1-ch-header">
         <span class="wt1-ch-num">Chapter 03</span>
-        <h2 class="wt1-ch-title">The Supervised Catch-22: Accurate Where We Don't Need It</h2>
+        <h2 class="wt1-ch-title">The Supervised Catch-22: Circular When Solved</h2>
       </header>
 
-      <div class="wt1-prose space-y-3">
-        <p>
-          For a historical linguist evaluating a new method, there is a sobering irony behind
-          within-family supervised accuracy: <strong>the models work best precisely on language families
-          where the reconstruction work is already finished</strong>.
-        </p>
-        <p>
-          Splitting a published database like <em>Proto-Polynesian</em> or <em>Proto-Romance</em> into
-          80% training words and 20% test words assumes someone already reconstructed hundreds of
-          gold proto-forms and worked out the family's sound laws. In real field discovery on an
-          undescribed family, you get <strong>zero</strong> gold proto-forms—only tip wordlists and
-          a phylogeny. And training on Family A to zero-shot Family B fails because sound laws are
-          contingent historical events, not a universal phonetic decoder.
-        </p>
-      </div>
+      <p class="wt1-prose-p">
+        Training on 80% of a family's proto-lexicon means human linguists have already solved that family.
+        And cross-family transfer fails because the exact same surface sound descends from completely different ancestors in different lineages.
+      </p>
 
-      <div class="wt1-card space-y-4">
+      <!-- Visual 3A: Interactive Tree Toggle -->
+      <div class="wt1-card space-y-3">
         <div class="wt1-card-head">
-          <div>
-            <h3 class="wt1-card-title">Interactive Comparison: Supervised Interpolation vs. The Unsupervised Frontier</h3>
-            <p class="wt1-card-sub" id="wt1-ch3-sub">
-              Toggle between the benchmark split (80% labeled internal proto-forms) and true blind discovery (0% gold labels).
-            </p>
-          </div>
+          <h3 class="wt1-card-title">Same Tree, Two Supervision Regimes</h3>
           <div class="wt1-seg-toggle" role="group" aria-label="Supervision regime toggle">
             <button type="button" class="wt1-toggle-btn" data-wt1-ch3-mode="supervised" aria-pressed="true">
-              Within-Family Supervised (80% Gold)
+              Within-Family 80% Gold
             </button>
             <button type="button" class="wt1-toggle-btn" data-wt1-ch3-mode="unsupervised" aria-pressed="false">
-              True Unsupervised Frontier (0 Gold)
+              True Unsupervised (0 Labels)
             </button>
           </div>
         </div>
 
-        <div class="wt1-grid-asym">
-          <div class="wt1-figure wt1-figure-compact">
-            <div class="wt1-svg-scroll" tabindex="0" role="region" aria-label="Phylogenetic supervision state diagram">
-              <svg id="wt1-ch3-tree-svg" viewBox="0 0 460 212" class="wt1-svg wt1-svg-wide" role="img" aria-labelledby="wt1-ch3-svg-title">
-                <title id="wt1-ch3-svg-title">Same phylogenetic tree under supervised 80% gold vs unsupervised 0% gold</title>
-                <!-- Edges (same geometry in both modes) -->
-                <path d="M 76 115 H 140 V 62 H 210" class="wt1-svg-branch" />
-                <path d="M 140 115 V 172 H 352" class="wt1-svg-branch" />
-                <path d="M 210 62 V 36 H 352" class="wt1-svg-branch" />
-                <path d="M 210 62 V 88 H 276" class="wt1-svg-branch" />
-                <path d="M 276 88 V 72 H 352" class="wt1-svg-branch" />
-                <path d="M 276 88 V 114 H 352" class="wt1-svg-branch" />
-                <path d="M 140 172 V 150 H 352" class="wt1-svg-branch" />
-                <path d="M 140 172 V 192 H 352" class="wt1-svg-branch" />
+        <div class="wt1-figure wt1-figure-compact">
+          <div class="wt1-svg-scroll" tabindex="0" role="region" aria-label="Phylogenetic supervision state diagram">
+            <svg id="wt1-ch3-tree-svg" viewBox="0 0 490 214" class="wt1-svg wt1-svg-wide" role="img" aria-labelledby="wt1-ch3-svg-title">
+              <title id="wt1-ch3-svg-title">Same phylogenetic tree under 80% gold vs 0% gold frontier</title>
+              <path d="M 86 115 H 152 V 62 H 224" class="wt1-svg-branch" />
+              <path d="M 152 115 V 172 H 366" class="wt1-svg-branch" />
+              <path d="M 224 62 V 36 H 366" class="wt1-svg-branch" />
+              <path d="M 224 62 V 88 H 292" class="wt1-svg-branch" />
+              <path d="M 292 88 V 72 H 366" class="wt1-svg-branch" />
+              <path d="M 292 88 V 114 H 366" class="wt1-svg-branch" />
+              <path d="M 152 172 V 150 H 366" class="wt1-svg-branch" />
+              <path d="M 152 172 V 192 H 366" class="wt1-svg-branch" />
 
-                <!-- Observed Leaf Tips -->
-                <circle cx="352" cy="36" r="5.5" class="wt1-svg-dot-obs" />
-                <text x="364" y="40" font-size="12" class="wt1-svg-fg">Maori</text>
+              <!-- Observed Leaf Tips -->
+              <circle cx="366" cy="36" r="5.5" class="wt1-svg-dot-obs" />
+              <text x="378" y="40" font-size="12" class="wt1-svg-fg">Maori</text>
 
-                <circle cx="352" cy="72" r="5.5" class="wt1-svg-dot-obs" />
-                <text x="364" y="76" font-size="12" class="wt1-svg-fg">Hawaiian</text>
+              <circle cx="366" cy="72" r="5.5" class="wt1-svg-dot-obs" />
+              <text x="378" y="76" font-size="12" class="wt1-svg-fg">Hawaiian</text>
 
-                <circle cx="352" cy="114" r="5.5" class="wt1-svg-dot-obs" />
-                <text x="364" y="118" font-size="12" class="wt1-svg-fg">N. Marquesan</text>
+              <circle cx="366" cy="114" r="5.5" class="wt1-svg-dot-obs" />
+              <text x="378" y="118" font-size="12" class="wt1-svg-fg">N. Marquesan</text>
 
-                <circle cx="352" cy="150" r="5.5" class="wt1-svg-dot-obs" />
-                <text x="364" y="154" font-size="12" class="wt1-svg-fg">Samoan</text>
+              <circle cx="366" cy="150" r="5.5" class="wt1-svg-dot-obs" />
+              <text x="378" y="154" font-size="12" class="wt1-svg-fg">Samoan</text>
 
-                <circle cx="352" cy="192" r="5.5" class="wt1-svg-dot-obs" />
-                <text x="364" y="196" font-size="12" class="wt1-svg-fg">Tongan</text>
+              <circle cx="366" cy="192" r="5.5" class="wt1-svg-dot-obs" />
+              <text x="378" y="196" font-size="12" class="wt1-svg-fg">Tongan</text>
 
-                <!-- Internal Nodes (State toggles via JS classes/text) -->
-                <circle id="wt1-ch3-n-marq" cx="276" cy="88" r="7" class="wt1-svg-dot-known" />
-                <text x="270" y="106" text-anchor="end" font-size="12" class="wt1-svg-muted">Marquesic</text>
+              <!-- Internal Nodes -->
+              <circle id="wt1-ch3-n-marq" cx="292" cy="88" r="7" class="wt1-svg-dot-known" />
+              <text x="284" y="106" text-anchor="end" font-size="12" class="wt1-svg-muted">Marquesic</text>
 
-                <circle id="wt1-ch3-n-nuc" cx="210" cy="62" r="7" class="wt1-svg-dot-known" />
-                <text x="204" y="50" text-anchor="end" font-size="12" class="wt1-svg-muted">Nuclear Pn</text>
+              <circle id="wt1-ch3-n-nuc" cx="224" cy="62" r="7" class="wt1-svg-dot-known" />
+              <text x="216" y="48" text-anchor="end" font-size="12" class="wt1-svg-muted">Nuclear Pn</text>
 
-                <circle id="wt1-ch3-n-tong" cx="140" cy="172" r="7" class="wt1-svg-dot-known" />
-                <text x="134" y="192" text-anchor="end" font-size="12" class="wt1-svg-muted">Tongic</text>
+              <circle id="wt1-ch3-n-tong" cx="152" cy="172" r="7" class="wt1-svg-dot-known" />
+              <text x="144" y="192" text-anchor="end" font-size="12" class="wt1-svg-muted">Tongic</text>
 
-                <circle id="wt1-ch3-n-root" cx="76" cy="115" r="8.5" class="wt1-svg-dot-known" />
-                <text x="76" y="96" text-anchor="middle" font-size="12" font-weight="700" id="wt1-ch3-root-lbl" class="wt1-svg-primary">Root *PPn (80% gold)</text>
-              </svg>
-            </div>
-            <figcaption class="wt1-figcaption">
-              <strong>Figure 3.1 — Observed vs. latent nodes.</strong> Filled circles denote observed or gold-labeled varieties; open circles denote unobserved ancestral proto-languages.
-            </figcaption>
+              <circle id="wt1-ch3-n-root" cx="86" cy="115" r="9.5" class="wt1-svg-dot-known" />
+              <text x="86" y="88" text-anchor="middle" font-size="12" font-weight="700" id="wt1-ch3-root-lbl" class="wt1-svg-ok">Gold Given — Circular!</text>
+            </svg>
           </div>
+        </div>
 
-          <div class="space-y-3">
-            <div id="wt1-ch3-status" class="wt1-callout" aria-live="polite">
-              <div class="wt1-callout-head">
-                <span class="wt1-badge wt1-badge-warning" id="wt1-ch3-badge">CIRCULAR FOR DISCOVERY</span>
-                <strong class="text-sm" id="wt1-ch3-head">80% Gold Proto-Forms Already Solved by Humans</strong>
-              </div>
-              <p class="text-sm wt1-muted" id="wt1-ch3-desc">
-                The model sees hundreds of solved ancestral forms (<span class="font-mono">*fale, *afi, *isu, *kutu...</span>)
-                and fits the remaining 20% test concepts. If no human linguist has solved the family yet, this setup cannot run.
-              </p>
-            </div>
-
-            <div class="wt1-mini-panel space-y-2">
-              <div class="wt1-micro-label">Why Cross-Family Zero-Shot Fails: Same Surface <span class="font-mono">/h/</span>, Four Different Histories</div>
-              <div class="wt1-table-wrap" tabindex="0" role="region" aria-label="Cross-family origin of phoneme h">
-                <table class="wt1-table wt1-table-compact">
-                  <thead>
-                    <tr>
-                      <th scope="col">Family</th>
-                      <th scope="col">Law</th>
-                      <th scope="col">Example Reflex</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr>
-                      <th scope="row">Hawaiian (Polynesian)</th>
-                      <td class="font-mono">*f, *s &gt; h</td>
-                      <td class="font-mono">hale &lt; *fale · ihu &lt; *isu</td>
-                    </tr>
-                    <tr>
-                      <th scope="row">Japanese (Japonic)</th>
-                      <td class="font-mono">*p &gt; ɸ &gt; h</td>
-                      <td class="font-mono">ha &lt; *pa (leaf/tooth)</td>
-                    </tr>
-                    <tr>
-                      <th scope="row">Germanic (First Shift)</th>
-                      <td class="font-mono">*k &gt; x &gt; h</td>
-                      <td class="font-mono">horn &lt; *krnom</td>
-                    </tr>
-                    <tr>
-                      <th scope="row">Ancient Greek</th>
-                      <td class="font-mono">*s &gt; h / #_V</td>
-                      <td class="font-mono">hepta &lt; *septm</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
+        <div id="wt1-ch3-status" class="wt1-callout space-y-2" aria-live="polite">
+          <div class="wt1-callout-head">
+            <span class="wt1-badge wt1-badge-warning" id="wt1-ch3-badge">CIRCULAR FOR DISCOVERY</span>
+            <span class="wt1-telemetry-pill font-mono text-xs" id="wt1-ch3-formula">Train: 80% Gold (x, y*) → Test: 20%</span>
+          </div>
+          <div class="text-xs wt1-muted" id="wt1-ch3-desc">
+            Hundreds of solved proto-words already exist before training begins.
           </div>
         </div>
       </div>
 
-      <details class="wt1-details">
-        <summary class="wt1-details-summary">Under the Hood: Discriminative Prediction vs. Blind Structural Inversion</summary>
-        <div class="wt1-details-body space-y-2">
-          <p>
-            A supervised neural model fits a conditional distribution <span class="font-mono">P_theta(y* | x_1..K)</span>
-            by minimizing cross-entropy over labeled pairs <span class="font-mono">(x^(i), y*^(i))</span>.
-            That requires <span class="font-mono">y*</span> at training time—and implicitly hard-codes the training family's
-            sound-change mapping into <span class="font-mono">theta</span>.
-          </p>
-          <p>
-            True unsupervised comparative reconstruction receives only <span class="font-mono">(x_1..K, Tree)</span>
-            with <strong>zero</strong> <span class="font-mono">y*</span> labels. To solve it without labeled training pairs,
-            we need both a cross-linguistic prior over <em>plausible</em> sound changes and a deterministic engine
-            that enforces lexical regularity across every word.
-          </p>
+      <!-- Visual 3B: Many-to-One Convergence Fan (SVG) -->
+      <figure class="wt1-figure wt1-reveal">
+        <h3 class="wt1-card-title mb-2">Why Cross-Family Transfer Fails: Four Ancestors Into One Surface [ h ]</h3>
+        <div class="wt1-svg-scroll" tabindex="0" role="region" aria-label="Convergence fan of four proto-phonemes into h">
+          <svg viewBox="0 0 560 228" class="wt1-svg wt1-svg-wide" role="img" aria-labelledby="wt1-ch3b-svg-title">
+            <title id="wt1-ch3b-svg-title">Polynesian *f/*s, Japanese *p, Germanic *k, and Greek *s all become surface [h]</title>
+            <defs>
+              <marker id="wt1-arr-fan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 0 1 L 9 5 L 0 9 z" class="wt1-svg-arrow-primary" />
+              </marker>
+              <marker id="wt1-arr-fan-bad" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 0 1 L 9 5 L 0 9 z" class="wt1-svg-arrow-bad" />
+              </marker>
+            </defs>
+
+            <!-- 4 Left Source Boxes -->
+            <rect x="10" y="14" width="218" height="42" rx="7" class="wt1-svg-box-latent" />
+            <text x="22" y="32" font-size="12" font-weight="700" class="wt1-svg-fg">Polynesian <tspan class="wt1-svg-primary wt1-svg-mono">*f, *s &gt; h</tspan></text>
+            <text x="22" y="48" font-size="12" class="wt1-svg-muted wt1-svg-mono">hale &lt; *fale · ihu &lt; *isu</text>
+
+            <rect x="10" y="66" width="218" height="42" rx="7" class="wt1-svg-box-latent" />
+            <text x="22" y="84" font-size="12" font-weight="700" class="wt1-svg-fg">Japonic <tspan class="wt1-svg-primary wt1-svg-mono">*p &gt; ɸ &gt; h</tspan></text>
+            <text x="22" y="100" font-size="12" class="wt1-svg-muted wt1-svg-mono">ha &lt; *pa (leaf / tooth)</text>
+
+            <rect x="10" y="118" width="218" height="42" rx="7" class="wt1-svg-box-latent" />
+            <text x="22" y="136" font-size="12" font-weight="700" class="wt1-svg-fg">Germanic <tspan class="wt1-svg-primary wt1-svg-mono">*k &gt; x &gt; h</tspan></text>
+            <text x="22" y="152" font-size="12" class="wt1-svg-muted wt1-svg-mono">horn &lt; *krnom</text>
+
+            <rect x="10" y="170" width="218" height="42" rx="7" class="wt1-svg-box-latent" />
+            <text x="22" y="188" font-size="12" font-weight="700" class="wt1-svg-fg">Greek <tspan class="wt1-svg-primary wt1-svg-mono">*s &gt; h / #_V</tspan></text>
+            <text x="22" y="204" font-size="12" class="wt1-svg-muted wt1-svg-mono">hepta &lt; *septm</text>
+
+            <!-- Funnel Arrows -->
+            <path d="M 230 35 C 272 35, 272 104, 306 106" fill="none" class="wt1-svg-line-primary" marker-end="url(#wt1-arr-fan)" />
+            <path d="M 230 87 C 266 87, 276 108, 306 111" fill="none" class="wt1-svg-line-primary" marker-end="url(#wt1-arr-fan)" />
+            <path d="M 230 139 C 266 139, 276 118, 306 116" fill="none" class="wt1-svg-line-primary" marker-end="url(#wt1-arr-fan)" />
+            <path d="M 230 191 C 272 191, 272 124, 306 121" fill="none" class="wt1-svg-line-primary" marker-end="url(#wt1-arr-fan)" />
+
+            <!-- Central [ h ] Hub -->
+            <rect x="310" y="82" width="72" height="62" rx="12" class="wt1-svg-box-obs-focus" />
+            <text x="346" y="114" text-anchor="middle" font-size="18" font-weight="700" class="wt1-svg-primary wt1-svg-mono">[ h ]</text>
+            <text x="346" y="133" text-anchor="middle" font-size="12" class="wt1-svg-muted">Surface</text>
+
+            <!-- Inverse Question -->
+            <line x1="384" y1="113" x2="420" y2="113" class="wt1-svg-line-bad" stroke-dasharray="4 3" marker-end="url(#wt1-arr-fan-bad)" />
+            <rect x="424" y="78" width="126" height="70" rx="10" class="wt1-svg-box-bad" />
+            <text x="487" y="104" text-anchor="middle" font-size="15" font-weight="700" class="wt1-svg-bad wt1-svg-mono">f([h]) = ?</text>
+            <text x="487" y="124" text-anchor="middle" font-size="12" class="wt1-svg-fg">No universal</text>
+            <text x="487" y="139" text-anchor="middle" font-size="12" class="wt1-svg-fg">inverse decoder</text>
+          </svg>
         </div>
-      </details>
+        <figcaption class="wt1-figcaption">
+          <strong>Figure 3.1</strong> — Sound laws are contingent historical pathways, so a model trained on Family A cannot invert Family B.
+        </figcaption>
+      </figure>
     </article>
     """
 
 
+def _render_slot_chips(tokens: list[dict[str, str]]) -> str:
+    """Render aligned word tokens as compact color-coded slot tiles."""
+    parts = []
+    for item in tokens:
+        kind = item.get("k", "plain")
+        cls = f"wt1-slot wt1-slot-{kind}"
+        parts.append(f'<span class="{cls}">{_esc(item["t"])}</span>')
+    return f'<div class="wt1-seg-row">{"".join(parts)}</div>'
+
+
 def _render_ch4() -> str:
-    # 4B Tool Pills
+    # Tool Pills
     tool_pills = []
     for idx, (tid, info) in enumerate(_HARNESS_TOOLS.items()):
         pressed = "true" if idx == 0 else "false"
         tool_pills.append(
             f'<button type="button" class="wt1-pill-btn" data-wt1-tool="{_esc(tid)}" '
-            f'aria-pressed="{pressed}"><span class="font-mono">{_esc(info["title"])}</span></button>'
+            f'aria-pressed="{pressed}">'
+            f'<span class="font-mono text-xs opacity-75">{_esc(info["step"])}</span> '
+            f'<span class="font-mono">{_esc(info["title"])}</span></button>'
         )
     init_tool = _HARNESS_TOOLS["summarize_correspondences"]
+    init_in_chips = "".join(f'<span class="wt1-mini-chip font-mono">{_esc(c)}</span>' for c in init_tool["in_chips"])
+    init_out_chips = "".join(f'<span class="wt1-mini-chip wt1-mini-chip-ok font-mono">{_esc(c)}</span>' for c in init_tool["out_chips"])
 
-    # 4C Mode Buttons & Initial Mode
+    # Assembly Mode Buttons & Initial Mode
     mode_btns = []
     for idx, (mid, minfo) in enumerate(_ASSEMBLY_MODES.items()):
         pressed = "true" if idx == 0 else "false"
@@ -1236,24 +1173,23 @@ def _render_ch4() -> str:
             f'aria-pressed="{pressed}">{_esc(minfo["label"])}</button>'
         )
     init_mode = _ASSEMBLY_MODES["conditioned"]
-
-    init_rules_html = "".join(f"<li>{_esc(r)}</li>" for r in init_mode["rules"])
+    init_rules_html = "".join(f'<span class="wt1-mini-chip font-mono">{_esc(r)}</span>' for r in init_mode["rules"])
     init_word_rows = []
     for w, out in zip(_ASSEMBLY_WORDS, init_mode["outputs"]):
         st_cls = "wt1-proto-ok" if out["ok"] else "wt1-proto-bad"
         init_word_rows.append(
             f"<tr>"
             f'<th scope="row"><span class="wt1-gloss">{_esc(w["gloss"])}</span> <span class="wt1-cid">{_esc(w["id"])}</span></th>'
-            f'<td class="font-mono">{_esc(w["lang_a"])}</td>'
-            f'<td class="font-mono">{_esc(w["lang_b"])}</td>'
-            f'<td class="font-mono">{_esc(w["lang_c"])}</td>'
+            f'<td>{_render_slot_chips(w["lang_a"])}</td>'
+            f'<td>{_render_slot_chips(w["lang_b"])}</td>'
+            f'<td>{_render_slot_chips(w["lang_c"])}</td>'
             f'<td><span class="wt1-proto-chip {st_cls}">{_esc(out["top1"])}</span></td>'
             f'<td class="font-mono">{_esc(out["lnp"])}</td>'
-            f'<td class="text-xs wt1-muted">{_esc(out["alt"])}</td>'
+            f'<td class="text-xs wt1-muted">{_esc(out["flag"])}</td>'
             f"</tr>"
         )
 
-    # 4D Tree Stage Buttons & Initial Stage
+    # Tree Stage Buttons & Initial Stage
     stage_btns = []
     for idx, (sid, sinfo) in enumerate(_TREE_STAGES.items()):
         pressed = "true" if idx == 0 else "false"
@@ -1264,181 +1200,214 @@ def _render_ch4() -> str:
     init_stage = _TREE_STAGES["stage1"]
     init_beam_html = "".join(
         f'<div class="wt1-beam-row">'
-        f'<span class="font-mono font-bold">{_esc(b["cand"])}</span>'
-        f'<span class="font-mono text-xs wt1-muted">P = {_esc(b["prob"])} · ln(p) = {_esc(b["lnp"])}</span>'
+        f'<div class="wt1-beam-top"><span class="font-mono font-bold">{_esc(b["cand"])}</span>'
+        f'<span class="font-mono text-xs wt1-muted">P={_esc(b["prob"])} · ln={_esc(b["lnp"])}</span></div>'
+        f'<div class="wt1-bar-track"><div class="wt1-bar-fill" style="width:{int(b["pct"])}%"></div></div>'
         f"</div>"
         for b in init_stage["beam"]
     )
-    init_iso_html = "".join(f"<li>{_esc(line)}</li>" for line in init_stage["isolation"])
+    init_scope_html = "".join(
+        f'<span class="wt1-mini-chip">{_esc(c)}</span>' for c in init_stage["scope_chips"]
+    )
 
     return f"""
-    <article id="wt1-ch4" data-wt-chapter="wt1-ch4" class="wt-chapter wt1-chapter space-y-6">
+    <article id="wt1-ch4" data-wt-chapter="wt1-ch4" class="wt-chapter wt1-chapter space-y-5">
       <header class="wt1-ch-header">
         <span class="wt1-ch-num">Chapter 04</span>
-        <h2 class="wt1-ch-title">The Unsupervised LLM + Deterministic Harness</h2>
+        <h2 class="wt1-ch-title">Unsupervised LLM + Deterministic Harness</h2>
       </header>
 
-      <!-- 4A -->
-      <section class="wt1-subcard space-y-3" aria-labelledby="wt1-ch4a-title">
-        <div class="wt1-sub-kicker">4A · Informative Diachronic Prior</div>
-        <h3 id="wt1-ch4a-title" class="wt1-card-title">Parametric Knowledge Without Target Family Labels</h3>
-        <p class="wt1-prose-p">
-          In Bayesian inference, when data cannot uniquely identify directionality (as in a 2-vs-2 split
-          or a sister merger), you rely on an <strong>informative prior</strong>. Because a pretrained LLM
-          has read thousands of phonological descriptions across unrelated languages, its weights encode
-          cross-linguistic asymmetries that mimic a typologist's intuition:
-        </p>
-        <div class="wt1-grid-2">
-          <div class="wt1-mini-panel space-y-1">
-            <div class="wt1-badge wt1-badge-success">Typologically Natural (High Prior)</div>
-            <p class="text-sm wt1-muted">
-              Lenition chains (<span class="font-mono">*p &gt; f &gt; h &gt; Ø</span>, <span class="font-mono">*k &gt; ʔ</span>),
-              palatalization before front vowels (<span class="font-mono">*k &gt; tʃ / _ &#123;i, e&#125;</span>),
-              coda stop glottalization (<span class="font-mono">-p, -t, -k &gt; -ʔ</span>), and nasal place assimilation.
-            </p>
-          </div>
-          <div class="wt1-mini-panel space-y-1">
-            <div class="wt1-badge wt1-badge-error">Unnatural Reversals (Low Prior)</div>
-            <p class="text-sm wt1-muted">
-              Unconditioned fortition (<span class="font-mono">ʔ &gt; k</span>, <span class="font-mono">h &gt; s</span>)
-              or spontaneous palatal backing (<span class="font-mono">tʃ &gt; k / _ &#123;i, e&#125;</span>) without
-              supporting outgroup witnesses.
-            </p>
+      <p class="wt1-prose-p">
+        Pretraining gives an LLM a cross-linguistic typological prior over natural sound changes without needing family labels.
+        A deterministic harness wraps the LLM with exact phonetic and statistical tools: the LLM proposes sound rules, and code compiles the proto-lexicon bottom-up.
+      </p>
+
+      <!-- Visual 4A: Typological Prior Scale + Interactive 5-Tool Workbench Loop -->
+      <section class="wt1-subcard space-y-4" aria-labelledby="wt1-ch4a-title">
+        <h3 id="wt1-ch4a-title" class="wt1-card-title">Asymmetric Typological Prior + 5-Tool Workbench Loop</h3>
+
+        <!-- Prior Scale SVG -->
+        <div class="wt1-figure wt1-figure-compact wt1-reveal">
+          <div class="wt1-svg-scroll" tabindex="0" role="region" aria-label="Asymmetric diachronic prior scale">
+            <svg viewBox="0 0 560 156" class="wt1-svg wt1-svg-wide" role="img" aria-labelledby="wt1-ch4-prior-title">
+              <title id="wt1-ch4-prior-title">High prior natural lenition arrows vs crossed-out red reversal arrows</title>
+              <defs>
+                <marker id="wt1-arr-prior-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 0 1 L 9 5 L 0 9 z" class="wt1-svg-arrow-ok" />
+                </marker>
+                <marker id="wt1-arr-prior-bad" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M 0 1 L 9 5 L 0 9 z" class="wt1-svg-arrow-bad" />
+                </marker>
+              </defs>
+
+              <!-- High Prior Lane -->
+              <rect x="8" y="8" width="544" height="64" rx="8" class="wt1-svg-box-ok" />
+              <text x="20" y="34" font-size="12" font-weight="700" class="wt1-svg-ok">HIGH PRIOR</text>
+              <text x="20" y="52" font-size="12" class="wt1-svg-muted">Natural chain</text>
+
+              <!-- *p -> f -> h -> Ø arrow chain -->
+              <rect x="130" y="22" width="32" height="32" rx="6" class="wt1-svg-box-muted" />
+              <text x="146" y="43" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-fg wt1-svg-mono">*p</text>
+              <line x1="164" y1="38" x2="186" y2="38" class="wt1-svg-line-ok" marker-end="url(#wt1-arr-prior-ok)" />
+              <rect x="190" y="22" width="28" height="32" rx="6" class="wt1-svg-box-muted" />
+              <text x="204" y="43" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-fg wt1-svg-mono">f</text>
+              <line x1="220" y1="38" x2="242" y2="38" class="wt1-svg-line-ok" marker-end="url(#wt1-arr-prior-ok)" />
+              <rect x="246" y="22" width="28" height="32" rx="6" class="wt1-svg-box-muted" />
+              <text x="260" y="43" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-fg wt1-svg-mono">h</text>
+              <line x1="276" y1="38" x2="298" y2="38" class="wt1-svg-line-ok" marker-end="url(#wt1-arr-prior-ok)" />
+              <rect x="302" y="22" width="28" height="32" rx="6" class="wt1-svg-box-muted" />
+              <text x="316" y="43" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-fg wt1-svg-mono">Ø</text>
+
+              <!-- *k -> tʃ / _i arrow -->
+              <rect x="352" y="22" width="34" height="32" rx="6" class="wt1-svg-box-focus" />
+              <text x="369" y="43" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-primary wt1-svg-mono">*k</text>
+              <line x1="388" y1="38" x2="418" y2="38" class="wt1-svg-line-ok" marker-end="url(#wt1-arr-prior-ok)" />
+              <rect x="422" y="22" width="118" height="32" rx="6" class="wt1-svg-box-muted" />
+              <text x="481" y="43" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-fg wt1-svg-mono">tʃ / _&#123;i,e&#125;</text>
+
+              <!-- Low Prior Reversal Lane -->
+              <rect x="8" y="82" width="544" height="64" rx="8" class="wt1-svg-box-bad" />
+              <text x="20" y="108" font-size="12" font-weight="700" class="wt1-svg-bad">LOW PRIOR</text>
+              <text x="20" y="126" font-size="12" class="wt1-svg-muted">Blocked reversal</text>
+
+              <!-- *Ø -> h -> p crossed-out arrows -->
+              <rect x="130" y="96" width="32" height="32" rx="6" class="wt1-svg-box-muted" />
+              <text x="146" y="117" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-muted wt1-svg-mono">*Ø</text>
+              <line x1="164" y1="112" x2="210" y2="112" class="wt1-svg-line-bad" marker-end="url(#wt1-arr-prior-bad)" />
+              <rect x="214" y="96" width="28" height="32" rx="6" class="wt1-svg-box-muted" />
+              <text x="228" y="117" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-muted wt1-svg-mono">h</text>
+              <line x1="244" y1="112" x2="290" y2="112" class="wt1-svg-line-bad" marker-end="url(#wt1-arr-prior-bad)" />
+              <rect x="294" y="96" width="34" height="32" rx="6" class="wt1-svg-box-muted" />
+              <text x="311" y="117" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-muted wt1-svg-mono">p</text>
+              <!-- Red X overlay -->
+              <line x1="176" y1="128" x2="286" y2="96" class="wt1-svg-line-bad" />
+              <line x1="176" y1="96" x2="286" y2="128" class="wt1-svg-line-bad" />
+
+              <!-- *tʃ -> k crossed out -->
+              <rect x="352" y="96" width="38" height="32" rx="6" class="wt1-svg-box-muted" />
+              <text x="371" y="117" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-muted wt1-svg-mono">*tʃ</text>
+              <line x1="392" y1="112" x2="430" y2="112" class="wt1-svg-line-bad" marker-end="url(#wt1-arr-prior-bad)" />
+              <rect x="434" y="96" width="106" height="32" rx="6" class="wt1-svg-box-muted" />
+              <text x="487" y="117" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-muted wt1-svg-mono">k / _&#123;i,e&#125;</text>
+              <line x1="382" y1="128" x2="458" y2="96" class="wt1-svg-line-bad" />
+              <line x1="382" y1="96" x2="458" y2="128" class="wt1-svg-line-bad" />
+            </svg>
           </div>
         </div>
-        <p class="text-sm wt1-muted">
-          Crucially, this typological prior never acts unchecked: we do <strong>not</strong> trust the LLM
-          to generate proto-words directly. Instead, we place it inside a deterministic workbench.
-        </p>
-      </section>
 
-      <!-- 4B -->
-      <section class="wt1-subcard space-y-4" aria-labelledby="wt1-ch4b-title">
-        <div class="wt1-sub-kicker">4B · Demystifying the Architecture</div>
-        <h3 id="wt1-ch4b-title" class="wt1-card-title">What Is a "Harness"? (Interactive Workbench Loop Explorer)</h3>
-        <p class="wt1-prose-p">
-          A <strong>harness</strong> is simply the deterministic software laboratory wrapped around the LLM.
-          Instead of emitting prose answers, the LLM invokes explicit statistical and linguistic tools—like a
-          researcher querying alignments, running Fisher exact tests, checking outgroups, and compiling a
-          trial lexicon before signing off.
-        </p>
-
+        <!-- 5-Tool Workbench Loop SVG -->
         <div class="wt1-figure wt1-figure-compact">
-          <div class="wt1-svg-scroll" tabindex="0" role="region" aria-label="LLM and deterministic harness feedback loop">
-            <svg viewBox="0 0 540 144" class="wt1-svg wt1-svg-wide" role="img" aria-labelledby="wt1-ch4b-svg-title">
-              <title id="wt1-ch4b-svg-title">Iterative loop between LLM hypothesis proposals and deterministic harness checks</title>
+          <div class="wt1-svg-scroll" tabindex="0" role="region" aria-label="LLM and deterministic harness 5-tool loop">
+            <svg viewBox="0 0 560 156" class="wt1-svg wt1-svg-wide" role="img" aria-labelledby="wt1-ch4b-svg-title">
+              <title id="wt1-ch4b-svg-title">LLM hypothesis proposer communicating with 5 deterministic workbench tools</title>
               <defs>
                 <marker id="wt1-arr-loop" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
                   <path d="M 0 1 L 9 5 L 0 9 z" class="wt1-svg-arrow-primary" />
                 </marker>
                 <marker id="wt1-arr-loop-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-                  <path d="M 0 1 L 9 5 L 0 9 z" class="wt1-svg-arrow-muted" />
+                  <path d="M 0 1 L 9 5 L 0 9 z" class="wt1-svg-arrow-ok" />
                 </marker>
               </defs>
-              <rect x="20" y="34" width="208" height="82" rx="8" class="wt1-svg-box-obs-focus" />
-              <text x="124" y="64" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-primary">LLM Linguist Agent</text>
-              <text x="124" y="84" text-anchor="middle" font-size="12" class="wt1-svg-fg">Proposes correspondences,</text>
-              <text x="124" y="100" text-anchor="middle" font-size="12" class="wt1-svg-fg">P2-Slim rules &amp; rationales</text>
+              <rect x="14" y="16" width="204" height="72" rx="10" class="wt1-svg-box-obs-focus" />
+              <text x="116" y="44" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-primary">LLM Hypothesis Proposer</text>
+              <text x="116" y="64" text-anchor="middle" font-size="12" class="wt1-svg-fg">Applies typological prior</text>
+              <text x="116" y="80" text-anchor="middle" font-size="12" class="wt1-svg-muted">Proposes P2-Slim rules</text>
 
-              <rect x="308" y="34" width="212" height="82" rx="8" class="wt1-svg-box-muted" />
-              <text x="414" y="64" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-fg">Deterministic Harness</text>
-              <text x="414" y="84" text-anchor="middle" font-size="12" class="wt1-svg-muted">Fisher p-screens, aligns,</text>
-              <text x="414" y="100" text-anchor="middle" font-size="12" class="wt1-svg-muted">compiles &amp; enforces &gt;5% guard</text>
+              <rect x="342" y="16" width="204" height="72" rx="10" class="wt1-svg-box-ok" />
+              <text x="444" y="44" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-ok">Deterministic Workbench</text>
+              <text x="444" y="64" text-anchor="middle" font-size="12" class="wt1-svg-fg">Fisher p · Align · Outgroups</text>
+              <text x="444" y="80" text-anchor="middle" font-size="12" class="wt1-svg-muted">Dry-run + 5% guard + beam</text>
 
-              <path d="M 232 56 Q 270 36 304 56" fill="none" class="wt1-svg-line-primary" marker-end="url(#wt1-arr-loop)" />
-              <text x="268" y="36" text-anchor="middle" font-size="12" font-weight="600" class="wt1-svg-primary">Hypotheses</text>
+              <path d="M 222 38 Q 282 16 338 38" fill="none" class="wt1-svg-line-primary" marker-end="url(#wt1-arr-loop)" />
+              <text x="280" y="18" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-primary">Rule Claim</text>
 
-              <path d="M 304 94 Q 270 116 232 94" fill="none" class="wt1-svg-line-muted" marker-end="url(#wt1-arr-loop-ok)" />
-              <text x="268" y="132" text-anchor="middle" font-size="12" class="wt1-svg-muted">p-values, hyp-* &amp; errors</text>
+              <path d="M 338 68 Q 282 90 222 68" fill="none" class="wt1-svg-line-ok" marker-end="url(#wt1-arr-loop-ok)" />
+              <text x="280" y="102" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-ok" id="wt1-svg-active-tool">01 · summarize_correspondences</text>
+
+              <!-- 5-Step Tool Rail -->
+              <rect x="14" y="116" width="96" height="28" rx="6" class="wt1-svg-box-focus" data-wt1-rail="summarize_correspondences" />
+              <text x="62" y="135" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-primary" data-wt1-rail-txt="summarize_correspondences">01 Screen</text>
+
+              <rect x="122" y="116" width="96" height="28" rx="6" class="wt1-svg-box-muted" data-wt1-rail="get_alignments" />
+              <text x="170" y="135" text-anchor="middle" font-size="12" font-weight="600" class="wt1-svg-muted" data-wt1-rail-txt="get_alignments">02 Align</text>
+
+              <rect x="230" y="116" width="96" height="28" rx="6" class="wt1-svg-box-muted" data-wt1-rail="polarize" />
+              <text x="278" y="135" text-anchor="middle" font-size="12" font-weight="600" class="wt1-svg-muted" data-wt1-rail-txt="polarize">03 Polarize</text>
+
+              <rect x="338" y="116" width="96" height="28" rx="6" class="wt1-svg-box-muted" data-wt1-rail="test_proto_assembly" />
+              <text x="386" y="135" text-anchor="middle" font-size="12" font-weight="600" class="wt1-svg-muted" data-wt1-rail-txt="test_proto_assembly">04 Dry-Run</text>
+
+              <rect x="446" y="116" width="100" height="28" rx="6" class="wt1-svg-box-muted" data-wt1-rail="commit_reconstruction" />
+              <text x="496" y="135" text-anchor="middle" font-size="12" font-weight="600" class="wt1-svg-muted" data-wt1-rail-txt="commit_reconstruction">05 Commit</text>
             </svg>
           </div>
-          <figcaption class="wt1-figcaption">
-            <strong>Figure 4.1 — Hypothesis-and-verification workbench loop.</strong> All alignments, exact Fisher tests, beam probabilities, and residue guards run deterministically in Python.
-          </figcaption>
         </div>
 
-        <div class="space-y-2">
-          <div class="wt1-micro-label">Inspect the 5 Core Workbench Tools (click any tool):</div>
-          <div class="wt1-pill-strip" role="group" aria-label="Harness tools">
-            {"".join(tool_pills)}
-          </div>
+        <div class="wt1-pill-strip" role="group" aria-label="Harness tools">
+          {"".join(tool_pills)}
         </div>
 
-        <div id="wt1-ch4b-inspector" class="wt1-tool-panel space-y-3" aria-live="polite">
+        <div id="wt1-ch4b-inspector" class="wt1-tool-panel space-y-2.5" aria-live="polite">
           <div class="wt1-callout-head">
             <span class="wt1-badge wt1-badge-primary font-mono" id="wt1-tool-name">{_esc(init_tool["title"])}</span>
             <strong class="text-sm" id="wt1-tool-role">{_esc(init_tool["role"])}</strong>
           </div>
-          <p class="text-sm wt1-muted" id="wt1-tool-plain">Tabulates every aligned segment vector across the active children, assigns deterministic IDs (<span class="font-mono">csu-*</span> per word unit, <span class="font-mono">csp-*</span> across the whole lexicon), and runs two-sided Fisher exact tests (alpha = 0.05) over single tokens and 19 built-in IPA natural classes to spot statistically significant conditioned splits.</p>
-          <p class="text-sm wt1-fg" id="wt1-tool-why"><strong>Why deterministic?</strong> {_esc(init_tool["why_harness"])}</p>
-          <pre class="wt1-code-block" id="wt1-tool-json"><code>{_esc(init_tool["preview"])}</code></pre>
-        </div>
-
-        <details class="wt1-details">
-          <summary class="wt1-details-summary">Under the Hood: Fisher Exact Screening &amp; the 19 Built-In IPA Classes</summary>
-          <div class="wt1-details-body space-y-2">
-            <p>
-              To alert the LLM when two correspondence patterns might actually be a single conditioned phoneme
-              split, <span class="font-mono">summarize_correspondences</span> evaluates a two-sided
-              <strong>Fisher exact test</strong> over support-unit counts <span class="font-mono">[[a, att_a - a], [b, att_b - b]]</span>
-              across adjacent segments (<span class="font-mono">DEFAULT_CONTEXT_ASSOCIATION_ALPHA = 0.05</span>):
-            </p>
-            <p class="font-mono text-xs wt1-code-inline">
-              p = sum_&#123;num &lt;= obs_num&#125; [ C(col0, x) * C(col1, row0 - x) ] / C(total, row0)
-            </p>
-            <p>
-              Candidates are tested against single tokens and the <strong>19 built-in IPA natural classes</strong>
-              (<span class="font-mono">STOP</span>, <span class="font-mono">NASAL</span>, <span class="font-mono">FRICATIVE</span>,
-              <span class="font-mono">AFFRICATE</span>, <span class="font-mono">LIQUID</span>, <span class="font-mono">GLIDE</span>,
-              <span class="font-mono">VOWEL</span>, <span class="font-mono">SONORANT</span>, <span class="font-mono">LABIAL</span>,
-              <span class="font-mono">CORONAL</span>, <span class="font-mono">DORSAL</span>, <span class="font-mono">LARYNGEAL</span>,
-              <span class="font-mono">FRONT_VOWEL</span>, <span class="font-mono">BACK_VOWEL</span>, <span class="font-mono">HIGH_VOWEL</span>,
-              <span class="font-mono">LOW_VOWEL</span>, <span class="font-mono">ROUND_VOWEL</span>, <span class="font-mono">VOICED_OBSTRUENT</span>,
-              <span class="font-mono">VOICELESS_OBSTRUENT</span>) using the <span class="font-mono">P2-Slim</span> conditioning DSL
-              (<span class="font-mono">_ &#123;i, e&#125;</span>, <span class="font-mono">$CLASS_ID</span>, <span class="font-mono">#</span> boundaries; negation <span class="font-mono">!</span> is forbidden).
-            </p>
+          <div class="wt1-io-grid">
+            <div class="wt1-io-box">
+              <div class="wt1-micro-label" id="wt1-tool-in-lbl">Input: {_esc(init_tool["in_label"])}</div>
+              <div class="wt1-chip-wrap" id="wt1-tool-in-chips">{init_in_chips}</div>
+            </div>
+            <div class="wt1-io-op">
+              <span class="wt1-badge wt1-badge-primary" id="wt1-tool-op">{_esc(init_tool["op_label"])}</span>
+            </div>
+            <div class="wt1-io-box wt1-io-box-ok">
+              <div class="wt1-micro-label" id="wt1-tool-out-lbl">Output: {_esc(init_tool["out_label"])}</div>
+              <div class="wt1-chip-wrap" id="wt1-tool-out-chips">{init_out_chips}</div>
+            </div>
           </div>
-        </details>
+          <div class="text-xs wt1-muted" id="wt1-tool-caption">{_esc(init_tool["caption"])}</div>
+        </div>
       </section>
 
-      <!-- 4C -->
-      <section class="wt1-subcard space-y-4" aria-labelledby="wt1-ch4c-title">
-        <div class="wt1-sub-kicker">4C · Regularity by Construction</div>
-        <h3 id="wt1-ch4c-title" class="wt1-card-title">Interactive Micro-Sandbox 2: Predicting Rules, Not Words</h3>
-        <p class="wt1-prose-p">
-          Asking an LLM to output <span class="font-mono">*proto-forms</span> directly invites invisible,
-          word-by-word inconsistency. Instead, our harness forces the model to commit explicit correspondence
-          claims (<span class="font-mono">csu-*</span> / <span class="font-mono">csp-*</span> with
-          <span class="font-mono">P2-Slim</span> conditions), then runs a deterministic compiler to assemble
-          every word. Compare all four regimes on an anonymized 5-word blind set (modeled on
-          <span class="font-mono">R04</span>/<span class="font-mono">R06</span> diagnostic suites):
-        </p>
+      <!-- Visual 4B: Interactive Sandbox — Predict Rules, Not Words -->
+      <section class="wt1-subcard space-y-3" aria-labelledby="wt1-ch4c-title">
+        <h3 id="wt1-ch4c-title" class="wt1-card-title">Predict Rules, Not Words (R04 / R06 Blind Set)</h3>
 
         <div class="wt1-btn-grid" role="group" aria-label="Rule assembly hypothesis selector">
           {"".join(mode_btns)}
         </div>
 
-        <div id="wt1-ch4c-status" class="wt1-callout space-y-2" aria-live="polite">
+        <div id="wt1-ch4c-status" class="wt1-callout space-y-2.5" aria-live="polite">
           <div class="wt1-callout-head">
             <span class="wt1-badge wt1-badge-success" id="wt1-asm-badge">{_esc(init_mode["badge"])}</span>
-            <span class="font-mono text-xs wt1-muted" id="wt1-asm-guard">{_esc(init_mode["guard_status"])}</span>
           </div>
-          <p class="text-sm wt1-muted" id="wt1-asm-summary">{_esc(init_mode["summary"])}</p>
-          <div class="wt1-telemetry-row">
-            <div class="wt1-telemetry-pill">
-              <span class="wt1-telemetry-k">Unaccounted Columns</span>
-              <span class="wt1-telemetry-v font-mono" id="wt1-asm-unacc">{_esc(init_mode["unaccounted_rate"])}</span>
-            </div>
-            <div class="wt1-telemetry-pill">
-              <span class="wt1-telemetry-k">Traceability</span>
-              <span class="wt1-telemetry-v" id="wt1-asm-trace">{_esc(init_mode["traceability"])}</span>
-            </div>
-          </div>
-        </div>
 
-        <div class="wt1-mini-panel space-y-1.5">
-          <div class="wt1-micro-label">Committed Hypothesis Rules (<span class="font-mono">stored-hypothesis</span>):</div>
-          <ul class="wt1-rule-list font-mono" id="wt1-asm-rules">{init_rules_html}</ul>
+          <!-- Visual Gauges -->
+          <div class="wt1-gauge-grid-3">
+            <div class="wt1-gauge-card">
+              <div class="wt1-gauge-top">
+                <span class="wt1-telemetry-k">Regularity</span>
+                <span class="wt1-telemetry-v font-mono" id="wt1-asm-reg-txt">{_esc(init_mode["reg_text"])}</span>
+              </div>
+              <div class="wt1-bar-track"><div id="wt1-asm-reg-bar" class="wt1-bar-fill wt1-bar-ok" style="width:{init_mode["reg_pct"]}%"></div></div>
+            </div>
+            <div class="wt1-gauge-card">
+              <div class="wt1-gauge-top">
+                <span class="wt1-telemetry-k">Unaccounted (≤5% limit)</span>
+                <span class="wt1-telemetry-v font-mono" id="wt1-asm-unacc-txt">{_esc(init_mode["unacc_text"])}</span>
+              </div>
+              <div class="wt1-bar-track"><div id="wt1-asm-unacc-bar" class="wt1-bar-fill wt1-bar-ok" style="width:{init_mode["unacc_pct"]}%"></div></div>
+            </div>
+            <div class="wt1-gauge-card">
+              <div class="wt1-gauge-top">
+                <span class="wt1-telemetry-k">Vowel / Affix Flag</span>
+              </div>
+              <div class="font-mono text-xs font-bold wt1-fg" id="wt1-asm-guard">{_esc(init_mode["vowel_flag"])}</div>
+            </div>
+          </div>
+
+          <div class="wt1-chip-wrap" id="wt1-asm-rules">{init_rules_html}</div>
+          <div class="text-xs wt1-muted" id="wt1-asm-summary">{_esc(init_mode["summary"])}</div>
         </div>
 
         <div class="wt1-table-wrap" tabindex="0" role="region" aria-label="Deterministic rule-assembled proto-forms">
@@ -1451,7 +1420,7 @@ def _render_ch4() -> str:
                 <th scope="col">Lang C</th>
                 <th scope="col">Assembled Rank-1</th>
                 <th scope="col">ln(p)</th>
-                <th scope="col">Rank-2 / Diagnostic</th>
+                <th scope="col">Status</th>
               </tr>
             </thead>
             <tbody id="wt1-asm-tbody">{"".join(init_word_rows)}</tbody>
@@ -1459,17 +1428,9 @@ def _render_ch4() -> str:
         </div>
       </section>
 
-      <!-- 4D -->
-      <section class="wt1-subcard space-y-4" aria-labelledby="wt1-ch4d-title">
-        <div class="wt1-sub-kicker">4D · Bottom-Up Tree Traversal</div>
-        <h3 id="wt1-ch4d-title" class="wt1-card-title">Interactive Micro-Sandbox 3: Climbing the Phylogeny in Isolated Sessions</h3>
-        <p class="wt1-prose-p">
-          We never dump a 10-language family into one giant prompt. Instead, the harness traverses the
-          tree strictly bottom-up in post-order. Every internal node opens in a <strong>brand-new isolated
-          session</strong> (<span class="font-mono">AgentContext</span> wiped clean), seeing only its
-          active children's top-3 beam candidates (<span class="font-mono">--survey-child-beam-top-k 3</span>)
-          and scoped outgroup witnesses. Step through the three stages on Polynesian:
-        </p>
+      <!-- Visual 4C: Interactive 3-Stage Bottom-Up Tree Climber -->
+      <section class="wt1-subcard space-y-3" aria-labelledby="wt1-ch4d-title">
+        <h3 id="wt1-ch4d-title" class="wt1-card-title">Climbing the Tree in Isolated Bottom-Up Sessions</h3>
 
         <div class="wt1-btn-grid-3" role="group" aria-label="Tree traversal stage stepper">
           {"".join(stage_btns)}
@@ -1478,108 +1439,79 @@ def _render_ch4() -> str:
         <div class="wt1-grid-asym">
           <div class="wt1-figure wt1-figure-compact">
             <div class="wt1-svg-scroll" tabindex="0" role="region" aria-label="Bottom-up Polynesian traversal diagram">
-              <svg id="wt1-ch4d-tree-svg" viewBox="0 0 560 260" class="wt1-svg wt1-svg-wide" role="img" aria-labelledby="wt1-ch4d-svg-title">
+              <svg id="wt1-ch4d-tree-svg" viewBox="0 0 540 256" class="wt1-svg wt1-svg-wide" role="img" aria-labelledby="wt1-ch4d-svg-title">
                 <title id="wt1-ch4d-svg-title">Polynesian bottom-up traversal across marquesic, central_eastern, and proto_polynesian</title>
-                <!-- Rectangular Cladogram Edges -->
-                <path d="M 64 135 H 126 V 52 H 396" class="wt1-svg-branch" />
-                <path d="M 126 52 V 32 H 396" class="wt1-svg-branch" />
-                <path d="M 126 52 V 72 H 396" class="wt1-svg-branch" />
+                <path d="M 64 132 H 126 V 50 H 382" class="wt1-svg-branch" />
+                <path d="M 126 50 V 30 H 382" class="wt1-svg-branch" />
+                <path d="M 126 50 V 70 H 382" class="wt1-svg-branch" />
 
-                <path d="M 64 135 V 192 H 154" class="wt1-svg-branch" />
-                <path d="M 154 192 V 104 H 396" class="wt1-svg-branch" />
-                <path d="M 154 192 V 188 H 236" class="wt1-svg-branch" />
+                <path d="M 64 132 V 190 H 154" class="wt1-svg-branch" />
+                <path d="M 154 190 V 102 H 382" class="wt1-svg-branch" />
+                <path d="M 154 190 V 186 H 236" class="wt1-svg-branch" />
 
-                <path d="M 236 188 V 146 H 314" class="wt1-svg-branch" />
-                <path d="M 314 146 V 132 H 396" class="wt1-svg-branch" />
-                <path d="M 314 146 V 162 H 396" class="wt1-svg-branch" />
+                <path d="M 236 186 V 144 H 312" class="wt1-svg-branch" />
+                <path d="M 312 144 V 130 H 382" class="wt1-svg-branch" />
+                <path d="M 312 144 V 160 H 382" class="wt1-svg-branch" />
 
-                <path d="M 236 188 V 224 H 314" class="wt1-svg-branch" />
-                <path d="M 314 224 V 206 H 396" class="wt1-svg-branch" />
-                <path d="M 314 224 V 242 H 396" class="wt1-svg-branch" />
+                <path d="M 236 186 V 222 H 312" class="wt1-svg-branch" />
+                <path d="M 312 222 V 204 H 382" class="wt1-svg-branch" />
+                <path d="M 312 222 V 240 H 382" class="wt1-svg-branch" />
 
-                <!-- 7 Leaf Tips -->
-                <circle cx="396" cy="32" r="5" class="wt1-svg-dot-obs" data-wt1-tree-dot="Tongan" />
-                <text x="406" y="36" font-size="12" class="wt1-svg-fg" data-wt1-tree-node="Tongan">Tongan</text>
+                <circle cx="382" cy="30" r="5" class="wt1-svg-dot-obs" data-wt1-tree-dot="Tongan" />
+                <text x="392" y="34" font-size="12" class="wt1-svg-fg" data-wt1-tree-node="Tongan">Tongan</text>
 
-                <circle cx="396" cy="72" r="5" class="wt1-svg-dot-obs" data-wt1-tree-dot="Niuean" />
-                <text x="406" y="76" font-size="12" class="wt1-svg-fg" data-wt1-tree-node="Niuean">Niuean</text>
+                <circle cx="382" cy="70" r="5" class="wt1-svg-dot-obs" data-wt1-tree-dot="Niuean" />
+                <text x="392" y="74" font-size="12" class="wt1-svg-fg" data-wt1-tree-node="Niuean">Niuean</text>
 
-                <circle cx="396" cy="104" r="5" class="wt1-svg-dot-obs" data-wt1-tree-dot="Samoan" />
-                <text x="406" y="108" font-size="12" class="wt1-svg-fg" data-wt1-tree-node="Samoan">Samoan</text>
+                <circle cx="382" cy="102" r="5" class="wt1-svg-dot-obs" data-wt1-tree-dot="Samoan" />
+                <text x="392" y="106" font-size="12" class="wt1-svg-fg" data-wt1-tree-node="Samoan">Samoan</text>
 
-                <circle cx="396" cy="132" r="5" class="wt1-svg-dot-obs" data-wt1-tree-dot="Hawaiian" />
-                <text x="406" y="136" font-size="12" class="wt1-svg-fg" data-wt1-tree-node="Hawaiian">Hawaiian</text>
+                <circle cx="382" cy="130" r="5" class="wt1-svg-dot-obs" data-wt1-tree-dot="Hawaiian" />
+                <text x="392" y="134" font-size="12" class="wt1-svg-fg" data-wt1-tree-node="Hawaiian">Hawaiian</text>
 
-                <circle cx="396" cy="162" r="5" class="wt1-svg-dot-obs" data-wt1-tree-dot="NorthMarquesan" />
-                <text x="406" y="166" font-size="12" class="wt1-svg-fg" data-wt1-tree-node="NorthMarquesan">N. Marquesan</text>
+                <circle cx="382" cy="160" r="5" class="wt1-svg-dot-obs" data-wt1-tree-dot="NorthMarquesan" />
+                <text x="392" y="164" font-size="12" class="wt1-svg-fg" data-wt1-tree-node="NorthMarquesan">N. Marquesan</text>
 
-                <circle cx="396" cy="206" r="5" class="wt1-svg-dot-obs" data-wt1-tree-dot="Maori" />
-                <text x="406" y="210" font-size="12" class="wt1-svg-fg" data-wt1-tree-node="Maori">Maori</text>
+                <circle cx="382" cy="204" r="5" class="wt1-svg-dot-obs" data-wt1-tree-dot="Maori" />
+                <text x="392" y="208" font-size="12" class="wt1-svg-fg" data-wt1-tree-node="Maori">Maori</text>
 
-                <circle cx="396" cy="242" r="5" class="wt1-svg-dot-obs" data-wt1-tree-dot="Tahitian" />
-                <text x="406" y="246" font-size="12" class="wt1-svg-fg" data-wt1-tree-node="Tahitian">Tahitian</text>
+                <circle cx="382" cy="240" r="5" class="wt1-svg-dot-obs" data-wt1-tree-dot="Tahitian" />
+                <text x="392" y="244" font-size="12" class="wt1-svg-fg" data-wt1-tree-node="Tahitian">Tahitian</text>
 
-                <!-- Internal Nodes -->
-                <circle cx="126" cy="52" r="6.5" class="wt1-svg-dot-latent" data-wt1-tree-dot="tongic" />
-                <text x="120" y="42" text-anchor="end" font-size="12" class="wt1-svg-muted" data-wt1-tree-node="tongic">tongic</text>
+                <circle cx="126" cy="50" r="6.5" class="wt1-svg-dot-latent" data-wt1-tree-dot="tongic" />
+                <text x="120" y="40" text-anchor="end" font-size="12" class="wt1-svg-muted" data-wt1-tree-node="tongic">tongic</text>
 
-                <circle cx="154" cy="192" r="6.5" class="wt1-svg-dot-latent" data-wt1-tree-dot="nuclear_polynesian" />
-                <text x="148" y="210" text-anchor="end" font-size="12" class="wt1-svg-muted" data-wt1-tree-node="nuclear_polynesian">nuclear_pn</text>
+                <circle cx="154" cy="190" r="6.5" class="wt1-svg-dot-latent" data-wt1-tree-dot="nuclear_polynesian" />
+                <text x="148" y="208" text-anchor="end" font-size="12" class="wt1-svg-muted" data-wt1-tree-node="nuclear_polynesian">nuclear_pn</text>
 
-                <circle cx="236" cy="188" r="7" class="wt1-svg-dot-latent" data-wt1-tree-dot="central_eastern" />
-                <text x="230" y="176" text-anchor="end" font-size="12" class="wt1-svg-muted" data-wt1-tree-node="central_eastern">central_east</text>
+                <circle cx="236" cy="186" r="7" class="wt1-svg-dot-latent" data-wt1-tree-dot="central_eastern" />
+                <text x="230" y="174" text-anchor="end" font-size="12" class="wt1-svg-muted" data-wt1-tree-node="central_eastern">central_east</text>
 
-                <circle cx="314" cy="146" r="7.5" class="wt1-svg-dot-active" data-wt1-tree-dot="marquesic" />
-                <text x="306" y="136" text-anchor="end" font-size="12" font-weight="700" class="wt1-svg-primary" data-wt1-tree-node="marquesic">marquesic</text>
+                <circle cx="312" cy="144" r="7.5" class="wt1-svg-dot-active" data-wt1-tree-dot="marquesic" />
+                <text x="304" y="134" text-anchor="end" font-size="12" font-weight="700" class="wt1-svg-primary" data-wt1-tree-node="marquesic">marquesic</text>
 
-                <circle cx="314" cy="224" r="7.5" class="wt1-svg-dot-active" data-wt1-tree-dot="tahitic" />
-                <text x="306" y="240" text-anchor="end" font-size="12" font-weight="700" class="wt1-svg-primary" data-wt1-tree-node="tahitic">tahitic</text>
+                <circle cx="312" cy="222" r="7.5" class="wt1-svg-dot-active" data-wt1-tree-dot="tahitic" />
+                <text x="304" y="238" text-anchor="end" font-size="12" font-weight="700" class="wt1-svg-primary" data-wt1-tree-node="tahitic">tahitic</text>
 
-                <circle cx="64" cy="135" r="8" class="wt1-svg-dot-latent" data-wt1-tree-dot="proto_polynesian" />
-                <text x="64" y="118" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-muted" data-wt1-tree-node="proto_polynesian">proto_pn</text>
+                <circle cx="64" cy="132" r="8" class="wt1-svg-dot-latent" data-wt1-tree-dot="proto_polynesian" />
+                <text x="64" y="114" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-muted" data-wt1-tree-node="proto_polynesian">proto_pn</text>
               </svg>
             </div>
             <figcaption class="wt1-figcaption">
-              <strong>Figure 4.2 — Bottom-up isolated traversal.</strong> Blue = active node(s); green = direct children feeding top-3 beams; grey = outgroup/unvisited nodes.
+              <strong>Figure 4.1</strong> — Blue = active node; green = feeding children (--survey-child-beam-top-k 3); ink = outgroups.
             </figcaption>
           </div>
 
-          <div class="wt1-callout space-y-3" id="wt1-ch4d-panel" aria-live="polite">
-            <h4 class="wt1-card-title text-sm" id="wt1-tree-headline">Leaf taxa feed lower clades; each clade runs in its own clean session.</h4>
-            <p class="text-sm wt1-muted" id="wt1-tree-detail">At <span class="font-mono">marquesic</span> (Hawaiian hoʔo+lono + NorthMarquesan ʔono), the model only observes its two active children plus optional outgroups via <span class="font-mono">polarize</span>. Using <span class="font-mono">--survey-child-beam-top-k 3</span>, it emits a normalized candidate distribution (ln p &lt;= 0) for the parent node instead of a brittle 1-best string.</p>
-            <div class="wt1-mini-panel space-y-1.5">
-              <div class="wt1-micro-label">Emitted Candidate Beam (Concept <span class="font-mono">1408 HEAR</span>):</div>
-              <div id="wt1-tree-beam" class="space-y-1">{init_beam_html}</div>
+          <div class="wt1-callout space-y-2.5" id="wt1-ch4d-panel" aria-live="polite">
+            <h4 class="wt1-card-title text-sm" id="wt1-tree-headline">{_esc(init_stage["headline"])}</h4>
+            <div class="wt1-mini-panel space-y-2">
+              <div class="wt1-micro-label">Emitted Candidate Beam (1408 HEAR)</div>
+              <div id="wt1-tree-beam" class="space-y-1.5">{init_beam_html}</div>
             </div>
-            <div class="space-y-1">
-              <div class="wt1-micro-label">Strict Session Isolation Checklist:</div>
-              <ul class="wt1-list text-xs wt1-muted" id="wt1-tree-iso">{init_iso_html}</ul>
-            </div>
+            <div class="wt1-chip-wrap" id="wt1-tree-iso">{init_scope_html}</div>
+            <div class="text-xs wt1-muted" id="wt1-tree-detail">{_esc(init_stage["detail"])}</div>
           </div>
         </div>
-
-        <details class="wt1-details">
-          <summary class="wt1-details-summary">Under the Hood: Normalized Beam Scores (ln p &lt;= 0) &amp; P3 Cladistic Ties</summary>
-          <div class="wt1-details-body space-y-2">
-            <p>
-              For each concept, the deterministic assembler evaluates candidate tuples across child beams
-              and sums column log-masses (committed columns contribute <span class="font-mono">ln(confidence)</span>;
-              retained residue contributes <span class="font-mono">ln(0.25)</span>). Before storing the parent
-              beam, <span class="font-mono">normalize_and_prune</span> shifts by the LogSumExp normalizer:
-            </p>
-            <p class="font-mono text-xs wt1-code-inline">
-              log_score_j = min(0.0, score_j - logsumexp(scores[:beam_width])) &lt;= 0
-            </p>
-            <p>
-              Read this as: every beam candidate is a calibrated log-posterior probability (<span class="font-mono">p_j = exp(log_score_j)</span>),
-              never an unnormalized raw sum—checked empirically across all <span class="font-mono">1,803</span> beam candidates in <span class="font-mono">B10b</span> (<span class="font-mono">0</span> values above <span class="font-mono">0.0</span>).
-              At a binary node (<span class="font-mono">d = 2</span>), when a peripheral affix occurs in only one branch,
-              <span class="font-mono">P3 cladistic_tie</span> assigns <span class="font-mono">ln((d - 1)/d) = ln(0.5)</span> to dropping
-              the affix and <span class="font-mono">ln(0.5) - 1e-4</span> (<span class="font-mono">STEM_FIRST_TIE_BREAK_EPSILON</span>) to keeping it,
-              making both candidates tie at <span class="font-mono">0.5000 / 0.5000</span> while deterministically placing the bare stem at rank 1.
-            </p>
-          </div>
-        </details>
       </section>
     </article>
     """
@@ -1605,92 +1537,74 @@ def _render_ch5() -> str:
     init_conf = _CONFIDENCE_COMPARISON["b10b_vs_r04"]
 
     return f"""
-    <article id="wt1-ch5" data-wt-chapter="wt1-ch5" class="wt-chapter wt1-chapter space-y-6">
+    <article id="wt1-ch5" data-wt-chapter="wt1-ch5" class="wt-chapter wt1-chapter space-y-5">
       <header class="wt1-ch-header">
         <span class="wt1-ch-num">Chapter 05</span>
-        <h2 class="wt1-ch-title">The Pretraining Contamination Trap (And Why We Needed SynthPhylo)</h2>
+        <h2 class="wt1-ch-title">The Pretraining Contamination Trap</h2>
       </header>
 
-      <div class="wt1-prose space-y-3">
-        <p>
-          Remember how you recognized the Polynesian words in Chapter 1? In our live
-          <span class="font-mono">B10b</span> benchmark runs using <span class="font-mono">gemini-3.8-flash</span>
-          (under the full <span class="font-mono">stored-hypothesis</span>, <span class="font-mono">P2-Slim</span>,
-          <span class="font-mono">P3</span>, and <span class="font-mono">--survey-child-beam-top-k 3</span>
-          harness), <strong>the LLM recognized the families too</strong>.
-        </p>
-        <p>
-          Inspecting the committed rationales and confidence histograms exposes a fundamental scientific
-          measurement failure: on published datasets, pretraining recall masquerades as diachronic inference.
-        </p>
-      </div>
+      <p class="wt1-prose-p">
+        That pretraining knowledge carries a fatal evaluation flaw: the LLM has already read published reconstructions.
+        In live <span class="font-mono">B10b</span> runs, it leaked memorized proto-forms and collapsed its confidence—motivating brand-new synthetic language families.
+      </p>
 
-      <!-- Panel A: Memorization Leakage -->
-      <div class="wt1-card space-y-4">
-        <div class="space-y-1">
-          <div class="wt1-sub-kicker">Empirical Evidence 1 · B10b Rationale Audit</div>
-          <h3 class="wt1-card-title">Textbook Proto-Forms, Ethnonyms &amp; Contact Histories Leaked from Pretraining</h3>
-          <p class="text-sm wt1-muted">
-            Even though input payloads contained zero textbook notes or alternate language names,
-            <strong>34.6% (47 / 136)</strong> of Burmish and <strong>14.4% (27 / 187)</strong> of
-            Polynesian <span class="font-mono">approved_shared_claims</span> cited outside historical facts.
-          </p>
-        </div>
+      <!-- Visual 5A: Leakage Bar Chart SVG + Interactive 2-Box Memory-Leak Cards -->
+      <div class="wt1-card space-y-3">
+        <h3 class="wt1-card-title">B10b Memorization Leakage (gemini-3.8-flash)</h3>
 
-        <div class="wt1-figure wt1-figure-compact">
+        <div class="wt1-figure wt1-figure-compact wt1-reveal">
           <div class="wt1-svg-scroll" tabindex="0" role="region" aria-label="B10b rationale leakage rates bar chart">
-            <svg viewBox="0 0 560 132" class="wt1-svg wt1-svg-wide" role="img" aria-labelledby="wt1-ch5a-svg-title">
-              <title id="wt1-ch5a-svg-title">Share of committed shared claims citing external memorized facts in B10b</title>
-              <!-- Axis baseline -->
-              <line x1="150" y1="22" x2="150" y2="96" class="wt1-svg-axis" />
-              <line x1="150" y1="96" x2="520" y2="96" class="wt1-svg-axis" />
-              <!-- Grid ticks 0%, 20%, 40% (width 300px = 50% -> 6px per 1%) -->
-              <text x="150" y="114" text-anchor="middle" font-size="12" class="wt1-svg-muted">0%</text>
-              <line x1="270" y1="22" x2="270" y2="96" class="wt1-svg-grid" />
-              <text x="270" y="114" text-anchor="middle" font-size="12" class="wt1-svg-muted">20%</text>
-              <line x1="390" y1="22" x2="390" y2="96" class="wt1-svg-grid" />
-              <text x="390" y="114" text-anchor="middle" font-size="12" class="wt1-svg-muted">40%</text>
+            <svg viewBox="0 0 560 124" class="wt1-svg wt1-svg-wide" role="img" aria-labelledby="wt1-ch5a-svg-title">
+              <title id="wt1-ch5a-svg-title">Share of committed shared claims citing memorized facts in B10b</title>
+              <line x1="150" y1="18" x2="150" y2="90" class="wt1-svg-axis" />
+              <line x1="150" y1="90" x2="520" y2="90" class="wt1-svg-axis" />
+              <text x="150" y="108" text-anchor="middle" font-size="12" class="wt1-svg-muted">0%</text>
+              <line x1="270" y1="18" x2="270" y2="90" class="wt1-svg-grid" />
+              <text x="270" y="108" text-anchor="middle" font-size="12" class="wt1-svg-muted">20%</text>
+              <line x1="390" y1="18" x2="390" y2="90" class="wt1-svg-grid" />
+              <text x="390" y="108" text-anchor="middle" font-size="12" class="wt1-svg-muted">40%</text>
 
-              <!-- Burmish 34.6% (34.6 * 6 = 207.6px) -->
-              <text x="142" y="47" text-anchor="end" font-size="13" font-weight="600" class="wt1-svg-fg">Burmish (B10b)</text>
-              <rect x="150" y="30" width="207.6" height="24" rx="4" class="wt1-svg-bar-warn" />
-              <text x="366" y="47" font-size="12" font-weight="700" class="wt1-svg-fg">34.6% (47 / 136 claims)</text>
+              <text x="142" y="42" text-anchor="end" font-size="13" font-weight="600" class="wt1-svg-fg">Burmish (B10b)</text>
+              <rect x="150" y="25" width="207.6" height="24" rx="4" class="wt1-svg-bar-warn" />
+              <text x="366" y="42" font-size="12" font-weight="700" class="wt1-svg-fg">34.6% (47 / 136)</text>
 
-              <!-- Polynesian 14.4% (14.4 * 6 = 86.4px) -->
-              <text x="142" y="81" text-anchor="end" font-size="13" font-weight="600" class="wt1-svg-fg">Polynesian (B10b)</text>
-              <rect x="150" y="64" width="86.4" height="24" rx="4" class="wt1-svg-bar-primary" />
-              <text x="244" y="81" font-size="12" font-weight="700" class="wt1-svg-fg">14.4% (27 / 187 claims)</text>
+              <text x="142" y="76" text-anchor="end" font-size="13" font-weight="600" class="wt1-svg-fg">Polynesian (B10b)</text>
+              <rect x="150" y="59" width="86.4" height="24" rx="4" class="wt1-svg-bar-primary" />
+              <text x="244" y="76" font-size="12" font-weight="700" class="wt1-svg-fg">14.4% (27 / 187)</text>
             </svg>
           </div>
           <figcaption class="wt1-figcaption">
-            <strong>Figure 5.1 — Memorization leakage rate in <span class="font-mono">B10b</span> (<span class="font-mono">gemini-3.8-flash</span>).</strong> Bars show exact counts of committed <span class="font-mono">approved_shared_claims</span> citing external proto-forms, ethnonyms, or borrowing histories not present in the input table.
+            <strong>Figure 5.1</strong> — Share of <span class="font-mono">approved_shared_claims</span> reciting external proto-forms, ethnonyms, or borrowing notes absent from input.
           </figcaption>
         </div>
 
-        <div class="space-y-2">
-          <div class="wt1-micro-label">Inspect verbatim <span class="font-mono">B10b</span> leakage exhibits:</div>
-          <div class="wt1-pill-strip" role="group" aria-label="B10b verbatim leakage exhibits">
-            {"".join(exhibit_pills)}
-          </div>
+        <div class="wt1-pill-strip" role="group" aria-label="B10b verbatim leakage exhibits">
+          {"".join(exhibit_pills)}
         </div>
 
-        <div id="wt1-ch5-exhibit" class="wt1-callout space-y-2" aria-live="polite">
+        <div id="wt1-ch5-exhibit" class="wt1-callout space-y-2.5" aria-live="polite">
           <div class="wt1-callout-head">
             <span class="wt1-badge wt1-badge-error" id="wt1-ex-tag">{_esc(init_ex["defect_tag"])}</span>
             <span class="font-mono text-xs wt1-muted" id="wt1-ex-scope">{_esc(init_ex["scope"])}</span>
           </div>
-          <blockquote class="wt1-quote font-mono text-xs sm:text-sm" id="wt1-ex-quote">{_esc(init_ex["quote"])}</blockquote>
-          <p class="text-sm wt1-muted" id="wt1-ex-exp">In <span class="font-mono">realign</span> and <span class="font-mono">commit_reconstruction</span>, <span class="font-mono">gemini-3.8-flash</span> cited textbook <span class="font-mono">PPn *loŋo</span> and Hawaiian causative morphology <span class="font-mono">ho&#39;o-</span> (<span class="font-mono">*faka-loŋo</span>). Ironically, the benchmark&#39;s verified dataset target is <span class="font-mono">*roŋo</span> (<span class="font-mono">[&#39;r&#39;, &#39;o&#39;, &#39;ŋ&#39;, &#39;o&#39;]</span>)—proving the model recited standard literature from memory rather than deriving the form strictly from input columns.</p>
+          <div class="wt1-diff-grid">
+            <div class="wt1-diff-box wt1-diff-in">
+              <div class="wt1-micro-label">Input Payload Provided</div>
+              <div class="font-mono text-xs wt1-fg" id="wt1-ex-in">{_esc(init_ex["input_box"])}</div>
+            </div>
+            <div class="wt1-diff-box wt1-diff-leak">
+              <div class="wt1-micro-label">Leaked From Pretraining</div>
+              <div class="font-mono text-xs wt1-fg" id="wt1-ex-leak">{_esc(init_ex["leaked_box"])}</div>
+            </div>
+          </div>
+          <div class="text-xs wt1-muted" id="wt1-ex-exp">{_esc(init_ex["caption"])}</div>
         </div>
       </div>
 
-      <!-- Panel B: Confidence Calibration Collapse -->
+      <!-- Visual 5B: Confidence Collapse Histogram SVG + 3 Visual Blind-Spot Icons -->
       <div class="wt1-card space-y-4">
         <div class="wt1-card-head">
-          <div>
-            <div class="wt1-sub-kicker">Empirical Evidence 2 · Confidence Distribution</div>
-            <h3 class="wt1-card-title">Confidence Calibration Collapse on Familiar Families vs. Blind Synthetic Trees</h3>
-          </div>
+          <h3 class="wt1-card-title">Confidence Calibration Collapse + 3 Benchmark Blind Spots</h3>
           <div class="wt1-seg-toggle" role="group" aria-label="Confidence comparison dataset">
             {"".join(conf_btns)}
           </div>
@@ -1698,107 +1612,116 @@ def _render_ch5() -> str:
 
         <div class="wt1-figure wt1-figure-compact">
           <div class="wt1-svg-scroll" tabindex="0" role="region" aria-label="Commitment confidence distribution chart">
-            <svg id="wt1-ch5b-svg" viewBox="0 0 560 258" class="wt1-svg wt1-svg-wide" role="img" aria-labelledby="wt1-ch5b-svg-title">
-              <title id="wt1-ch5b-svg-title">Confidence bin shares comparing B10b real families against blind synthetic R04</title>
+            <svg id="wt1-ch5b-svg" viewBox="0 0 560 250" class="wt1-svg wt1-svg-wide" role="img" aria-labelledby="wt1-ch5b-svg-title">
+              <title id="wt1-ch5b-svg-title">Confidence bin shares comparing B10b real families against blind synthetic benchmarks</title>
             </svg>
           </div>
-          <figcaption class="wt1-figcaption" id="wt1-ch5b-caption">
-            <strong>Figure 5.2 — Scalar confidence collapse.</strong> <span id="wt1-ch5b-cap-text">Real families (<span class="font-mono">B10b</span>: Burmish + Polynesian, N = 1,640 commitments) vs. anonymized synthetic Stage C tree (<span class="font-mono">R04</span>, N = 57 commitments), both run on <span class="font-mono">gemini-3.8-flash</span>. On familiar families, 0.0% of commitments drop below 0.90; on blind trees, true unresolved ties separate cleanly at 0.50 (4/57 = 7.0%).</span>
-            <span class="block mt-1 text-xs wt1-muted" id="wt1-ch5b-footnote">*In <span class="font-mono">R03</span> Stage A (<span class="font-mono">gemini-3.8-flash</span>, N=10 claims), 70.0% (7/10) landed at 0.70 and 30.0% (3/10) at 0.90.</span>
+          <figcaption class="wt1-figcaption">
+            <strong>Figure 5.2</strong> — <span id="wt1-ch5b-cap-text">{_esc(init_conf["caption"])}</span>
+            <span class="font-mono text-xs wt1-muted ml-1" id="wt1-ch5b-footnote">{_esc(init_conf["footnote"])}</span>
           </figcaption>
         </div>
-      </div>
 
-      <!-- Structural Blind Spots -->
-      <div class="wt1-card wt1-card-soft space-y-3">
-        <h3 class="wt1-card-title">Three Structural Blind Spots of Published Comparative Benchmarks</h3>
+        <!-- 3 Visual Blind-Spot Icon Cards (SVGs, not prose cards!) -->
         <div class="wt1-grid-3">
-          <div class="wt1-mini-panel space-y-1">
-            <div class="wt1-badge wt1-badge-primary">1. Missing Internal Truth</div>
-            <p class="text-sm wt1-muted">
-              <span class="font-mono">polynesian.json</span> has <strong>0</strong> gold proto-forms at its 6 intermediate internal nodes; <span class="font-mono">burmish.json</span> relies on Old Burmese (<span class="font-mono">N=37</span>) only as a provisional proxy for <span class="font-mono">burmic</span>.
-            </p>
+          <div class="wt1-icon-card">
+            <svg width="46" height="46" viewBox="0 0 48 48" class="shrink-0" role="img" aria-label="Missing internal tree nodes">
+              <path d="M 10 24 H 22 M 22 24 L 34 12 M 22 24 L 34 36" class="wt1-svg-line-muted" fill="none" />
+              <circle cx="10" cy="24" r="6" class="wt1-svg-box-bad" />
+              <text x="10" y="28" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-bad">?</text>
+              <circle cx="22" cy="24" r="5" class="wt1-svg-box-bad" />
+              <circle cx="36" cy="12" r="4" class="wt1-svg-dot-obs" />
+              <circle cx="36" cy="36" r="4" class="wt1-svg-dot-obs" />
+            </svg>
+            <div>
+              <div class="text-sm font-bold wt1-fg">0 Intermediate Gold Nodes</div>
+              <div class="text-xs wt1-muted">Polynesian 0/6 · Burmish proxy N=37</div>
+            </div>
           </div>
-          <div class="wt1-mini-panel space-y-1">
-            <div class="wt1-badge wt1-badge-primary">2. Pre-Filtered Cognacy</div>
-            <p class="text-sm wt1-muted">
-              Standard benchmarks filter down to <span class="font-mono">fully_cognate_with_target</span>, stripping away lexical turnover, non-cognate lookalikes, and <span class="font-mono">38,509</span> <span class="font-mono">Loan=true</span> rows across <em>Lexibank</em>.
-            </p>
+
+          <div class="wt1-icon-card">
+            <svg width="46" height="46" viewBox="0 0 48 48" class="shrink-0" role="img" aria-label="Loans pre-filtered out">
+              <polygon points="8,10 40,10 28,26 28,38 20,38 20,26" class="wt1-svg-box-warn" />
+              <line x1="34" y1="30" x2="44" y2="40" class="wt1-svg-line-bad" />
+              <line x1="44" y1="30" x2="34" y2="40" class="wt1-svg-line-bad" />
+              <text x="24" y="21" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-warn">0</text>
+            </svg>
+            <div>
+              <div class="text-sm font-bold wt1-fg">Loans Pre-Filtered</div>
+              <div class="text-xs wt1-muted">Strips 38,509 Lexibank loans &amp; turnover</div>
+            </div>
           </div>
-          <div class="wt1-mini-panel space-y-1">
-            <div class="wt1-badge wt1-badge-primary">3. Unannotated Units &amp; Tones</div>
-            <p class="text-sm wt1-muted">
-              All <span class="font-mono">46/46</span> Polynesian gold concepts lack piece-level cognate annotations, and Burmish abstract tone categories (<span class="font-mono">¹–⁴</span>) misalign with surface Chao contours (<span class="font-mono">0/54</span> full-symbol exact vs. <span class="font-mono">11/54</span> suprasegmental-stripped).
-            </p>
+
+          <div class="wt1-icon-card">
+            <svg width="46" height="46" viewBox="0 0 48 48" class="shrink-0" role="img" aria-label="Textbook memorization leak">
+              <rect x="8" y="10" width="24" height="28" rx="4" class="wt1-svg-box-focus" />
+              <text x="20" y="29" text-anchor="middle" font-size="13" font-weight="700" class="wt1-svg-primary wt1-svg-mono">*</text>
+              <path d="M 32 24 H 42" class="wt1-svg-line-bad" />
+              <circle cx="42" cy="24" r="3.5" class="wt1-svg-dot-active" />
+            </svg>
+            <div>
+              <div class="text-sm font-bold wt1-fg">Memorized Answers</div>
+              <div class="text-xs wt1-muted">14–35% leaks · 0/54 Burmish tone exact</div>
+            </div>
           </div>
         </div>
       </div>
 
+      <!-- Compact Numeric Scorecard (Zero Prose) -->
       <details class="wt1-details">
-        <summary class="wt1-details-summary">Under the Hood: Full B10b Scorecard (gemini-3.8-flash)</summary>
-        <div class="wt1-details-body space-y-3">
-          <p>
-            Across <span class="font-mono">10/10</span> committed internal nodes (<span class="font-mono">1,640</span> commitments,
-            <span class="font-mono">323</span> shared claims, <span class="font-mono">0 / 1,803</span> positive beam log-scores),
-            surface accuracy diverges sharply by notation and contamination level:
-          </p>
+        <summary class="wt1-details-summary">Full B10b Scorecard Table (gemini-3.8-flash · 10 Nodes · 1,640 Commitments)</summary>
+        <div class="wt1-details-body">
           <div class="wt1-table-wrap" tabindex="0" role="region" aria-label="B10b benchmark scorecard">
             <table class="wt1-table wt1-table-compact">
               <thead>
                 <tr>
                   <th scope="col">Benchmark Node</th>
                   <th scope="col">Top-1 Exact</th>
-                  <th scope="col">Beam-5 Exact</th>
-                  <th scope="col">Mean Top NED</th>
-                  <th scope="col">Supraseg.-Stripped Top-1</th>
-                  <th scope="col">Root Unaccounted</th>
+                  <th scope="col">Beam-5</th>
+                  <th scope="col">Mean NED</th>
+                  <th scope="col">No-Tone Top-1</th>
+                  <th scope="col">Root Unacc.</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <th scope="row" class="font-mono">proto_burmish (N=54)</th>
+                  <th scope="row" class="font-mono">proto_burmish (54)</th>
                   <td class="font-mono">0/54 (0.0%)</td>
-                  <td class="font-mono">2/54 (3.70%)</td>
+                  <td class="font-mono">2/54 (3.7%)</td>
                   <td class="font-mono">0.6362</td>
-                  <td class="font-mono">11/54 (20.37%)</td>
-                  <td class="font-mono">36.1% (88/244)</td>
+                  <td class="font-mono">11/54 (20.4%)</td>
+                  <td class="font-mono">36.1%</td>
                 </tr>
                 <tr>
-                  <th scope="row" class="font-mono">burmic proxy (N=37)</th>
-                  <td class="font-mono">1/37 (2.70%)</td>
-                  <td class="font-mono">1/37 (2.70%)</td>
+                  <th scope="row" class="font-mono">burmic proxy (37)</th>
+                  <td class="font-mono">1/37 (2.7%)</td>
+                  <td class="font-mono">1/37 (2.7%)</td>
                   <td class="font-mono">0.7033</td>
-                  <td class="font-mono">1/37 (2.70%)</td>
+                  <td class="font-mono">1/37 (2.7%)</td>
                   <td class="font-mono">—</td>
                 </tr>
                 <tr>
-                  <th scope="row" class="font-mono">proto_polynesian (N=46)</th>
-                  <td class="font-mono">30/46 (65.22%)</td>
-                  <td class="font-mono">34/46 (73.91%)</td>
+                  <th scope="row" class="font-mono">proto_polynesian (46)</th>
+                  <td class="font-mono">30/46 (65.2%)</td>
+                  <td class="font-mono">34/46 (73.9%)</td>
                   <td class="font-mono">0.1535</td>
-                  <td class="font-mono">30/46 (0.1400 NED)</td>
-                  <td class="font-mono">16.6% (36/217)</td>
+                  <td class="font-mono">30/46 (0.140 NED)</td>
+                  <td class="font-mono">16.6%</td>
                 </tr>
               </tbody>
             </table>
           </div>
-          <p class="text-xs wt1-muted">
-            To measure genuine comparative inference—and separate theoretical non-identifiability from algorithmic error—we must synthesize fresh, unmemorizable language families forward from a known ground-truth vault.
-          </p>
         </div>
       </details>
 
-      <!-- Full-width transition card to Part II -->
+      <!-- Bottom Visual Bridge Button -->
       <div class="wt1-cta-card">
-        <div class="space-y-1.5">
-          <div class="wt1-sub-kicker">Next · Part II of Walkthrough</div>
-          <h3 class="wt1-cta-title">Solving the Measurement Problem by Running History Forward</h3>
-          <p class="text-sm wt1-muted">
-            Explore how <span class="font-mono">SynthPhylo v0.4</span> anchors priors to <em>Index Diachronica</em>, <em>PHOIBLE</em>, and <em>Lexibank</em>, evolves whole families on a chronological grid, seals internal truth, and computes exact mathematical identifiability.
-          </p>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="wt1-sub-kicker">Next · Part II</span>
+          <span class="text-xs wt1-muted">Fresh ground-truth trees · Zero memorization</span>
         </div>
         <button type="button" data-wt-nav="part-2" class="wt1-cta-btn">
-          Continue to Part II: Evolving De-Contaminated Language Families (SynthPhylo v0.4) &#8594;
+          Part II: Evolving De-Contaminated Language Families &#8594;
         </button>
       </div>
     </article>
@@ -1806,7 +1729,7 @@ def _render_ch5() -> str:
 
 
 def render_part1_html() -> str:
-    """Return full HTML markup for Part I (5 interactive chapters)."""
+    """Return full HTML markup for Part I (5 visual-first interactive chapters)."""
     chapters_html = "\n".join(
         [
             _render_ch1(),
@@ -1817,11 +1740,7 @@ def render_part1_html() -> str:
         ]
     )
     return (
-        '<div id="wt1-root" class="wt1-root space-y-10 sm:space-y-14">\n'
-        '  <div class="wt1-intro-banner">\n'
-        '    <span class="wt1-badge wt1-badge-primary">Part I · Unsupervised LLM Harness</span>\n'
-        '    <span class="text-xs sm:text-sm wt1-muted">~4 min interactive flow · Tap controls to test hypotheses · Expand "Under the Hood" drawers for math &amp; schema details</span>\n'
-        "  </div>\n"
+        '<div id="wt1-root" class="wt1-root space-y-10 sm:space-y-12">\n'
         f"{chapters_html}\n"
         "</div>"
     )
@@ -1834,7 +1753,7 @@ def render_part1_css() -> str:
   color: var(--foreground);
   overflow-wrap: break-word;
   font-size: 15px;
-  line-height: 1.6;
+  line-height: 1.55;
   min-width: 0;
   max-width: 100%;
 }
@@ -1848,26 +1767,13 @@ def render_part1_css() -> str:
   text-wrap: balance;
   color: var(--foreground);
 }
-#wt1-root p,
-#wt1-root li {
+#wt1-root p {
   text-wrap: pretty;
   min-width: 0;
 }
 #wt1-root code,
 #wt1-root .font-mono {
   overflow-wrap: anywhere;
-}
-
-.wt1-intro-banner {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.65rem;
-  padding: 0.75rem 1rem;
-  border-radius: 0.75rem;
-  border: 1px solid var(--card-border);
-  background: var(--card);
-  min-width: 0;
 }
 
 .wt1-chapter {
@@ -1877,8 +1783,8 @@ def render_part1_css() -> str:
 .wt1-ch-header {
   display: flex;
   flex-direction: column;
-  gap: 0.25rem;
-  padding-bottom: 0.5rem;
+  gap: 0.2rem;
+  padding-bottom: 0.45rem;
   border-bottom: 1px solid var(--border);
 }
 .wt1-ch-num {
@@ -1890,19 +1796,15 @@ def render_part1_css() -> str:
 }
 .wt1-ch-title {
   margin: 0;
-  font-size: clamp(1.25rem, 2.5vw, 1.65rem);
+  font-size: clamp(1.2rem, 2.5vw, 1.55rem);
   font-weight: 700;
   line-height: 1.25;
 }
-
-.wt1-prose {
-  font-size: 0.95rem;
-  color: var(--foreground);
-}
 .wt1-prose-p {
   margin: 0;
-  font-size: 0.95rem;
+  font-size: 0.94rem;
   color: var(--foreground);
+  max-width: 68ch;
 }
 .wt1-muted {
   color: var(--muted-foreground);
@@ -1910,47 +1812,40 @@ def render_part1_css() -> str:
 .wt1-fg {
   color: var(--foreground);
 }
-.wt1-list {
-  margin: 0;
-  padding-left: 1.25rem;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.45rem;
-}
 
 .wt1-card,
 .wt1-subcard {
   border-radius: 0.875rem;
   border: 1px solid var(--border);
   background: var(--card);
-  padding: 1rem;
+  padding: 0.9rem;
   min-width: 0;
 }
 @media (min-width: 640px) {
   .wt1-card,
   .wt1-subcard {
-    padding: 1.25rem;
+    padding: 1.15rem;
   }
-}
-.wt1-card-soft {
-  background: var(--content);
 }
 .wt1-card-head {
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 0.75rem;
+  gap: 0.65rem;
+}
+.wt1-fig-head {
+  margin-bottom: 0.5rem;
 }
 .wt1-card-title {
   margin: 0;
   font-size: 1rem;
   font-weight: 700;
-  line-height: 1.35;
+  line-height: 1.3;
 }
 .wt1-card-sub {
-  margin: 0.25rem 0 0;
-  font-size: 0.85rem;
+  margin: 0.2rem 0 0;
+  font-size: 0.84rem;
   color: var(--muted-foreground);
 }
 .wt1-sub-kicker {
@@ -1961,51 +1856,66 @@ def render_part1_css() -> str:
   color: var(--primary);
 }
 .wt1-micro-label {
-  font-size: max(12px, 0.8rem);
-  font-weight: 600;
+  font-size: max(12px, 0.76rem);
+  font-weight: 700;
   color: var(--muted-foreground);
 }
 
-.wt1-grid-2 {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.875rem;
-}
-.wt1-grid-3 {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.875rem;
-}
+.wt1-grid-3,
+.wt1-grid-4,
 .wt1-grid-asym {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 1rem;
-  align-items: start;
+  gap: 0.75rem;
 }
-.wt1-grid-2 > *,
 .wt1-grid-3 > *,
+.wt1-grid-4 > *,
 .wt1-grid-asym > * {
   min-width: 0;
 }
-@media (min-width: 768px) {
-  .wt1-grid-2 {
+@media (min-width: 440px) {
+  .wt1-grid-4 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
+@media (min-width: 768px) {
   .wt1-grid-3 {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 @media (min-width: 1024px) {
+  .wt1-grid-4 {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
   .wt1-grid-asym {
-    grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+    align-items: start;
   }
 }
 
+.wt1-mini-fig {
+  margin: 0;
+  border-radius: 0.65rem;
+  border: 1px solid var(--card-border);
+  background: var(--content);
+  padding: 0.45rem;
+  min-width: 0;
+}
 .wt1-mini-panel {
   border-radius: 0.625rem;
   border: 1px solid var(--card-border);
   background: var(--content);
-  padding: 0.75rem;
+  padding: 0.65rem 0.75rem;
+  min-width: 0;
+}
+.wt1-icon-card {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.7rem;
+  border-radius: 0.65rem;
+  border: 1px solid var(--card-border);
+  background: var(--content);
   min-width: 0;
 }
 
@@ -2025,21 +1935,17 @@ def render_part1_css() -> str:
 .wt1-seg-toggle {
   display: inline-flex;
   flex-wrap: wrap;
-  gap: 0.35rem;
+  gap: 0.3rem;
   padding: 0.25rem;
   border-radius: 0.625rem;
   border: 1px solid var(--border);
   background: var(--content);
 }
-.wt1-btn-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.45rem;
-}
+.wt1-btn-grid,
 .wt1-btn-grid-3 {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 0.45rem;
+  gap: 0.4rem;
 }
 @media (min-width: 640px) {
   .wt1-btn-grid {
@@ -2060,9 +1966,9 @@ def render_part1_css() -> str:
   border: 1px solid var(--border);
   background: var(--card);
   color: var(--foreground);
-  font-size: max(12px, 0.82rem);
+  font-size: max(12px, 0.8rem);
   font-weight: 600;
-  padding: 0.45rem 0.75rem;
+  padding: 0.4rem 0.7rem;
   text-align: left;
   transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
@@ -2078,20 +1984,20 @@ def render_part1_css() -> str:
 .wt1-pill-strip {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.4rem;
+  gap: 0.35rem;
 }
 .wt1-pill-btn {
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
   max-inline-size: 100%;
-  gap: 0.3rem;
-  padding: 0.35rem 0.65rem;
+  gap: 0.28rem;
+  padding: 0.3rem 0.6rem;
   border-radius: 9999px;
   border: 1px solid var(--border);
   background: var(--content);
   color: var(--foreground);
-  font-size: max(12px, 0.8rem);
+  font-size: max(12px, 0.78rem);
   font-weight: 600;
 }
 .wt1-pill-btn:hover {
@@ -2120,7 +2026,7 @@ def render_part1_css() -> str:
   }
 }
 
-/* Badges */
+/* Badges & Visual Status Chips */
 .wt1-badge {
   display: inline-flex;
   align-items: center;
@@ -2154,14 +2060,163 @@ def render_part1_css() -> str:
   background: color-mix(in srgb, var(--error) 12%, transparent);
 }
 
-/* Callouts & Quotes */
+.wt1-chip-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+.wt1-mini-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.18rem 0.48rem;
+  border-radius: 0.4rem;
+  border: 1px solid var(--card-border);
+  background: var(--card);
+  color: var(--foreground);
+  font-size: max(12px, 0.75rem);
+  font-weight: 600;
+}
+.wt1-mini-chip-ok {
+  border-color: color-mix(in srgb, var(--success) 45%, var(--border));
+  background: color-mix(in srgb, var(--success) 10%, var(--card));
+}
+
+.wt1-chip-pair,
+.wt1-diff-grid,
+.wt1-gauge-grid,
+.wt1-gauge-grid-3 {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.55rem;
+}
+@media (min-width: 640px) {
+  .wt1-chip-pair,
+  .wt1-diff-grid,
+  .wt1-gauge-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .wt1-gauge-grid-3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+.wt1-status-chip {
+  display: flex;
+  flex-direction: column;
+  gap: 0.12rem;
+  padding: 0.45rem 0.6rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--card-border);
+  background: var(--card);
+}
+.wt1-chip-bad {
+  border-left: 3px solid var(--error);
+}
+.wt1-chip-ok {
+  border-left: 3px solid var(--success);
+}
+.wt1-chip-k {
+  font-size: max(12px, 0.75rem);
+  font-weight: 700;
+  color: var(--muted-foreground);
+}
+.wt1-chip-v {
+  font-size: max(12px, 0.8rem);
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.wt1-io-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.5rem;
+  align-items: center;
+}
+@media (min-width: 768px) {
+  .wt1-io-grid {
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  }
+}
+.wt1-io-box {
+  padding: 0.55rem 0.65rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--card-border);
+  background: var(--card);
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-width: 0;
+}
+.wt1-io-box-ok {
+  border-color: color-mix(in srgb, var(--success) 45%, var(--border));
+}
+.wt1-io-op {
+  display: flex;
+  justify-content: center;
+}
+
+.wt1-diff-box {
+  padding: 0.55rem 0.65rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--card-border);
+  background: var(--card);
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+.wt1-diff-in {
+  border-left: 3px solid var(--primary);
+}
+.wt1-diff-leak {
+  border-left: 3px solid var(--error);
+  background: color-mix(in srgb, var(--error) 8%, var(--card));
+}
+
+.wt1-gauge-card {
+  padding: 0.5rem 0.65rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--card-border);
+  background: var(--card);
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+.wt1-gauge-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: max(12px, 0.78rem);
+}
+.wt1-bar-track {
+  height: 7px;
+  border-radius: 9999px;
+  background: var(--border);
+  overflow: hidden;
+}
+.wt1-bar-fill {
+  height: 100%;
+  border-radius: 9999px;
+  background: var(--primary);
+  transition: width 0.2s ease;
+}
+.wt1-bar-ok {
+  background: var(--success);
+}
+.wt1-bar-warn {
+  background: var(--warning);
+}
+.wt1-bar-bad {
+  background: var(--error);
+}
+
+/* Callouts & Wink */
 .wt1-callout,
 .wt1-tool-panel {
   border-radius: 0.75rem;
   border: 1px solid var(--card-border);
   border-left: 4px solid var(--primary);
   background: var(--content);
-  padding: 0.85rem 1rem;
+  padding: 0.75rem 0.9rem;
   min-width: 0;
 }
 .wt1-callout-head {
@@ -2170,20 +2225,12 @@ def render_part1_css() -> str:
   align-items: center;
   gap: 0.5rem;
 }
-.wt1-quote {
-  margin: 0;
-  padding: 0.55rem 0.75rem;
-  border-radius: 0.5rem;
-  border: 1px solid var(--card-border);
-  background: var(--card);
-  color: var(--code-foreground);
-}
 .wt1-wink {
-  margin: 0;
-  font-size: 0.82rem;
-  color: var(--muted-foreground);
+  font-size: max(12px, 0.8rem);
+  color: var(--primary);
+  font-weight: 600;
   border-top: 1px dashed var(--border);
-  padding-top: 0.6rem;
+  padding-top: 0.5rem;
 }
 
 /* Tables & Segment Chips */
@@ -2201,7 +2248,7 @@ def render_part1_css() -> str:
   border-collapse: separate;
   border-spacing: 0;
   text-align: left;
-  font-size: max(12px, 0.84rem);
+  font-size: max(12px, 0.82rem);
 }
 .wt1-table thead th {
   position: sticky;
@@ -2211,13 +2258,13 @@ def render_part1_css() -> str:
   color: var(--muted-foreground);
   font-size: max(12px, 0.75rem);
   font-weight: 700;
-  padding: 0.55rem 0.65rem;
+  padding: 0.5rem 0.6rem;
   border-bottom: 1px solid var(--border);
   white-space: nowrap;
 }
 .wt1-table tbody th,
 .wt1-table tbody td {
-  padding: 0.55rem 0.65rem;
+  padding: 0.48rem 0.6rem;
   border-bottom: 1px solid var(--card-border);
   vertical-align: top;
 }
@@ -2298,17 +2345,55 @@ def render_part1_css() -> str:
   color: var(--muted-foreground);
   padding: 0 0.1rem;
 }
+.wt1-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.35rem;
+  padding: 0.08rem 0.28rem;
+  border-radius: 0.3rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: max(12px, 0.8rem);
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+.wt1-slot-plain,
+.wt1-slot-ctx_back {
+  color: var(--muted-foreground);
+}
+.wt1-slot-slot {
+  border-color: var(--border);
+  background: var(--card);
+  color: var(--foreground);
+  font-weight: 700;
+}
+.wt1-slot-slot_shift {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 15%, var(--card));
+  color: var(--primary);
+  font-weight: 700;
+}
+.wt1-slot-ctx_front {
+  border-color: color-mix(in srgb, var(--success) 50%, var(--border));
+  background: color-mix(in srgb, var(--success) 10%, var(--card));
+  color: var(--success);
+}
+.wt1-slot-prefix {
+  border-style: dashed;
+  border-color: var(--warning);
+  color: var(--warning);
+}
 
 .wt1-proto-cell {
-  min-width: 11.5rem;
+  min-width: 10.5rem;
 }
 .wt1-proto-chip {
   display: inline-block;
-  padding: 0.15rem 0.45rem;
+  padding: 0.14rem 0.42rem;
   border-radius: 0.375rem;
   border: 1px solid var(--border);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: max(12px, 0.82rem);
+  font-size: max(12px, 0.8rem);
   font-weight: 700;
   white-space: nowrap;
 }
@@ -2329,27 +2414,21 @@ def render_part1_css() -> str:
 }
 .wt1-proto-note {
   display: block;
-  margin-top: 0.2rem;
-  font-size: max(12px, 0.78rem);
-  line-height: 1.35;
+  margin-top: 0.18rem;
+  font-size: max(12px, 0.75rem);
+  line-height: 1.3;
   color: var(--muted-foreground);
 }
 
-/* Telemetry & Code */
-.wt1-telemetry-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.6rem;
-}
+/* Telemetry & Beam Rows */
 .wt1-telemetry-pill {
   display: inline-flex;
   align-items: center;
-  gap: 0.45rem;
-  padding: 0.35rem 0.65rem;
-  border-radius: 0.5rem;
+  gap: 0.4rem;
+  padding: 0.25rem 0.55rem;
+  border-radius: 0.45rem;
   border: 1px solid var(--card-border);
   background: var(--card);
-  font-size: max(12px, 0.8rem);
 }
 .wt1-telemetry-k {
   color: var(--muted-foreground);
@@ -2358,46 +2437,21 @@ def render_part1_css() -> str:
   font-weight: 700;
   color: var(--foreground);
 }
-.wt1-rule-list {
-  margin: 0;
-  padding-left: 1.2rem;
-  font-size: max(12px, 0.8rem);
-  color: var(--code-foreground);
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.25rem;
-}
-.wt1-code-block {
-  margin: 0;
-  padding: 0.75rem;
-  border-radius: 0.5rem;
-  border: 1px solid var(--card-border);
-  background: var(--card);
-  color: var(--code-foreground);
-  font-size: max(12px, 0.8rem);
-  line-height: 1.45;
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
-}
-.wt1-code-inline {
-  padding: 0.4rem 0.6rem;
-  border-radius: 0.4rem;
-  border: 1px solid var(--card-border);
-  background: var(--card);
-  color: var(--code-foreground);
-}
-
 .wt1-beam-row {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  padding: 0.35rem 0.55rem;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.35rem 0.5rem;
   border-radius: 0.45rem;
   border: 1px solid var(--card-border);
   background: var(--card);
   font-size: 0.82rem;
+}
+.wt1-beam-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.4rem;
 }
 
 /* Figures & SVGs */
@@ -2414,9 +2468,9 @@ def render_part1_css() -> str:
   padding: 0.6rem;
 }
 .wt1-figcaption {
-  margin-top: 0.5rem;
-  font-size: 0.8rem;
-  line-height: 1.45;
+  margin-top: 0.45rem;
+  font-size: max(12px, 0.8rem);
+  line-height: 1.4;
   color: var(--muted-foreground);
 }
 .wt1-svg-scroll {
@@ -2431,26 +2485,22 @@ def render_part1_css() -> str:
   height: auto;
 }
 .wt1-svg-wide {
-  min-width: 520px;
+  min-width: 560px;
 }
-@media (min-width: 640px) {
+@media (min-width: 768px) {
   .wt1-svg-wide {
     min-width: 0;
   }
 }
 
-.wt1-svg-fg {
-  fill: var(--foreground);
-}
-.wt1-svg-muted {
-  fill: var(--muted-foreground);
-}
-.wt1-svg-primary {
-  fill: var(--primary);
-}
-.wt1-svg-mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-}
+.wt1-svg-fg { fill: var(--foreground); }
+.wt1-svg-muted { fill: var(--muted-foreground); }
+.wt1-svg-primary { fill: var(--primary); }
+.wt1-svg-ok { fill: var(--success); }
+.wt1-svg-warn { fill: var(--warning); }
+.wt1-svg-bad { fill: var(--error); }
+.wt1-svg-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+
 .wt1-svg-box-latent {
   fill: var(--card);
   stroke: var(--muted-foreground);
@@ -2477,66 +2527,46 @@ def render_part1_css() -> str:
   stroke: var(--primary);
   stroke-width: 2;
 }
-.wt1-svg-line-muted {
-  stroke: var(--muted-foreground);
-  stroke-width: 1.75;
-}
-.wt1-svg-line-primary {
-  stroke: var(--primary);
-  stroke-width: 2.25;
-}
-.wt1-svg-arrow-muted {
-  fill: var(--muted-foreground);
-}
-.wt1-svg-arrow-primary {
-  fill: var(--primary);
-}
-.wt1-svg-branch {
-  fill: none;
-  stroke: var(--border);
-  stroke-width: 2;
-}
-.wt1-svg-dot-obs {
-  fill: var(--foreground);
-}
-.wt1-svg-dot-known {
-  fill: var(--success);
-  stroke: var(--card);
+.wt1-svg-box-ok {
+  fill: color-mix(in srgb, var(--success) 12%, var(--card));
+  stroke: var(--success);
   stroke-width: 1.5;
 }
-.wt1-svg-dot-latent {
-  fill: var(--card);
-  stroke: var(--muted-foreground);
-  stroke-width: 2;
+.wt1-svg-box-warn {
+  fill: color-mix(in srgb, var(--warning) 12%, var(--card));
+  stroke: var(--warning);
+  stroke-width: 1.5;
 }
-.wt1-svg-dot-active {
-  fill: var(--primary);
-  stroke: var(--card);
-  stroke-width: 2;
-}
-.wt1-svg-axis {
-  stroke: var(--muted-foreground);
-  stroke-width: 1.25;
-}
-.wt1-svg-grid {
-  stroke: var(--card-border);
-  stroke-width: 1;
-  stroke-dasharray: 3 3;
-}
-.wt1-svg-bar-warn {
-  fill: var(--warning);
-}
-.wt1-svg-bar-primary {
-  fill: var(--primary);
-}
-.wt1-svg-bar-real {
-  fill: var(--chart-3);
-}
-.wt1-svg-bar-synth {
-  fill: var(--chart-1);
+.wt1-svg-box-bad {
+  fill: color-mix(in srgb, var(--error) 12%, var(--card));
+  stroke: var(--error);
+  stroke-width: 1.5;
 }
 
-/* Native <details> Accordions (modern-web-guidance compliant) */
+.wt1-svg-line-muted { stroke: var(--muted-foreground); stroke-width: 1.75; }
+.wt1-svg-line-primary { stroke: var(--primary); stroke-width: 2.25; }
+.wt1-svg-line-ok { stroke: var(--success); stroke-width: 2; }
+.wt1-svg-line-warn { stroke: var(--warning); stroke-width: 2; }
+.wt1-svg-line-bad { stroke: var(--error); stroke-width: 2; }
+
+.wt1-svg-arrow-muted { fill: var(--muted-foreground); }
+.wt1-svg-arrow-primary { fill: var(--primary); }
+.wt1-svg-arrow-ok { fill: var(--success); }
+.wt1-svg-arrow-bad { fill: var(--error); }
+
+.wt1-svg-branch { fill: none; stroke: var(--border); stroke-width: 2; }
+.wt1-svg-dot-obs { fill: var(--foreground); }
+.wt1-svg-dot-known { fill: var(--success); stroke: var(--card); stroke-width: 1.5; }
+.wt1-svg-dot-latent { fill: var(--card); stroke: var(--muted-foreground); stroke-width: 2; }
+.wt1-svg-dot-active { fill: var(--primary); stroke: var(--card); stroke-width: 2; }
+.wt1-svg-axis { stroke: var(--muted-foreground); stroke-width: 1.25; }
+.wt1-svg-grid { stroke: var(--card-border); stroke-width: 1; stroke-dasharray: 3 3; }
+.wt1-svg-bar-warn { fill: var(--warning); }
+.wt1-svg-bar-primary { fill: var(--primary); }
+.wt1-svg-bar-real { fill: var(--chart-3); }
+.wt1-svg-bar-synth { fill: var(--chart-1); }
+
+/* Native <details> Accordion */
 .wt1-details {
   border-radius: 0.75rem;
   border: 1px solid var(--border);
@@ -2550,93 +2580,67 @@ def render_part1_css() -> str:
   display: flex;
   align-items: center;
   gap: 0.55rem;
-  padding: 0.75rem 1rem;
-  font-size: 0.875rem;
+  padding: 0.7rem 0.9rem;
+  font-size: 0.86rem;
   font-weight: 700;
   color: var(--foreground);
   background: var(--card);
 }
-.wt1-details-summary::-webkit-details-marker {
-  display: none;
-}
-.wt1-details-summary:hover {
-  background: var(--accent);
-}
+.wt1-details-summary::-webkit-details-marker { display: none; }
+.wt1-details-summary:hover { background: var(--accent); }
 .wt1-details-summary::before {
   content: "";
-  inline-size: 0.65rem;
-  block-size: 0.65rem;
+  inline-size: 0.6rem;
+  block-size: 0.6rem;
   flex-shrink: 0;
   border-right: 2px solid currentColor;
   border-bottom: 2px solid currentColor;
   transform: rotate(-45deg);
   margin-right: 0.15rem;
 }
-.wt1-details[open] > .wt1-details-summary::before {
-  transform: rotate(45deg);
-}
+.wt1-details[open] > .wt1-details-summary::before { transform: rotate(45deg); }
 @media (prefers-reduced-motion: no-preference) {
-  .wt1-details-summary::before {
-    transition: transform 0.2s ease;
-  }
+  .wt1-details-summary::before { transition: transform 0.2s ease; }
 }
 .wt1-details-body {
-  padding: 0.9rem 1rem;
+  padding: 0.75rem;
   border-top: 1px solid var(--card-border);
-  font-size: 0.875rem;
-  color: var(--foreground);
 }
 
 /* Transition CTA Card */
 .wt1-cta-card {
   display: flex;
   flex-direction: column;
-  gap: 1rem;
-  padding: 1.25rem;
+  gap: 0.75rem;
+  padding: 1rem;
   border-radius: 0.875rem;
   border: 2px solid var(--primary);
   background: color-mix(in srgb, var(--primary) 8%, var(--card));
-}
-.wt1-cta-title {
-  margin: 0;
-  font-size: 1.125rem;
-  font-weight: 700;
 }
 .wt1-cta-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 100%;
-  padding: 0.85rem 1.25rem;
+  padding: 0.8rem 1.15rem;
   border-radius: 0.625rem;
   border: 1px solid var(--primary);
   background: var(--primary);
   color: var(--primary-foreground);
-  font-size: 0.95rem;
+  font-size: 0.94rem;
   font-weight: 700;
   text-align: center;
   transition: opacity 0.15s ease;
 }
-.wt1-cta-btn:hover {
-  opacity: 0.92;
-}
+.wt1-cta-btn:hover { opacity: 0.92; }
 
 /* Progressive scroll-entry reveal (always visible by default) */
-.wt1-reveal {
-  opacity: 1;
-}
+.wt1-reveal { opacity: 1; }
 @media (prefers-reduced-motion: no-preference) {
   @supports ((animation-timeline: view()) and (animation-range: entry)) {
     @keyframes wt1-entry-reveal {
-      entry 0% {
-        opacity: 0.25;
-        transform: translateY(10px);
-      }
-      entry 35%,
-      exit 0% {
-        opacity: 1;
-        transform: translateY(0);
-      }
+      entry 0% { opacity: 0.25; transform: translateY(10px); }
+      entry 35%, exit 0% { opacity: 1; transform: translateY(0); }
     }
     .wt1-reveal {
       animation: wt1-entry-reveal auto linear backwards;
@@ -2724,13 +2728,13 @@ def render_part1_js() -> str:
         if (ch1Mode === 'comparative') {
           cell.innerHTML =
             '<span class="wt1-proto-chip wt1-proto-ok">' + esc(row.gold_ppn) + '</span>' +
-            '<span class="wt1-proto-note">Recovered via regular vector correspondences (' + esc(row.cog_id) + ').</span>';
+            '<span class="wt1-proto-note">' + esc(row.comp_tag) + '</span>';
         } else {
           const v = row.majority_verdict;
           const vCls = v === 'ok_coincidental' ? 'wt1-proto-ok' : (v === 'tie' ? 'wt1-proto-tie' : 'wt1-proto-bad');
           cell.innerHTML =
             '<span class="wt1-proto-chip ' + vCls + '">' + esc(row.majority_guess) + '</span>' +
-            '<span class="wt1-proto-note">' + esc(row.majority_note) + '</span>';
+            '<span class="wt1-proto-note">' + esc(row.majority_tag) + '</span>';
         }
       });
 
@@ -2738,14 +2742,14 @@ def render_part1_js() -> str:
       if (info) {
         const vecEl = root.querySelector('#wt1-ch1-corr-vec');
         const lblEl = root.querySelector('#wt1-ch1-corr-label');
+        const trapEl = root.querySelector('#wt1-ch1-trap');
+        const ruleEl = root.querySelector('#wt1-ch1-rule');
         const bodyEl = root.querySelector('#wt1-ch1-corr-body');
         if (vecEl) vecEl.textContent = info.vector + ' \u2192 ' + info.proto;
         if (lblEl) lblEl.textContent = info.label;
-        if (bodyEl) {
-          bodyEl.textContent = ch1Mode === 'majority'
-            ? info.majority_trap + ' ' + info.comparative_logic
-            : info.comparative_logic;
-        }
+        if (trapEl) trapEl.textContent = info.trap_chip;
+        if (ruleEl) ruleEl.textContent = info.rule_chip;
+        if (bodyEl) bodyEl.textContent = info.caption;
       }
     }
 
@@ -2779,23 +2783,27 @@ def render_part1_js() -> str:
         dot.classList.toggle('wt1-svg-dot-latent', !isSup);
       });
       const rootLbl = root.querySelector('#wt1-ch3-root-lbl');
-      if (rootLbl) rootLbl.textContent = isSup ? 'Root *PPn (80% gold)' : 'Root *PPn (0% gold)';
+      if (rootLbl) {
+        rootLbl.textContent = isSup ? 'Gold Given — Circular!' : '? Unknown — Tips Only';
+        rootLbl.classList.toggle('wt1-svg-ok', isSup);
+        rootLbl.classList.toggle('wt1-svg-primary', !isSup);
+      }
       const badgeEl = root.querySelector('#wt1-ch3-badge');
-      const headEl = root.querySelector('#wt1-ch3-head');
+      const formulaEl = root.querySelector('#wt1-ch3-formula');
       const descEl = root.querySelector('#wt1-ch3-desc');
       if (badgeEl) {
         badgeEl.className = 'wt1-badge ' + (isSup ? 'wt1-badge-warning' : 'wt1-badge-primary');
-        badgeEl.textContent = isSup ? 'CIRCULAR FOR DISCOVERY' : 'BLIND INVERSE PROBLEM';
+        badgeEl.textContent = isSup ? 'CIRCULAR FOR DISCOVERY' : 'TRUE DISCOVERY FRONTIER';
       }
-      if (headEl) {
-        headEl.textContent = isSup
-          ? '80% Gold Proto-Forms Already Solved by Humans'
-          : 'Zero Gold Proto-Forms: Only Daughter Tips + Tree';
+      if (formulaEl) {
+        formulaEl.textContent = isSup
+          ? 'Train: 80% Gold (x, y*) \u2192 Test: 20%'
+          : 'Input: (x\u2081..\u2096, Tree) \u00b7 Gold y*: 0';
       }
       if (descEl) {
         descEl.textContent = isSup
-          ? 'The model sees hundreds of solved ancestral forms (*fale, *afi, *isu, *kutu...) and fits the remaining 20% test concepts. If no human linguist has solved the family yet, this setup cannot run.'
-          : 'All internal nodes are unobserved latent variables. No within-family training pairs exist, and cross-family weights fail because /h/ reflects *f/*s in Hawaiian, *p in Japanese, *k in Germanic, and *s in Greek.';
+          ? 'Hundreds of solved proto-words already exist before training begins.'
+          : 'Zero ancestral labels exist—every internal node and root is unobserved.';
       }
     }
     root.querySelectorAll('[data-wt1-ch3-mode]').forEach(btn => {
@@ -2807,7 +2815,7 @@ def render_part1_js() -> str:
     syncCh3();
 
     // -----------------------------------------------------------------------
-    // Ch 4B: Harness Tool Explorer
+    // Ch 4A: Harness Tool Explorer
     // -----------------------------------------------------------------------
     let ch4Tool = 'summarize_correspondences';
     function syncTool() {
@@ -2816,16 +2824,34 @@ def render_part1_js() -> str:
       });
       const t = (DATA.tools && DATA.tools[ch4Tool]) || null;
       if (!t) return;
+      const svgLbl = root.querySelector('#wt1-svg-active-tool');
       const nameEl = root.querySelector('#wt1-tool-name');
       const roleEl = root.querySelector('#wt1-tool-role');
-      const plainEl = root.querySelector('#wt1-tool-plain');
-      const whyEl = root.querySelector('#wt1-tool-why');
-      const jsonEl = root.querySelector('#wt1-tool-json');
+      const inLbl = root.querySelector('#wt1-tool-in-lbl');
+      const inChips = root.querySelector('#wt1-tool-in-chips');
+      const opEl = root.querySelector('#wt1-tool-op');
+      const outLbl = root.querySelector('#wt1-tool-out-lbl');
+      const outChips = root.querySelector('#wt1-tool-out-chips');
+      const capEl = root.querySelector('#wt1-tool-caption');
+
+      if (svgLbl) svgLbl.textContent = t.step + ' \u00b7 ' + t.title;
+      root.querySelectorAll('[data-wt1-rail]').forEach(box => {
+        const hit = box.getAttribute('data-wt1-rail') === ch4Tool;
+        box.setAttribute('class', hit ? 'wt1-svg-box-focus' : 'wt1-svg-box-muted');
+      });
+      root.querySelectorAll('[data-wt1-rail-txt]').forEach(txt => {
+        const hit = txt.getAttribute('data-wt1-rail-txt') === ch4Tool;
+        txt.setAttribute('class', hit ? 'wt1-svg-primary' : 'wt1-svg-muted');
+        txt.setAttribute('font-weight', hit ? '700' : '600');
+      });
       if (nameEl) nameEl.textContent = t.title;
       if (roleEl) roleEl.textContent = t.role;
-      if (plainEl) plainEl.innerHTML = fmtInline(t.plain_english);
-      if (whyEl) whyEl.innerHTML = '<strong>Why deterministic?</strong> ' + fmtInline(t.why_harness);
-      if (jsonEl) jsonEl.innerHTML = '<code>' + esc(t.preview) + '</code>';
+      if (inLbl) inLbl.textContent = 'Input: ' + t.in_label;
+      if (inChips) inChips.innerHTML = (t.in_chips || []).map(c => '<span class="wt1-mini-chip font-mono">' + esc(c) + '</span>').join('');
+      if (opEl) opEl.textContent = t.op_label;
+      if (outLbl) outLbl.textContent = 'Output: ' + t.out_label;
+      if (outChips) outChips.innerHTML = (t.out_chips || []).map(c => '<span class="wt1-mini-chip wt1-mini-chip-ok font-mono">' + esc(c) + '</span>').join('');
+      if (capEl) capEl.innerHTML = fmtInline(t.caption);
     }
     root.querySelectorAll('[data-wt1-tool]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -2835,7 +2861,7 @@ def render_part1_js() -> str:
     });
 
     // -----------------------------------------------------------------------
-    // Ch 4C: Rule-Committed Assembler vs. Direct Hallucination
+    // Ch 4B: Rule-Committed Assembler vs. Direct Hallucination
     // -----------------------------------------------------------------------
     let asmMode = 'conditioned';
     function syncAsm() {
@@ -2846,9 +2872,11 @@ def render_part1_js() -> str:
       if (!m) return;
       const badgeEl = root.querySelector('#wt1-asm-badge');
       const guardEl = root.querySelector('#wt1-asm-guard');
+      const regTxt = root.querySelector('#wt1-asm-reg-txt');
+      const regBar = root.querySelector('#wt1-asm-reg-bar');
+      const unaccTxt = root.querySelector('#wt1-asm-unacc-txt');
+      const unaccBar = root.querySelector('#wt1-asm-unacc-bar');
       const sumEl = root.querySelector('#wt1-asm-summary');
-      const unaccEl = root.querySelector('#wt1-asm-unacc');
-      const traceEl = root.querySelector('#wt1-asm-trace');
       const rulesEl = root.querySelector('#wt1-asm-rules');
       const tbodyEl = root.querySelector('#wt1-asm-tbody');
 
@@ -2856,28 +2884,42 @@ def render_part1_js() -> str:
         badgeEl.className = 'wt1-badge wt1-badge-' + (m.badge_tone || 'primary');
         badgeEl.textContent = m.badge;
       }
-      if (guardEl) guardEl.textContent = m.guard_status;
+      if (guardEl) guardEl.textContent = m.vowel_flag;
+      if (regTxt) regTxt.textContent = m.reg_text;
+      if (regBar) {
+        regBar.style.width = m.reg_pct + '%';
+        regBar.className = 'wt1-bar-fill ' + (m.reg_pct === 100 ? (m.badge_tone === 'warning' ? 'wt1-bar-warn' : 'wt1-bar-ok') : 'wt1-bar-bad');
+      }
+      if (unaccTxt) unaccTxt.textContent = m.unacc_text;
+      if (unaccBar) {
+        unaccBar.style.width = m.unacc_pct + '%';
+        unaccBar.className = 'wt1-bar-fill ' + (m.unacc_pct === 0 ? 'wt1-bar-ok' : 'wt1-bar-bad');
+      }
       if (sumEl) sumEl.textContent = m.summary;
-      if (unaccEl) unaccEl.textContent = m.unaccounted_rate;
-      if (traceEl) traceEl.textContent = m.traceability;
       if (rulesEl) {
-        rulesEl.innerHTML = (m.rules || []).map(r => '<li>' + esc(r) + '</li>').join('');
+        rulesEl.innerHTML = (m.rules || []).map(r => '<span class="wt1-mini-chip font-mono">' + esc(r) + '</span>').join('');
       }
       if (tbodyEl) {
+        const renderSlots = tokens => {
+          return '<div class="wt1-seg-row">' + (tokens || []).map(it => {
+            const k = it.k || 'plain';
+            return '<span class="wt1-slot wt1-slot-' + esc(k) + '">' + esc(it.t) + '</span>';
+          }).join('') + '</div>';
+        };
         const words = DATA.asmWords || [];
         const outs = m.outputs || [];
         tbodyEl.innerHTML = words.map((w, i) => {
-          const o = outs[i] || { top1: '—', lnp: 'n/a', alt: '—', ok: false };
+          const o = outs[i] || { top1: '—', lnp: 'n/a', flag: '—', ok: false };
           const chipCls = o.ok ? 'wt1-proto-ok' : (m.badge_tone === 'warning' ? 'wt1-proto-tie' : 'wt1-proto-bad');
           return (
             '<tr>' +
             '<th scope="row"><span class="wt1-gloss">' + esc(w.gloss) + '</span> <span class="wt1-cid">' + esc(w.id) + '</span></th>' +
-            '<td class="font-mono">' + esc(w.lang_a) + '</td>' +
-            '<td class="font-mono">' + esc(w.lang_b) + '</td>' +
-            '<td class="font-mono">' + esc(w.lang_c) + '</td>' +
+            '<td>' + renderSlots(w.lang_a) + '</td>' +
+            '<td>' + renderSlots(w.lang_b) + '</td>' +
+            '<td>' + renderSlots(w.lang_c) + '</td>' +
             '<td><span class="wt1-proto-chip ' + chipCls + '">' + esc(o.top1) + '</span></td>' +
             '<td class="font-mono">' + esc(o.lnp) + '</td>' +
-            '<td class="text-xs wt1-muted">' + esc(o.alt) + '</td>' +
+            '<td class="text-xs wt1-muted">' + esc(o.flag) + '</td>' +
             '</tr>'
           );
         }).join('');
@@ -2891,7 +2933,7 @@ def render_part1_js() -> str:
     });
 
     // -----------------------------------------------------------------------
-    // Ch 4D: Bottom-Up Tree Traversal Stepper
+    // Ch 4C: Bottom-Up Tree Traversal Stepper
     // -----------------------------------------------------------------------
     let treeStage = 'stage1';
     function syncTree() {
@@ -2938,13 +2980,14 @@ def render_part1_js() -> str:
       if (beamEl) {
         beamEl.innerHTML = (st.beam || []).map(b => (
           '<div class="wt1-beam-row">' +
-          '<span class="font-mono font-bold">' + esc(b.cand) + '</span>' +
-          '<span class="font-mono text-xs wt1-muted">P = ' + esc(b.prob) + ' · ln(p) = ' + esc(b.lnp) + '</span>' +
+          '<div class="wt1-beam-top"><span class="font-mono font-bold">' + esc(b.cand) + '</span>' +
+          '<span class="font-mono text-xs wt1-muted">P=' + esc(b.prob) + ' \u00b7 ln=' + esc(b.lnp) + '</span></div>' +
+          '<div class="wt1-bar-track"><div class="wt1-bar-fill" style="width:' + Number(b.pct || 0) + '%"></div></div>' +
           '</div>'
         )).join('');
       }
       if (isoEl) {
-        isoEl.innerHTML = (st.isolation || []).map(line => '<li>' + fmtInline(line) + '</li>').join('');
+        isoEl.innerHTML = (st.scope_chips || []).map(c => '<span class="wt1-mini-chip">' + fmtInline(c) + '</span>').join('');
       }
     }
     root.querySelectorAll('[data-wt1-tree-stage]').forEach(btn => {
@@ -2967,12 +3010,14 @@ def render_part1_js() -> str:
       if (!ex) return;
       const tagEl = root.querySelector('#wt1-ex-tag');
       const scopeEl = root.querySelector('#wt1-ex-scope');
-      const qEl = root.querySelector('#wt1-ex-quote');
+      const inEl = root.querySelector('#wt1-ex-in');
+      const leakEl = root.querySelector('#wt1-ex-leak');
       const expEl = root.querySelector('#wt1-ex-exp');
       if (tagEl) tagEl.textContent = ex.defect_tag;
       if (scopeEl) scopeEl.textContent = ex.scope;
-      if (qEl) qEl.textContent = ex.quote;
-      if (expEl) expEl.innerHTML = fmtInline(ex.explanation);
+      if (inEl) inEl.textContent = ex.input_box;
+      if (leakEl) leakEl.textContent = ex.leaked_box;
+      if (expEl) expEl.innerHTML = fmtInline(ex.caption);
     }
     root.querySelectorAll('[data-wt1-exhibit]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -2995,18 +3040,16 @@ def render_part1_js() -> str:
       if (capEl) capEl.innerHTML = fmtInline(cfg.caption);
       if (footEl) footEl.innerHTML = fmtInline(cfg.footnote);
 
-      const baseY = 200;
-      const maxH = 122; // 80% max axis scale
+      const baseY = 192;
+      const maxH = 118;
       const yOf = pct => baseY - (Math.min(80, pct) / 80) * maxH;
       let inner = '<title id="wt1-ch5b-svg-title">Confidence bin shares comparing B10b real families against blind synthetic benchmarks</title>';
 
-      // Two-row legend (prevents narrow clipping on long model names)
       inner += '<rect x="56" y="10" width="12" height="12" rx="2" class="wt1-svg-bar-real" />';
-      inner += '<text x="74" y="21" font-size="12" font-weight="600" class="wt1-svg-fg">B10b Real Families (Burmish + Polynesian, N=1,640 commitments)</text>';
+      inner += '<text x="74" y="21" font-size="12" font-weight="600" class="wt1-svg-fg">B10b Real Families (Burmish + Polynesian, N=1,640)</text>';
       inner += '<rect x="56" y="30" width="12" height="12" rx="2" class="wt1-svg-bar-synth" />';
       inner += '<text x="74" y="41" font-size="12" font-weight="600" class="wt1-svg-fg">' + esc(cfg.series_b_name) + '</text>';
 
-      // Horizontal grid lines at 0, 20, 40, 60, 80%
       [0, 20, 40, 60, 80].forEach(tick => {
         const y = yOf(tick);
         inner += '<line x1="52" y1="' + y.toFixed(1) + '" x2="538" y2="' + y.toFixed(1) + '" class="' + (tick === 0 ? 'wt1-svg-axis' : 'wt1-svg-grid') + '" />';
@@ -3015,8 +3058,8 @@ def render_part1_js() -> str:
 
       const bins = cfg.bins || [];
       const groupW = 94;
-      const barW = 28;
-      const barGap = 10;
+      const barW = 26;
+      const barGap = 14;
       bins.forEach((b, i) => {
         const gx = 66 + i * groupW;
         const rH = (Math.min(80, b.real_pct) / 80) * maxH;
@@ -3032,7 +3075,7 @@ def render_part1_js() -> str:
 
         inner += '<text x="' + (gx + barW + barGap / 2) + '" y="' + (baseY + 18) + '" text-anchor="middle" font-size="12" font-weight="600" class="wt1-svg-fg wt1-svg-mono">' + esc(b.bin) + '</text>';
       });
-      inner += '<text x="295" y="244" text-anchor="middle" font-size="12" class="wt1-svg-muted">Committed Confidence Scalar Bin (Real B10b collapses to &gt;= 0.90)</text>';
+      inner += '<text x="295" y="236" text-anchor="middle" font-size="12" class="wt1-svg-muted">Committed Confidence Scalar Bin (B10b collapses ≥ 0.90)</text>';
       svg.innerHTML = inner;
     }
     root.querySelectorAll('[data-wt1-conf]').forEach(btn => {
