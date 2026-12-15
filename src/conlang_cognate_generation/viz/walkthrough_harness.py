@@ -2485,12 +2485,8 @@ def render_part1_css() -> str:
   height: auto;
 }
 .wt1-svg-wide {
-  min-width: 560px;
-}
-@media (min-width: 768px) {
-  .wt1-svg-wide {
-    min-width: 0;
-  }
+  min-width: 0;
+  width: 100%;
 }
 
 .wt1-svg-fg { fill: var(--foreground); }

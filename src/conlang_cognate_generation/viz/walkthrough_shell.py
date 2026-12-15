@@ -199,30 +199,40 @@ _SHELL_CSS = r"""
     }
   }
 
-  /* Subtle horizontal scroll cue for wide diagrams on mobile/tablet */
-  .wt-scroll-cue-wrap {
-    position: relative;
+  /* Optional 1-tap 1:1 zoom toggle for wide vector diagrams on phones */
+  .wt-zoom-bar {
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: 0.25rem;
   }
-  .wt-swipe-pill {
+  .wt-zoom-pill {
     display: inline-flex;
     align-items: center;
     gap: 0.25rem;
-    margin-bottom: 0.35rem;
-    padding: 0.12rem 0.5rem;
+    padding: 0.14rem 0.55rem;
     border-radius: 9999px;
     font-size: 12px;
     font-weight: 600;
+    color: var(--muted-foreground);
+    background: var(--content);
+    border: 1px solid var(--card-border);
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+  .wt-zoom-pill[aria-pressed="true"] {
     color: var(--primary);
+    border-color: var(--primary);
     background: color-mix(in srgb, var(--primary) 12%, var(--card));
-    border: 1px solid color-mix(in srgb, var(--primary) 35%, var(--border));
-    transition: opacity 0.2s ease;
   }
-  .wt-swipe-pill[data-scrolled="1"] {
-    opacity: 0.45;
+  .wt-svg-zoomed {
+    min-width: 580px !important;
   }
-  @media (min-width: 768px) {
-    .wt-swipe-pill {
+  @media (min-width: 640px) {
+    .wt-zoom-bar {
       display: none;
+    }
+    .wt-svg-zoomed {
+      min-width: 0 !important;
     }
   }
   /* Scroll progress hairline (progressive enhancement, compositor-only transform) */
@@ -465,24 +475,26 @@ _SHELL_JS_TEMPLATE = r"""
   }
 
   function syncMobileSwipeCues() {
-    const scrollers = document.querySelectorAll('.wt1-svg-scroll, .wt2-svg-scroll, .wt1-table-wrap');
-    scrollers.forEach(box => {
-      if (box.offsetParent === null) return;
-      const needsScroll = box.scrollWidth > box.clientWidth + 10;
-      let pill = box.previousElementSibling;
-      const hasPill = pill && pill.classList && pill.classList.contains('wt-swipe-pill');
-      if (needsScroll && !hasPill) {
-        pill = document.createElement('div');
-        pill.className = 'wt-swipe-pill';
-        pill.setAttribute('aria-hidden', 'true');
-        pill.textContent = '↔ Swipe diagram';
-        box.parentNode.insertBefore(pill, box);
-        box.addEventListener('scroll', () => {
-          if (box.scrollLeft > 16) pill.setAttribute('data-scrolled', '1');
-        }, { passive: true });
-      } else if (!needsScroll && hasPill) {
-        pill.remove();
-      }
+    const wideSvgs = document.querySelectorAll('svg.wt1-svg-wide, svg.wt2-svg-wide');
+    wideSvgs.forEach(svg => {
+      const scroller = svg.closest('.wt1-svg-scroll, .wt2-svg-scroll');
+      if (!scroller || !scroller.parentNode || scroller.dataset.wtZoomWired === '1') return;
+      scroller.dataset.wtZoomWired = '1';
+      const bar = document.createElement('div');
+      bar.className = 'wt-zoom-bar';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'wt-zoom-pill';
+      btn.setAttribute('aria-pressed', 'false');
+      btn.textContent = '⤢ Zoom 1:1';
+      btn.addEventListener('click', () => {
+        const zoomed = svg.classList.toggle('wt-svg-zoomed');
+        btn.setAttribute('aria-pressed', zoomed ? 'true' : 'false');
+        btn.textContent = zoomed ? '⤡ Fit width · ↔ Swipe' : '⤢ Zoom 1:1';
+        if (!zoomed) scroller.scrollLeft = 0;
+      });
+      bar.appendChild(btn);
+      scroller.parentNode.insertBefore(bar, scroller);
     });
   }
 

@@ -894,19 +894,13 @@ def render_part2_css() -> str:
 }
 
 #wt2-root .wt2-svg-wide {
-  min-width: 600px;
+  min-width: 0;
   width: 100%;
 }
 
 #wt2-root .wt2-svg-compact {
   min-width: 0;
   width: 100%;
-}
-
-@media (min-width: 768px) {
-  #wt2-root .wt2-svg-wide {
-    min-width: 0;
-  }
 }
 
 /* Native <details> Key-Formula Accordions (no headings inside <summary>) */
