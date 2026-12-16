@@ -28,6 +28,7 @@ from conlang_cognate_generation.export.validator import (
 from conlang_cognate_generation.export.workbench_adapter import (
     WorkbenchPayloadResult,
     build_workbench_payload_dict,
+    export_workbench_from_bundle,
     write_workbench_payload,
 )
 
@@ -44,6 +45,7 @@ __all__ = [
     "build_workbench_payload_dict",
     "compute_cldf_dataset_sha256",
     "detect_git_sha",
+    "export_workbench_from_bundle",
     "format_surface_form",
     "resolve_cognate_assignment",
     "resolve_paradigm_stem_cognateset",

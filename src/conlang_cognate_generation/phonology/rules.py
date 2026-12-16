@@ -77,6 +77,7 @@ from conlang_cognate_generation.schemas.sidecars import (
     ChronologicalRuleTruth,
     PhonemeClassDefinition,
     PhonemeClassFile,
+    PhonemeEntrySpec,
 )
 from conlang_cognate_generation.schemas.word_state import (
     BoundarySlot,
@@ -4608,10 +4609,27 @@ def compile_phoneme_classes_file(
             )
         )
 
+    phoneme_entries: list[PhonemeEntrySpec] = []
+    for seg in sorted(family_segments):
+        fv = get_feature_vector(seg)
+        seg_feat_labels = tuple(
+            f"{val}{feat}"
+            for feat, val in sorted(fv.as_dict().items())
+            if val != "0"
+        )
+        phoneme_entries.append(
+            PhonemeEntrySpec(
+                token=seg,
+                classes=(),
+                features=seg_feat_labels,
+                scope_node_ids=(),
+            )
+        )
+
     return PhonemeClassFile(
         family_id=family_id,
         classes=tuple(definitions),
-        phonemes=(),
+        phonemes=tuple(phoneme_entries),
     )
 
 

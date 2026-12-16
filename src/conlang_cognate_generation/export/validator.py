@@ -22,7 +22,12 @@ from conlang_cognate_generation.phonology.features import (
     is_boundary_token,
     is_chao_tone_token,
 )
-from conlang_cognate_generation.schemas.common import NonNegInt, SynthPhyloModel
+from conlang_cognate_generation.schemas.common import (
+    GoldEvidenceKind,
+    NonNegInt,
+    SynthPhyloModel,
+    TargetValidity,
+)
 from conlang_cognate_generation.schemas.sidecars import (
     BranchRulesTruthFile,
     DerivationTracesTruthFile,
@@ -37,12 +42,36 @@ from conlang_cognate_generation.schemas.sidecars import (
 _SLICE_RE: Final[re.Pattern[str]] = re.compile(r"^(\d+)(?::(\d+))?$")
 _OPAQUE_CONCEPT_RE: Final[re.Pattern[str]] = re.compile(r"^CONCEPT_[0-9]+$")
 _OPAQUE_COG_RE: Final[re.Pattern[str]] = re.compile(r"^COG_[0-9]+$")
+_CLASS_ID_REF_RE: Final[re.Pattern[str]] = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
 _FORBIDDEN_BLIND_FORM_ID_SUBSTRINGS: Final[tuple[str, ...]] = (
     "_loan",
     "_coin",
     "_ln",
     "_lump",
 )
+_WORKBENCH_ALLOWED_TOP_LEVEL_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "lexicons",
+        "concepts",
+        "newick",
+        "historical_form_bindings",
+        "tree_method",
+        "random_seed",
+    }
+)
+_WORKBENCH_VALID_TREE_METHODS: Final[frozenset[str]] = frozenset({"neighbor", "upgma"})
+_WORKBENCH_VALID_ROLES: Final[frozenset[str]] = frozenset({"anchor", "target"})
+_WORKBENCH_VALID_GOLD_EVIDENCE_KINDS: Final[frozenset[str]] = frozenset(
+    e.value for e in GoldEvidenceKind
+)
+_WORKBENCH_VALID_TARGET_VALIDITIES: Final[frozenset[str]] = frozenset(
+    e.value for e in TargetValidity
+)
+_WORKBENCH_VALID_MEM_SCOPES: Final[frozenset[str]] = frozenset({"whole_form", "segment_slice"})
+_WORKBENCH_VALID_MEM_INTERPRETATIONS: Final[frozenset[str]] = frozenset(
+    {"asserted", "alternative_analysis", "partial_cognate"}
+)
+_WORKBENCH_VALID_SLICE_UNITS: Final[frozenset[str]] = frozenset({"segment", "morpheme"})
 
 
 def _is_truthy_loan(value: object) -> bool:
@@ -148,16 +177,163 @@ def _unquote_newick_label(label: str) -> str:
     return label
 
 
-def _parse_single_newick_leaves(nwk_text: str) -> set[str]:
+def _parse_single_newick_nodes(nwk_text: str) -> tuple[set[str], set[str]]:
     trees = newick.loads(nwk_text.strip())
     if len(trees) != 1:
         raise ValueError(f"Expected exactly 1 Newick tree, found {len(trees)}")
-    leaves = [_unquote_newick_label(node.name) for node in trees[0].get_leaves() if node.name]
-    if len(leaves) != len(trees[0].get_leaves()):
+    root = trees[0]
+    leaves = [_unquote_newick_label(node.name) for node in root.get_leaves() if node.name]
+    if len(leaves) != len(root.get_leaves()):
         raise ValueError("Newick tree contains an unlabeled leaf")
     if len(leaves) != len(set(leaves)):
         raise ValueError("Newick tree contains duplicate leaf labels")
-    return set(leaves)
+
+    internals: list[str] = []
+    for node in root.walk():
+        if node.descendants and node.name:
+            internals.append(_unquote_newick_label(node.name))
+    if len(internals) != len(set(internals)):
+        raise ValueError("Newick tree contains duplicate internal node labels")
+    return set(leaves), set(internals)
+
+
+def _parse_single_newick_leaves(nwk_text: str) -> set[str]:
+    leaves, _ = _parse_single_newick_nodes(nwk_text)
+    return leaves
+
+
+def _validate_wb_membership(
+    *,
+    wb_rel: str,
+    context_label: str,
+    family_id: str | None,
+    mem: object,
+    segs: list[str],
+    is_blind: bool,
+    seen_membership_ids: set[str],
+    observed_src_cogs: set[str],
+    errors: list[str],
+) -> None:
+    if not isinstance(mem, dict):
+        errors.append(f"{wb_rel} {context_label} membership must be a JSON object")
+        return
+
+    mid = mem.get("membership_id")
+    if not isinstance(mid, str) or not mid.strip():
+        errors.append(f"{wb_rel} {context_label} membership missing non-empty membership_id")
+        mid_label = "<missing>"
+    else:
+        mid_label = mid
+        if mid in seen_membership_ids:
+            errors.append(f"{wb_rel} duplicate membership_id {mid!r}")
+        seen_membership_ids.add(mid)
+
+    scope = mem.get("scope")
+    interpretation = mem.get("interpretation")
+    slice_unit = mem.get("slice_unit")
+    seg_idx = mem.get("segment_indices")
+
+    if scope not in _WORKBENCH_VALID_MEM_SCOPES:
+        errors.append(
+            f"{wb_rel} {context_label} membership {mid_label!r} has invalid scope {scope!r}"
+        )
+    if interpretation not in _WORKBENCH_VALID_MEM_INTERPRETATIONS:
+        errors.append(
+            f"{wb_rel} {context_label} membership {mid_label!r} has invalid "
+            f"interpretation {interpretation!r}"
+        )
+
+    prov = mem.get("provenance")
+    if not isinstance(prov, dict):
+        errors.append(
+            f"{wb_rel} {context_label} membership {mid_label!r} missing provenance object"
+        )
+        prov = {}
+
+    src_cog = str(prov.get("source_cognateset_id") or "").strip()
+    if not src_cog:
+        errors.append(
+            f"{wb_rel} {context_label} membership {mid_label!r} missing source_cognateset_id"
+        )
+    else:
+        observed_src_cogs.add(src_cog)
+        if is_blind and not _OPAQUE_COG_RE.fullmatch(src_cog):
+            errors.append(
+                f"{wb_rel} {context_label} membership {mid_label!r} has "
+                f"non-opaque source_cognateset_id {src_cog!r} in blind_mode=True"
+            )
+        if family_id is not None:
+            expected_cog_id = f"{family_id}:{src_cog}"
+            actual_cog_id = mem.get("cognate_set_id")
+            if actual_cog_id != expected_cog_id:
+                errors.append(
+                    f"{wb_rel} {context_label} membership {mid_label!r} cognate_set_id "
+                    f"{actual_cog_id!r} != expected {expected_cog_id!r}"
+                )
+
+    if not isinstance(seg_idx, list):
+        errors.append(
+            f"{wb_rel} {context_label} membership {mid_label!r} segment_indices must be a list"
+        )
+        return
+
+    valid_ints = all(isinstance(i, int) and not isinstance(i, bool) for i in seg_idx)
+    if not valid_ints:
+        errors.append(
+            f"{wb_rel} {context_label} membership {mid_label!r} segment_indices must contain only ints"
+        )
+        return
+
+    if len(set(seg_idx)) != len(seg_idx):
+        errors.append(
+            f"{wb_rel} {context_label} membership {mid_label!r} has duplicate segment_indices {seg_idx!r}"
+        )
+
+    if scope == "segment_slice":
+        if interpretation != "partial_cognate":
+            errors.append(
+                f"{wb_rel} {context_label} membership {mid_label!r} has scope='segment_slice' "
+                f"but interpretation={interpretation!r} (expected 'partial_cognate')"
+            )
+        if slice_unit not in _WORKBENCH_VALID_SLICE_UNITS:
+            errors.append(
+                f"{wb_rel} {context_label} membership {mid_label!r} has invalid slice_unit {slice_unit!r}"
+            )
+        if not seg_idx:
+            errors.append(
+                f"{wb_rel} {context_label} membership {mid_label!r} has scope='segment_slice' "
+                "with empty segment_indices"
+            )
+        else:
+            for idx in seg_idx:
+                if idx < 0 or idx >= len(segs):
+                    errors.append(
+                        f"{wb_rel} {context_label} membership {mid_label!r} index {idx} "
+                        f"out of bounds for segments length {len(segs)}"
+                    )
+                elif is_boundary_token(segs[idx]):
+                    errors.append(
+                        f"{wb_rel} {context_label} membership {mid_label!r} index {idx} "
+                        f"points to boundary token {segs[idx]!r}"
+                    )
+            src_slice = prov.get("source_segment_slice") or []
+            if src_slice != _expected_contiguous_1based_slices(seg_idx):
+                errors.append(
+                    f"{wb_rel} {context_label} membership {mid_label!r} "
+                    f"source_segment_slice {src_slice!r} disagrees with "
+                    f"segment_indices {seg_idx!r}"
+                )
+    elif scope == "whole_form":
+        if seg_idx:
+            errors.append(
+                f"{wb_rel} {context_label} membership {mid_label!r} has scope='whole_form' "
+                f"with non-empty segment_indices {seg_idx!r}"
+            )
+        if slice_unit is not None:
+            errors.append(
+                f"{wb_rel} {context_label} membership {mid_label!r} has scope='whole_form' "
+                f"with non-null slice_unit {slice_unit!r}"
+            )
 
 
 def validate_bundle(
@@ -198,7 +374,8 @@ def validate_bundle(
     manifest: GenerationManifest | None = None
     manifest_path = root / "generation_manifest.json"
     if not manifest_path.is_file():
-        errors.append(f"Missing required manifest file: {manifest_path}")
+        if require_truth:
+            errors.append(f"Missing required manifest file: {manifest_path}")
     else:
         checked_files.append("generation_manifest.json")
         try:
@@ -209,7 +386,7 @@ def validate_bundle(
             errors.append(f"Invalid generation_manifest.json: {exc}")
 
     family_id = manifest.family_id if manifest is not None else None
-    is_blind = bool(manifest.blind_mode) if manifest is not None else False
+    is_blind = bool(manifest.blind_mode) if manifest is not None else (not require_truth)
     if manifest is not None and is_blind and manifest.config_snapshot is not None:
         errors.append("generation_manifest.json exposes config_snapshot while blind_mode=True")
     if manifest is not None and root.name != manifest.family_id:
@@ -231,6 +408,11 @@ def validate_bundle(
     num_forms = 0
     num_cognate_rows = 0
     attested_tokens: set[str] = set()
+    cldf_form_ids: set[str] = set()
+    cldf_cognateset_ids: set[str] = set()
+    paradigm_etymon_ids: set[str] = set()
+    scoped_leaves: set[str] | None = None
+    scoped_internal_nodes: set[str] | None = None
     dataset_sha_actual: str | None = None
     dataset_sha_expected: str | None = (
         (manifest.dataset_sha256 or manifest.bundle_sha256) if manifest is not None else None
@@ -260,6 +442,9 @@ def validate_bundle(
                 dataset = None
 
             if dataset is not None:
+                if family_id is None:
+                    dc_id = str(dataset.properties.get("dc:identifier") or "").strip()
+                    family_id = dc_id or root.name
                 capture_logger = logging.getLogger(f"synthphylo.validator.{id(errors)}")
                 capture_logger.setLevel(logging.WARNING)
                 capture_logger.propagate = False
@@ -401,6 +586,8 @@ def validate_bundle(
                                 f"FormTable row {row_idx} ({fid!r}) contains only boundary tokens"
                             )
                         form_segments[fid] = segs
+                        if fid:
+                            cldf_form_ids.add(fid)
                     num_forms = len(form_segments)
                     checked_files.append("cldf/forms.csv")
                 except Exception as exc:
@@ -415,6 +602,8 @@ def validate_bundle(
                             cid = str(row.get("ID") or f"row-{row_idx}").strip()
                             fid = str(row.get("Form_ID") or "").strip()
                             cogset_id = str(row.get("Cognateset_ID") or "").strip()
+                            if cogset_id:
+                                cldf_cognateset_ids.add(cogset_id)
                             if is_blind and not _OPAQUE_COG_RE.fullmatch(cogset_id):
                                 errors.append(
                                     f"CognateTable row {row_idx} ({cid!r}) has non-opaque "
@@ -554,6 +743,8 @@ def validate_bundle(
                                 f"paradigms.csv row {row_idx} ({pid!r}) Form is not NFC-normalized"
                             )
                         par_etymon = str(row.get("Etymon_ID") or "").strip()
+                        if par_etymon:
+                            paradigm_etymon_ids.add(par_etymon)
                         if is_blind and not _OPAQUE_COG_RE.fullmatch(par_etymon):
                             errors.append(
                                 f"paradigms.csv row {row_idx} ({pid!r}) has non-opaque "
@@ -594,7 +785,7 @@ def validate_bundle(
                 else:
                     checked_files.append("tree_dataset_scoped.nwk")
                     try:
-                        scoped_leaves = _parse_single_newick_leaves(
+                        scoped_leaves, scoped_internal_nodes = _parse_single_newick_nodes(
                             scoped_tree_path.read_text(encoding="utf-8").strip()
                         )
                         if family_id is not None and lang_ids:
@@ -633,6 +824,12 @@ def validate_bundle(
     # ------------------------------------------------------------------
     # (e) Pydantic validation of phoneme_classes, oracle, truth/*.json, workbench
     # ------------------------------------------------------------------
+    resolved_pc_class_ids: set[str] | None = None
+    scoped_all_nodes: set[str] | None = (
+        (scoped_leaves | scoped_internal_nodes)
+        if (scoped_leaves is not None and scoped_internal_nodes is not None)
+        else None
+    )
     pc_path = root / "phoneme_classes.json"
     if pc_path.is_file():
         checked_files.append("phoneme_classes.json")
@@ -644,14 +841,22 @@ def validate_bundle(
                     f"manifest.family_id ({family_id!r})"
                 )
             resolved = pc_file.resolved_classes()
+            resolved_pc_class_ids = {defn.class_id for defn in resolved}
             for defn in resolved:
                 if f"${defn.class_id}" in attested_tokens:
                     errors.append(
                         f"Phoneme class '${defn.class_id}' collides with attested token in FormTable"
                     )
+                if scoped_all_nodes is not None and defn.scope_node_ids:
+                    for scope_nid in defn.scope_node_ids:
+                        if scope_nid not in scoped_all_nodes:
+                            errors.append(
+                                f"Phoneme class '${defn.class_id}' scope_node_id {scope_nid!r} "
+                                "is not a scoped node in tree_dataset_scoped.nwk"
+                            )
         except Exception as exc:
             errors.append(f"Invalid phoneme_classes.json: {exc}")
-    elif manifest is not None and manifest.has_phoneme_classes:
+    elif manifest is not None and manifest.has_phoneme_classes and require_truth:
         errors.append("Manifest declares has_phoneme_classes=True but phoneme_classes.json is missing")
 
     oracle_rel = manifest.oracle_file if manifest is not None else "identifiability_oracle.json"
@@ -670,9 +875,11 @@ def validate_bundle(
                     )
             except Exception as exc:
                 errors.append(f"Invalid {oracle_rel}: {exc}")
-        elif manifest is not None and manifest.oracle_file is not None:
+        elif require_truth and manifest is not None and manifest.oracle_file is not None:
             errors.append(f"Manifest declares oracle_file={oracle_rel!r} but file is missing")
 
+    proto_lex_truth: ProtoLexiconTruthFile | None = None
+    branch_rules_truth: BranchRulesTruthFile | None = None
     truth_rel = manifest.truth_dir if manifest is not None else "truth"
     if truth_rel is None:
         if require_truth:
@@ -695,6 +902,7 @@ def validate_bundle(
                             f"{rel_name} family_id ({parsed_fam!r}) != manifest.family_id ({family_id!r})"
                         )
                     if isinstance(parsed, ProtoLexiconTruthFile):
+                        proto_lex_truth = parsed
                         for pf in parsed.proto_forms:
                             for sl in pf.morpheme_slices:
                                 if all(is_chao_tone_token(tok) for tok in sl.tokens):
@@ -702,36 +910,128 @@ def validate_bundle(
                                         f"{rel_name} ProtoFormTruth {pf.form_id!r} morph "
                                         f"{sl.morph_id!r} is a tone-only shattered slice"
                                     )
+                    elif isinstance(parsed, BranchRulesTruthFile):
+                        branch_rules_truth = parsed
                 except Exception as exc:
                     errors.append(f"Invalid {rel_name}: {exc}")
         elif require_truth:
             errors.append(f"Required truth directory {truth_rel!r} is missing")
 
-    # Optional workbench payload anti-leakage & structure check (zero downstream imports).
+    # Cross-check branch_rules.json class references against phoneme_classes.json.
+    if branch_rules_truth is not None and resolved_pc_class_ids is not None:
+        for rule in branch_rules_truth.rules:
+            refs = set(rule.referenced_class_ids) | {
+                match.group(1) for match in _CLASS_ID_REF_RE.finditer(rule.dsl_projection)
+            }
+            for cid in sorted(refs):
+                if cid not in resolved_pc_class_ids:
+                    errors.append(
+                        f"{truth_rel}/branch_rules.json rule {rule.rule_id!r} references "
+                        f"undefined phoneme class '${cid}' not in phoneme_classes.json"
+                    )
+
+    # Optional workbench payload anti-leakage & strict WorkbenchPayload contract check.
+    wb_leaf_src_form_ids: set[str] = set()
+    wb_all_src_cog_ids: set[str] = set()
+    wb_candidates: list[Path] = []
     if family_id is not None:
-        wb_rel = f"workbench/{family_id}.payload.json"
-        wb_path = root / wb_rel
-        if wb_path.is_file():
+        preferred_wb = root / "workbench" / f"{family_id}.payload.json"
+        if preferred_wb.is_file():
+            wb_candidates.append(preferred_wb)
+    if not wb_candidates and manifest is None and (root / "workbench").is_dir():
+        wb_candidates.extend(sorted((root / "workbench").glob("*.payload.json")))
+
+    if wb_candidates:
+        for wb_path in wb_candidates:
+            wb_rel = f"workbench/{wb_path.name}"
             checked_files.append(wb_rel)
             try:
                 wb_data = json.loads(wb_path.read_text(encoding="utf-8"))
+                if not isinstance(wb_data, dict):
+                    errors.append(f"{wb_rel} must decode to a JSON object")
+                    continue
+
                 for req_key in ("lexicons", "concepts", "newick", "historical_form_bindings"):
                     if req_key not in wb_data:
                         errors.append(f"{wb_rel} missing required key {req_key!r}")
-                lex_vids = {lex["variety_id"] for lex in wb_data.get("lexicons", ())}
-                for lex in wb_data.get("lexicons", ()):
-                    for form in lex.get("forms", ()):
+                extra_keys = sorted(set(wb_data) - _WORKBENCH_ALLOWED_TOP_LEVEL_KEYS)
+                if extra_keys:
+                    errors.append(
+                        f"{wb_rel} contains disallowed top-level key(s) {extra_keys} "
+                        "(WorkbenchPayload enforces extra='forbid')"
+                    )
+                if "tree_method" in wb_data and wb_data["tree_method"] not in _WORKBENCH_VALID_TREE_METHODS:
+                    errors.append(
+                        f"{wb_rel} has invalid tree_method {wb_data['tree_method']!r}"
+                    )
+                if "random_seed" in wb_data and (
+                    not isinstance(wb_data["random_seed"], int)
+                    or isinstance(wb_data["random_seed"], bool)
+                ):
+                    errors.append(
+                        f"{wb_rel} has non-integer random_seed {wb_data['random_seed']!r}"
+                    )
+
+                lexicons_raw = wb_data.get("lexicons")
+                if not isinstance(lexicons_raw, list):
+                    errors.append(f"{wb_rel} 'lexicons' must be a list")
+                    lexicons_raw = []
+                elif len(lexicons_raw) < 2:
+                    errors.append(
+                        f"{wb_rel} requires at least 2 lexicons, got {len(lexicons_raw)}"
+                    )
+
+                lex_vids: set[str] = set()
+                seen_form_ids: set[str] = set()
+                seen_membership_ids: set[str] = set()
+                leaf_form_concepts: list[tuple[object, object]] = []
+
+                for lex in lexicons_raw:
+                    if not isinstance(lex, dict):
+                        errors.append(f"{wb_rel} lexicon entry must be an object")
+                        continue
+                    vid = lex.get("variety_id")
+                    if not isinstance(vid, str) or not vid.strip():
+                        errors.append(f"{wb_rel} lexicon missing non-empty variety_id")
+                        continue
+                    if vid in lex_vids:
+                        errors.append(f"{wb_rel} duplicate lexicon variety_id {vid!r}")
+                    lex_vids.add(vid)
+
+                    forms_raw = lex.get("forms")
+                    if not isinstance(forms_raw, list):
+                        errors.append(f"{wb_rel} lexicon {vid!r} 'forms' must be a list")
+                        continue
+                    for form in forms_raw:
+                        if not isinstance(form, dict):
+                            errors.append(f"{wb_rel} leaf form in {vid!r} must be an object")
+                            continue
+                        fid = form.get("form_id")
+                        if not isinstance(fid, str) or not fid.strip():
+                            errors.append(f"{wb_rel} leaf form in {vid!r} missing non-empty form_id")
+                        else:
+                            if fid in seen_form_ids:
+                                errors.append(f"{wb_rel} duplicate form_id {fid!r}")
+                            seen_form_ids.add(fid)
+                        if form.get("variety_id") != vid:
+                            errors.append(
+                                f"{wb_rel} leaf form {fid!r} variety_id {form.get('variety_id')!r} "
+                                f"!= lexicon variety_id {vid!r}"
+                            )
+                        leaf_form_concepts.append((fid, form.get("concept_id")))
                         for beam_key in ("beam_rank", "beam_log_score", "prior_probability"):
                             if form.get(beam_key) is not None:
                                 errors.append(
-                                    f"{wb_rel} observed leaf form {form.get('form_id')!r} "
+                                    f"{wb_rel} observed leaf form {fid!r} "
                                     f"illegally sets {beam_key}={form.get(beam_key)!r}"
                                 )
                         src_fid = str(
                             (form.get("provenance") or {}).get("source_form_id")
-                            or form.get("form_id")
+                            or fid
                             or ""
                         )
+                        if src_fid:
+                            wb_leaf_src_form_ids.add(src_fid)
                         if is_blind:
                             bad_sub = _contains_forbidden_blind_form_substring(src_fid)
                             if bad_sub is not None:
@@ -739,54 +1039,234 @@ def validate_bundle(
                                     f"{wb_rel} observed leaf form {src_fid!r} leaks provenance "
                                     f"substring {bad_sub!r} in blind_mode=True"
                                 )
+                        segs_raw = form.get("segments")
+                        if not isinstance(segs_raw, list) or not segs_raw:
+                            errors.append(f"{wb_rel} leaf form {fid!r} has empty/invalid segments")
+                            segs_list: list[str] = []
+                        else:
+                            segs_list = [str(t) for t in segs_raw]
+                            if not any(not is_boundary_token(t) for t in segs_list):
+                                errors.append(
+                                    f"{wb_rel} leaf form {fid!r} contains only boundary tokens"
+                                )
+                            for tok in segs_list:
+                                try:
+                                    validate_cldf_segment_token(tok)
+                                except ValueError as exc:
+                                    errors.append(f"{wb_rel} leaf form {fid!r} token error: {exc}")
                         for mem in form.get("cognate_memberships", ()):
-                            prov = mem.get("provenance") or {}
-                            src_cog = str(prov.get("source_cognateset_id") or "")
-                            if is_blind and not _OPAQUE_COG_RE.fullmatch(src_cog):
-                                errors.append(
-                                    f"{wb_rel} leaf membership {mem.get('membership_id')!r} has "
-                                    f"non-opaque source_cognateset_id {src_cog!r} in blind_mode=True"
-                                )
-                            seg_idx = mem.get("segment_indices") or []
-                            src_slice = prov.get("source_segment_slice") or []
-                            if seg_idx and src_slice != _expected_contiguous_1based_slices(seg_idx):
-                                errors.append(
-                                    f"{wb_rel} leaf membership {mem.get('membership_id')!r} "
-                                    f"source_segment_slice {src_slice!r} disagrees with "
-                                    f"segment_indices {seg_idx!r}"
-                                )
-                for binding in wb_data.get("historical_form_bindings", ()):
-                    if binding.get("source_variety_id") in lex_vids:
+                            _validate_wb_membership(
+                                wb_rel=wb_rel,
+                                context_label="leaf",
+                                family_id=family_id,
+                                mem=mem,
+                                segs=segs_list,
+                                is_blind=is_blind,
+                                seen_membership_ids=seen_membership_ids,
+                                observed_src_cogs=wb_all_src_cog_ids,
+                                errors=errors,
+                            )
+
+                concepts_raw = wb_data.get("concepts")
+                if not isinstance(concepts_raw, list):
+                    errors.append(f"{wb_rel} 'concepts' must be a list")
+                else:
+                    seen_concept_ids: set[str] = set()
+                    for concept in concepts_raw:
+                        if not isinstance(concept, dict):
+                            errors.append(f"{wb_rel} concept entry must be an object")
+                            continue
+                        cid = concept.get("concept_id")
+                        if not isinstance(cid, str) or not cid.strip():
+                            errors.append(f"{wb_rel} concept missing non-empty concept_id")
+                            continue
+                        if cid in seen_concept_ids:
+                            errors.append(f"{wb_rel} duplicate concept_id {cid!r}")
+                        seen_concept_ids.add(cid)
+                    for form_fid, form_cid in leaf_form_concepts:
+                        if not isinstance(form_cid, str) or not form_cid.strip():
+                            errors.append(
+                                f"{wb_rel} leaf form {form_fid!r} missing non-empty concept_id"
+                            )
+                        elif form_cid not in seen_concept_ids:
+                            errors.append(
+                                f"{wb_rel} leaf form {form_fid!r} references concept_id "
+                                f"{form_cid!r} not present in concepts"
+                            )
+
+                wb_nwk = wb_data.get("newick")
+                wb_leaves: set[str] | None = None
+                wb_internal_nodes: set[str] | None = None
+                if not isinstance(wb_nwk, str) or not wb_nwk.strip():
+                    errors.append(f"{wb_rel} 'newick' must be a non-empty string")
+                else:
+                    try:
+                        wb_leaves, wb_internal_nodes = _parse_single_newick_nodes(wb_nwk)
+                        if lex_vids and wb_leaves != lex_vids:
+                            errors.append(
+                                f"{wb_rel} newick leaves {sorted(wb_leaves)} != "
+                                f"lexicons variety_ids {sorted(lex_vids)}"
+                            )
+                        if scoped_leaves is not None and wb_leaves != scoped_leaves:
+                            errors.append(
+                                f"{wb_rel} newick leaves {sorted(wb_leaves)} != "
+                                f"tree_dataset_scoped.nwk leaves {sorted(scoped_leaves)}"
+                            )
+                    except Exception as exc:
+                        errors.append(f"{wb_rel} invalid newick: {exc}")
+
+                bindings_raw = wb_data.get("historical_form_bindings")
+                if not isinstance(bindings_raw, list):
+                    errors.append(f"{wb_rel} 'historical_form_bindings' must be a list")
+                    bindings_raw = []
+                seen_src_vids: set[str] = set()
+                for binding in bindings_raw:
+                    if not isinstance(binding, dict):
+                        errors.append(f"{wb_rel} historical binding entry must be an object")
+                        continue
+                    b_node_id = binding.get("node_id")
+                    b_src_vid = binding.get("source_variety_id")
+                    if not isinstance(b_src_vid, str) or not b_src_vid.strip():
+                        errors.append(f"{wb_rel} historical binding missing source_variety_id")
+                    else:
+                        if b_src_vid in seen_src_vids:
+                            errors.append(
+                                f"{wb_rel} duplicate historical source_variety_id {b_src_vid!r}"
+                            )
+                        seen_src_vids.add(b_src_vid)
+                        if b_src_vid in lex_vids:
+                            errors.append(
+                                f"{wb_rel} leaks historical source_variety_id "
+                                f"{b_src_vid!r} in lexicons"
+                            )
+                    if not isinstance(b_node_id, str) or not b_node_id.strip():
+                        errors.append(f"{wb_rel} historical binding missing node_id")
+                    else:
+                        if b_node_id in lex_vids:
+                            errors.append(
+                                f"{wb_rel} historical node_id {b_node_id!r} "
+                                "collides with leaf lexicon variety_id"
+                            )
+                        if wb_internal_nodes is not None and b_node_id not in wb_internal_nodes:
+                            errors.append(
+                                f"{wb_rel} historical node_id {b_node_id!r} is not an "
+                                f"internal node in workbench newick {sorted(wb_internal_nodes)}"
+                            )
+                    b_role = binding.get("role")
+                    if b_role not in _WORKBENCH_VALID_ROLES:
                         errors.append(
-                            f"{wb_rel} leaks historical source_variety_id "
-                            f"{binding.get('source_variety_id')!r} in lexicons"
+                            f"{wb_rel} historical binding {b_src_vid!r} has invalid role {b_role!r}"
                         )
-                    if binding.get("node_id") in lex_vids:
+                    b_gek = binding.get("gold_evidence_kind")
+                    if b_gek is not None and b_gek not in _WORKBENCH_VALID_GOLD_EVIDENCE_KINDS:
                         errors.append(
-                            f"{wb_rel} historical node_id {binding.get('node_id')!r} "
-                            "collides with leaf lexicon variety_id"
+                            f"{wb_rel} historical binding {b_src_vid!r} has invalid "
+                            f"gold_evidence_kind {b_gek!r}"
                         )
-                    for form in binding.get("forms", ()):
+                    b_tv = binding.get("target_validity")
+                    if b_tv is not None and b_tv not in _WORKBENCH_VALID_TARGET_VALIDITIES:
+                        errors.append(
+                            f"{wb_rel} historical binding {b_src_vid!r} has invalid "
+                            f"target_validity {b_tv!r}"
+                        )
+                    b_forms = binding.get("forms")
+                    if not isinstance(b_forms, list) or not b_forms:
+                        errors.append(
+                            f"{wb_rel} historical binding {b_src_vid!r} must contain at least one form"
+                        )
+                        continue
+                    for form in b_forms:
+                        if not isinstance(form, dict):
+                            errors.append(
+                                f"{wb_rel} historical form in {b_src_vid!r} must be an object"
+                            )
+                            continue
+                        fid = form.get("form_id")
+                        if not isinstance(fid, str) or not fid.strip():
+                            errors.append(
+                                f"{wb_rel} historical form in {b_src_vid!r} missing non-empty form_id"
+                            )
+                        else:
+                            if fid in seen_form_ids:
+                                errors.append(f"{wb_rel} duplicate form_id {fid!r}")
+                            seen_form_ids.add(fid)
+                        if form.get("variety_id") != b_node_id:
+                            errors.append(
+                                f"{wb_rel} historical form {fid!r} variety_id "
+                                f"{form.get('variety_id')!r} != binding node_id {b_node_id!r}"
+                            )
+                        segs_raw = form.get("segments")
+                        if not isinstance(segs_raw, list) or not segs_raw:
+                            errors.append(
+                                f"{wb_rel} historical form {fid!r} has empty/invalid segments"
+                            )
+                            segs_list = []
+                        else:
+                            segs_list = [str(t) for t in segs_raw]
+                            if not any(not is_boundary_token(t) for t in segs_list):
+                                errors.append(
+                                    f"{wb_rel} historical form {fid!r} contains only boundary tokens"
+                                )
+                            for tok in segs_list:
+                                try:
+                                    validate_cldf_segment_token(tok)
+                                except ValueError as exc:
+                                    errors.append(
+                                        f"{wb_rel} historical form {fid!r} token error: {exc}"
+                                    )
                         for mem in form.get("cognate_memberships", ()):
-                            prov = mem.get("provenance") or {}
-                            src_cog = str(prov.get("source_cognateset_id") or "")
-                            if is_blind and not _OPAQUE_COG_RE.fullmatch(src_cog):
-                                errors.append(
-                                    f"{wb_rel} historical membership {mem.get('membership_id')!r} "
-                                    f"has non-opaque source_cognateset_id {src_cog!r} in blind_mode=True"
-                                )
-                            seg_idx = mem.get("segment_indices") or []
-                            src_slice = prov.get("source_segment_slice") or []
-                            if seg_idx and src_slice != _expected_contiguous_1based_slices(seg_idx):
-                                errors.append(
-                                    f"{wb_rel} historical membership {mem.get('membership_id')!r} "
-                                    f"source_segment_slice {src_slice!r} disagrees with "
-                                    f"segment_indices {seg_idx!r}"
-                                )
+                            _validate_wb_membership(
+                                wb_rel=wb_rel,
+                                context_label="historical",
+                                family_id=family_id,
+                                mem=mem,
+                                segs=segs_list,
+                                is_blind=is_blind,
+                                seen_membership_ids=seen_membership_ids,
+                                observed_src_cogs=wb_all_src_cog_ids,
+                                errors=errors,
+                            )
             except Exception as exc:
                 errors.append(f"Invalid {wb_rel}: {exc}")
-        elif manifest is not None and manifest.has_workbench_payload:
-            errors.append(f"Manifest declares has_workbench_payload=True but {wb_rel} is missing")
+    elif manifest is not None and manifest.has_workbench_payload and family_id is not None:
+        errors.append(
+            f"Manifest declares has_workbench_payload=True but workbench/{family_id}.payload.json is missing"
+        )
+
+    # Cross-check blind reverse maps in truth/proto_lexicons.json cover all blind IDs in CLDF & workbench.
+    if is_blind and proto_lex_truth is not None:
+        form_map_keys = set(proto_lex_truth.blind_form_id_map.keys())
+        cog_map_keys = set(proto_lex_truth.blind_cognateset_map.keys())
+        missing_cldf_forms = sorted(cldf_form_ids - form_map_keys)
+        if missing_cldf_forms:
+            errors.append(
+                f"{truth_rel}/proto_lexicons.json blind_form_id_map missing CLDF FormTable ID(s): "
+                f"{missing_cldf_forms[:5]}"
+            )
+        missing_wb_forms = sorted(wb_leaf_src_form_ids - form_map_keys)
+        if missing_wb_forms:
+            errors.append(
+                f"{truth_rel}/proto_lexicons.json blind_form_id_map missing workbench leaf form ID(s): "
+                f"{missing_wb_forms[:5]}"
+            )
+        missing_cldf_cogs = sorted(cldf_cognateset_ids - cog_map_keys)
+        if missing_cldf_cogs:
+            errors.append(
+                f"{truth_rel}/proto_lexicons.json blind_cognateset_map missing CLDF Cognateset_ID(s): "
+                f"{missing_cldf_cogs[:5]}"
+            )
+        missing_par_cogs = sorted(paradigm_etymon_ids - cog_map_keys)
+        if missing_par_cogs:
+            errors.append(
+                f"{truth_rel}/proto_lexicons.json blind_cognateset_map missing paradigms.csv Etymon_ID(s): "
+                f"{missing_par_cogs[:5]}"
+            )
+        missing_wb_cogs = sorted(wb_all_src_cog_ids - cog_map_keys)
+        if missing_wb_cogs:
+            errors.append(
+                f"{truth_rel}/proto_lexicons.json blind_cognateset_map missing workbench cognateset ID(s): "
+                f"{missing_wb_cogs[:5]}"
+            )
 
     return BundleValidationReport(
         bundle_dir=str(root),

@@ -16,7 +16,11 @@ import yaml
 
 import conlang_cognate_generation as ccg
 from conlang_cognate_generation.cli import main as cli_main
-from conlang_cognate_generation.export import validate_bundle
+from conlang_cognate_generation.export import (
+    TRUTH_FILENAMES,
+    export_workbench_from_bundle,
+    validate_bundle,
+)
 from conlang_cognate_generation.schemas import (
     EXPORTABLE_SCHEMA_MODELS,
     BranchRulesTruthFile,
@@ -818,4 +822,218 @@ def test_cli_generate_defaults_to_open_preset_and_respects_seed(tmp_path: Path) 
     )
     assert proto_1.node_inventories["N00"] != proto_2.node_inventories["N00"]
     assert proto_1.newick != proto_2.newick
+
+
+def test_golden_fixture_compact_ci_and_phoneme_entries(tmp_path: Path) -> None:
+    """`compact_ci=True` keeps all 18 concepts, all 9 (regime, view) slices, passes validate_bundle 100%, and stays < 360 KB."""
+    rc = cli_main(
+        [
+            "golden-fixture",
+            "--output-dir",
+            str(tmp_path / "ci_gold"),
+            "--family-id",
+            "SYNTH_GOLDEN_001",
+            "--compact-ci",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    bundle_root = tmp_path / "ci_gold" / "SYNTH_GOLDEN_001"
+    report = validate_bundle(bundle_root, strict_dir_name=True)
+    assert report.ok is True, f"compact_ci golden validation errors: {report.errors}"
+    assert report.num_languages == 4
+    assert report.num_concepts == 18
+
+    # All 5 TRUTH_FILENAMES exist; paradigms.csv and schemas/ are omitted.
+    for fname in TRUTH_FILENAMES:
+        assert (bundle_root / "truth" / fname).is_file()
+    assert not (bundle_root / "cldf" / "paradigms.csv").exists()
+    assert not (bundle_root / "schemas").exists()
+    traces = json.loads((bundle_root / "truth" / "derivation_traces.json").read_text(encoding="utf-8"))
+    paradigms = json.loads((bundle_root / "truth" / "paradigms.json").read_text(encoding="utf-8"))
+    assert traces["edges"] == []
+    assert paradigms["paradigms"] == []
+
+    # Summary-only oracle (records=()) while proto_lexicons.json retains all 9 (regime, view) entries.
+    oracle_ci = IdentifiabilityOracleFile.model_validate_json(
+        (bundle_root / "identifiability_oracle.json").read_text(encoding="utf-8")
+    )
+    assert oracle_ci.records == ()
+    assert len(oracle_ci.summaries) >= 9
+
+    proto_ci = ProtoLexiconTruthFile.model_validate_json(
+        (bundle_root / "truth" / "proto_lexicons.json").read_text(encoding="utf-8")
+    )
+    expected_pairs = {(r, v) for r in EvaluationRegime for v in EvaluationView}
+    assert len(expected_pairs) == 9
+    assert proto_ci.proto_forms
+    for pf in proto_ci.proto_forms:
+        assert {(vv.regime, vv.view) for vv in pf.validity_by_view} == expected_pairs
+
+    # Total bundle size strictly < 360 KB.
+    total_bytes = sum(p.stat().st_size for p in bundle_root.rglob("*") if p.is_file())
+    assert total_bytes < 360 * 1024, f"compact_ci bundle too large: {total_bytes} bytes"
+
+    # phoneme_classes.json has populated phonemes with classes=() and unpolluted resolved_classes().
+    pc = PhonemeClassFile.model_validate_json(
+        (bundle_root / "phoneme_classes.json").read_text(encoding="utf-8")
+    )
+    assert len(pc.phonemes) >= 15
+    assert all(entry.classes == () and len(entry.features) >= 1 for entry in pc.phonemes)
+    resolved_map = {c.class_id: c for c in pc.resolved_classes()}
+    assert set(resolved_map["FRONT_VOWEL"].members) == {"e", "i"}
+    assert resolved_map["FRONT_VOWEL"].features == ("+syllabic", "-back", "-low")
+
+    # export_workbench_from_bundle matches workbench/SYNTH_GOLDEN_001.payload.json 100%
+    # and succeeds across all 9 (regime, view) pairs out of the box!
+    orig_wb = json.loads(
+        (bundle_root / "workbench" / "SYNTH_GOLDEN_001.payload.json").read_text(encoding="utf-8")
+    )
+    re_path = tmp_path / "reexported_golden.payload.json"
+    export_workbench_from_bundle(bundle_root, output_path=re_path)
+    re_wb = json.loads(re_path.read_text(encoding="utf-8"))
+    for key in ("lexicons", "concepts", "newick", "historical_form_bindings"):
+        assert re_wb[key] == orig_wb[key], f"Golden compact_ci parity mismatch on {key!r}"
+
+    for regime in EvaluationRegime:
+        for view in EvaluationView:
+            out_pair = tmp_path / f"golden_{regime.value}_{view.value}.payload.json"
+            res_pair = export_workbench_from_bundle(
+                bundle_root,
+                output_path=out_pair,
+                regime=regime,
+                view=view,
+            )
+            assert res_pair.regime is regime
+            assert res_pair.view is view
+            assert res_pair.num_underdetermined_forms > 0
+
+    # Stripping ORACLE_COGNACY from validity_by_view causes export_workbench_from_bundle to fail loudly.
+    stripped_dir = tmp_path / "ci_stripped" / "SYNTH_GOLDEN_001"
+    shutil.copytree(bundle_root, stripped_dir)
+    stripped_proto = proto_ci.model_copy(
+        update={
+            "proto_forms": tuple(
+                pf.model_copy(
+                    update={
+                        "validity_by_view": tuple(
+                            vv
+                            for vv in pf.validity_by_view
+                            if vv.regime is EvaluationRegime.BLIND_SUBTREE_ONLY
+                        )
+                    }
+                )
+                for pf in proto_ci.proto_forms
+            )
+        }
+    )
+    (stripped_dir / "truth" / "proto_lexicons.json").write_text(
+        stripped_proto.model_dump_json(),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError) as exc_stripped:
+        export_workbench_from_bundle(
+            stripped_dir,
+            output_path=tmp_path / "stripped_fail.payload.json",
+            regime=EvaluationRegime.ORACLE_COGNACY,
+            view=EvaluationView.RAW_TOKENS,
+        )
+    assert EvaluationRegime.ORACLE_COGNACY.value in str(exc_stripped.value)
+    assert EvaluationRegime.BLIND_SUBTREE_ONLY.value in str(exc_stripped.value)
+
+
+def test_cli_export_workbench_adapter_flags_and_allow_blind_only(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI supports generate --adapter-regime/--adapter-view, export-workbench, and --allow-blind-only."""
+    # 1. generate with --adapter-regime & --adapter-view
+    rc_gen = cli_main(
+        [
+            "generate",
+            "--output-dir",
+            str(tmp_path / "gen"),
+            "--family-id",
+            "SYNTH_ADAPTER_CLI",
+            "--seed",
+            "19",
+            "--preset",
+            "standard",
+            "--num-leaves",
+            "4",
+            "--num-concepts",
+            "12",
+            "--emit-workbench-payload",
+            "--adapter-regime",
+            EvaluationRegime.BLIND_SUBTREE_ONLY.value,
+            "--adapter-view",
+            EvaluationView.SEGMENTAL_ONLY.value,
+            "--json",
+        ]
+    )
+    assert rc_gen == 0
+    capsys.readouterr()
+    bundle_root = tmp_path / "gen" / "SYNTH_ADAPTER_CLI"
+    wb_gen = json.loads(
+        (bundle_root / "workbench" / "SYNTH_ADAPTER_CLI.payload.json").read_text(encoding="utf-8")
+    )
+    assert wb_gen["historical_form_bindings"]
+    assert all(
+        "view='segmental_only'" in b["target_validity_note"]
+        for b in wb_gen["historical_form_bindings"]
+    )
+
+    # 2. export-workbench subcommand matches generated payload & supports --no-include-targets
+    out_same = tmp_path / "cli_wb_same.payload.json"
+    rc_wb1 = cli_main(
+        [
+            "export-workbench",
+            str(bundle_root),
+            "--output",
+            str(out_same),
+            "--regime",
+            EvaluationRegime.BLIND_SUBTREE_ONLY.value,
+            "--view",
+            EvaluationView.SEGMENTAL_ONLY.value,
+            "--json",
+        ]
+    )
+    assert rc_wb1 == 0
+    wb_summary = json.loads(capsys.readouterr().out)
+    assert wb_summary["command"] == "export-workbench"
+    assert wb_summary["view"] == EvaluationView.SEGMENTAL_ONLY.value
+    wb_cli = json.loads(out_same.read_text(encoding="utf-8"))
+    for key in ("lexicons", "concepts", "newick", "historical_form_bindings"):
+        assert wb_cli[key] == wb_gen[key]
+
+    out_blind_wb = tmp_path / "cli_wb_notargets.payload.json"
+    rc_wb2 = cli_main(
+        [
+            "export-workbench",
+            str(bundle_root),
+            "--output",
+            str(out_blind_wb),
+            "--no-include-targets",
+        ]
+    )
+    assert rc_wb2 == 0
+    capsys.readouterr()
+    assert json.loads(out_blind_wb.read_text(encoding="utf-8"))["historical_form_bindings"] == []
+
+    # 3. validate-bundle --allow-blind-only
+    blind_bundle = tmp_path / "blind_copy" / "SYNTH_ADAPTER_CLI"
+    shutil.copytree(bundle_root, blind_bundle)
+    shutil.rmtree(blind_bundle / "truth")
+    (blind_bundle / "identifiability_oracle.json").unlink()
+    shutil.copyfile(out_blind_wb, blind_bundle / "workbench" / "SYNTH_ADAPTER_CLI.payload.json")
+
+    rc_fail = cli_main(["validate-bundle", str(blind_bundle)])
+    assert rc_fail == 1
+    capsys.readouterr()
+
+    rc_pass = cli_main(["validate-bundle", str(blind_bundle), "--allow-blind-only", "--json"])
+    assert rc_pass == 0
+    val_out = json.loads(capsys.readouterr().out)
+    assert val_out["ok"] is True
+
 

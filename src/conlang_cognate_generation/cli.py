@@ -11,6 +11,8 @@ Subcommands
   when ``--rebuild`` is passed.
 - ``synthphylo validate-bundle``: Run full programmatic validation (``pycldf``,
   NFC/BIPA/slice hygiene, SHA-256 integrity, Pydantic sidecars, anti-leakage).
+- ``synthphylo export-workbench``: Export a zero-dependency ``WorkbenchPayload``
+  JSON directly from an existing on-disk SynthPhylo bundle without re-simulating.
 - ``synthphylo export-schemas``: Export deterministic JSON Schema files for all
   versioned SynthPhylo Pydantic models.
 - ``synthphylo inspect``: Build a self-contained interactive HTML explorer (and
@@ -34,8 +36,11 @@ import yaml
 
 from conlang_cognate_generation import __version__
 from conlang_cognate_generation.export.validator import validate_bundle
+from conlang_cognate_generation.export.workbench_adapter import export_workbench_from_bundle
 from conlang_cognate_generation.priors.loader import PRIOR_TABLE_FILENAMES, load_bundled_priors
 from conlang_cognate_generation.schemas import (
+    EvaluationRegime,
+    EvaluationView,
     LoanCognacyMode,
     NoiseConfig,
     NoiseLevel,
@@ -113,6 +118,14 @@ def _apply_generate_overrides(
     if args.noise_level is not None:
         data["noise"] = NoiseConfig.for_level(NoiseLevel(args.noise_level)).model_dump(mode="python")
         changed = True
+    if args.adapter_regime is not None or args.adapter_view is not None:
+        oracle_data = dict(data["oracle"])
+        if args.adapter_regime is not None:
+            oracle_data["default_adapter_regime"] = EvaluationRegime(args.adapter_regime)
+        if args.adapter_view is not None:
+            oracle_data["default_adapter_view"] = EvaluationView(args.adapter_view)
+        data["oracle"] = oracle_data
+        changed = True
 
     return SimulationConfig.model_validate(data) if changed else base
 
@@ -150,6 +163,8 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         debug_glosses=config.lexicon.debug_glosses,
         export_schemas=True,
         include_config_snapshot=bool(args.include_config_snapshot),
+        adapter_regime=config.oracle.default_adapter_regime,
+        adapter_view=config.oracle.default_adapter_view,
     )
 
     summary = {
@@ -187,6 +202,7 @@ def _cmd_golden_fixture(args: argparse.Namespace) -> int:
         family_id=args.family_id,
         emit_workbench_payload=bool(args.emit_workbench_payload),
         export_paradigms=bool(args.export_paradigms),
+        compact_ci=bool(args.compact_ci),
     )
     summary = {
         "command": "golden-fixture",
@@ -348,6 +364,7 @@ def _cmd_validate_bundle(args: argparse.Namespace) -> int:
     report = validate_bundle(
         args.bundle_dir,
         strict_dir_name=bool(args.strict_dir_name),
+        require_truth=not bool(args.allow_blind_only),
     )
     passed = report.ok and (not args.strict_warnings or len(report.warnings) == 0)
 
@@ -368,6 +385,40 @@ def _cmd_validate_bundle(args: argparse.Namespace) -> int:
             print(f"  WARNING: {warn}", file=sys.stderr)
 
     return 0 if passed else 1
+
+
+def _cmd_export_workbench(args: argparse.Namespace) -> int:
+    result = export_workbench_from_bundle(
+        args.bundle_dir,
+        output_path=args.output,
+        regime=EvaluationRegime(args.regime),
+        view=EvaluationView(args.view),
+        include_targets=bool(args.include_targets),
+        exclude_flagged_loans=bool(args.exclude_flagged_loans),
+        compact=bool(args.compact),
+    )
+    summary = {
+        "command": "export-workbench",
+        "family_id": result.family_id,
+        "payload_path": str(result.payload_path),
+        "regime": result.regime.value,
+        "view": result.view.value,
+        "num_lexicons": result.num_lexicons,
+        "num_concepts": result.num_concepts,
+        "num_leaf_forms": result.num_leaf_forms,
+        "num_historical_bindings": result.num_historical_bindings,
+        "num_validated_forms": result.num_validated_forms,
+        "num_underdetermined_forms": result.num_underdetermined_forms,
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    else:
+        print(
+            f"Exported WorkbenchPayload for {result.family_id} -> {result.payload_path} "
+            f"[{result.num_lexicons} lexicons, {result.num_concepts} concepts, "
+            f"{result.num_leaf_forms} leaf forms, {result.num_historical_bindings} bindings]"
+        )
+    return 0
 
 
 def _cmd_export_schemas(args: argparse.Namespace) -> int:
@@ -516,6 +567,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Embed full SimulationConfig in generation_manifest.json (off in blind mode).",
     )
+    p_gen.add_argument(
+        "--adapter-regime",
+        choices=[r.value for r in EvaluationRegime],
+        default=None,
+        help="Override evaluation regime for WorkbenchPayload historical target validity.",
+    )
+    p_gen.add_argument(
+        "--adapter-view",
+        choices=[v.value for v in EvaluationView],
+        default=None,
+        help="Override token evaluation view for WorkbenchPayload historical target validity.",
+    )
     p_gen.add_argument("--json", action="store_true", default=False, help="Emit JSON summary.")
     p_gen.set_defaults(func=_cmd_generate)
 
@@ -545,6 +608,15 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Export cldf/paradigms.csv (default: enabled).",
+    )
+    p_gold.add_argument(
+        "--compact-ci",
+        action="store_true",
+        default=False,
+        help=(
+            "Emit a compact CI-friendly bundle (< 350 KB) with compact JSON, no schemas, "
+            "export_paradigms=False, and minimal derivation_traces/paradigms truth files."
+        ),
     )
     p_gold.add_argument("--json", action="store_true", default=False, help="Emit JSON summary.")
     p_gold.set_defaults(func=_cmd_golden_fixture)
@@ -609,6 +681,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Require bundle directory basename to equal manifest.family_id.",
     )
     p_val.add_argument(
+        "--allow-blind-only",
+        action="store_true",
+        default=False,
+        help="Allow blind-only bundles without truth/ sidecars (sets require_truth=False).",
+    )
+    p_val.add_argument(
         "--json",
         action="store_true",
         default=False,
@@ -616,7 +694,51 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_val.set_defaults(func=_cmd_validate_bundle)
 
-    # 5. export-schemas
+    # 5. export-workbench
+    p_wb = subparsers.add_parser(
+        "export-workbench",
+        help="Export a WorkbenchPayload JSON directly from an existing on-disk SynthPhylo bundle.",
+    )
+    p_wb.add_argument("bundle_dir", help="Path to the exported <family_id> bundle directory.")
+    p_wb.add_argument(
+        "--output",
+        default=None,
+        help="Optional output path (defaults to <bundle_dir>/workbench/<family_id>.payload.json).",
+    )
+    p_wb.add_argument(
+        "--regime",
+        choices=[r.value for r in EvaluationRegime],
+        default=EvaluationRegime.BLIND_SUBTREE_ONLY.value,
+        help="Evaluation regime for historical target validity (default: blind_observed__subtree_only).",
+    )
+    p_wb.add_argument(
+        "--view",
+        choices=[v.value for v in EvaluationView],
+        default=EvaluationView.RAW_TOKENS.value,
+        help="Token evaluation view for historical target validity (default: raw_tokens).",
+    )
+    p_wb.add_argument(
+        "--include-targets",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include historical_form_bindings from truth/proto_lexicons.json if present (default: enabled).",
+    )
+    p_wb.add_argument(
+        "--exclude-flagged-loans",
+        action="store_true",
+        default=False,
+        help="Exclude FormTable rows flagged Loan=true from leaf lexicons.",
+    )
+    p_wb.add_argument(
+        "--compact",
+        action="store_true",
+        default=False,
+        help="Serialize WorkbenchPayload JSON without indentation.",
+    )
+    p_wb.add_argument("--json", action="store_true", default=False, help="Emit JSON summary.")
+    p_wb.set_defaults(func=_cmd_export_workbench)
+
+    # 6. export-schemas
     p_sch = subparsers.add_parser(
         "export-schemas",
         help="Export deterministic JSON Schema files for all versioned SynthPhylo models.",

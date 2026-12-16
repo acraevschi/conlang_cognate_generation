@@ -140,6 +140,8 @@ from conlang_cognate_generation.priors.loader import BundledPriors, load_bundled
 from conlang_cognate_generation.rng import SeedHierarchy
 from conlang_cognate_generation.schemas.common import (
     AffixTonePolicy,
+    EvaluationRegime,
+    EvaluationView,
     MorphologyProfile,
     NoiseLevel,
     PartOfSpeech,
@@ -5381,6 +5383,9 @@ def write_bundle_to_dir(
     debug_glosses: bool | None = None,
     export_schemas: bool = True,
     include_config_snapshot: bool = False,
+    adapter_regime: EvaluationRegime | None = None,
+    adapter_view: EvaluationView | None = None,
+    compact_json: bool = False,
     created_utc: str | None = None,
 ) -> ExportedBundleResult:
     """Write CLDF wordlist, sidecars, optional workbench payload, and run ``validate_bundle``."""
@@ -5445,7 +5450,13 @@ def write_bundle_to_dir(
             cognate_overrides=bundle.cognate_overrides or None,
             blind_mode=blind_mode,
             debug_glosses=use_debug_glosses,
+            expose_loans_in_cldf=expose_loans_in_cldf,
+            include_config_snapshot=include_config_snapshot,
+            adapter_regime=adapter_regime,
+            adapter_view=adapter_view,
+            branch_lengths=bundle.geography.effective_branch_lengths("phon"),
             blind_maps=blind_maps,
+            compact=compact_json,
         )
 
     sidecar_result = write_sidecar_bundle(
@@ -5464,6 +5475,7 @@ def write_bundle_to_dir(
         blind_mode=blind_mode,
         include_config_snapshot=include_config_snapshot,
         created_utc=created_utc,
+        compact=compact_json,
     )
 
     validation_report = validate_bundle(root_path)

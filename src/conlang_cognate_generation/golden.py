@@ -47,6 +47,7 @@ Constructs a fast (<1 s), human-inspectable, 100% deterministic miniature family
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Final
 
@@ -1602,25 +1603,32 @@ def build_golden_fixture_bundle(
     all_exec_rules = [r for rlist in exec_rules_frozen.values() for r in rlist]
     phoneme_classes = compile_phoneme_classes_file(
         config.family_id,
-        all_exec_rules,
+        tuple(all_exec_rules) + tuple(all_rule_truths),
         list(node_inventories.values()),
     )
-    if not any(c.class_id == "FRONT_VOWEL" for c in phoneme_classes.classes):
-        front_vowel_def = PhonemeClassDefinition(
-            class_id="FRONT_VOWEL",
-            features=("+syllabic", "-back", "-low"),
-            members=("e", "i"),
-            scope_node_ids=(),
-            description="Family-wide non-low front vowels $FRONT_VOWEL",
+    # R_WEST_PALATALIZE conditions on non-low front vowels (+syllabic, -back, -low -> {'e', 'i'}),
+    # excluding low vowel 'a' (*kanu stays kanu). Align $FRONT_VOWEL in golden fixture accordingly.
+    front_vowel_def = PhonemeClassDefinition(
+        class_id="FRONT_VOWEL",
+        features=("+syllabic", "-back", "-low"),
+        members=("e", "i"),
+        scope_node_ids=(),
+        description="Family-wide non-low front vowels $FRONT_VOWEL",
+    )
+    refined_classes = tuple(
+        sorted(
+            (
+                *(c for c in phoneme_classes.classes if c.class_id != "FRONT_VOWEL"),
+                front_vowel_def,
+            ),
+            key=lambda c: c.class_id,
         )
-        merged_classes = tuple(
-            sorted((*phoneme_classes.classes, front_vowel_def), key=lambda c: c.class_id)
-        )
-        phoneme_classes = PhonemeClassFile(
-            family_id=phoneme_classes.family_id,
-            classes=merged_classes,
-            phonemes=phoneme_classes.phonemes,
-        )
+    )
+    phoneme_classes = PhonemeClassFile(
+        family_id=phoneme_classes.family_id,
+        classes=refined_classes,
+        phonemes=phoneme_classes.phonemes,
+    )
 
     oracle_file, updated_proto_lexicons = compute_identifiability_oracle(
         config=config,
@@ -1666,23 +1674,54 @@ def write_golden_fixture(
     family_id: str = "SYNTH_GOLDEN_001",
     emit_workbench_payload: bool = True,
     export_paradigms: bool = True,
+    compact_ci: bool = False,
     priors: BundledPriors | None = None,
 ) -> ExportedBundleResult:
-    """Generate and export the curated deterministic Golden Fixture to ``<output_dir>/<family_id>``."""
+    """Generate and export the curated deterministic Golden Fixture to ``<output_dir>/<family_id>``.
+
+    When ``compact_ci=True``, keeps all 18 concepts, 3 internal nodes, 4 leaves, CLDF
+    (with ``export_paradigms=False``), trees, manifest, phoneme classes, core truth files
+    (preserving all 9 ``(regime, view)`` entries in ``proto_lexicons.json`` while using minimal
+    empty ``derivation_traces.json`` and ``paradigms.json``), summary-only oracle
+    (``records=()``), and workbench payload, serialized with compact JSON and
+    ``export_schemas=False`` (< 360 KB) for lightweight CI vendoring while still passing
+    ``validate_bundle`` 100%.
+    """
+    use_export_paradigms = False if compact_ci else bool(export_paradigms)
     bundle = build_golden_fixture_bundle(
         family_id=family_id,
         emit_workbench_payload=emit_workbench_payload,
-        export_paradigms=export_paradigms,
+        export_paradigms=use_export_paradigms,
         priors=priors,
     )
+    if compact_ci:
+        compact_oracle = (
+            bundle.oracle.model_copy(update={"records": ()})
+            if bundle.oracle is not None
+            else None
+        )
+        bundle = replace(
+            bundle,
+            oracle=compact_oracle,
+            derivation_traces=DerivationTracesTruthFile(
+                family_id=bundle.config.family_id,
+                edges=(),
+            ),
+            paradigms=ParadigmTableTruth(
+                family_id=bundle.config.family_id,
+                morphology_profile=bundle.config.morphology.profile,
+                paradigms=(),
+            ),
+        )
     return export_simulation_bundle(
         bundle,
         output_dir,
         emit_workbench_payload=emit_workbench_payload,
-        export_paradigms=export_paradigms,
+        export_paradigms=use_export_paradigms,
         expose_loans_in_cldf=False,
         debug_glosses=False,
-        export_schemas=True,
+        export_schemas=not compact_ci,
+        compact_json=compact_ci,
     )
 
 

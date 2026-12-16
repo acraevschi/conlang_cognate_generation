@@ -16,7 +16,9 @@ from conlang_cognate_generation.export import (
     SEGMENT_SLICE_PROPERTY_URL,
     build_blind_export_maps,
     build_proto_form_truth,
+    build_workbench_payload_dict,
     compute_cldf_dataset_sha256,
+    export_workbench_from_bundle,
     resolve_cognate_assignment,
     resolve_paradigm_stem_cognateset,
     validate_bundle,
@@ -24,6 +26,11 @@ from conlang_cognate_generation.export import (
     write_sidecar_bundle,
     write_workbench_payload,
 )
+from conlang_cognate_generation.export.workbench_adapter import (
+    _build_proto_lexical_form_dict,
+    _select_view_validity,
+)
+from conlang_cognate_generation.phonology.rules import compile_phoneme_classes_file
 from conlang_cognate_generation.priors.loader import load_bundled_priors
 from conlang_cognate_generation.rng import SeedHierarchy
 from conlang_cognate_generation.schemas import (
@@ -439,6 +446,11 @@ def _build_rich_synthetic_fixture(
                     ViewValidityRecord(
                         regime=EvaluationRegime.BLIND_SUBTREE_ONLY,
                         view=EvaluationView.RAW_TOKENS,
+                        validity=TargetValidity.VALIDATED,
+                    ),
+                    ViewValidityRecord(
+                        regime=EvaluationRegime.BLIND_SUBTREE_ONLY,
+                        view=EvaluationView.SEGMENTAL_ONLY,
                         validity=TargetValidity.VALIDATED,
                     ),
                 ),
@@ -1615,5 +1627,544 @@ def test_s31_validator_blind_opacity_and_integrity_gaps(tmp_path: Path) -> None:
     _reseal_cldf(d9)
     r9 = validate_bundle(d9, strict_dir_name=True)
     assert r9.ok is False and any("tone-only shattered morph slice" in e for e in r9.errors)
+
+
+# ---------------------------------------------------------------------------
+# Multi-Slice Tie Alternatives, Non-Blind Hygiene, Bundle Exporter & Hardened Validator
+# ---------------------------------------------------------------------------
+
+
+def test_proto_tie_alternatives_multislice_fused_proportional_and_hygiene() -> None:
+    """Multi-slice fused compounds preserve all etymons with doubt=False; boundary-only rejected."""
+    from pydantic import ValidationError
+
+    from conlang_cognate_generation.schemas import MorphemeSliceTruth, ProtoFormTruth
+
+    # Fused 2-etymon compound like golden N02 CONCEPT_009: k a b a d a (no '+' boundary)
+    fused_pf = ProtoFormTruth(
+        form_id="PF_N02_C009",
+        node_id="N02",
+        concept_id="CONCEPT_009",
+        tokens=("k", "a", "b", "a", "d", "a"),
+        morpheme_slices=(
+            MorphemeSliceTruth(
+                morph_id="m_cmp1",
+                etymon_id="ETY_CMP_A",
+                role=MorphRole.ROOT,
+                start_index=1,
+                end_index=2,
+                tokens=("k", "a"),
+            ),
+            MorphemeSliceTruth(
+                morph_id="m_cmp2",
+                etymon_id="ETY_CMP_B",
+                role=MorphRole.ROOT,
+                start_index=3,
+                end_index=6,
+                tokens=("b", "a", "d", "a"),
+            ),
+        ),
+        etymon_id="ETY_CMP_A",
+    )
+
+    # 1. Same-length fused tie alternative: exact ranges & both etymon IDs preserved with doubt=False.
+    alt_same = _build_proto_lexical_form_dict(
+        family_id="FAM",
+        node_id="N02",
+        proto_form=fused_pf,
+        form_id_suffix="__alt1",
+        tokens=("k", "a", "p", "a", "d", "a"),
+        is_primary_truth=False,
+        source_row=2,
+    )
+    assert len(alt_same["cognate_memberships"]) == 2
+    assert alt_same["cognate_memberships"][0]["segment_indices"] == [0, 1]
+    assert alt_same["cognate_memberships"][0]["cognate_set_id"] == "FAM:ETY_CMP_A"
+    assert alt_same["cognate_memberships"][0]["provenance"]["doubt"] is False
+    assert alt_same["cognate_memberships"][1]["segment_indices"] == [2, 3, 4, 5]
+    assert alt_same["cognate_memberships"][1]["cognate_set_id"] == "FAM:ETY_CMP_B"
+    assert alt_same["cognate_memberships"][1]["provenance"]["doubt"] is False
+
+    # 2. Boundary-separated run-matching alternative: doubt=False & exact run mapping.
+    alt_runs = _build_proto_lexical_form_dict(
+        family_id="FAM",
+        node_id="N02",
+        proto_form=fused_pf,
+        form_id_suffix="__alt2",
+        tokens=("k", "a", "+", "p", "a", "t"),
+        is_primary_truth=False,
+        source_row=3,
+    )
+    assert len(alt_runs["cognate_memberships"]) == 2
+    assert alt_runs["cognate_memberships"][0]["segment_indices"] == [0, 1]
+    assert alt_runs["cognate_memberships"][0]["cognate_set_id"] == "FAM:ETY_CMP_A"
+    assert alt_runs["cognate_memberships"][0]["provenance"]["doubt"] is False
+    assert alt_runs["cognate_memberships"][1]["segment_indices"] == [3, 4, 5]
+    assert alt_runs["cognate_memberships"][1]["cognate_set_id"] == "FAM:ETY_CMP_B"
+    assert alt_runs["cognate_memberships"][1]["provenance"]["doubt"] is False
+
+    # 3. Different-length fused alternative (5 tokens, 1 run, 2 slices): proportional partition preserves both etymons.
+    alt_prop = _build_proto_lexical_form_dict(
+        family_id="FAM",
+        node_id="N02",
+        proto_form=fused_pf,
+        form_id_suffix="__alt3",
+        tokens=("k", "a", "p", "a", "t"),
+        is_primary_truth=False,
+        source_row=4,
+    )
+    assert len(alt_prop["cognate_memberships"]) == 2
+    assert alt_prop["cognate_memberships"][0]["cognate_set_id"] == "FAM:ETY_CMP_A"
+    assert alt_prop["cognate_memberships"][1]["cognate_set_id"] == "FAM:ETY_CMP_B"
+    assert all(m["provenance"]["doubt"] is False for m in alt_prop["cognate_memberships"])
+    covered = sorted(i for m in alt_prop["cognate_memberships"] for i in m["segment_indices"])
+    assert covered == [0, 1, 2, 3, 4]
+
+    # 4. Fewer non-boundary tokens than slices: falls back to primary etymon_id with doubt=False.
+    alt_short = _build_proto_lexical_form_dict(
+        family_id="FAM",
+        node_id="N02",
+        proto_form=fused_pf,
+        form_id_suffix="__alt4",
+        tokens=("k",),
+        is_primary_truth=False,
+        source_row=5,
+    )
+    assert len(alt_short["cognate_memberships"]) == 1
+    assert alt_short["cognate_memberships"][0]["segment_indices"] == [0]
+    assert alt_short["cognate_memberships"][0]["cognate_set_id"] == "FAM:ETY_CMP_A"
+    assert alt_short["cognate_memberships"][0]["provenance"]["doubt"] is False
+
+    # 5. Boundary-only alternative raises ValueError (never emits empty memberships).
+    with pytest.raises(ValueError, match="zero non-boundary tokens"):
+        _build_proto_lexical_form_dict(
+            family_id="FAM",
+            node_id="N02",
+            proto_form=fused_pf,
+            form_id_suffix="__alt_empty",
+            tokens=("+", "-"),
+            is_primary_truth=False,
+            source_row=6,
+        )
+
+    # 6. ViewValidityRecord.tie_alternatives validation rejects empty, boundary-only, non-NFC, slash, gap.
+    nfd_a = unicodedata.normalize("NFD", "ã")
+    for bad_alts in (
+        ((),),
+        (("+", "-"),),
+        ((nfd_a,),),
+        (("a/b",),),
+        (("Ø",),),
+    ):
+        with pytest.raises(ValidationError):
+            ViewValidityRecord(
+                regime=EvaluationRegime.BLIND_SUBTREE_ONLY,
+                view=EvaluationView.RAW_TOKENS,
+                validity=TargetValidity.UNDERDETERMINED,
+                tie_alternatives=bad_alts,
+            )
+
+    valid_rec = ViewValidityRecord(
+        regime=EvaluationRegime.BLIND_SUBTREE_ONLY,
+        view=EvaluationView.RAW_TOKENS,
+        validity=TargetValidity.UNDERDETERMINED,
+        tie_alternatives=(("p", "a", "⁵⁵", "+", "t", "i", "²¹"),),
+    )
+    assert len(valid_rec.tie_alternatives) == 1
+
+
+def test_workbench_adapter_nonblind_hygiene_and_branch_lengths_parity(tmp_path: Path) -> None:
+    """Non-blind ID validation, duplicate rejection, effective branch lengths, and bundle exporter parity."""
+    from conlang_cognate_generation.engine import simulate_family, write_bundle_to_dir
+
+    fixture = _build_rich_synthetic_fixture(export_paradigms=False)
+    config: SimulationConfig = fixture["config"]  # type: ignore[assignment]
+    phylo = fixture["phylogeny"]
+    leaf_forms: tuple[WordForm, ...] = fixture["leaf_forms"]  # type: ignore[assignment]
+
+    # Duplicate form_id rejected in non-blind mode too.
+    dup_leaves = (*leaf_forms, leaf_forms[0])
+    with pytest.raises(ValueError, match="Duplicate leaf form_id"):
+        build_workbench_payload_dict(
+            config=config,
+            phylogeny=phylo,  # type: ignore[arg-type]
+            leaf_forms=dup_leaves,
+            blind_mode=False,
+        )
+
+    # Invalid CLDF form_id rejected in non-blind mode too.
+    bad_leaf = leaf_forms[0].model_copy(update={"form_id": "BAD.ID"})
+    with pytest.raises(ValueError, match="CLDF FormTable.ID"):
+        build_workbench_payload_dict(
+            config=config,
+            phylogeny=phylo,  # type: ignore[arg-type]
+            leaf_forms=(bad_leaf, *leaf_forms[1:]),
+            blind_mode=False,
+        )
+
+    # expose_loans_in_cldf=True disables blind mode in standalone build_workbench_payload_dict.
+    nb_payload, _, _ = build_workbench_payload_dict(
+        config=config,
+        phylogeny=phylo,  # type: ignore[arg-type]
+        leaf_forms=leaf_forms,
+        proto_lexicons=fixture["proto_lexicons"],  # type: ignore[arg-type]
+        blind_mode=True,
+        expose_loans_in_cldf=True,
+    )
+    first_src_fid = nb_payload["lexicons"][0]["forms"][0]["provenance"]["source_form_id"]
+    assert first_src_fid in {f.form_id for f in leaf_forms}
+
+    # Simulated family: verify non-blind branch_lengths parity + export_workbench_from_bundle parity.
+    sim_cfg = SimulationConfig.from_preset(
+        PresetName.STANDARD,
+        family_id="SYNTH_PARITY_01",
+        seed=77,
+    )
+    sim_cfg = SimulationConfig.model_validate(
+        {
+            **sim_cfg.model_dump(mode="python"),
+            "tree": {**sim_cfg.tree.model_dump(mode="python"), "num_leaves": 4},
+            "lexicon": {**sim_cfg.lexicon.model_dump(mode="python"), "num_core_concepts": 12},
+            "emit_workbench_payload": True,
+        }
+    )
+    bundle = simulate_family(sim_cfg)
+
+    # (A) Blind mode export + export_workbench_from_bundle parity.
+    blind_root = tmp_path / "blind" / sim_cfg.family_id
+    blind_res = write_bundle_to_dir(bundle, blind_root, emit_workbench_payload=True)
+    assert blind_res.validation_report.ok is True
+    assert blind_res.workbench_result is not None
+    orig_blind_wb = json.loads(blind_res.workbench_result.payload_path.read_text(encoding="utf-8"))
+    re_blind_path = tmp_path / "re_blind.payload.json"
+    export_workbench_from_bundle(blind_root, output_path=re_blind_path)
+    re_blind_wb = json.loads(re_blind_path.read_text(encoding="utf-8"))
+    for key in ("lexicons", "concepts", "newick", "historical_form_bindings"):
+        assert re_blind_wb[key] == orig_blind_wb[key], f"Blind parity mismatch on {key!r}"
+
+    # (B) Non-blind mode export: branch_lengths match effective phon lengths (T02) + parity!
+    nb_root = tmp_path / "nonblind" / sim_cfg.family_id
+    nb_res = write_bundle_to_dir(
+        bundle,
+        nb_root,
+        emit_workbench_payload=True,
+        expose_loans_in_cldf=True,
+        debug_glosses=True,
+    )
+    assert nb_res.validation_report.ok is True
+    assert nb_res.workbench_result is not None
+    orig_nb_wb = json.loads(nb_res.workbench_result.payload_path.read_text(encoding="utf-8"))
+    expected_eff_newick = bundle.phylogeny.to_newick(
+        dataset_prefix=sim_cfg.family_id,
+        branch_lengths=bundle.geography.effective_branch_lengths("phon"),
+    )
+    assert orig_nb_wb["newick"] == expected_eff_newick
+    assert orig_nb_wb["newick"] != bundle.phylogeny.to_newick(dataset_prefix=sim_cfg.family_id)
+
+    re_nb_path = tmp_path / "re_nb.payload.json"
+    export_workbench_from_bundle(nb_root, output_path=re_nb_path)
+    re_nb_wb = json.loads(re_nb_path.read_text(encoding="utf-8"))
+    for key in ("lexicons", "concepts", "newick", "historical_form_bindings"):
+        assert re_nb_wb[key] == orig_nb_wb[key], f"Non-blind parity mismatch on {key!r}"
+
+    # (C) include_targets=False and exclude_flagged_loans=True on non-blind bundle.
+    no_targets_path = tmp_path / "no_targets.payload.json"
+    nt_res = export_workbench_from_bundle(
+        nb_root,
+        output_path=no_targets_path,
+        include_targets=False,
+        exclude_flagged_loans=True,
+    )
+    nt_wb = json.loads(no_targets_path.read_text(encoding="utf-8"))
+    assert nt_wb["historical_form_bindings"] == []
+    assert nt_res.num_historical_bindings == 0
+    ds_nb = pycldf.Dataset.from_metadata(nb_root / "cldf" / "Wordlist-metadata.json")
+    loan_fids = {f"{sim_cfg.family_id}:{r['ID']}" for r in ds_nb["FormTable"] if r.get("Loan")}
+    exported_fids = {f["form_id"] for lex in nt_wb["lexicons"] for f in lex["forms"]}
+    assert exported_fids.isdisjoint(loan_fids)
+
+
+def test_compile_phoneme_classes_populates_phonemes_without_class_pollution() -> None:
+    """compile_phoneme_classes_file emits sorted BIPA PhonemeEntrySpecs with classes=()."""
+    pc = compile_phoneme_classes_file(
+        "SYNTH_PC_TEST",
+        rules=(),
+        inventories=(("p", "t", "k", "a", "i", "u", "⁵⁵", "+"),),
+    )
+    assert [entry.token for entry in pc.phonemes] == ["a", "i", "k", "p", "t", "u"]
+    for entry in pc.phonemes:
+        assert entry.classes == ()
+        assert entry.scope_node_ids == ()
+        assert len(entry.features) >= 1
+        assert all(f[0] in {"+", "-"} for f in entry.features)
+
+    # Confirm resolved_classes() keeps clean class-defining features (zero segment feature leakage).
+    resolved = {c.class_id: c for c in pc.resolved_classes()}
+    assert "VOWEL" in resolved
+    assert set(resolved["VOWEL"].members) == {"a", "i", "u"}
+    assert resolved["VOWEL"].features == ("+syllabic",)
+
+
+def test_validator_hardened_workbench_rules_blind_maps_and_blind_only(tmp_path: Path) -> None:
+    """Validator enforces strict WorkbenchPayload invariants, class refs, blind maps, and blind-only mode."""
+    fixture = _build_rich_synthetic_fixture(export_paradigms=True)
+    family_id = fixture["config"].family_id  # type: ignore[union-attr]
+    bundle_root, _, _, _ = _export_fixture_bundle(tmp_path / "base", fixture)
+    assert validate_bundle(bundle_root, strict_dir_name=True).ok is True
+
+    def _clone(name: str) -> Path:
+        dst = tmp_path / name / family_id
+        shutil.copytree(bundle_root, dst)
+        return dst
+
+    # 1. Blind-only bundle (no truth/, no oracle, no manifest): fails require_truth=True, passes require_truth=False.
+    d_blind = _clone("blind_only")
+    shutil.rmtree(d_blind / "truth")
+    (d_blind / "identifiability_oracle.json").unlink()
+    (d_blind / "generation_manifest.json").unlink()
+    wb_path_b = d_blind / "workbench" / f"{family_id}.payload.json"
+    export_workbench_from_bundle(d_blind, output_path=wb_path_b, include_targets=False)
+    assert validate_bundle(d_blind, require_truth=True).ok is False
+    rep_blind = validate_bundle(d_blind, require_truth=False)
+    assert rep_blind.ok is True, f"Blind-only validation errors: {rep_blind.errors}"
+    assert rep_blind.family_id == family_id
+
+    # 2. Extra disallowed top-level key in workbench payload.
+    d_extra = _clone("wb_extra")
+    wbp = d_extra / "workbench" / f"{family_id}.payload.json"
+    wb_obj = json.loads(wbp.read_text(encoding="utf-8"))
+    wb_obj["unexpected_field"] = True
+    wbp.write_text(json.dumps(wb_obj, indent=2), encoding="utf-8")
+    r_extra = validate_bundle(d_extra)
+    assert r_extra.ok is False and any("disallowed top-level key" in e for e in r_extra.errors)
+
+    # 3. Historical binding node_id not in workbench newick + form variety_id mismatch + bad enums + bad membership.
+    d_wb_bad = _clone("wb_bad")
+    wbp2 = d_wb_bad / "workbench" / f"{family_id}.payload.json"
+    wb2 = json.loads(wbp2.read_text(encoding="utf-8"))
+    wb2["historical_form_bindings"][0]["node_id"] = f"{family_id}:N999"
+    wb2["historical_form_bindings"][0]["role"] = "invalid_role"
+    wb2["historical_form_bindings"][0]["gold_evidence_kind"] = "bogus_kind"
+    wb2["historical_form_bindings"][0]["target_validity"] = "bogus_validity"
+    wb2["lexicons"][0]["forms"][0]["cognate_memberships"][0]["segment_indices"] = [999]
+    wb2["lexicons"][0]["forms"][0]["cognate_memberships"][0]["slice_unit"] = "syllable"
+    wbp2.write_text(json.dumps(wb2, indent=2), encoding="utf-8")
+    r_wb_bad = validate_bundle(d_wb_bad)
+    assert r_wb_bad.ok is False
+    assert any("not an internal node" in e for e in r_wb_bad.errors)
+    assert any("invalid role" in e for e in r_wb_bad.errors)
+    assert any("invalid gold_evidence_kind" in e for e in r_wb_bad.errors)
+    assert any("invalid target_validity" in e for e in r_wb_bad.errors)
+    assert any("out of bounds" in e for e in r_wb_bad.errors)
+    assert any("invalid slice_unit" in e for e in r_wb_bad.errors)
+
+    # 4. branch_rules.json referencing undefined $CLASS_ID not in phoneme_classes.json.
+    d_cls = _clone("bad_class_ref")
+    br_path = d_cls / "truth" / "branch_rules.json"
+    br_obj = json.loads(br_path.read_text(encoding="utf-8"))
+    br_obj["rules"][0]["dsl_projection"] = "$GHOST_CLASS > $VOICED_STOP / # _"
+    br_obj["rules"][0]["referenced_class_ids"] = ["GHOST_CLASS", "VOICED_STOP"]
+    br_path.write_text(json.dumps(br_obj, indent=2), encoding="utf-8")
+    r_cls = validate_bundle(d_cls)
+    assert r_cls.ok is False and any("GHOST_CLASS" in e for e in r_cls.errors)
+
+    # 5. truth/proto_lexicons.json blind_cognateset_map / blind_form_id_map missing entries.
+    d_maps = _clone("missing_blind_maps")
+    pl_path = d_maps / "truth" / "proto_lexicons.json"
+    pl_obj = json.loads(pl_path.read_text(encoding="utf-8"))
+    pl_obj["blind_cognateset_map"] = {}
+    pl_obj["blind_form_id_map"] = {}
+    pl_path.write_text(json.dumps(pl_obj, indent=2), encoding="utf-8")
+    r_maps = validate_bundle(d_maps)
+    assert r_maps.ok is False
+    assert any("blind_form_id_map missing" in e for e in r_maps.errors)
+    assert any("blind_cognateset_map missing" in e for e in r_maps.errors)
+
+    # 6. MINOR-4: mismatched membership cognate_set_id vs f"{family_id}:{src_cog}" and leaf concept_id absent from concepts.
+    d_m4 = _clone("minor4_wb_checks")
+    wbp_m4 = d_m4 / "workbench" / f"{family_id}.payload.json"
+    wb_m4 = json.loads(wbp_m4.read_text(encoding="utf-8"))
+    wb_m4["lexicons"][0]["forms"][0]["cognate_memberships"][0]["cognate_set_id"] = (
+        f"WRONG_FAMILY:{wb_m4['lexicons'][0]['forms'][0]['cognate_memberships'][0]['provenance']['source_cognateset_id']}"
+    )
+    wb_m4["historical_form_bindings"][0]["forms"][0]["cognate_memberships"][0]["cognate_set_id"] = (
+        f"{family_id}:COG_9999"
+    )
+    wb_m4["lexicons"][0]["forms"][0]["concept_id"] = f"{family_id}:CONCEPT_MISSING"
+    wbp_m4.write_text(json.dumps(wb_m4, indent=2), encoding="utf-8")
+    r_m4 = validate_bundle(d_m4)
+    assert r_m4.ok is False
+    assert any(
+        "leaf membership" in e and "cognate_set_id" in e for e in r_m4.errors
+    )
+    assert any(
+        "historical membership" in e and "cognate_set_id" in e for e in r_m4.errors
+    )
+    assert any(
+        "CONCEPT_MISSING" in e and "not present in concepts" in e for e in r_m4.errors
+    )
+
+
+def test_strict_regime_view_lookup_and_empty_oracle_fallback(tmp_path: Path) -> None:
+    """MAJOR-2: missing (regime, view) raises ValueError when validity_by_view is non-empty; empty defaults to VALIDATED."""
+    fixture = _build_rich_synthetic_fixture(export_paradigms=False)
+    config: SimulationConfig = fixture["config"]  # type: ignore[assignment]
+    phylo = fixture["phylogeny"]
+    leaf_forms: tuple[WordForm, ...] = fixture["leaf_forms"]  # type: ignore[assignment]
+    proto_lex: ProtoLexiconTruthFile = fixture["proto_lexicons"]  # type: ignore[assignment]
+
+    # 1. Direct _select_view_validity raises ValueError naming requested & available pairs.
+    first_pf = proto_lex.proto_forms[0]
+    with pytest.raises(ValueError) as exc_info:
+        _select_view_validity(
+            first_pf,
+            regime=EvaluationRegime.ORACLE_COGNACY,
+            view=EvaluationView.RAW_TOKENS,
+        )
+    msg = str(exc_info.value)
+    assert EvaluationRegime.ORACLE_COGNACY.value in msg
+    assert EvaluationView.RAW_TOKENS.value in msg
+    assert EvaluationRegime.BLIND_SUBTREE_ONLY.value in msg
+    assert EvaluationView.SEGMENTAL_ONLY.value in msg
+
+    # 2. build_workbench_payload_dict raises ValueError on missing (regime, view) when validity_by_view is non-empty.
+    with pytest.raises(ValueError, match="oracle_cognacy"):
+        build_workbench_payload_dict(
+            config=config,
+            phylogeny=phylo,  # type: ignore[arg-type]
+            leaf_forms=leaf_forms,
+            proto_lexicons=proto_lex,
+            adapter_regime=EvaluationRegime.ORACLE_COGNACY,
+            adapter_view=EvaluationView.RAW_TOKENS,
+        )
+
+    # 3. export_workbench_from_bundle raises ValueError on missing (regime, view) and on bogus enum strings.
+    bundle_root, _, _, _ = _export_fixture_bundle(tmp_path / "strict_view", fixture)
+    with pytest.raises(ValueError) as exc_bundle:
+        export_workbench_from_bundle(
+            bundle_root,
+            output_path=tmp_path / "missing_regime.payload.json",
+            regime=EvaluationRegime.ORACLE_COGNACY,
+            view=EvaluationView.RAW_TOKENS,
+        )
+    assert EvaluationRegime.ORACLE_COGNACY.value in str(exc_bundle.value)
+    assert EvaluationRegime.BLIND_SUBTREE_ONLY.value in str(exc_bundle.value)
+
+    with pytest.raises(ValueError):
+        export_workbench_from_bundle(
+            bundle_root,
+            output_path=tmp_path / "bogus_regime.payload.json",
+            regime="TOTALLY_BOGUS",  # type: ignore[arg-type]
+            view="FAKE_VIEW",  # type: ignore[arg-type]
+        )
+
+    # 4. Empty validity_by_view (oracle disabled) still defaults cleanly to TargetValidity.VALIDATED.
+    empty_vv_proto = proto_lex.model_copy(
+        update={
+            "proto_forms": tuple(
+                pf.model_copy(update={"validity_by_view": ()})
+                for pf in proto_lex.proto_forms
+            )
+        }
+    )
+    assert (
+        _select_view_validity(
+            empty_vv_proto.proto_forms[0],
+            regime=EvaluationRegime.ORACLE_COGNACY,
+            view=EvaluationView.RAW_TOKENS,
+        )
+        is None
+    )
+    payload_empty, num_val, num_und = build_workbench_payload_dict(
+        config=config,
+        phylogeny=phylo,  # type: ignore[arg-type]
+        leaf_forms=leaf_forms,
+        proto_lexicons=empty_vv_proto,
+        adapter_regime=EvaluationRegime.ORACLE_COGNACY,
+        adapter_view=EvaluationView.RAW_TOKENS,
+    )
+    assert num_und == 0
+    assert num_val == len(empty_vv_proto.proto_forms)
+    assert all(
+        b["target_validity"] == TargetValidity.VALIDATED.value
+        for b in payload_empty["historical_form_bindings"]
+    )
+
+    # Same oracle-disabled fallback through export_workbench_from_bundle.
+    oracle_disabled_dir = tmp_path / "oracle_disabled" / config.family_id
+    shutil.copytree(bundle_root, oracle_disabled_dir)
+    pl_on_disk = ProtoLexiconTruthFile.model_validate_json(
+        (oracle_disabled_dir / "truth" / "proto_lexicons.json").read_text(encoding="utf-8")
+    )
+    pl_cleared = pl_on_disk.model_copy(
+        update={
+            "proto_forms": tuple(
+                pf.model_copy(update={"validity_by_view": ()})
+                for pf in pl_on_disk.proto_forms
+            )
+        }
+    )
+    (oracle_disabled_dir / "truth" / "proto_lexicons.json").write_text(
+        pl_cleared.model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+    res_empty = export_workbench_from_bundle(
+        oracle_disabled_dir,
+        output_path=tmp_path / "oracle_disabled.payload.json",
+        regime=EvaluationRegime.ORACLE_COGNACY,
+        view=EvaluationView.RAW_TOKENS,
+    )
+    assert res_empty.num_underdetermined_forms == 0
+    assert res_empty.num_validated_forms == len(pl_cleared.proto_forms)
+
+
+def test_export_workbench_from_bundle_rejects_variety_emptied_by_loan_exclusion(
+    tmp_path: Path,
+) -> None:
+    """MAJOR-3: exclude_flagged_loans=True raises ValueError naming emptied variety(ies)."""
+    import csv
+
+    fixture = _build_rich_synthetic_fixture(export_paradigms=False)
+    bundle_root, _, _, _ = _export_fixture_bundle(
+        tmp_path / "nonblind_loans",
+        fixture,
+        expose_loans_in_cldf=True,
+        debug_glosses=True,
+    )
+
+    # Mark every form belonging to L01 as Loan=true while leaving all other varieties intact.
+    forms_csv = bundle_root / "cldf" / "forms.csv"
+    with forms_csv.open(encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        fieldnames = list(reader.fieldnames or ())
+        rows = list(reader)
+    l01_rows = 0
+    for row in rows:
+        if row["Language_ID"] == "L01":
+            row["Loan"] = "true"
+            l01_rows += 1
+    assert l01_rows >= 1
+    with forms_csv.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    with pytest.raises(ValueError) as exc_info:
+        export_workbench_from_bundle(
+            bundle_root,
+            output_path=tmp_path / "should_fail.payload.json",
+            exclude_flagged_loans=True,
+        )
+    assert "L01" in str(exc_info.value)
+
+    # Without exclude_flagged_loans, export succeeds cleanly.
+    ok_res = export_workbench_from_bundle(
+        bundle_root,
+        output_path=tmp_path / "keep_loans.payload.json",
+        exclude_flagged_loans=False,
+    )
+    assert ok_res.num_lexicons == len(fixture["phylogeny"].leaf_ids)  # type: ignore[union-attr]
+
+
 
 

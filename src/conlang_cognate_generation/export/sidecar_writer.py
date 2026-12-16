@@ -56,14 +56,15 @@ class SidecarExportResult:
     schema_files: dict[str, Path]
 
 
-def _write_model_json(path: Path, model: SynthPhyloModel) -> Path:
+def _write_model_json(path: Path, model: SynthPhyloModel, *, compact: bool = False) -> Path:
     """Write a deterministic sorted-key UTF-8 JSON file for a Pydantic model."""
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = model.model_dump(mode="json")
-    path.write_text(
-        json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    if compact:
+        serialized = json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False)
+    else:
+        serialized = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
+    path.write_text(serialized + "\n", encoding="utf-8")
     return path
 
 
@@ -145,6 +146,7 @@ def write_sidecar_bundle(
     auto_detect_git_sha: bool = True,
     prior_table_sha256: Mapping[str, str] | None = None,
     held_out_datasets: Sequence[str] | None = None,
+    compact: bool = False,
 ) -> SidecarExportResult:
     """Write ``truth/``, oracle, phoneme classes, optional JSON schemas, and ``generation_manifest.json``."""
     root_path = Path(bundle_root)
@@ -196,12 +198,16 @@ def write_sidecar_bundle(
     }
     truth_files: dict[str, Path] = {}
     for filename, model in truth_models.items():
-        truth_files[filename] = _write_model_json(truth_dir / filename, model)
+        truth_files[filename] = _write_model_json(
+            truth_dir / filename, model, compact=compact
+        )
 
     # 2. Write identifiability_oracle.json (if supplied)
     oracle_path: Path | None = None
     if oracle is not None:
-        oracle_path = _write_model_json(root_path / "identifiability_oracle.json", oracle)
+        oracle_path = _write_model_json(
+            root_path / "identifiability_oracle.json", oracle, compact=compact
+        )
 
     # 3. Write phoneme_classes.json (if supplied)
     phoneme_classes_path: Path | None = None
@@ -209,7 +215,7 @@ def write_sidecar_bundle(
         # Validate resolution before writing.
         phoneme_classes.resolved_classes()
         phoneme_classes_path = _write_model_json(
-            root_path / "phoneme_classes.json", phoneme_classes
+            root_path / "phoneme_classes.json", phoneme_classes, compact=compact
         )
 
     # 4. Optional JSON Schema export
@@ -274,7 +280,9 @@ def write_sidecar_bundle(
         bundle_sha256=dataset_sha,
         config_snapshot=config if include_config_snapshot else None,
     )
-    manifest_path = _write_model_json(root_path / "generation_manifest.json", manifest)
+    manifest_path = _write_model_json(
+        root_path / "generation_manifest.json", manifest, compact=compact
+    )
 
     return SidecarExportResult(
         bundle_root=root_path,

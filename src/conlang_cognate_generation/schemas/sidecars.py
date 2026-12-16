@@ -7,10 +7,15 @@ import json
 from pathlib import Path
 import re
 from typing import Final, Literal
+import unicodedata
 
 from pydantic import Field, field_validator, model_validator
 
-from conlang_cognate_generation.phonology.features import FEATURE_NAMES, is_boundary_token
+from conlang_cognate_generation.phonology.features import (
+    FEATURE_NAMES,
+    is_boundary_token,
+    validate_bipa_token,
+)
 from conlang_cognate_generation.schemas.common import (
     MANIFEST_SCHEMA_VERSION,
     ORACLE_SCHEMA_VERSION,
@@ -316,6 +321,38 @@ class ViewValidityRecord(SynthPhyloModel):
     validity: TargetValidity
     note: NonEmptyStr | None = None
     tie_alternatives: tuple[tuple[NonEmptyStr, ...], ...] = ()
+
+    @field_validator("tie_alternatives", mode="after")
+    @classmethod
+    def _validate_tie_alternatives(
+        cls,
+        value: tuple[tuple[str, ...], ...],
+    ) -> tuple[tuple[str, ...], ...]:
+        for alt_idx, alt in enumerate(value):
+            if not alt:
+                raise ValueError(
+                    f"ViewValidityRecord.tie_alternatives[{alt_idx}] must contain at least one non-boundary token"
+                )
+            has_non_boundary = False
+            for tok in alt:
+                nfc = unicodedata.normalize("NFC", tok)
+                if nfc != tok:
+                    raise ValueError(
+                        f"ViewValidityRecord.tie_alternatives[{alt_idx}] token {tok!r} is not Unicode NFC-normalized"
+                    )
+                if tok in {"null", "None", "<?>"}:
+                    raise ValueError(
+                        f"ViewValidityRecord.tie_alternatives[{alt_idx}] contains forbidden literal {tok!r}"
+                    )
+                if is_boundary_token(tok):
+                    continue
+                validate_bipa_token(tok, allow_chao_tone=True)
+                has_non_boundary = True
+            if not has_non_boundary:
+                raise ValueError(
+                    f"ViewValidityRecord.tie_alternatives[{alt_idx}] must contain at least one non-boundary token"
+                )
+        return value
 
 
 class ProtoFormTruth(SynthPhyloModel):
