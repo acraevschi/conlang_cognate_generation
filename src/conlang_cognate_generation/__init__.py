@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from conlang_cognate_generation.rng import SeedHierarchy
 from conlang_cognate_generation.schemas import (
+    BlindSolverManifest,
     GenerationManifest,
     IdentifiabilityOracleFile,
     PhonemeClassFile,
@@ -24,8 +25,12 @@ if TYPE_CHECKING:
         write_bundle_to_dir,
     )
     from conlang_cognate_generation.export import (
+        BlindSolverCLDFExportResult,
         BundleValidationReport,
+        ZeroLeakageAuditReport,
         validate_bundle,
+        verify_zero_leakage_bundle,
+        write_blind_solver_cldf,
     )
     from conlang_cognate_generation.golden import (
         build_golden_fixture_bundle,
@@ -43,9 +48,11 @@ if TYPE_CHECKING:
 __version__ = "0.4.0"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "BlindSolverCLDFExportResult": ("conlang_cognate_generation.export.cldf_writer", "BlindSolverCLDFExportResult"),
     "BundleValidationReport": ("conlang_cognate_generation.export.validator", "BundleValidationReport"),
     "ExportedBundleResult": ("conlang_cognate_generation.engine", "ExportedBundleResult"),
     "SimulationBundleData": ("conlang_cognate_generation.engine", "SimulationBundleData"),
+    "ZeroLeakageAuditReport": ("conlang_cognate_generation.export.cldf_writer", "ZeroLeakageAuditReport"),
     "build_golden_fixture_bundle": ("conlang_cognate_generation.golden", "build_golden_fixture_bundle"),
     "compute_identifiability_oracle": ("conlang_cognate_generation.oracle", "compute_identifiability_oracle"),
     "export_simulation_bundle": ("conlang_cognate_generation.engine", "export_simulation_bundle"),
@@ -55,6 +62,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "render_family_inspector_html": ("conlang_cognate_generation.viz", "render_family_inspector_html"),
     "simulate_family": ("conlang_cognate_generation.engine", "simulate_family"),
     "validate_bundle": ("conlang_cognate_generation.export.validator", "validate_bundle"),
+    "verify_zero_leakage_bundle": ("conlang_cognate_generation.export.cldf_writer", "verify_zero_leakage_bundle"),
+    "write_blind_solver_cldf": ("conlang_cognate_generation.export.cldf_writer", "write_blind_solver_cldf"),
     "write_bundle_to_dir": ("conlang_cognate_generation.engine", "write_bundle_to_dir"),
     "write_family_inspector": ("conlang_cognate_generation.viz", "write_family_inspector"),
     "write_golden_fixture": ("conlang_cognate_generation.golden", "write_golden_fixture"),
@@ -77,6 +86,8 @@ def __dir__() -> list[str]:
 
 
 __all__ = [
+    "BlindSolverCLDFExportResult",
+    "BlindSolverManifest",
     "BundleValidationReport",
     "ExportedBundleResult",
     "GenerationManifest",
@@ -86,6 +97,7 @@ __all__ = [
     "SimulationBundleData",
     "SimulationConfig",
     "WordForm",
+    "ZeroLeakageAuditReport",
     "__version__",
     "build_golden_fixture_bundle",
     "compute_identifiability_oracle",
@@ -97,6 +109,8 @@ __all__ = [
     "render_family_inspector_html",
     "simulate_family",
     "validate_bundle",
+    "verify_zero_leakage_bundle",
+    "write_blind_solver_cldf",
     "write_bundle_to_dir",
     "write_family_inspector",
     "write_golden_fixture",

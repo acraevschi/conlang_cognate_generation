@@ -15,8 +15,10 @@ import pycldf
 
 from conlang_cognate_generation.export.cldf_writer import (
     SEGMENT_SLICE_PROPERTY_URL,
+    ZeroLeakageAuditReport,
     compute_cldf_dataset_sha256,
     validate_cldf_segment_token,
+    verify_zero_leakage_bundle,
 )
 from conlang_cognate_generation.phonology.features import (
     is_boundary_token,
@@ -366,6 +368,128 @@ def validate_bundle(
             bundle_dir=str(root),
             ok=False,
             errors=(f"Bundle directory does not exist: {root}",),
+        )
+
+    # Support physically isolated `--blind-leaf-bundle` directories (`solver_input/` + `truth/`).
+    if (root / "solver_input").is_dir() and not (root / "cldf").is_dir():
+        audit = verify_zero_leakage_bundle(root, raise_on_error=False)
+        errors.extend(audit.errors)
+        checked_files.extend(f"solver_input/{p}" for p in audit.checked_files)
+        family_id: str | None = None
+        dataset_sha_expected: str | None = None
+        dataset_sha_actual: str | None = None
+        num_cognate_rows = 0
+
+        bm_path = root / "solver_input" / "blind_manifest.json"
+        if bm_path.is_file():
+            try:
+                bm_obj = json.loads(bm_path.read_text(encoding="utf-8"))
+                family_id = str(bm_obj.get("dataset_id") or "") or None
+                dataset_sha_expected = str(bm_obj.get("cldf_sha256") or "") or None
+            except Exception as exc:
+                errors.append(f"Could not parse solver_input/blind_manifest.json: {exc}")
+        if (root / "solver_input" / "cldf").is_dir():
+            try:
+                dataset_sha_actual = compute_cldf_dataset_sha256(root / "solver_input" / "cldf")
+            except Exception as exc:
+                errors.append(f"Could not hash solver_input/cldf: {exc}")
+
+        truth_dir = root / "truth"
+        if require_truth:
+            if not truth_dir.is_dir():
+                errors.append(f"Missing required truth/ directory in blind leaf bundle: {truth_dir}")
+            else:
+                gen_manifest_path = truth_dir / "generation_manifest.json"
+                if gen_manifest_path.is_file():
+                    checked_files.append("truth/generation_manifest.json")
+                    try:
+                        gm = GenerationManifest.model_validate_json(
+                            gen_manifest_path.read_text(encoding="utf-8")
+                        )
+                        if family_id is not None and gm.family_id != family_id:
+                            errors.append(
+                                f"truth/generation_manifest.json family_id {gm.family_id!r} != "
+                                f"blind_manifest dataset_id {family_id!r}"
+                            )
+                        family_id = gm.family_id
+                    except Exception as exc:
+                        errors.append(f"Invalid truth/generation_manifest.json: {exc}")
+                else:
+                    errors.append("Missing truth/generation_manifest.json")
+
+                tree_path = truth_dir / "tree.nwk"
+                if tree_path.is_file():
+                    checked_files.append("truth/tree.nwk")
+                    try:
+                        _parse_single_newick_nodes(tree_path.read_text(encoding="utf-8"))
+                    except Exception as exc:
+                        errors.append(f"Invalid truth/tree.nwk: {exc}")
+                else:
+                    errors.append("Missing truth/tree.nwk")
+
+                for fname, model_cls in _TRUTH_SCHEMA_MAP.items():
+                    fpath = truth_dir / fname
+                    if not fpath.is_file():
+                        errors.append(f"Missing required truth file: truth/{fname}")
+                        continue
+                    checked_files.append(f"truth/{fname}")
+                    try:
+                        model_cls.model_validate_json(fpath.read_text(encoding="utf-8"))
+                    except Exception as exc:
+                        errors.append(f"Invalid truth/{fname}: {exc}")
+
+                full_pc_path = truth_dir / "full_phoneme_classes.json"
+                if full_pc_path.is_file():
+                    checked_files.append("truth/full_phoneme_classes.json")
+                    try:
+                        pc = PhonemeClassFile.model_validate_json(
+                            full_pc_path.read_text(encoding="utf-8")
+                        )
+                        pc.resolved_classes()
+                    except Exception as exc:
+                        errors.append(f"Invalid truth/full_phoneme_classes.json: {exc}")
+
+                oracle_path = truth_dir / "identifiability_oracle.json"
+                if oracle_path.is_file():
+                    checked_files.append("truth/identifiability_oracle.json")
+                    try:
+                        IdentifiabilityOracleFile.model_validate_json(
+                            oracle_path.read_text(encoding="utf-8")
+                        )
+                    except Exception as exc:
+                        errors.append(f"Invalid truth/identifiability_oracle.json: {exc}")
+
+                cldf_truth_dir = truth_dir / "cldf_truth"
+                for cname in ("trees.csv", "cognates.csv", "forms_loans.csv", "paradigms_etymons.csv"):
+                    cpath = cldf_truth_dir / cname
+                    if not cpath.is_file():
+                        errors.append(f"Missing truth/cldf_truth/{cname}")
+                    else:
+                        checked_files.append(f"truth/cldf_truth/{cname}")
+                        if cname == "cognates.csv":
+                            lines = [ln for ln in cpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                            num_cognate_rows = max(0, len(lines) - 1)
+
+        if family_id is not None and root.name != family_id:
+            msg = f"Bundle directory name {root.name!r} does not match dataset_id {family_id!r}."
+            if strict_dir_name:
+                errors.append(msg)
+            else:
+                warnings.append(msg)
+
+        return BundleValidationReport(
+            bundle_dir=str(root),
+            family_id=family_id,
+            ok=(len(errors) == 0),
+            errors=tuple(errors),
+            warnings=tuple(warnings),
+            checked_files=tuple(sorted(dict.fromkeys(checked_files))),
+            dataset_sha256_expected=dataset_sha_expected,
+            dataset_sha256_actual=dataset_sha_actual,
+            num_languages=audit.taxon_count,
+            num_concepts=audit.concept_count,
+            num_forms=audit.form_count,
+            num_cognate_rows=num_cognate_rows,
         )
 
     # ------------------------------------------------------------------
@@ -1286,5 +1410,7 @@ def validate_bundle(
 
 __all__ = [
     "BundleValidationReport",
+    "ZeroLeakageAuditReport",
     "validate_bundle",
+    "verify_zero_leakage_bundle",
 ]

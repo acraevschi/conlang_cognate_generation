@@ -4477,11 +4477,28 @@ def to_chronological_rule_truth(
         step_order=step_order,
         time_from_root_ky=time_from_root_ky,
         rule_family=rule.rule_family,
+        operation=rule.operation.value,
         target_predicate=dict(rule.target_predicate),
         feature_delta=dict(rule.feature_delta),
         left_context_predicate=dict(rule.left_context_predicate),
         right_context_predicate=dict(rule.right_context_predicate),
         syllable_position=rule.syllable_position,
+        target_symbols=rule.target_symbols,
+        explicit_mapping=dict(rule.explicit_mapping),
+        second_target_predicate=dict(rule.second_target_predicate),
+        second_target_symbols=rule.second_target_symbols,
+        insert_symbol=rule.insert_symbol,
+        insert_side=rule.insert_side,
+        split_outputs=rule.split_outputs,
+        harmony_feature=rule.harmony_feature,
+        harmony_direction=rule.harmony_direction,
+        aspirate_devoiced=rule.aspirate_devoiced,
+        allow_nearest_fallback=rule.allow_nearest_fallback,
+        respect_compound_boundary=rule.respect_compound_boundary,
+        min_domain_slots_after=rule.min_domain_slots_after,
+        min_domain_syllables_before=rule.min_domain_syllables_before,
+        max_domain_slots_before=rule.max_domain_slots_before,
+        description=rule.description,
         dsl_projection=dsl,
         referenced_class_ids=ref_classes,
         affected_form_count=affected_form_count,
@@ -4492,6 +4509,36 @@ def to_chronological_rule_truth(
         areal_source_rule_id=areal_source_rule_id,
         linkage_group_id=linkage_group_id,
         linkage_origin_branch_id=linkage_origin_branch_id,
+    )
+
+
+def to_executable_sound_rule(truth: ChronologicalRuleTruth) -> ExecutableSoundRule:
+    """Losslessly reconstruct an ``ExecutableSoundRule`` from ``ChronologicalRuleTruth`` (v1.1)."""
+    return ExecutableSoundRule(
+        rule_id=truth.rule_id,
+        rule_family=truth.rule_family,
+        operation=RuleOperation(truth.operation),
+        target_predicate=dict(truth.target_predicate),
+        feature_delta=dict(truth.feature_delta),
+        left_context_predicate=dict(truth.left_context_predicate),
+        right_context_predicate=dict(truth.right_context_predicate),
+        syllable_position=truth.syllable_position,
+        target_symbols=tuple(truth.target_symbols),
+        explicit_mapping=dict(truth.explicit_mapping),
+        second_target_predicate=dict(truth.second_target_predicate),
+        second_target_symbols=tuple(truth.second_target_symbols),
+        insert_symbol=truth.insert_symbol,
+        insert_side=truth.insert_side,
+        split_outputs=truth.split_outputs,
+        harmony_feature=truth.harmony_feature,
+        harmony_direction=truth.harmony_direction,
+        aspirate_devoiced=truth.aspirate_devoiced,
+        allow_nearest_fallback=truth.allow_nearest_fallback,
+        respect_compound_boundary=truth.respect_compound_boundary,
+        min_domain_slots_after=truth.min_domain_slots_after,
+        min_domain_syllables_before=truth.min_domain_syllables_before,
+        max_domain_slots_before=truth.max_domain_slots_before,
+        description=truth.description,
     )
 
 
@@ -4633,16 +4680,113 @@ def compile_phoneme_classes_file(
     )
 
 
+def compile_leaf_only_phoneme_classes_file(
+    family_id: str,
+    leaf_forms_or_tokens: Sequence[WordForm] | Iterable[str],
+    *,
+    leaf_paradigms: Sequence[object] = (),
+    include_paradigms: bool = False,
+    class_ids: Sequence[str] | None = None,
+) -> PhonemeClassFile:
+    """Compile a strictly zero-leakage ``PhonemeClassFile`` from solver-visible leaf tokens ONLY.
+
+    Guarantees:
+    - Zero internal or vanished proto-phonemes (e.g. ``*q`` merged/deleted before leaves).
+    - Zero unattested inventory phonemes or latent-pool phonemes.
+    - Zero hidden branch-rule custom predicates.
+    - Zero internal ``scope_node_ids`` (every class and phoneme entry is unscoped ``()``).
+    - Every emitted token appears verbatim in the solver-visible leaf surface tokens.
+    """
+    observed_tokens: set[str] = set()
+    for item in leaf_forms_or_tokens:
+        if isinstance(item, WordForm):
+            observed_tokens.update(item.serialize_tokens())
+        elif isinstance(item, str):
+            observed_tokens.add(item)
+        else:
+            raise TypeError(
+                f"compile_leaf_only_phoneme_classes_file expects WordForm or str, got {type(item).__name__}"
+            )
+
+    if include_paradigms:
+        for paradigm in leaf_paradigms:
+            cells = getattr(paradigm, "cells", ())
+            for cell in cells:
+                cell_form = getattr(cell, "form", None)
+                if isinstance(cell_form, WordForm):
+                    observed_tokens.update(cell_form.serialize_tokens())
+
+    attested_leaf_segments: set[str] = set()
+    for raw in observed_tokens:
+        if is_boundary_token(raw) or is_chao_tone_token(raw):
+            continue
+        canon = canonicalize_bipa_token(raw)
+        # Strict exact-token containment: emit only tokens verbatim present in solver-visible surface forms.
+        if canon == raw and is_known_bipa_segment(canon):
+            attested_leaf_segments.add(canon)
+
+    selected_class_ids = sorted(
+        {
+            _sanitize_class_id(cid)
+            for cid in (class_ids if class_ids is not None else STANDARD_NATURAL_CLASSES.keys())
+            if _sanitize_class_id(cid) in STANDARD_NATURAL_CLASSES
+        }
+    )
+
+    definitions: list[PhonemeClassDefinition] = []
+    for cid in selected_class_ids:
+        bundle = STANDARD_NATURAL_CLASSES[cid]
+        members = members_of_feature_bundle(bundle, inventory=attested_leaf_segments)
+        if not members:
+            # Never fall back to global BIPA closure in leaf-only mode!
+            continue
+        feat_labels = tuple(f"{val}{feat}" for feat, val in sorted(bundle.items()))
+        definitions.append(
+            PhonemeClassDefinition(
+                class_id=cid,
+                features=feat_labels,
+                members=members,
+                scope_node_ids=(),
+                description=f"Leaf-attested natural class ${cid}",
+            )
+        )
+
+    phoneme_entries: list[PhonemeEntrySpec] = []
+    for seg in sorted(attested_leaf_segments):
+        fv = get_feature_vector(seg)
+        seg_feat_labels = tuple(
+            f"{val}{feat}"
+            for feat, val in sorted(fv.as_dict().items())
+            if val != "0"
+        )
+        phoneme_entries.append(
+            PhonemeEntrySpec(
+                token=seg,
+                classes=(),
+                features=seg_feat_labels,
+                scope_node_ids=(),
+            )
+        )
+
+    return PhonemeClassFile(
+        family_id=family_id,
+        classes=tuple(definitions),
+        phonemes=tuple(phoneme_entries),
+    )
+
+
 __all__ = [
     "ExecutableSoundRule",
     "RuleOperation",
     "SyllablePosition",
     "adapt_rule_for_recipient_branch",
     "apply_rule_to_form",
+    "compile_leaf_only_phoneme_classes_file",
     "compile_phoneme_classes_file",
     "compile_rule_dsl_projection",
     "drift_clade_rule_propensities",
     "sample_family_rule_propensities",
     "sample_next_sound_rule",
     "to_chronological_rule_truth",
+    "to_executable_sound_rule",
 ]

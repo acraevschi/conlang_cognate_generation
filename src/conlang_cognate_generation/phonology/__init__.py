@@ -91,12 +91,14 @@ if TYPE_CHECKING:
         RuleOperation,
         SyllablePosition,
         apply_rule_to_form,
+        compile_leaf_only_phoneme_classes_file,
         compile_phoneme_classes_file,
         compile_rule_dsl_projection,
         drift_clade_rule_propensities,
         sample_family_rule_propensities,
         sample_next_sound_rule,
         to_chronological_rule_truth,
+        to_executable_sound_rule,
     )
     from conlang_cognate_generation.phonology.syllable import (
         DEFAULT_MEDIAL_GLIDES,
@@ -223,6 +225,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "RuleOperation": ("conlang_cognate_generation.phonology.rules", "RuleOperation"),
     "SyllablePosition": ("conlang_cognate_generation.phonology.rules", "SyllablePosition"),
     "apply_rule_to_form": ("conlang_cognate_generation.phonology.rules", "apply_rule_to_form"),
+    "compile_leaf_only_phoneme_classes_file": (
+        "conlang_cognate_generation.phonology.rules",
+        "compile_leaf_only_phoneme_classes_file",
+    ),
     "compile_phoneme_classes_file": (
         "conlang_cognate_generation.phonology.rules",
         "compile_phoneme_classes_file",
@@ -243,6 +249,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "to_chronological_rule_truth": (
         "conlang_cognate_generation.phonology.rules",
         "to_chronological_rule_truth",
+    ),
+    "to_executable_sound_rule": (
+        "conlang_cognate_generation.phonology.rules",
+        "to_executable_sound_rule",
     ),
 }
 
@@ -311,6 +321,7 @@ __all__ = [
     "chao_to_targets",
     "chao_tone_distance",
     "classify_syllable_role",
+    "compile_leaf_only_phoneme_classes_file",
     "compile_phoneme_classes_file",
     "compile_rule_dsl_projection",
     "compute_functional_load",
@@ -354,6 +365,7 @@ __all__ = [
     "sonority_rank",
     "syllabify_word",
     "to_chronological_rule_truth",
+    "to_executable_sound_rule",
     "token_distance",
     "validate_bipa_token",
 ]

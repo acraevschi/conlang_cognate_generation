@@ -1675,6 +1675,8 @@ def write_golden_fixture(
     emit_workbench_payload: bool = True,
     export_paradigms: bool = True,
     compact_ci: bool = False,
+    blind_leaf_bundle: bool = False,
+    include_leaf_phoneme_classes: bool = True,
     priors: BundledPriors | None = None,
 ) -> ExportedBundleResult:
     """Generate and export the curated deterministic Golden Fixture to ``<output_dir>/<family_id>``.
@@ -1690,7 +1692,7 @@ def write_golden_fixture(
     use_export_paradigms = False if compact_ci else bool(export_paradigms)
     bundle = build_golden_fixture_bundle(
         family_id=family_id,
-        emit_workbench_payload=emit_workbench_payload,
+        emit_workbench_payload=(False if blind_leaf_bundle else emit_workbench_payload),
         export_paradigms=use_export_paradigms,
         priors=priors,
     )
@@ -1716,12 +1718,14 @@ def write_golden_fixture(
     return export_simulation_bundle(
         bundle,
         output_dir,
-        emit_workbench_payload=emit_workbench_payload,
+        emit_workbench_payload=(False if blind_leaf_bundle else emit_workbench_payload),
         export_paradigms=use_export_paradigms,
         expose_loans_in_cldf=False,
         debug_glosses=False,
         export_schemas=not compact_ci,
         compact_json=compact_ci,
+        blind_leaf_bundle=blind_leaf_bundle,
+        include_leaf_phoneme_classes=include_leaf_phoneme_classes,
     )
 
 

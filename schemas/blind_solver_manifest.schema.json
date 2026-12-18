@@ -1,0 +1,56 @@
+{
+  "additionalProperties": false,
+  "description": "Zero-leakage solver-facing manifest (`solver_input/blind_manifest.json`).\n\nStrictly omits ``seed``, ``preset``, ``tree``, ``oracle``, ``config_snapshot``,\nand all simulator metadata.",
+  "properties": {
+    "cldf_sha256": {
+      "minLength": 1,
+      "title": "Cldf Sha256",
+      "type": "string"
+    },
+    "concept_count": {
+      "exclusiveMinimum": 0,
+      "title": "Concept Count",
+      "type": "integer"
+    },
+    "dataset_id": {
+      "minLength": 1,
+      "title": "Dataset Id",
+      "type": "string"
+    },
+    "form_count": {
+      "exclusiveMinimum": 0,
+      "title": "Form Count",
+      "type": "integer"
+    },
+    "has_leaf_phoneme_classes": {
+      "default": false,
+      "title": "Has Leaf Phoneme Classes",
+      "type": "boolean"
+    },
+    "include_paradigms": {
+      "default": false,
+      "title": "Include Paradigms",
+      "type": "boolean"
+    },
+    "schema_version": {
+      "const": "synthphylo-blind-input-v1",
+      "default": "synthphylo-blind-input-v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "taxon_count": {
+      "minimum": 2,
+      "title": "Taxon Count",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "dataset_id",
+    "taxon_count",
+    "concept_count",
+    "form_count",
+    "cldf_sha256"
+  ],
+  "title": "BlindSolverManifest",
+  "type": "object"
+}

@@ -18,7 +18,9 @@ PosInt = Annotated[int, Field(gt=0)]
 MORPHOLOGICAL_BOUNDARY_TOKENS: Final[frozenset[str]] = frozenset({"+", "-"})
 
 MANIFEST_SCHEMA_VERSION: Final[str] = "synthphylo-manifest-v1"
-TRUTH_SCHEMA_VERSION: Final[str] = "synthphylo-truth-v1"
+BLIND_INPUT_SCHEMA_VERSION: Final[str] = "synthphylo-blind-input-v1"
+TRUTH_SCHEMA_VERSION_V1: Final[str] = "synthphylo-truth-v1"
+TRUTH_SCHEMA_VERSION: Final[str] = "synthphylo-truth-v1.1"
 ORACLE_SCHEMA_VERSION: Final[str] = "identifiability-oracle-v1"
 PHONEME_CLASSES_SCHEMA_VERSION: Final[str] = "phoneme-classes-v1"
 
@@ -189,12 +191,14 @@ class PartOfSpeech(StrEnum):
 
 
 __all__ = [
+    "BLIND_INPUT_SCHEMA_VERSION",
     "MANIFEST_SCHEMA_VERSION",
     "MORPHOLOGICAL_BOUNDARY_TOKENS",
     "ORACLE_SCHEMA_VERSION",
     "PHONEME_CLASSES_SCHEMA_VERSION",
     "SAFE_IDENTIFIER_RE",
     "TRUTH_SCHEMA_VERSION",
+    "TRUTH_SCHEMA_VERSION_V1",
     "AffixTonePolicy",
     "EvaluationRegime",
     "EvaluationView",

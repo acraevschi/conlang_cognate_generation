@@ -1,11 +1,13 @@
 """Frozen strict Pydantic v2 core and sidecar schemas for SynthPhylo."""
 
 from conlang_cognate_generation.schemas.common import (
+    BLIND_INPUT_SCHEMA_VERSION,
     MANIFEST_SCHEMA_VERSION,
     MORPHOLOGICAL_BOUNDARY_TOKENS,
     ORACLE_SCHEMA_VERSION,
     PHONEME_CLASSES_SCHEMA_VERSION,
     TRUTH_SCHEMA_VERSION,
+    TRUTH_SCHEMA_VERSION_V1,
     AffixTonePolicy,
     EvaluationRegime,
     EvaluationView,
@@ -45,6 +47,7 @@ from conlang_cognate_generation.schemas.config import (
 )
 from conlang_cognate_generation.schemas.sidecars import (
     EXPORTABLE_SCHEMA_MODELS,
+    BlindSolverManifest,
     BranchRulesTruthFile,
     ChronologicalRuleTruth,
     ConceptNodeOracleRecord,
@@ -87,13 +90,16 @@ from conlang_cognate_generation.schemas.word_state import (
 )
 
 __all__ = [
+    "BLIND_INPUT_SCHEMA_VERSION",
     "EXPORTABLE_SCHEMA_MODELS",
     "MANIFEST_SCHEMA_VERSION",
     "MORPHOLOGICAL_BOUNDARY_TOKENS",
     "ORACLE_SCHEMA_VERSION",
     "PHONEME_CLASSES_SCHEMA_VERSION",
     "TRUTH_SCHEMA_VERSION",
+    "TRUTH_SCHEMA_VERSION_V1",
     "AffixTonePolicy",
+    "BlindSolverManifest",
     "BorrowingConfig",
     "BoundarySlot",
     "BranchRulesTruthFile",

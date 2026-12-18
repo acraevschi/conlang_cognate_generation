@@ -570,8 +570,11 @@
       "type": "array"
     },
     "schema_version": {
-      "const": "synthphylo-truth-v1",
-      "default": "synthphylo-truth-v1",
+      "default": "synthphylo-truth-v1.1",
+      "enum": [
+        "synthphylo-truth-v1",
+        "synthphylo-truth-v1.1"
+      ],
       "title": "Schema Version",
       "type": "string"
     }

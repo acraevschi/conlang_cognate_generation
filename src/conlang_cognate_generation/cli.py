@@ -168,6 +168,8 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         include_config_snapshot=bool(args.include_config_snapshot),
         adapter_regime=config.oracle.default_adapter_regime,
         adapter_view=config.oracle.default_adapter_view,
+        blind_leaf_bundle=bool(args.blind_leaf_bundle),
+        include_leaf_phoneme_classes=bool(args.leaf_phoneme_classes),
     )
 
     summary = {
@@ -176,6 +178,7 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         "preset": config.preset.value,
         "seed": config.seed,
         "bundle_root": str(result.bundle_root),
+        "blind_leaf_bundle": bool(result.blind_leaf_bundle),
         "num_languages": result.cldf_result.num_languages,
         "num_concepts": result.cldf_result.num_concepts,
         "num_forms": result.cldf_result.num_forms,
@@ -206,11 +209,14 @@ def _cmd_golden_fixture(args: argparse.Namespace) -> int:
         emit_workbench_payload=bool(args.emit_workbench_payload),
         export_paradigms=bool(args.export_paradigms),
         compact_ci=bool(args.compact_ci),
+        blind_leaf_bundle=bool(args.blind_leaf_bundle),
+        include_leaf_phoneme_classes=bool(args.leaf_phoneme_classes),
     )
     summary = {
         "command": "golden-fixture",
         "family_id": args.family_id,
         "bundle_root": str(result.bundle_root),
+        "blind_leaf_bundle": bool(result.blind_leaf_bundle),
         "num_languages": result.cldf_result.num_languages,
         "num_concepts": result.cldf_result.num_concepts,
         "num_forms": result.cldf_result.num_forms,
@@ -620,6 +626,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override token evaluation view for WorkbenchPayload historical target validity.",
     )
+    p_gen.add_argument(
+        "--blind-leaf-bundle",
+        action="store_true",
+        default=False,
+        help=(
+            "Export physically isolated zero-leakage two-directory layout "
+            "(<bundle>/solver_input/ + <bundle>/truth/) with shuffled leaf IDs."
+        ),
+    )
+    p_gen.add_argument(
+        "--leaf-phoneme-classes",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "When --blind-leaf-bundle is set, emit solver_input/leaf_phoneme_classes.json "
+            "compiled strictly from leaf-attested tokens (default: enabled)."
+        ),
+    )
     p_gen.add_argument("--json", action="store_true", default=False, help="Emit JSON summary.")
     p_gen.set_defaults(func=_cmd_generate)
 
@@ -658,6 +682,18 @@ def build_parser() -> argparse.ArgumentParser:
             "Emit a compact CI-friendly bundle (< 350 KB) with compact JSON, no schemas, "
             "export_paradigms=False, and minimal derivation_traces/paradigms truth files."
         ),
+    )
+    p_gold.add_argument(
+        "--blind-leaf-bundle",
+        action="store_true",
+        default=False,
+        help="Export physically isolated zero-leakage layout (<bundle>/solver_input/ + <bundle>/truth/).",
+    )
+    p_gold.add_argument(
+        "--leaf-phoneme-classes",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="When --blind-leaf-bundle is set, emit solver_input/leaf_phoneme_classes.json (default: enabled).",
     )
     p_gold.add_argument("--json", action="store_true", default=False, help="Emit JSON summary.")
     p_gold.set_defaults(func=_cmd_golden_fixture)

@@ -17,6 +17,7 @@ from conlang_cognate_generation.phonology.features import (
     validate_bipa_token,
 )
 from conlang_cognate_generation.schemas.common import (
+    BLIND_INPUT_SCHEMA_VERSION,
     MANIFEST_SCHEMA_VERSION,
     ORACLE_SCHEMA_VERSION,
     PHONEME_CLASSES_SCHEMA_VERSION,
@@ -285,8 +286,30 @@ class GenerationManifest(SynthPhyloModel):
         return self
 
 
+class BlindSolverManifest(SynthPhyloModel):
+    """Zero-leakage solver-facing manifest (`solver_input/blind_manifest.json`).
+
+    Strictly omits ``seed``, ``preset``, ``tree``, ``oracle``, ``config_snapshot``,
+    and all simulator metadata.
+    """
+
+    schema_version: Literal["synthphylo-blind-input-v1"] = BLIND_INPUT_SCHEMA_VERSION
+    dataset_id: NonEmptyStr
+    taxon_count: int = Field(ge=2)
+    concept_count: PosInt
+    form_count: PosInt
+    include_paradigms: bool = False
+    has_leaf_phoneme_classes: bool = False
+    cldf_sha256: NonEmptyStr
+
+    @field_validator("dataset_id", mode="after")
+    @classmethod
+    def _validate_dataset_id(cls, value: str) -> str:
+        return validate_safe_identifier(value, field_name="dataset_id")
+
+
 # ---------------------------------------------------------------------------
-# 3. synthphylo-truth-v1 (`truth/` sidecar schemas)
+# 3. synthphylo-truth-v1.1 (`truth/` sidecar schemas; v1 backward-compatible)
 # ---------------------------------------------------------------------------
 
 class MorphemeSliceTruth(SynthPhyloModel):
@@ -444,13 +467,25 @@ class NodeGeographyTruth(SynthPhyloModel):
 
 
 class ChronologicalRuleTruth(SynthPhyloModel):
-    """One chronological sound-change rule with feature algebra and `$CLASS_ID`/`{a,b}` DSL projection."""
+    """One chronological sound-change rule with full 10-op fields and `$CLASS_ID`/`{a,b}` DSL projection."""
 
     rule_id: NonEmptyStr
     branch_id: NonEmptyStr
     step_order: NonNegInt
     time_from_root_ky: NonNegFloat
     rule_family: RuleFamily
+    operation: Literal[
+        "substitute",
+        "delete",
+        "epenthesis",
+        "coalesce",
+        "split",
+        "metathesis",
+        "compensatory_lengthening",
+        "vowel_harmony",
+        "tonogenesis_coda",
+        "registrogenesis_onset",
+    ] = "substitute"
     target_predicate: dict[NonEmptyStr, Literal["+", "-", "0"]]
     feature_delta: dict[NonEmptyStr, Literal["+", "-", "0"]]
     left_context_predicate: dict[NonEmptyStr, Literal["+", "-", "0"]] = Field(default_factory=dict)
@@ -466,6 +501,22 @@ class ChronologicalRuleTruth(SynthPhyloModel):
         "stressed",
         "unstressed",
     ] = "any"
+    target_symbols: tuple[NonEmptyStr, ...] = ()
+    explicit_mapping: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
+    second_target_predicate: dict[NonEmptyStr, Literal["+", "-", "0"]] = Field(default_factory=dict)
+    second_target_symbols: tuple[NonEmptyStr, ...] = ()
+    insert_symbol: NonEmptyStr | None = None
+    insert_side: Literal["before", "after"] = "after"
+    split_outputs: tuple[NonEmptyStr, NonEmptyStr] | None = None
+    harmony_feature: Literal["back", "round", "tense"] | None = None
+    harmony_direction: Literal["progressive", "regressive"] = "progressive"
+    aspirate_devoiced: bool = False
+    allow_nearest_fallback: bool = True
+    respect_compound_boundary: bool = True
+    min_domain_slots_after: PosInt = 1
+    min_domain_syllables_before: PosInt = 1
+    max_domain_slots_before: PosInt | None = None
+    description: str | None = None
     dsl_projection: NonEmptyStr
     referenced_class_ids: tuple[NonEmptyStr, ...] = ()
     affected_form_count: NonNegInt = 0
@@ -482,6 +533,7 @@ class ChronologicalRuleTruth(SynthPhyloModel):
         "feature_delta",
         "left_context_predicate",
         "right_context_predicate",
+        "second_target_predicate",
         mode="after",
     )
     @classmethod
@@ -523,7 +575,7 @@ class SimulationEventTruth(SynthPhyloModel):
 class ProtoLexiconTruthFile(SynthPhyloModel):
     """Serialized `truth/proto_lexicons.json`."""
 
-    schema_version: Literal["synthphylo-truth-v1"] = TRUTH_SCHEMA_VERSION
+    schema_version: Literal["synthphylo-truth-v1", "synthphylo-truth-v1.1"] = TRUTH_SCHEMA_VERSION
     family_id: NonEmptyStr
     dataset_id: NonEmptyStr
     root_node_id: NonEmptyStr
@@ -539,6 +591,7 @@ class ProtoLexiconTruthFile(SynthPhyloModel):
     node_stress_systems: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
     node_syllable_grammars: dict[NonEmptyStr, dict[NonEmptyStr, int]] = Field(default_factory=dict)
     node_marginal_inventories: dict[NonEmptyStr, tuple[NonEmptyStr, ...]] = Field(default_factory=dict)
+    blind_leaf_id_map: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
     blind_cognateset_map: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
     blind_form_id_map: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
 
@@ -554,7 +607,7 @@ class ProtoLexiconTruthFile(SynthPhyloModel):
 class BranchRulesTruthFile(SynthPhyloModel):
     """Serialized `truth/branch_rules.json`."""
 
-    schema_version: Literal["synthphylo-truth-v1"] = TRUTH_SCHEMA_VERSION
+    schema_version: Literal["synthphylo-truth-v1", "synthphylo-truth-v1.1"] = TRUTH_SCHEMA_VERSION
     family_id: NonEmptyStr
     rules: tuple[ChronologicalRuleTruth, ...] = ()
 
@@ -562,7 +615,7 @@ class BranchRulesTruthFile(SynthPhyloModel):
 class EventsTruthFile(SynthPhyloModel):
     """Serialized `truth/events.json`."""
 
-    schema_version: Literal["synthphylo-truth-v1"] = TRUTH_SCHEMA_VERSION
+    schema_version: Literal["synthphylo-truth-v1", "synthphylo-truth-v1.1"] = TRUTH_SCHEMA_VERSION
     family_id: NonEmptyStr
     events: tuple[SimulationEventTruth, ...] = ()
 
@@ -570,7 +623,7 @@ class EventsTruthFile(SynthPhyloModel):
 class DerivationTracesTruthFile(SynthPhyloModel):
     """Serialized `truth/derivation_traces.json`."""
 
-    schema_version: Literal["synthphylo-truth-v1"] = TRUTH_SCHEMA_VERSION
+    schema_version: Literal["synthphylo-truth-v1", "synthphylo-truth-v1.1"] = TRUTH_SCHEMA_VERSION
     family_id: NonEmptyStr
     edges: tuple[DerivationEdge, ...] = ()
 
@@ -578,7 +631,7 @@ class DerivationTracesTruthFile(SynthPhyloModel):
 class ParadigmTableTruth(SynthPhyloModel):
     """Serialized `truth/paradigms.json`."""
 
-    schema_version: Literal["synthphylo-truth-v1"] = TRUTH_SCHEMA_VERSION
+    schema_version: Literal["synthphylo-truth-v1", "synthphylo-truth-v1.1"] = TRUTH_SCHEMA_VERSION
     family_id: NonEmptyStr
     morphology_profile: MorphologyProfile
     paradigms: tuple[InflectionalParadigm, ...] = ()
@@ -777,6 +830,7 @@ class IdentifiabilityOracleFile(SynthPhyloModel):
 # ---------------------------------------------------------------------------
 
 EXPORTABLE_SCHEMA_MODELS: Final[dict[str, type[SynthPhyloModel]]] = {
+    "blind_solver_manifest": BlindSolverManifest,
     "simulation_config": SimulationConfig,
     "generation_manifest": GenerationManifest,
     "proto_lexicon_truth": ProtoLexiconTruthFile,
@@ -807,6 +861,7 @@ def export_json_schemas(output_dir: Path | str) -> dict[str, Path]:
 
 __all__ = [
     "EXPORTABLE_SCHEMA_MODELS",
+    "BlindSolverManifest",
     "BranchRulesTruthFile",
     "ChronologicalRuleTruth",
     "ConceptNodeOracleRecord",

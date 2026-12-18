@@ -11,6 +11,7 @@ import subprocess
 
 from conlang_cognate_generation import __version__
 from conlang_cognate_generation.export.cldf_writer import (
+    BlindSolverCLDFExportResult,
     CLDFExportResult,
     compute_cldf_dataset_sha256,
 )
@@ -176,12 +177,18 @@ def write_sidecar_bundle(
 
     # 1. Write truth/*.json (populating blind ID reverse maps on proto_lexicons when present)
     proto_lexicons_to_write = proto_lexicons
-    if cldf_result.blind_cognateset_map or cldf_result.blind_form_id_map:
+    if (
+        cldf_result.blind_cognateset_map
+        or cldf_result.blind_form_id_map
+        or cldf_result.blind_leaf_id_map
+    ):
         proto_updates: dict[str, object] = {}
         if not proto_lexicons.blind_cognateset_map and cldf_result.blind_cognateset_map:
             proto_updates["blind_cognateset_map"] = dict(cldf_result.blind_cognateset_map)
         if not proto_lexicons.blind_form_id_map and cldf_result.blind_form_id_map:
             proto_updates["blind_form_id_map"] = dict(cldf_result.blind_form_id_map)
+        if not proto_lexicons.blind_leaf_id_map and cldf_result.blind_leaf_id_map:
+            proto_updates["blind_leaf_id_map"] = dict(cldf_result.blind_leaf_id_map)
         if proto_updates:
             proto_lexicons_to_write = ProtoLexiconTruthFile.model_validate(
                 {**proto_lexicons.model_dump(mode="python"), **proto_updates}
@@ -296,10 +303,171 @@ def write_sidecar_bundle(
     )
 
 
+def write_blind_truth_sidecars(
+    bundle_root: Path | str,
+    *,
+    config: SimulationConfig,
+    blind_cldf_result: BlindSolverCLDFExportResult,
+    proto_lexicons: ProtoLexiconTruthFile,
+    branch_rules: BranchRulesTruthFile,
+    events: EventsTruthFile,
+    derivation_traces: DerivationTracesTruthFile,
+    paradigms: ParadigmTableTruth,
+    oracle: IdentifiabilityOracleFile | None = None,
+    full_phoneme_classes: PhonemeClassFile | None = None,
+    include_config_snapshot: bool = False,
+    created_utc: str | None = None,
+    git_sha: str | None = None,
+    auto_detect_git_sha: bool = True,
+    prior_table_sha256: Mapping[str, str] | None = None,
+    held_out_datasets: Sequence[str] | None = None,
+    compact: bool = False,
+) -> SidecarExportResult:
+    """Write ALL held-out ground-truth files strictly inside ``<bundle_root>/truth/``.
+
+    Never writes any truth, manifest, tree, or oracle file into ``<bundle_root>/`` root
+    or ``<bundle_root>/solver_input/``.
+    """
+    root_path = Path(bundle_root)
+    truth_dir = root_path / "truth"
+    truth_dir.mkdir(parents=True, exist_ok=True)
+
+    for label, artifact in (
+        ("proto_lexicons", proto_lexicons),
+        ("branch_rules", branch_rules),
+        ("events", events),
+        ("derivation_traces", derivation_traces),
+        ("paradigms", paradigms),
+    ):
+        if artifact.family_id != config.family_id:
+            raise ValueError(
+                f"{label}.family_id ({artifact.family_id!r}) != config.family_id ({config.family_id!r})"
+            )
+    if oracle is not None and oracle.family_id != config.family_id:
+        raise ValueError(
+            f"oracle.family_id ({oracle.family_id!r}) != config.family_id ({config.family_id!r})"
+        )
+    if full_phoneme_classes is not None and full_phoneme_classes.family_id not in (
+        None,
+        config.family_id,
+    ):
+        raise ValueError(
+            f"full_phoneme_classes.family_id ({full_phoneme_classes.family_id!r}) != "
+            f"config.family_id ({config.family_id!r})"
+        )
+
+    proto_updates: dict[str, object] = {}
+    if blind_cldf_result.blind_leaf_id_map:
+        proto_updates["blind_leaf_id_map"] = dict(blind_cldf_result.blind_leaf_id_map)
+    if blind_cldf_result.blind_cognateset_map:
+        proto_updates["blind_cognateset_map"] = dict(blind_cldf_result.blind_cognateset_map)
+    if blind_cldf_result.blind_form_id_map:
+        proto_updates["blind_form_id_map"] = dict(blind_cldf_result.blind_form_id_map)
+    proto_lexicons_to_write = (
+        ProtoLexiconTruthFile.model_validate(
+            {**proto_lexicons.model_dump(mode="python"), **proto_updates}
+        )
+        if proto_updates
+        else proto_lexicons
+    )
+
+    truth_models: dict[str, SynthPhyloModel] = {
+        "proto_lexicons.json": proto_lexicons_to_write,
+        "branch_rules.json": branch_rules,
+        "events.json": events,
+        "derivation_traces.json": derivation_traces,
+        "paradigms.json": paradigms,
+    }
+    truth_files: dict[str, Path] = {}
+    for filename, model in truth_models.items():
+        truth_files[filename] = _write_model_json(
+            truth_dir / filename, model, compact=compact
+        )
+
+    oracle_path: Path | None = None
+    if oracle is not None:
+        oracle_path = _write_model_json(
+            truth_dir / "identifiability_oracle.json", oracle, compact=compact
+        )
+
+    full_pc_path: Path | None = None
+    if full_phoneme_classes is not None:
+        full_phoneme_classes.resolved_classes()
+        full_pc_path = _write_model_json(
+            truth_dir / "full_phoneme_classes.json", full_phoneme_classes, compact=compact
+        )
+
+    if prior_table_sha256 is None or held_out_datasets is None:
+        bundled = load_bundled_priors(verify_sha256=True)
+        resolved_prior_hashes = (
+            dict(bundled.manifest.prior_table_sha256)
+            if prior_table_sha256 is None
+            else dict(prior_table_sha256)
+        )
+        resolved_held_out = (
+            tuple(bundled.manifest.held_out_datasets)
+            if held_out_datasets is None
+            else tuple(held_out_datasets)
+        )
+    else:
+        resolved_prior_hashes = dict(prior_table_sha256)
+        resolved_held_out = tuple(held_out_datasets)
+
+    resolved_git_sha = git_sha
+    if resolved_git_sha is None and auto_detect_git_sha:
+        resolved_git_sha = detect_git_sha()
+
+    resolved_created_utc = (
+        created_utc
+        if created_utc is not None
+        else datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
+
+    manifest = GenerationManifest(
+        generator_version=__version__,
+        git_sha=resolved_git_sha,
+        family_id=config.family_id,
+        dataset_id=config.family_id,
+        created_utc=resolved_created_utc,
+        seed=config.seed,
+        preset=config.preset,
+        prior_table_sha256=resolved_prior_hashes,
+        held_out_datasets=resolved_held_out,
+        cldf_files=blind_cldf_result.cldf_files,
+        has_paradigms_table=blind_cldf_result.has_paradigms_table,
+        has_phoneme_classes=full_pc_path is not None,
+        has_workbench_payload=False,
+        truth_dir="truth",
+        oracle_file="identifiability_oracle.json" if oracle_path is not None else None,
+        num_leaves=blind_cldf_result.num_languages,
+        num_concepts=blind_cldf_result.num_concepts,
+        num_forms=blind_cldf_result.num_forms,
+        blind_mode=not bool(include_config_snapshot),
+        dataset_sha256=blind_cldf_result.dataset_sha256,
+        bundle_sha256=blind_cldf_result.dataset_sha256,
+        config_snapshot=config if include_config_snapshot else None,
+    )
+    manifest_path = _write_model_json(
+        truth_dir / "generation_manifest.json", manifest, compact=compact
+    )
+
+    return SidecarExportResult(
+        bundle_root=root_path,
+        manifest_path=manifest_path,
+        manifest=manifest,
+        truth_dir=truth_dir,
+        truth_files=truth_files,
+        oracle_path=oracle_path,
+        phoneme_classes_path=full_pc_path,
+        schema_files={},
+    )
+
+
 __all__ = [
     "TRUTH_FILENAMES",
     "SidecarExportResult",
     "build_proto_form_truth",
     "detect_git_sha",
+    "write_blind_truth_sidecars",
     "write_sidecar_bundle",
 ]

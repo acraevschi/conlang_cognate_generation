@@ -2,13 +2,18 @@
   "$defs": {
     "ChronologicalRuleTruth": {
       "additionalProperties": false,
-      "description": "One chronological sound-change rule with feature algebra and `$CLASS_ID`/`{a,b}` DSL projection.",
+      "description": "One chronological sound-change rule with full 10-op fields and `$CLASS_ID`/`{a,b}` DSL projection.",
       "properties": {
         "affected_form_count": {
           "default": 0,
           "minimum": 0,
           "title": "Affected Form Count",
           "type": "integer"
+        },
+        "allow_nearest_fallback": {
+          "default": true,
+          "title": "Allow Nearest Fallback",
+          "type": "boolean"
         },
         "areal_source_branch_id": {
           "anyOf": [
@@ -36,6 +41,11 @@
           "default": null,
           "title": "Areal Source Rule Id"
         },
+        "aspirate_devoiced": {
+          "default": false,
+          "title": "Aspirate Devoiced",
+          "type": "boolean"
+        },
         "branch_id": {
           "minLength": 1,
           "title": "Branch Id",
@@ -56,10 +66,33 @@
           "title": "Caused Tonogenesis",
           "type": "boolean"
         },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
         "dsl_projection": {
           "minLength": 1,
           "title": "Dsl Projection",
           "type": "string"
+        },
+        "explicit_mapping": {
+          "additionalProperties": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "propertyNames": {
+            "minLength": 1
+          },
+          "title": "Explicit Mapping",
+          "type": "object"
         },
         "feature_delta": {
           "additionalProperties": {
@@ -75,6 +108,54 @@
           },
           "title": "Feature Delta",
           "type": "object"
+        },
+        "harmony_direction": {
+          "default": "progressive",
+          "enum": [
+            "progressive",
+            "regressive"
+          ],
+          "title": "Harmony Direction",
+          "type": "string"
+        },
+        "harmony_feature": {
+          "anyOf": [
+            {
+              "enum": [
+                "back",
+                "round",
+                "tense"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Harmony Feature"
+        },
+        "insert_side": {
+          "default": "after",
+          "enum": [
+            "before",
+            "after"
+          ],
+          "title": "Insert Side",
+          "type": "string"
+        },
+        "insert_symbol": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Insert Symbol"
         },
         "left_context_predicate": {
           "additionalProperties": {
@@ -117,6 +198,48 @@
           "default": null,
           "title": "Linkage Origin Branch Id"
         },
+        "max_domain_slots_before": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Domain Slots Before"
+        },
+        "min_domain_slots_after": {
+          "default": 1,
+          "exclusiveMinimum": 0,
+          "title": "Min Domain Slots After",
+          "type": "integer"
+        },
+        "min_domain_syllables_before": {
+          "default": 1,
+          "exclusiveMinimum": 0,
+          "title": "Min Domain Syllables Before",
+          "type": "integer"
+        },
+        "operation": {
+          "default": "substitute",
+          "enum": [
+            "substitute",
+            "delete",
+            "epenthesis",
+            "coalesce",
+            "split",
+            "metathesis",
+            "compensatory_lengthening",
+            "vowel_harmony",
+            "tonogenesis_coda",
+            "registrogenesis_onset"
+          ],
+          "title": "Operation",
+          "type": "string"
+        },
         "referenced_class_ids": {
           "default": [],
           "items": {
@@ -125,6 +248,11 @@
           },
           "title": "Referenced Class Ids",
           "type": "array"
+        },
+        "respect_compound_boundary": {
+          "default": true,
+          "title": "Respect Compound Boundary",
+          "type": "boolean"
         },
         "right_context_predicate": {
           "additionalProperties": {
@@ -148,6 +276,54 @@
           "minLength": 1,
           "title": "Rule Id",
           "type": "string"
+        },
+        "second_target_predicate": {
+          "additionalProperties": {
+            "enum": [
+              "+",
+              "-",
+              "0"
+            ],
+            "type": "string"
+          },
+          "propertyNames": {
+            "minLength": 1
+          },
+          "title": "Second Target Predicate",
+          "type": "object"
+        },
+        "second_target_symbols": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Second Target Symbols",
+          "type": "array"
+        },
+        "split_outputs": {
+          "anyOf": [
+            {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "minLength": 1,
+                  "type": "string"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Split Outputs"
         },
         "step_order": {
           "minimum": 0,
@@ -184,6 +360,15 @@
           },
           "title": "Target Predicate",
           "type": "object"
+        },
+        "target_symbols": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Target Symbols",
+          "type": "array"
         },
         "time_from_root_ky": {
           "minimum": 0.0,
@@ -237,8 +422,11 @@
       "type": "array"
     },
     "schema_version": {
-      "const": "synthphylo-truth-v1",
-      "default": "synthphylo-truth-v1",
+      "default": "synthphylo-truth-v1.1",
+      "enum": [
+        "synthphylo-truth-v1",
+        "synthphylo-truth-v1.1"
+      ],
       "title": "Schema Version",
       "type": "string"
     }

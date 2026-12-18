@@ -320,6 +320,17 @@
       "title": "Blind Form Id Map",
       "type": "object"
     },
+    "blind_leaf_id_map": {
+      "additionalProperties": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "propertyNames": {
+        "minLength": 1
+      },
+      "title": "Blind Leaf Id Map",
+      "type": "object"
+    },
     "dataset_id": {
       "minLength": 1,
       "title": "Dataset Id",
@@ -449,8 +460,11 @@
       "type": "string"
     },
     "schema_version": {
-      "const": "synthphylo-truth-v1",
-      "default": "synthphylo-truth-v1",
+      "default": "synthphylo-truth-v1.1",
+      "enum": [
+        "synthphylo-truth-v1",
+        "synthphylo-truth-v1.1"
+      ],
       "title": "Schema Version",
       "type": "string"
     }

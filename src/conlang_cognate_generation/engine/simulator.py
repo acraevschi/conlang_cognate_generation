@@ -36,13 +36,19 @@ import numpy as np
 
 from conlang_cognate_generation.export.cldf_writer import (
     BlindExportMaps,
+    BlindSolverCLDFExportResult,
     CLDFExportResult,
+    ZeroLeakageAuditReport,
     build_blind_export_maps,
+    build_blind_solver_export_maps,
+    verify_zero_leakage_bundle,
+    write_blind_solver_cldf,
     write_cldf_wordlist,
 )
 from conlang_cognate_generation.export.sidecar_writer import (
     SidecarExportResult,
     build_proto_form_truth,
+    write_blind_truth_sidecars,
     write_sidecar_bundle,
 )
 from conlang_cognate_generation.export.validator import (
@@ -226,6 +232,9 @@ class ExportedBundleResult:
     sidecar_result: SidecarExportResult
     workbench_result: WorkbenchPayloadResult | None
     validation_report: BundleValidationReport
+    blind_leaf_bundle: bool = False
+    blind_cldf_result: BlindSolverCLDFExportResult | None = None
+    zero_leakage_report: ZeroLeakageAuditReport | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -5387,8 +5396,15 @@ def write_bundle_to_dir(
     adapter_view: EvaluationView | None = None,
     compact_json: bool = False,
     created_utc: str | None = None,
+    blind_leaf_bundle: bool = False,
+    include_leaf_phoneme_classes: bool = True,
 ) -> ExportedBundleResult:
-    """Write CLDF wordlist, sidecars, optional workbench payload, and run ``validate_bundle``."""
+    """Write CLDF wordlist, sidecars, optional workbench payload, and run ``validate_bundle``.
+
+    When ``blind_leaf_bundle=True``, writes the physically isolated two-directory
+    zero-leakage layout (``<bundle_root>/solver_input/`` and ``<bundle_root>/truth/``)
+    and verifies zero leakage statically via :func:`verify_zero_leakage_bundle`.
+    """
     root_path = Path(bundle_root)
     root_path.mkdir(parents=True, exist_ok=True)
 
@@ -5407,6 +5423,83 @@ def write_bundle_to_dir(
         if debug_glosses is None
         else bool(debug_glosses)
     )
+
+    if blind_leaf_bundle:
+        if use_debug_glosses or expose_loans_in_cldf:
+            raise ValueError(
+                "Cannot combine blind_leaf_bundle=True with debug_glosses=True or "
+                "expose_loans_in_cldf=True (violates zero-leakage isolation)."
+            )
+        blind_solver_maps = build_blind_solver_export_maps(
+            family_id=bundle.config.family_id,
+            seed=bundle.config.seed,
+            leaf_ids=bundle.phylogeny.leaf_ids,
+            leaf_forms=bundle.leaf_forms,
+            loan_cognacy_mode=bundle.config.borrowing.loan_cognacy_mode,
+            leaf_paradigms=bundle.leaf_paradigms if use_paradigms else (),
+            proto_lexicons=bundle.proto_lexicons,
+            cognate_overrides=bundle.cognate_overrides or None,
+        )
+        blind_cldf_result = write_blind_solver_cldf(
+            root_path,
+            config=bundle.config,
+            phylogeny=bundle.phylogeny,
+            leaf_forms=bundle.leaf_forms,
+            leaf_paradigms=bundle.leaf_paradigms,
+            cognate_overrides=bundle.cognate_overrides or None,
+            export_paradigms=use_paradigms,
+            include_leaf_phoneme_classes=include_leaf_phoneme_classes,
+            branch_lengths=bundle.geography.effective_branch_lengths("phon"),
+            proto_lexicons=bundle.proto_lexicons,
+            blind_maps=blind_solver_maps,
+            compact_json=compact_json,
+        )
+        sidecar_result = write_blind_truth_sidecars(
+            root_path,
+            config=bundle.config,
+            blind_cldf_result=blind_cldf_result,
+            proto_lexicons=bundle.proto_lexicons,
+            branch_rules=bundle.branch_rules,
+            events=bundle.events,
+            derivation_traces=bundle.derivation_traces,
+            paradigms=bundle.paradigms,
+            oracle=bundle.oracle,
+            full_phoneme_classes=bundle.phoneme_classes,
+            include_config_snapshot=include_config_snapshot,
+            created_utc=created_utc,
+            compact=compact_json,
+        )
+        cldf_compat = CLDFExportResult(
+            bundle_root=root_path,
+            cldf_dir=blind_cldf_result.solver_cldf_dir,
+            metadata_path=blind_cldf_result.solver_metadata_path,
+            cldf_files=blind_cldf_result.cldf_files,
+            tree_path=blind_cldf_result.truth_tree_path,
+            tree_dataset_scoped_path=blind_cldf_result.truth_tree_path,
+            dataset_sha256=blind_cldf_result.dataset_sha256,
+            num_languages=blind_cldf_result.num_languages,
+            num_concepts=blind_cldf_result.num_concepts,
+            num_forms=blind_cldf_result.num_forms,
+            num_cognate_rows=blind_cldf_result.num_cognate_rows,
+            num_paradigm_rows=blind_cldf_result.num_paradigm_rows,
+            has_paradigms_table=blind_cldf_result.has_paradigms_table,
+            blind_mode=True,
+            blind_cognateset_map=dict(blind_cldf_result.blind_cognateset_map),
+            blind_form_id_map=dict(blind_cldf_result.blind_form_id_map),
+            blind_leaf_id_map=dict(blind_cldf_result.blind_leaf_id_map),
+        )
+        zero_leakage_report = verify_zero_leakage_bundle(root_path, raise_on_error=False)
+        validation_report = validate_bundle(root_path)
+        return ExportedBundleResult(
+            bundle_root=root_path,
+            cldf_result=cldf_compat,
+            sidecar_result=sidecar_result,
+            workbench_result=None,
+            validation_report=validation_report,
+            blind_leaf_bundle=True,
+            blind_cldf_result=blind_cldf_result,
+            zero_leakage_report=zero_leakage_report,
+        )
     blind_mode = not (use_debug_glosses or expose_loans_in_cldf or include_config_snapshot)
     blind_maps: BlindExportMaps | None = (
         build_blind_export_maps(
