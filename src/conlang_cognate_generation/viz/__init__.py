@@ -17,6 +17,11 @@ from conlang_cognate_generation.viz.qr_svg import (
     encode_qr_matrix,
     render_qr_svg,
 )
+from conlang_cognate_generation.viz.reconstruction_extractor import (
+    extract_reconstruction_payload,
+    load_submission_artifacts,
+    parse_submission_spec,
+)
 from conlang_cognate_generation.viz.walkthrough_generator import get_part2_chapters
 from conlang_cognate_generation.viz.walkthrough_harness import get_part1_chapters
 from conlang_cognate_generation.viz.walkthrough_shell import (
@@ -32,9 +37,12 @@ __all__ = [
     "encode_qr_matrix",
     "extract_family_view_payload",
     "extract_multi_family_payload",
+    "extract_reconstruction_payload",
     "get_part1_chapters",
     "get_part2_chapters",
+    "load_submission_artifacts",
     "parse_newick_tree",
+    "parse_submission_spec",
     "render_family_inspector_html",
     "render_qr_svg",
     "render_walkthrough_html",

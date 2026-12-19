@@ -22,6 +22,11 @@ from conlang_cognate_generation.phonology.features import (
     is_boundary_token,
     is_chao_tone_token,
 )
+from conlang_cognate_generation.viz.reconstruction_extractor import (
+    extract_reconstruction_payload,
+    load_submission_artifacts,
+    parse_submission_spec,
+)
 
 INSPECTOR_SCHEMA_VERSION = "synthphylo-inspector-v1"
 _MAX_SLOT_CANDIDATES_DISPLAY = 6
@@ -1401,41 +1406,149 @@ def _compact_paradigm_wordform(wf: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
-    """Read one exported SynthPhylo bundle directory into a compact JSON-serializable view payload."""
+def _attach_submissions_to_family(
+    fam: dict[str, Any],
+    submissions: Sequence[Path | str | tuple[str, Path | str]],
+) -> None:
+    """Load and attach one or more reconstruction submissions onto an extracted family payload."""
+    reconstructions: list[dict[str, Any]] = list(fam.get("reconstructions") or [])
+    seen_ids: set[str] = {str(r["submission_id"]) for r in reconstructions if r.get("submission_id")}
+    for spec in submissions:
+        lbl, path = parse_submission_spec(spec)
+        # If prefix matched family_id itself, keep directory/file label instead of duplicating family_id
+        effective_label = None if (lbl and lbl == fam.get("family_id")) else lbl
+        artifacts = load_submission_artifacts(path, label=effective_label)
+        base_id = str(artifacts["label"])
+        sub_id = base_id
+        if sub_id in seen_ids:
+            suffix = 2
+            while f"{base_id}_{suffix}" in seen_ids:
+                suffix += 1
+            sub_id = f"{base_id}_{suffix}"
+        seen_ids.add(sub_id)
+        reconstructions.append(
+            extract_reconstruction_payload(
+                fam,
+                artifacts,
+                parse_newick_fn=parse_newick_tree,
+                submission_id=sub_id,
+            )
+        )
+    if reconstructions:
+        fam["reconstructions"] = reconstructions
+
+
+def extract_family_view_payload(
+    bundle_dir: Path | str,
+    *,
+    submissions: Sequence[Path | str | tuple[str, Path | str]] | None = None,
+) -> dict[str, Any]:
+    """Read one exported SynthPhylo bundle directory into a compact JSON-serializable view payload.
+
+    Supports both standard SynthPhylo bundles (``cldf/`` + ``truth/``) and zero-leakage
+    ``--blind-leaf-bundle`` directories (``solver_input/cldf/`` + ``truth/`` +
+    ``truth/cldf_truth/``), and optionally attaches one or more solver reconstruction
+    submissions for side-by-side comparison.
+    """
     root = Path(bundle_dir).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"SynthPhylo bundle directory not found: {root}")
 
-    manifest = _load_json_if_exists(root / "generation_manifest.json")
+    truth_dir = root / "truth"
+    solver_input_dir = root / "solver_input"
+    cldf_truth_dir = truth_dir / "cldf_truth"
+
+    manifest = (
+        _load_json_if_exists(root / "generation_manifest.json")
+        or _load_json_if_exists(truth_dir / "generation_manifest.json")
+        or _load_json_if_exists(solver_input_dir / "blind_manifest.json")
+    )
     if manifest is None:
         raise FileNotFoundError(f"Missing generation_manifest.json in {root}")
 
-    family_id = str(manifest["family_id"])
-    cldf_dir = root / "cldf"
-    truth_dir = root / "truth"
+    is_blind_leaf_bundle = (solver_input_dir / "cldf").is_dir() and not (root / "cldf").is_dir()
+    family_id = str(manifest.get("family_id") or manifest.get("dataset_id") or root.name)
+    cldf_dir = (solver_input_dir / "cldf") if is_blind_leaf_bundle else (root / "cldf")
 
-    # Load sidecars
+    # Load sidecars (auto-detecting standard vs --blind-leaf-bundle paths)
     proto_lexicons = _load_json_if_exists(truth_dir / "proto_lexicons.json") or {}
     branch_rules_file = _load_json_if_exists(truth_dir / "branch_rules.json") or {}
     events_file = _load_json_if_exists(truth_dir / "events.json") or {}
     traces_file = _load_json_if_exists(truth_dir / "derivation_traces.json") or {}
     paradigms_file = _load_json_if_exists(truth_dir / "paradigms.json") or {}
-    phoneme_classes_file = _load_json_if_exists(root / "phoneme_classes.json") or {}
-    oracle_file = _load_json_if_exists(root / "identifiability_oracle.json") or {}
+    phoneme_classes_file = (
+        _load_json_if_exists(root / "phoneme_classes.json")
+        or _load_json_if_exists(truth_dir / "full_phoneme_classes.json")
+        or _load_json_if_exists(solver_input_dir / "leaf_phoneme_classes.json")
+        or {}
+    )
+    oracle_file = (
+        _load_json_if_exists(root / "identifiability_oracle.json")
+        or _load_json_if_exists(truth_dir / "identifiability_oracle.json")
+        or {}
+    )
 
-    # Load CLDF CSVs
+    # Load CLDF CSVs (plus held-out truth/cldf_truth/*.csv for --blind-leaf-bundle)
     languages_rows = _read_csv_if_exists(cldf_dir / "languages.csv")
     parameters_rows = _read_csv_if_exists(cldf_dir / "parameters.csv")
     forms_rows = _read_csv_if_exists(cldf_dir / "forms.csv")
-    cognates_rows = _read_csv_if_exists(cldf_dir / "cognates.csv")
-    trees_rows = _read_csv_if_exists(cldf_dir / "trees.csv")
+    cognates_rows = (
+        _read_csv_if_exists(cldf_dir / "cognates.csv")
+        or _read_csv_if_exists(cldf_truth_dir / "cognates.csv")
+    )
+    trees_rows = (
+        _read_csv_if_exists(cldf_dir / "trees.csv")
+        or _read_csv_if_exists(cldf_truth_dir / "trees.csv")
+    )
     cldf_paradigms_rows = _read_csv_if_exists(cldf_dir / "paradigms.csv")
+    forms_loans_rows = _read_csv_if_exists(cldf_truth_dir / "forms_loans.csv")
+    paradigms_etymons_rows = _read_csv_if_exists(cldf_truth_dir / "paradigms_etymons.csv")
+
+    # Resolve blind_leaf_id_map (blind_leaf_id -> true_leaf_id) when present
+    blind_leaf_id_map: dict[str, str] = {
+        str(k): str(v)
+        for k, v in (proto_lexicons.get("blind_leaf_id_map") or {}).items()
+        if k and v
+    }
+    if not blind_leaf_id_map and isinstance(manifest.get("blind_leaf_id_map"), Mapping):
+        blind_leaf_id_map = {
+            str(k): str(v)
+            for k, v in manifest["blind_leaf_id_map"].items()
+            if k and v
+        }
+    if not blind_leaf_id_map:
+        wl_input = _load_json_if_exists(solver_input_dir / "wordlist_input.json") or {}
+        if isinstance(wl_input.get("blind_leaf_id_map"), Mapping):
+            blind_leaf_id_map = {
+                str(k): str(v)
+                for k, v in wl_input["blind_leaf_id_map"].items()
+                if k and v
+            }
+    if not blind_leaf_id_map and forms_loans_rows:
+        for flr in forms_loans_rows:
+            bl = str(flr.get("Language_ID") or "").strip()
+            rl = str(flr.get("Raw_Language_ID") or "").strip()
+            if bl and rl:
+                blind_leaf_id_map[bl] = rl
+    if not blind_leaf_id_map and paradigms_etymons_rows:
+        for per in paradigms_etymons_rows:
+            bl = str(per.get("Language_ID") or "").strip()
+            rl = str(per.get("Raw_Language_ID") or "").strip()
+            if bl and rl:
+                blind_leaf_id_map[bl] = rl
+    true_to_blind_leaf_map: dict[str, str] = {v: k for k, v in blind_leaf_id_map.items()}
+
+    forms_loans_by_blind_fid: dict[str, dict[str, str]] = {
+        str(r["Form_ID"]): r for r in forms_loans_rows if r.get("Form_ID")
+    }
 
     # Resolve Newick string
     newick_path = root / "tree.nwk"
+    truth_newick_path = truth_dir / "tree.nwk"
     if newick_path.is_file():
         newick_str = newick_path.read_text(encoding="utf-8").strip()
+    elif truth_newick_path.is_file():
+        newick_str = truth_newick_path.read_text(encoding="utf-8").strip()
     elif proto_lexicons.get("newick"):
         newick_str = str(proto_lexicons["newick"]).strip()
     elif trees_rows and trees_rows[0].get("Newick"):
@@ -1530,6 +1643,8 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
     family_tone_meta: dict[str, str] = {}
     for node in tree["nodes"]:
         nid = node["id"]
+        if node.get("is_leaf") and nid in true_to_blind_leaf_map:
+            node["blind_id"] = true_to_blind_leaf_map[nid]
         geo = geo_by_node.get(nid)
         if geo:
             node["geo"] = geo
@@ -1737,14 +1852,21 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
                 node_concept_badges[(recipient, cid)].add("LOAN")
             for fid in raw_forms:
                 form_badges_by_truth_id[fid].add("LOAN")
+                meta_rec: dict[str, Any] = {
+                    "loan_event_id": eid,
+                    "loan_donor_node_id": str(donor) if donor else None,
+                }
                 if loan_prov["wanderwort_chain_id"] or loan_prov["wanderwort_hop"] > 0 or loan_prov["imported_marginal_segments"] or loan_prov["phonotactic_repairs"] > 0:
-                    form_loan_meta_by_truth_id[fid] = {
-                        "wanderwort_chain_id": loan_prov["wanderwort_chain_id"],
-                        "wanderwort_hop": loan_prov["wanderwort_hop"],
-                        "phonotactic_repairs": loan_prov["phonotactic_repairs"],
-                        "repair_strategy": loan_prov["repair_strategy"],
-                        "imported_marginal_segments": loan_prov["imported_marginal_segments"],
-                    }
+                    meta_rec.update(
+                        {
+                            "wanderwort_chain_id": loan_prov["wanderwort_chain_id"],
+                            "wanderwort_hop": loan_prov["wanderwort_hop"],
+                            "phonotactic_repairs": loan_prov["phonotactic_repairs"],
+                            "repair_strategy": loan_prov["repair_strategy"],
+                            "imported_marginal_segments": loan_prov["imported_marginal_segments"],
+                        }
+                    )
+                form_loan_meta_by_truth_id[fid] = meta_rec
 
         elif kind == "semantic_shift" and core_concepts:
             subtype = str(details.get("mechanism") or details.get("shift_type") or "")
@@ -1898,7 +2020,8 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
         grouped_cldf_par: dict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
         for row in cldf_paradigms_rows:
             cid = str(row.get("Parameter_ID") or "")
-            vid = str(row.get("Language_ID") or "")
+            raw_vid = str(row.get("Language_ID") or "")
+            vid = blind_leaf_id_map.get(raw_vid, raw_vid)
             if cid not in known_concepts or not vid:
                 continue
             grouped_cldf_par[(cid, vid)].append(row)
@@ -2116,15 +2239,20 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
         cognates_by_form[str(row["Form_ID"])].append(row)
 
     # Extract CLDF leaf forms
+    loan_event_by_id: dict[str, dict[str, Any]] = {
+        str(ln["event_id"]): ln for ln in loans_list if ln.get("event_id")
+    }
     total_leaf_forms = 0
     loan_leaf_forms = 0
     for row in forms_rows:
         cid = str(row["Parameter_ID"])
         if cid not in known_concepts:
             continue
-        nid = str(row["Language_ID"])
+        blind_lid = str(row["Language_ID"])
+        nid = blind_leaf_id_map.get(blind_lid, blind_lid)
         blind_fid = str(row["ID"])
-        truth_fid = blind_to_raw_form.get(blind_fid, blind_fid)
+        fl_row = forms_loans_by_blind_fid.get(blind_fid) or {}
+        truth_fid = str(fl_row.get("Raw_Form_ID") or "").strip() or blind_to_raw_form.get(blind_fid, blind_fid)
         tokens = [tok for tok in str(row.get("Segments", "")).split() if tok]
         surface = str(row.get("Form") or "".join(t for t in tokens if not is_boundary_token(t)))
 
@@ -2133,7 +2261,7 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
         for crow in cog_rows:
             start, end = _parse_segment_slice(crow.get("Segment_Slice", ""), len(tokens))
             bcog = str(crow.get("Cognateset_ID", ""))
-            raw_ety = blind_to_raw_cog.get(bcog, bcog)
+            raw_ety = str(crow.get("Raw_Etymon_ID") or "").strip() or blind_to_raw_cog.get(bcog, bcog)
             doubt = str(crow.get("Doubt", "false")).strip().lower() == "true"
             slices.append(
                 {
@@ -2160,7 +2288,8 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
 
         badges = set(form_badges_by_truth_id.get(truth_fid, set()))
         badges |= node_concept_badges.get((nid, cid), set())
-        if str(row.get("Loan", "false")).strip().lower() == "true" or "LOAN" in primary_ety:
+        fl_is_loan = str(fl_row.get("Loan", "false")).strip().lower() == "true"
+        if str(row.get("Loan", "false")).strip().lower() == "true" or fl_is_loan or "LOAN" in primary_ety:
             badges.add("LOAN")
         if any(sl["role"] == "compound_stem" for sl in slices) or "+" in tokens:
             badges.add("COMPOUND")
@@ -2171,7 +2300,22 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
             loan_leaf_forms += 1
             concept_meta[cid]["has_loan"] = True
 
-        loan_meta = form_loan_meta_by_truth_id.get(truth_fid)
+        loan_meta = dict(form_loan_meta_by_truth_id.get(truth_fid) or {})
+        fl_loan_eid = str(fl_row.get("Loan_Event_ID") or "").strip()
+        if fl_loan_eid:
+            loan_meta.setdefault("loan_event_id", fl_loan_eid)
+            ln_ev = loan_event_by_id.get(fl_loan_eid)
+            if ln_ev:
+                if ln_ev.get("donor_node_id") and not loan_meta.get("loan_donor_node_id"):
+                    loan_meta["loan_donor_node_id"] = ln_ev["donor_node_id"]
+                ln_prov = _extract_loan_provenance(ln_ev.get("details") or {})
+                if ln_prov["wanderwort_chain_id"] or ln_prov["wanderwort_hop"] > 0 or ln_prov["imported_marginal_segments"] or ln_prov["phonotactic_repairs"] > 0:
+                    loan_meta.setdefault("wanderwort_chain_id", ln_prov["wanderwort_chain_id"])
+                    loan_meta.setdefault("wanderwort_hop", ln_prov["wanderwort_hop"])
+                    loan_meta.setdefault("phonotactic_repairs", ln_prov["phonotactic_repairs"])
+                    loan_meta.setdefault("repair_strategy", ln_prov["repair_strategy"])
+                    loan_meta.setdefault("imported_marginal_segments", ln_prov["imported_marginal_segments"])
+
         form_entry: dict[str, Any] = {
             "form_id": blind_fid,
             "truth_form_id": truth_fid,
@@ -2184,6 +2328,8 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
             "blind_cog_id": primary_bcog,
             "badges": sorted(badges),
         }
+        if blind_leaf_id_map:
+            form_entry["blind_node_id"] = blind_lid
         if loan_meta:
             form_entry.update(loan_meta)
         forms_by_concept[cid][nid].append(form_entry)
@@ -2880,15 +3026,17 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
         round(underdetermined_count / primary_rv_counted, 4) if primary_rv_counted > 0 else None
     )
 
-    return {
+    payload: dict[str, Any] = {
         "schema_version": INSPECTOR_SCHEMA_VERSION,
         "family_id": family_id,
         "preset": str(manifest.get("preset", "unknown")),
         "seed": int(manifest.get("seed", 0)),
         "blind_mode": bool(manifest.get("blind_mode", True)),
+        "is_blind_leaf_bundle": is_blind_leaf_bundle,
         "created_utc": str(manifest.get("created_utc", "")),
         "generator_version": str(manifest.get("generator_version", "")),
         "dataset_sha256": manifest.get("dataset_sha256"),
+        **({"blind_leaf_id_map": blind_leaf_id_map, "true_to_blind_leaf_map": true_to_blind_leaf_map} if blind_leaf_id_map else {}),
         "summary": {
             "num_leaves": len(leaf_nodes) or len(languages_rows),
             "num_internal_nodes": len(internal_nodes),
@@ -2936,16 +3084,34 @@ def extract_family_view_payload(bundle_dir: Path | str) -> dict[str, Any]:
         },
     }
 
+    if submissions:
+        _attach_submissions_to_family(payload, submissions)
+    return payload
 
-def extract_multi_family_payload(bundle_dirs: Sequence[Path | str]) -> dict[str, Any]:
-    """Extract and combine one or more SynthPhylo bundle directories into a multi-family payload."""
+
+def extract_multi_family_payload(
+    bundle_dirs: Sequence[Path | str],
+    *,
+    submissions: Sequence[Path | str | tuple[str, Path | str]] | None = None,
+) -> dict[str, Any]:
+    """Extract and combine one or more SynthPhylo bundle directories into a multi-family payload.
+
+    When ``submissions`` is provided, each entry may be:
+    - ``<path_to_run_dir_or_submission_json>`` (auto-matched by ``dataset_id == family_id``,
+      or 1:1 positional fallback when ``len(submissions) == len(bundle_dirs)``)
+    - ``<family_id>=<path>`` (explicit target family)
+    - ``<family_id>:<label>=<path>`` (explicit target family + custom run label)
+    - ``<label>=<path>`` (custom run label with auto-matching)
+    """
     if not bundle_dirs:
         raise ValueError("At least one bundle directory is required")
     families: list[dict[str, Any]] = []
+    orig_ids: list[str] = []
     seen_ids: set[str] = set()
     for raw_dir in bundle_dirs:
         fam = extract_family_view_payload(raw_dir)
-        fid = fam["family_id"]
+        orig_fid = fam["family_id"]
+        fid = orig_fid
         if fid in seen_ids:
             suffix = 2
             while f"{fid}_{suffix}" in seen_ids:
@@ -2954,6 +3120,103 @@ def extract_multi_family_payload(bundle_dirs: Sequence[Path | str]) -> dict[str,
             fid = fam["family_id"]
         seen_ids.add(fid)
         families.append(fam)
+        orig_ids.append(orig_fid)
+
+    if submissions:
+        fam_by_id: dict[str, int] = {f["family_id"]: idx for idx, f in enumerate(families)}
+        orig_to_indices: dict[str, list[int]] = defaultdict(list)
+        for idx, ofid in enumerate(orig_ids):
+            orig_to_indices[ofid].append(idx)
+
+        per_family_artifacts: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        unmatched: list[tuple[int, dict[str, Any]]] = []
+
+        for sub_idx, raw_spec in enumerate(submissions):
+            prefix, path = parse_submission_spec(raw_spec)
+            target_idx: int | None = None
+            custom_label: str | None = None
+
+            if prefix:
+                if ":" in prefix:
+                    cand_fam, cand_lbl = prefix.split(":", 1)
+                    if cand_fam in fam_by_id:
+                        target_idx = fam_by_id[cand_fam]
+                        custom_label = cand_lbl.strip() or None
+                    elif len(orig_to_indices.get(cand_fam, ())) == 1:
+                        target_idx = orig_to_indices[cand_fam][0]
+                        custom_label = cand_lbl.strip() or None
+                    else:
+                        custom_label = prefix
+                elif prefix in fam_by_id:
+                    target_idx = fam_by_id[prefix]
+                elif len(orig_to_indices.get(prefix, ())) == 1:
+                    target_idx = orig_to_indices[prefix][0]
+                else:
+                    custom_label = prefix
+
+            artifacts = load_submission_artifacts(path, label=custom_label)
+
+            if target_idx is None:
+                ds_id = str(artifacts.get("dataset_id") or "").strip()
+                if ds_id in fam_by_id:
+                    target_idx = fam_by_id[ds_id]
+                elif len(orig_to_indices.get(ds_id, ())) == 1:
+                    target_idx = orig_to_indices[ds_id][0]
+                elif artifacts.get("eval_benchmark_path"):
+                    bname = Path(str(artifacts["eval_benchmark_path"])).name
+                    if bname in fam_by_id:
+                        target_idx = fam_by_id[bname]
+                    elif len(orig_to_indices.get(bname, ())) == 1:
+                        target_idx = orig_to_indices[bname][0]
+
+            if target_idx is not None:
+                per_family_artifacts[target_idx].append(artifacts)
+            else:
+                unmatched.append((sub_idx, artifacts))
+
+        if unmatched:
+            # Positional 1:1 fallback when all submissions are unmatched and counts match families
+            if len(unmatched) == len(families) and not per_family_artifacts:
+                for fam_idx, (_sidx, artifacts) in enumerate(unmatched):
+                    per_family_artifacts[fam_idx].append(artifacts)
+            elif len(families) == 1:
+                for _sidx, artifacts in unmatched:
+                    per_family_artifacts[0].append(artifacts)
+            else:
+                avail = ", ".join(f["family_id"] for f in families)
+                bad = ", ".join(
+                    f"{a['label']} (dataset_id={a['dataset_id'] or '?'})"
+                    for _, a in unmatched
+                )
+                raise ValueError(
+                    f"Could not match submission(s) [{bad}] to any family [{avail}]. "
+                    "Pass explicit '<family_id>=<path>' to disambiguate."
+                )
+
+        for fam_idx, art_list in per_family_artifacts.items():
+            fam = families[fam_idx]
+            reconstructions: list[dict[str, Any]] = []
+            seen_sub_ids: set[str] = set()
+            for art in art_list:
+                base_id = str(art["label"])
+                sub_id = base_id
+                if sub_id in seen_sub_ids:
+                    suffix = 2
+                    while f"{base_id}_{suffix}" in seen_sub_ids:
+                        suffix += 1
+                    sub_id = f"{base_id}_{suffix}"
+                seen_sub_ids.add(sub_id)
+                reconstructions.append(
+                    extract_reconstruction_payload(
+                        fam,
+                        art,
+                        parse_newick_fn=parse_newick_tree,
+                        submission_id=sub_id,
+                    )
+                )
+            if reconstructions:
+                fam["reconstructions"] = reconstructions
+
     return {
         "schema_version": INSPECTOR_SCHEMA_VERSION,
         "families": families,

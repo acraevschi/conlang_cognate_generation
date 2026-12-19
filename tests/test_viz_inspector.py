@@ -2569,4 +2569,677 @@ def test_v04_paradigm_evolution_extraction_rendering_12_cells_and_hygiene(
         assert "OK_V04_VIZ_RENDER" in res.stdout
 
 
+# ---------------------------------------------------------------------------
+# 9. Blind-Leaf Bundle & Side-by-Side Comparative Reconstruction Inspector
+# ---------------------------------------------------------------------------
+
+
+def _build_blind_bundle(tmp_path: Path, *, family_id: str = "SYNTH_BLIND_TEST", seed: int = 77, num_leaves: int = 4) -> Path:
+    base = SimulationConfig.from_preset(PresetName.STANDARD.value)
+    cfg = base.model_copy(
+        update={
+            "family_id": family_id,
+            "seed": seed,
+            "tree": base.tree.model_copy(update={"num_leaves": num_leaves}),
+            "lexicon": base.lexicon.model_copy(update={"num_core_concepts": 12}),
+            "emit_workbench_payload": False,
+        }
+    )
+    bundle = simulate_family(cfg)
+    exported = export_simulation_bundle(
+        bundle,
+        tmp_path,
+        emit_workbench_payload=False,
+        export_paradigms=False,
+        export_schemas=False,
+        blind_leaf_bundle=True,
+    )
+    return exported.bundle_root
+
+
+def _make_synthetic_submission(
+    bundle_dir: Path,
+    run_dir: Path,
+    *,
+    dataset_id: str | None = None,
+    include_eval_report: bool = True,
+    include_telemetry: bool = True,
+    include_r07: bool = True,
+    unmatched_split: bool = False,
+) -> Path:
+    """Create a realistic synthetic solver submission directory aligned to a blind bundle."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    fam = extract_family_view_payload(bundle_dir)
+    ds_id = dataset_id if dataset_id is not None else fam["family_id"]
+    true_to_blind = fam.get("true_to_blind_leaf_map") or {
+        n["id"]: n["id"] for n in fam["tree"]["nodes"] if n["is_leaf"]
+    }
+    blind_to_true = {v: k for k, v in true_to_blind.items()}
+    root_id = fam["tree"]["root_id"]
+    true_nodes = {n["id"]: n for n in fam["tree"]["nodes"]}
+    true_internals = [n["id"] for n in fam["tree"]["nodes"] if not n["is_leaf"]]
+    non_root_internal = next((nid for nid in true_internals if nid != root_id), None)
+
+    def _to_blind_newick(nid: str, rename_internal: dict[str, str]) -> str:
+        node = true_nodes[nid]
+        if node["is_leaf"]:
+            return true_to_blind.get(nid, nid)
+        kids = ",".join(_to_blind_newick(cid, rename_internal) for cid in node["children"])
+        lbl = rename_internal.get(nid, nid)
+        return f"({kids}){lbl}"
+
+    rename_map: dict[str, str] = {root_id: "Root"}
+    if non_root_internal:
+        rename_map[non_root_internal] = "Proto_CladeA"
+    if unmatched_split:
+        blind_leaves = sorted(blind_to_true.keys())
+        # Deliberately build a mismatched clade + polytomy over blind leaves
+        if len(blind_leaves) >= 4:
+            inferred_newick = f"({blind_leaves[0]},({blind_leaves[1]},({blind_leaves[2]},{blind_leaves[3]})Proto_Fake)Proto_Outer)Root;"
+        else:
+            inferred_newick = f"({','.join(blind_leaves)})Root;"
+    else:
+        inferred_newick = _to_blind_newick(root_id, rename_map) + ";"
+
+    concepts = [c["id"] for c in fam["concepts"]]
+    root_protos: dict[str, list[str]] = {}
+    clade_protos: dict[str, list[str]] = {}
+    fwd_preds: dict[str, dict[str, list[str]]] = {bl: {} for bl in blind_to_true}
+    cognate_clusters: dict[str, list[str]] = {}
+
+    for idx, cid in enumerate(concepts):
+        root_flist = fam["forms"][cid].get(root_id) or []
+        true_toks = list(root_flist[0]["tokens"]) if root_flist else ["p", "a"]
+        if idx == 0:
+            # Exact match
+            root_protos[cid] = list(true_toks)
+        elif idx == 1:
+            # Near match (1 minor voicing/length change)
+            mut = list(true_toks)
+            mut[0] = "b" if mut[0] == "p" else ("p" if mut[0] == "b" else (mut[0] + "ː" if not mut[0].endswith("ː") else mut[0][:-1]))
+            root_protos[cid] = mut
+        elif idx == 2:
+            # Clear mismatch
+            root_protos[cid] = ["k", "u", "m", "o", "r", "a"]
+        # idx == 3 left unreconstructed on Root
+        elif idx > 3:
+            root_protos[cid] = list(true_toks)
+
+        if non_root_internal and not unmatched_split:
+            sub_flist = fam["forms"][cid].get(non_root_internal) or []
+            if sub_flist and idx != 3:
+                clade_protos[cid] = list(sub_flist[0]["tokens"])
+
+        cg_forms: list[str] = []
+        for bl, tl in sorted(blind_to_true.items()):
+            lf_list = fam["forms"][cid].get(tl) or []
+            if lf_list:
+                cg_forms.append(lf_list[0]["form_id"])
+                fwd_preds[bl][cid] = list(lf_list[0]["tokens"]) if idx % 3 != 2 else ["z", "i"]
+        cognate_clusters[f"cg{idx + 1}"] = cg_forms
+
+    first_blind = sorted(blind_to_true.keys())[0]
+    second_blind = sorted(blind_to_true.keys())[1]
+    first_leaf_form_id = (fam["forms"][concepts[0]].get(blind_to_true[first_blind]) or [{}])[0].get(
+        "form_id", f"F_{first_blind}_{concepts[0]}_01"
+    )
+    second_leaf_form_id = (fam["forms"][concepts[1]].get(blind_to_true[second_blind]) or [{}])[0].get(
+        "form_id", f"F_{second_blind}_{concepts[1]}_01"
+    )
+
+    sample_parent = "Root"
+    sample_child = "Proto_CladeA" if (non_root_internal and not unmatched_split) else first_blind
+    first_gt_branch = fam["tree"]["branches"][0]["id"]
+    first_gt_rule = (fam["branch_rules"].get(first_gt_branch) or [None])[0]
+
+    submission_obj: dict[str, Any] = {
+        "schema_version": "synthphylo-submission-v1",
+        "dataset_id": ds_id,
+        "inferred_newick": inferred_newick,
+        "root_ambiguity_declared": False,
+        "branch_rules": [
+            {
+                "rule_id": "r1",
+                "parent_id": sample_parent,
+                "child_id": sample_child,
+                "step_order": 0,
+                "operation": "substitute",
+                "dsl": "p > b / V _ V",
+                "target_symbols": ["p"],
+                "output_symbols": ["b"],
+                "affected_form_changes": [
+                    {
+                        "concept_id": concepts[0],
+                        "before_tokens": ["a", "p", "a"],
+                        "after_tokens": ["a", "b", "a"],
+                        "source_segment": "p",
+                        "target_segment": "b",
+                    }
+                ],
+                "referenced_class_ids": [],
+                "natural_class_members": [],
+            }
+        ],
+        "node_proto_forms": {
+            "Root": root_protos,
+            **({"Proto_CladeA": clade_protos} if clade_protos else {}),
+            **({"Proto_Fake": {concepts[0]: ["t", "a"]}} if unmatched_split else {}),
+        },
+        "node_proto_candidates": {
+            "Root": {concepts[0]: [root_protos[concepts[0]], ["p", "o"]]},
+        },
+        "forward_leaf_predictions": fwd_preds,
+        "borrowings": [
+            {
+                "form_id": first_leaf_form_id,
+                "status": "borrowed",
+                "donor": second_blind,
+                "after_rule": "r1",
+                "before_rule": None,
+                "stratum_label": None,
+            },
+            {
+                "form_id": second_leaf_form_id,
+                "status": "suspect",
+                "donor": "EXT_SUBSTRATE",
+                "after_rule": None,
+                "before_rule": None,
+                "stratum_label": None,
+            },
+        ],
+        "cognate_clusters": cognate_clusters,
+        "span_cognate_clusters": {},
+        "morpheme_boundaries": {first_leaf_form_id: [2]},
+        "semantic_shifts": [
+            {
+                "source_concept_id": concepts[0],
+                "target_concept_id": concepts[1],
+                "linked_form_ids": [first_leaf_form_id, second_leaf_form_id],
+                "root_concept_candidates": [concepts[0], concepts[1]],
+                "preferred_root_concept_id": concepts[0],
+            }
+        ],
+        "orthography_emendations": [],
+        "promoted_proto_revisions": [],
+        "include_paradigms": False,
+    }
+    (run_dir / "synthphylo_submission.json").write_text(
+        json.dumps(submission_obj, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    if include_telemetry:
+        (run_dir / "run_summary.json").write_text(
+            json.dumps(
+                {
+                    "mode": "blind-workspace",
+                    "run_id": f"run-test-{run_dir.name}",
+                    "dataset_id": ds_id,
+                    "final_rev": 19,
+                    "turn_count": 42,
+                    "tool_call_count": 77,
+                    "finalized": True,
+                    "compaction": {
+                        "soft_compaction_count": 1,
+                        "prespill_compaction_count": 2,
+                        "emergency_compaction_count": 0,
+                        "voluntary_compaction_count": 0,
+                        "deterministic_emergency_trim_count": 0,
+                        "tokens_reclaimed_total": 123456,
+                    },
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    if include_r07:
+        (run_dir / "substance_v2_audit.json").write_text(
+            json.dumps(
+                {
+                    "evaluator_version": "r07-critic-v2",
+                    "dataset_id": ds_id,
+                    "rev": 19,
+                    "checks_executed": ["forward_cascade_residual_mismatch", "chronology_ordering_inconsistency"],
+                    "findings": [
+                        {
+                            "check_kind": "forward_cascade_residual_mismatch",
+                            "severity": "advisory",
+                            "edge_key": f"{sample_parent}->{sample_child}",
+                            "subject_id": f"{sample_parent}->{sample_child}",
+                            "summary": f"Branch {sample_parent}->{sample_child} shows residual mismatch (2/10; exact_match_rate=0.800).",
+                            "evidence": {
+                                "evaluated_concept_count": 10,
+                                "residual_count": 2,
+                                "exact_match_rate": 0.8,
+                            },
+                            "remediation": "Inspect branch rules.",
+                        }
+                    ],
+                    "blocking_count": 0,
+                    "advisory_count": 1,
+                    "counts_by_check": {"forward_cascade_residual_mismatch": 1},
+                    "passed": True,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    if include_eval_report:
+        matched_map = dict(blind_to_true)
+        matched_map["Root"] = root_id
+        if non_root_internal and not unmatched_split:
+            matched_map["Proto_CladeA"] = non_root_internal
+        item_scores: dict[str, Any] = {}
+        for idx, cid in enumerate(concepts):
+            item_scores[f"{root_id}:{cid}"] = {
+                "concept_id": cid,
+                "true_node_id": root_id,
+                "exact": idx == 0 or idx > 3,
+                "suprasegmental_stripped_exact": idx == 0 or idx > 3,
+                "feature_ned": 0.0 if (idx == 0 or idx > 3) else (0.04 if idx == 1 else (0.45 if idx == 2 else 1.0)),
+                "token_ned": 0.0 if (idx == 0 or idx > 3) else (0.33 if idx == 1 else (0.8 if idx == 2 else 1.0)),
+                "target_validity": "validated_target" if idx % 2 == 0 else "underdetermined",
+            }
+        matched_rules_list = []
+        if first_gt_rule:
+            matched_rules_list.append(
+                {
+                    "inferred_branch": f"{sample_parent}->{sample_child}",
+                    "inferred_order": 0,
+                    "inferred_rule_id": "r1",
+                    "true_branch": first_gt_branch,
+                    "true_rule_id": first_gt_rule["rule_id"],
+                    "true_order": first_gt_rule["step_order"],
+                    "true_operation": "substitute",
+                    "similarity": 0.92,
+                    "natural_class_f1": 0.5,
+                }
+            )
+        eval_obj = {
+            "benchmark": str(bundle_dir),
+            "report": {
+                "schema_version": "synthphylo-eval-v2",
+                "dataset_id": ds_id,
+                "family_id": fam["family_id"],
+                "regime": "blind_observed__subtree_only",
+                "view": "raw_tokens",
+                "phylogeny": {
+                    "matched_node_map": matched_map,
+                    "compressed_branch_paths": {f"{sample_parent}->{sample_child}": [first_gt_branch]},
+                    "unrooted_splits": {"f1": 1.0 if not unmatched_split else 0.5, "precision": 1.0, "recall": 1.0, "true_positives": 1, "false_positives": 0, "false_negatives": 0},
+                    "rooted_splits": {"f1": 1.0 if not unmatched_split else 0.33, "precision": 1.0, "recall": 1.0, "true_positives": 1, "false_positives": 0, "false_negatives": 0},
+                    "quartets": {"f1": 1.0, "precision": 1.0, "recall": 1.0, "true_positives": 1, "false_positives": 0, "false_negatives": 0},
+                    "generalized_rf_cid": 0.0 if not unmatched_split else 0.4,
+                    "generalized_rf_similarity": 1.0 if not unmatched_split else 0.6,
+                    "classic_normalized_rf": 0.0 if not unmatched_split else 0.5,
+                    "root_exact": not unmatched_split,
+                    "root_distance_edges": 0 if not unmatched_split else 1,
+                    "matched_internal_node_count": 2 if not unmatched_split else 1,
+                    "total_true_internal_node_count": len(true_internals),
+                    "clade_matched_node_coverage": 1.0 if not unmatched_split else 0.5,
+                },
+                "proto_reconstruction": {
+                    "overall": {
+                        "count": len(concepts),
+                        "evaluated_count": len(concepts) - 1,
+                        "raw_exact_rate": 0.75,
+                        "raw_mean_feature_ned": 0.12,
+                        "raw_mean_token_ned": 0.21,
+                        "raw_relabel_invariant_corpus_bcubed_f1": 0.84,
+                    },
+                    "root_only": {
+                        "count": len(concepts),
+                        "evaluated_count": len(concepts) - 1,
+                        "raw_exact_rate": 0.75,
+                        "raw_mean_feature_ned": 0.12,
+                        "raw_mean_token_ned": 0.21,
+                        "raw_relabel_invariant_corpus_bcubed_f1": 0.84,
+                    },
+                    "by_target_validity": {
+                        "validated_target": {
+                            "count": 6,
+                            "evaluated_count": 6,
+                            "raw_exact_rate": 0.8333,
+                            "raw_mean_feature_ned": 0.06,
+                            "raw_mean_token_ned": 0.11,
+                            "raw_relabel_invariant_corpus_bcubed_f1": 0.91,
+                        },
+                        "underdetermined": {
+                            "count": 6,
+                            "evaluated_count": 5,
+                            "raw_exact_rate": 0.6667,
+                            "raw_mean_feature_ned": 0.18,
+                            "raw_mean_token_ned": 0.31,
+                            "raw_relabel_invariant_corpus_bcubed_f1": 0.77,
+                        },
+                    },
+                    "by_node": {},
+                    "item_scores": item_scores,
+                },
+                "rules_chronology": {
+                    "rule_extension_overall": {"f1": 0.25, "true_positives": 1, "false_positives": 0, "false_negatives": 6},
+                    "forward_leaf_exact_rate": 0.71,
+                    "forward_leaf_feature_ned": 0.08,
+                    "forward_leaf_token_ned": 0.15,
+                    "relative_order_kendall_tau_b": 1.0,
+                    "relative_order_precedence_accuracy": 1.0,
+                    "natural_class_generalization_f1": 0.5,
+                    "matched_rules": matched_rules_list,
+                },
+                "cognacy_morphology_orthography": {
+                    "form_cognacy_bcubed": {"f1": 0.91, "precision": 0.93, "recall": 0.89},
+                    "span_cognacy_bcubed": {"f1": 0.86, "precision": 0.88, "recall": 0.84},
+                    "morpheme_boundary_overall": {"f1": 0.8, "precision": 1.0, "recall": 0.67},
+                    "morpheme_boundary_explicit": {"f1": 1.0, "precision": 1.0, "recall": 1.0},
+                    "morpheme_boundary_fused": {"f1": 0.0, "precision": 1.0, "recall": 0.0},
+                    "cross_concept_shift": {"f1": 0.5, "true_positives": 1, "false_positives": 0, "false_negatives": 2},
+                    "root_concept_candidate_recall": 1.0,
+                    "orthography_false_emendation_rate": 0.0,
+                    "typo_recovery": {"f1": 0.0},
+                },
+                "borrowing": {
+                    "loan_detection": {"f1": 0.0, "precision": 0.0, "recall": 0.0, "true_positives": 0, "false_positives": 1, "false_negatives": 2},
+                    "stratum_recall": {"early_cryptic": 0.0},
+                },
+            },
+        }
+        (run_dir / "eval_report.json").write_text(json.dumps(eval_obj, indent=2), encoding="utf-8")
+
+    return run_dir
+
+
+def test_blind_leaf_bundle_extraction_and_all_tabs(tmp_path: Path) -> None:
+    """extract_family_view_payload auto-detects --blind-leaf-bundle and maps shuffled leaf IDs faithfully."""
+    bdir = _build_blind_bundle(tmp_path, family_id="SYNTH_BLIND_A", seed=71, num_leaves=4)
+    assert (bdir / "solver_input" / "cldf" / "forms.csv").is_file()
+    assert (bdir / "truth" / "cldf_truth" / "cognates.csv").is_file()
+    assert not (bdir / "cldf").exists()
+
+    payload = extract_family_view_payload(bdir)
+    assert payload["family_id"] == "SYNTH_BLIND_A"
+    assert payload["is_blind_leaf_bundle"] is True
+    assert payload["summary"]["num_leaves"] == 4
+    assert payload["summary"]["num_concepts"] == 12
+    assert payload["summary"]["num_forms"] >= 48
+    assert payload["summary"]["validated_target_rate"] is not None
+    assert len(payload["phoneme_classes"]) > 0
+    assert len(payload["blind_leaf_id_map"]) == 4
+    assert len(payload["true_to_blind_leaf_map"]) == 4
+
+    # Leaf forms attach to TRUE tree leaf IDs and preserve blind_node_id
+    leaf_nodes = [n for n in payload["tree"]["nodes"] if n["is_leaf"]]
+    assert all(n.get("blind_id") in payload["blind_leaf_id_map"] for n in leaf_nodes)
+    c0_forms = payload["forms"][payload["concepts"][0]["id"]]
+    for ln in leaf_nodes:
+        assert ln["id"] in c0_forms
+        assert c0_forms[ln["id"]][0]["blind_node_id"] == ln["blind_id"]
+        assert c0_forms[ln["id"]][0]["etymon_id"]
+
+    # Without submissions, no reconstructions field is attached and HTML renders cleanly
+    assert "reconstructions" not in payload
+    html_text = render_family_inspector_html(payload, antigravity_ui=True)
+    _assert_antigravity_token_hygiene(html_text)
+    assert _extract_embedded_html_payload(html_text)["families"][0]["is_blind_leaf_bundle"] is True
+
+
+def test_reconstruction_submission_with_and_without_eval_report(tmp_path: Path) -> None:
+    """Verify submission extraction works both WITH eval_report.json and WITHOUT it (pure-Python clade/NED fallback)."""
+    bdir = _build_blind_bundle(tmp_path, family_id="SYNTH_BLIND_B", seed=73, num_leaves=4)
+    run_full = _make_synthetic_submission(
+        bdir,
+        tmp_path / "run_full",
+        include_eval_report=True,
+        include_telemetry=True,
+        include_r07=True,
+        unmatched_split=False,
+    )
+    run_bare = _make_synthetic_submission(
+        bdir,
+        tmp_path / "run_bare",
+        include_eval_report=False,
+        include_telemetry=False,
+        include_r07=False,
+        unmatched_split=True,
+    )
+
+    # Full run with eval_report + telemetry + R07
+    fam_full = extract_family_view_payload(bdir, submissions=[run_full])
+    assert len(fam_full["reconstructions"]) == 1
+    rec_f = fam_full["reconstructions"][0]
+    assert rec_f["has_eval_report"] is True
+    assert rec_f["has_run_summary"] is True
+    assert rec_f["has_substance_audit"] is True
+    assert rec_f["telemetry"]["turn_count"] == 42
+    assert rec_f["telemetry"]["tool_call_count"] == 77
+    assert rec_f["telemetry"]["compactions_total"] == 3
+    assert rec_f["scorecard"]["phylogeny"]["root_exact"] is True
+    assert rec_f["scorecard"]["proto"]["validated_target"]["raw_exact_rate"] == pytest.approx(0.8333)
+    assert rec_f["scorecard"]["substance_audit"]["advisory_count"] == 1
+    assert len(rec_f["borrowings_comparison"]) == 2
+    assert len(rec_f["semantic_shifts_comparison"]["model_shifts"]) == 1
+
+    # Concept statuses cover exact, near, mismatch, and unreconstructed
+    cids = [c["id"] for c in fam_full["concepts"]]
+    root_id = fam_full["tree"]["root_id"]
+    assert rec_f["concepts"][cids[0]]["node_comparisons"][root_id]["status"] == "exact"
+    assert rec_f["concepts"][cids[1]]["node_comparisons"][root_id]["status"] == "near"
+    assert rec_f["concepts"][cids[2]]["node_comparisons"][root_id]["status"] == "mismatch"
+    assert rec_f["concepts"][cids[3]]["node_comparisons"][root_id]["status"] == "unreconstructed"
+
+    # Bare submission JSON file directly (NO eval_report.json, NO run_summary.json, NO R07 audit)
+    fam_bare = extract_family_view_payload(bdir, submissions=[run_bare / "synthphylo_submission.json"])
+    rec_b = fam_bare["reconstructions"][0]
+    assert rec_b["has_eval_report"] is False
+    assert rec_b["has_run_summary"] is False
+    assert rec_b["has_substance_audit"] is False
+    assert rec_b["matched_node_map"]["Root"] == root_id
+    # Unmatched model clades appear in internal_nodes_order as model_only, missing true clades as gt_only
+    kinds = {n["kind"] for n in rec_b["internal_nodes_order"]}
+    assert "matched" in kinds
+    assert "model_only" in kinds
+    assert rec_b["concepts"][cids[0]]["node_comparisons"][root_id]["status"] == "exact"
+    assert rec_b["concepts"][cids[2]]["node_comparisons"][root_id]["status"] == "mismatch"
+    assert rec_b["concepts"][cids[3]]["node_comparisons"][root_id]["status"] == "unreconstructed"
+    assert rec_b["scorecard"]["proto"]["overall"]["raw_exact_rate"] is not None
+
+
+def test_multi_family_multi_run_submissions_and_cli_inspect(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify repeatable --submission auto-matching, multi-run per family, explicit FAMILY=PATH, and CLI output."""
+    b1 = _build_blind_bundle(tmp_path / "b1", family_id="SYNTH_M1", seed=81, num_leaves=3)
+    b2 = _build_blind_bundle(tmp_path / "b2", family_id="SYNTH_M2", seed=82, num_leaves=4)
+
+    r1_a = _make_synthetic_submission(b1, tmp_path / "r1_a", include_eval_report=True)
+    r1_b = _make_synthetic_submission(b1, tmp_path / "r1_b", include_eval_report=False)
+    r2_a = _make_synthetic_submission(b2, tmp_path / "r2_a", dataset_id="CUSTOM_OTHER_ID", include_eval_report=True)
+
+    out_html = tmp_path / "multi_recon.html"
+    out_json = tmp_path / "multi_recon.json"
+
+    rc = cli_main(
+        [
+            "inspect",
+            str(b1),
+            str(b2),
+            "--submission",
+            str(r1_a),
+            "--submission",
+            f"alt_run={r1_b}",
+            "--submission",
+            f"SYNTH_M2={r2_a}",
+            "--output",
+            str(out_html),
+            "--export-json",
+            str(out_json),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["num_families"] == 2
+    assert cli_out["submissions_attached"] == 3
+
+    exported = json.loads(out_json.read_text(encoding="utf-8"))
+    f1, f2 = exported["families"]
+    assert f1["family_id"] == "SYNTH_M1"
+    assert [r["label"] for r in f1["reconstructions"]] == ["r1_a", "alt_run"]
+    assert f2["family_id"] == "SYNTH_M2"
+    assert [r["label"] for r in f2["reconstructions"]] == ["r2_a"]
+
+    html_text = out_html.read_text(encoding="utf-8")
+    _assert_antigravity_token_hygiene(html_text)
+    assert "renderReconstructionTab" in html_text
+
+    # Positional 1:1 fallback when dataset_ids don't match family_ids
+    r1_pos = _make_synthetic_submission(b1, tmp_path / "r1_pos", dataset_id="UNMATCHED_1", include_eval_report=False)
+    r2_pos = _make_synthetic_submission(b2, tmp_path / "r2_pos", dataset_id="UNMATCHED_2", include_eval_report=False)
+    pos_payload = extract_multi_family_payload([b1, b2], submissions=[r1_pos, r2_pos])
+    assert len(pos_payload["families"][0]["reconstructions"]) == 1
+    assert len(pos_payload["families"][1]["reconstructions"]) == 1
+
+    # Unmatchable single submission across 2 families raises ValueError (exit code 2)
+    bad_rc = cli_main(
+        [
+            "inspect",
+            str(b1),
+            str(b2),
+            "--submission",
+            str(r1_pos),
+            "--output",
+            str(tmp_path / "bad_sub.html"),
+        ]
+    )
+    assert bad_rc == 2
+
+
+def test_reconstruction_tab_jsc_rendering_multi_run_and_xss_hygiene(tmp_path: Path) -> None:
+    """Headless JavaScriptCore verification of Tab 5 (multi-run pills, filters, trees, XSS escaping)."""
+    from conlang_cognate_generation.viz.html_renderer import _APP_SCRIPT_JS
+
+    bdir = _build_blind_bundle(tmp_path, family_id="SYNTH_JSC_RECON", seed=91, num_leaves=4)
+    r_ok = _make_synthetic_submission(bdir, tmp_path / "run_ok", include_eval_report=True, unmatched_split=False)
+    r_alt = _make_synthetic_submission(bdir, tmp_path / "run_alt", include_eval_report=True, unmatched_split=True)
+
+    payload = extract_multi_family_payload([bdir], submissions=[r_ok, r_alt])
+    standalone_html = render_family_inspector_html(payload, antigravity_ui=False)
+    ag_html = render_family_inspector_html(payload, antigravity_ui=True)
+    _assert_antigravity_token_hygiene(standalone_html)
+    _assert_antigravity_token_hygiene(ag_html)
+
+    # Inject XSS payload into submission fields
+    xss_payload = json.loads(json.dumps(payload))
+    xss_str = "<script>alert('xss_recon')</script>"
+    rec0 = xss_payload["families"][0]["reconstructions"][0]
+    rec0["label"] = xss_str
+    rec0["telemetry"]["run_id"] = xss_str
+    for rlist in rec0["branch_rules"].values():
+        for r in rlist:
+            r["dsl"] = xss_str
+    if rec0["scorecard"]["substance_audit"] and rec0["scorecard"]["substance_audit"]["findings"]:
+        rec0["scorecard"]["substance_audit"]["findings"][0]["summary"] = xss_str
+
+    jsc = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+    if jsc.is_file():
+        app_p = tmp_path / "app_recon.js"
+        pay_p = tmp_path / "pay_recon.json"
+        xss_p = tmp_path / "xss_recon.json"
+        app_p.write_text(_APP_SCRIPT_JS, encoding="utf-8")
+        pay_p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        xss_p.write_text(json.dumps(xss_payload, ensure_ascii=False), encoding="utf-8")
+
+        harness = r"""
+        const appSrc = read(APP_JS_PATH);
+        const pay = JSON.parse(read(PAY_PATH));
+        const xssPay = JSON.parse(read(XSS_PATH));
+        new Function(appSrc);
+
+        globalThis.window = globalThis;
+        globalThis.addEventListener = function() {};
+        globalThis.getComputedStyle = function() { return { getPropertyValue() { return '#3b82f6'; } }; };
+        globalThis.document = {
+          title: 'Recon JSC Audit',
+          readyState: 'complete',
+          documentElement: { style: { setProperty() {} }, getAttribute() { return 'dark'; } },
+          getElementById() { return null; },
+          querySelectorAll() { return []; },
+          addEventListener() {},
+        };
+        eval(appSrc.replace(
+          "  boot();",
+          "  globalThis.__SP_RECON__ = { state, initFamilyDefaults, initReconDefaultsForRun, renderReconstructionTab };"
+        ));
+        const app = globalThis.__SP_RECON__;
+        const fam = pay.families[0];
+        app.state.families = [fam];
+        app.initFamilyDefaults(fam);
+
+        // Run 0 (matched tree) + Run selector pills
+        const html0 = app.renderReconstructionTab(fam);
+        for (const m of [
+          'data-recon-run-idx="0"',
+          'data-recon-run-idx="1"',
+          'Leaf Mapping:',
+          '1. Phylogeny',
+          '2. Proto-Forms',
+          '3. Rules &amp; Chronology',
+          '4. Cognacy &amp; Morph.',
+          '5. Loans &amp; Shifts',
+          '6. R07 Substance Audit',
+          'Ground-Truth Phylogeny',
+          'Model-Reconstructed Cladogram',
+          'Node-by-Node Proto-Form Comparison',
+          'Cross-Concept Semantic Shifts Comparison',
+          'Near Match (NED ≤ 0.10)',
+        ]) {
+          if (!html0.includes(m)) throw new Error('Missing Tab 5 marker: ' + m);
+        }
+        if (html0.includes('NaN') || html0.includes('undefined')) {
+          throw new Error('Tab 5 run 0 output contains NaN or undefined');
+        }
+
+        // Switch to Run 1 (unmatched split + polytomy)
+        app.state.reconRunIdx = 1;
+        app.initReconDefaultsForRun(fam, fam.reconstructions[1]);
+        const html1 = app.renderReconstructionTab(fam);
+        if (!html1.includes('Unmatched split')) throw new Error('Missing Unmatched split label on Run 1');
+        if (html1.includes('NaN') || html1.includes('undefined')) {
+          throw new Error('Tab 5 run 1 output contains NaN or undefined');
+        }
+
+        // Exercise all filters
+        for (const fid of ['all', 'exact', 'near', 'mismatch', 'unreconstructed', 'validated', 'loans', 'shifts']) {
+          app.state.reconConceptFilter = fid;
+          const out = app.renderReconstructionTab(fam);
+          if (out.includes('NaN') || out.includes('undefined')) throw new Error('Filter ' + fid + ' produced NaN/undefined');
+        }
+
+        // XSS escaping check
+        const xFam = xssPay.families[0];
+        app.state.families = [xFam];
+        app.initFamilyDefaults(xFam);
+        const xHtml = app.renderReconstructionTab(xFam);
+        if (xHtml.includes("<script>alert('xss_recon')</script>")) {
+          throw new Error('Unescaped XSS payload in Tab 5!');
+        }
+        if (!xHtml.includes('&lt;script&gt;alert(&#39;xss_recon&#39;)&lt;/script&gt;')) {
+          throw new Error('Expected escaped XSS string missing in Tab 5!');
+        }
+        print('OK_RECON_JSC_XSS');
+        """
+        script = (
+            f"const APP_JS_PATH = {str(app_p)!r};\n"
+            f"const PAY_PATH = {str(pay_p)!r};\n"
+            f"const XSS_PATH = {str(xss_p)!r};\n"
+            + harness
+        )
+        res = subprocess.run([str(jsc), "-e", script], capture_output=True, text=True)
+        assert res.returncode == 0, f"JSC Recon audit failed:\nstdout={res.stdout}\nstderr={res.stderr}"
+        assert "OK_RECON_JSC_XSS" in res.stdout
+
+
+
 

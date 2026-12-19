@@ -452,7 +452,10 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         render_family_inspector_html,
     )
 
-    payload = extract_multi_family_payload(args.bundle_dirs)
+    payload = extract_multi_family_payload(
+        args.bundle_dirs,
+        submissions=args.submission or None,
+    )
     html_str = render_family_inspector_html(
         payload,
         title=args.title,
@@ -474,10 +477,12 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         exported_json = str(json_path)
 
     family_ids = [f["family_id"] for f in payload["families"]]
+    submissions_attached = sum(len(f.get("reconstructions") or ()) for f in payload["families"])
     summary = {
         "command": "inspect",
         "families": family_ids,
         "num_families": len(family_ids),
+        "submissions_attached": submissions_attached,
         "output_html": str(out_path),
         "html_bytes": out_path.stat().st_size,
         "export_json": exported_json,
@@ -486,8 +491,9 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(summary, indent=2, sort_keys=True))
     else:
+        sub_note = f", {submissions_attached} reconstruction(s)" if submissions_attached else ""
         print(
-            f"Wrote interactive inspector ({len(family_ids)} families: {', '.join(family_ids)}) "
+            f"Wrote interactive inspector ({len(family_ids)} families: {', '.join(family_ids)}{sub_note}) "
             f"-> {out_path} ({out_path.stat().st_size:,} bytes)"
         )
     return 0
@@ -842,6 +848,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         required=True,
         help="Output HTML file path for the interactive language family inspector.",
+    )
+    p_insp.add_argument(
+        "--submission",
+        action="append",
+        default=[],
+        metavar="[FAMILY_OR_LABEL=]PATH",
+        help=(
+            "Optional solver run directory or synthphylo_submission.json path to attach "
+            "for side-by-side comparative reconstruction inspection (repeatable; auto-matched "
+            "by dataset_id == family_id, positional 1:1 fallback, or FAMILY_ID=PATH / LABEL=PATH)."
+        ),
     )
     p_insp.add_argument(
         "--export-json",

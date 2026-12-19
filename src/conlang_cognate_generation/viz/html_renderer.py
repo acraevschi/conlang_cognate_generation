@@ -20,6 +20,7 @@ from conlang_cognate_generation.viz.bundle_extractor import (
     INSPECTOR_SCHEMA_VERSION,
     extract_multi_family_payload,
 )
+from conlang_cognate_generation.viz.reconstruction_renderer import _RECON_TAB_JS
 
 TAILWIND_SCRIPT_URL = "https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"
 _INLINE_JSON_THRESHOLD_BYTES = 450_000
@@ -364,6 +365,14 @@ _APP_SCRIPT_JS = r"""
     oracleView: 'raw_tokens',
     oracleSubset: 'all_concepts',
     oracleSelectedKey: null,
+    // Tab 5 (Reconstruction)
+    reconRunIdx: 0,
+    reconSubView: 'all',
+    reconSelectedGtBranch: null,
+    reconSelectedModelBranch: null,
+    reconConceptSearch: '',
+    reconConceptFilter: 'all',
+    reconSelectedConceptId: null,
     // Mobile & responsive state
     mobileHeaderOpen: false,
     mobilePhyloView: 'both',
@@ -772,6 +781,21 @@ _APP_SCRIPT_JS = r"""
       return r && r.rv && r.rv[rvKey] && r.rv[rvKey].v === 'underdetermined';
     });
     if (underKey) state.oracleSelectedKey = underKey;
+
+    // Tab 5 defaults
+    const recons = Array.isArray(fam.reconstructions) ? fam.reconstructions : [];
+    state.reconRunIdx = 0;
+    state.reconSubView = 'all';
+    state.reconConceptSearch = '';
+    state.reconConceptFilter = 'all';
+    state.reconSelectedConceptId = concepts.length ? concepts[0].id : null;
+    state.reconSelectedGtBranch = null;
+    state.reconSelectedModelBranch = null;
+    if (recons.length) {
+      initReconDefaultsForRun(fam, recons[0]);
+    } else if (state.tab === 'recon') {
+      state.tab = 'phylo';
+    }
   }
 
   async function decodeInitialPayload() {
@@ -1115,11 +1139,16 @@ _APP_SCRIPT_JS = r"""
       const cls = active
         ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]'
         : 'bg-[var(--card)] text-[var(--foreground)] border-[var(--border)] hover:bg-[var(--accent)]';
+      const nRuns = Array.isArray(f.reconstructions) ? f.reconstructions.length : 0;
+      const runBadge = nRuns > 0
+        ? '<span class="ml-1.5 px-1.5 py-0.5 rounded text-[10px] font-mono ' + (active ? 'bg-black/20' : 'bg-[var(--secondary)] text-[var(--primary)]') + '">' + esc(nRuns) + (nRuns === 1 ? ' run' : ' runs') + '</span>'
+        : '';
       return (
         '<button type="button" data-fam-idx="' + idx + '" ' +
         'class="shrink-0 px-3 py-1.5 rounded-md border text-xs font-medium transition-colors ' + cls + '">' +
         '<span class="font-mono">' + esc(f.family_id) + '</span>' +
         '<span class="ml-1.5 opacity-85">' + esc(humanPreset(f.preset)) + '</span>' +
+        runBadge +
         '</button>'
       );
     }).join('');
@@ -1168,6 +1197,15 @@ _APP_SCRIPT_JS = r"""
       { id: 'paradigm', label: '3. Inflectional Paradigms' },
       { id: 'oracle', label: '4. Reconstructibility Oracle' }
     ];
+    const hasRecons = Array.isArray(fam.reconstructions) && fam.reconstructions.length > 0;
+    if (hasRecons) {
+      tabs.push({
+        id: 'recon',
+        label: '5. Reconstruction' + (fam.reconstructions.length > 1 ? (' (' + fam.reconstructions.length + ' runs)') : '')
+      });
+    } else if (state.tab === 'recon') {
+      state.tab = 'phylo';
+    }
 
     const tabHtml = tabs.map(t => {
       const active = state.tab === t.id;
@@ -2176,6 +2214,9 @@ _APP_SCRIPT_JS = r"""
       : 'No geography data';
 
     const nodeMetaPills = [];
+    if (selNode && selNode.blind_id) {
+      nodeMetaPills.push(pillHtml('Blind ' + selNode.blind_id + ' → True ' + selNode.id, 'var(--primary)', 'Shuffled blind solver taxon ID mapped to ground-truth leaf'));
+    }
     if (selNode && selNode.geo && selNode.geo.prestige_score !== null && selNode.geo.prestige_score !== undefined) {
       nodeMetaPills.push(pillHtml('Prestige: ' + formatSignedPrestige(selNode.geo.prestige_score), 'var(--chart-3)', 'Asymmetric sociolinguistic prestige score'));
     }
@@ -3509,6 +3550,7 @@ _APP_SCRIPT_JS = r"""
     }
   }
 
+  __RECON_TAB_PLACEHOLDER__
   function renderContent() {
     const fam = curFam();
     const content = document.getElementById('sp-content');
@@ -3528,6 +3570,9 @@ _APP_SCRIPT_JS = r"""
     } else if (state.tab === 'oracle') {
       content.innerHTML = renderOracleTab(fam);
       wireOracleEvents();
+    } else if (state.tab === 'recon') {
+      content.innerHTML = renderReconstructionTab(fam);
+      wireReconstructionEvents(fam);
     }
   }
 
@@ -3560,7 +3605,7 @@ _APP_SCRIPT_JS = r"""
     boot();
   }
 })();
-"""
+""".replace("  __RECON_TAB_PLACEHOLDER__", _RECON_TAB_JS)
 
 
 def render_family_inspector_html(
@@ -3635,9 +3680,10 @@ def write_family_inspector(
     antigravity_ui: bool = False,
     export_json_path: Path | str | None = None,
     walkthrough_href: str | None = None,
+    submissions: Sequence[Path | str | tuple[str, Path | str]] | None = None,
 ) -> Path:
     """Extract one or more bundles and write the interactive HTML explorer (and optional JSON)."""
-    payload = extract_multi_family_payload(bundle_dirs)
+    payload = extract_multi_family_payload(bundle_dirs, submissions=submissions)
     html_str = render_family_inspector_html(
         payload,
         title=title,
