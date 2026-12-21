@@ -72,10 +72,11 @@ _SHELL_CSS = r"""
     display: inline-flex;
     align-items: center;
     gap: 0.25rem;
-    padding: 0.2rem;
-    border-radius: 0.625rem;
+    padding: 0.22rem;
+    border-radius: 0.65rem;
     background: var(--content);
     border: 1px solid var(--border);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
     max-width: 100%;
     overflow-x: auto;
     scrollbar-width: none;
@@ -88,33 +89,82 @@ _SHELL_CSS = r"""
     display: inline-flex;
     align-items: center;
     gap: 0.375rem;
-    padding: 0.375rem 0.75rem;
+    padding: 0.4rem 0.8rem;
     border-radius: 0.45rem;
     font-size: 0.78rem;
     font-weight: 600;
     line-height: 1.2;
     white-space: nowrap;
-    color: var(--muted-foreground);
+    color: var(--foreground);
     background: transparent;
     border: 1px solid transparent;
     cursor: pointer;
     touch-action: manipulation;
-    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  .wt-part-tab[aria-selected="false"] {
+    opacity: 0.82;
   }
   .wt-part-tab:hover {
+    opacity: 1;
     color: var(--foreground);
     background: var(--accent);
+    border-color: color-mix(in srgb, var(--primary) 35%, var(--border));
   }
   .wt-part-tab[aria-selected="true"] {
+    opacity: 1;
     color: var(--primary-foreground);
     background: var(--primary);
     border-color: var(--primary);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
   }
   .wt-part-tab:focus-visible,
   .wt-chapter-pill:focus-visible,
-  .wt-action-btn:focus-visible {
+  .wt-action-btn:focus-visible,
+  .wt-primary-nav-btn:focus-visible,
+  .wt-zoom-pill:focus-visible {
     outline: 2px solid var(--primary);
     outline-offset: 2px;
+  }
+
+  .wt-primary-nav-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    padding: 0.42rem 0.85rem;
+    border-radius: 0.55rem;
+    font-size: 0.78rem;
+    font-weight: 700;
+    line-height: 1.2;
+    white-space: nowrap;
+    color: var(--primary);
+    background: color-mix(in srgb, var(--primary) 13%, var(--card));
+    border: 1.5px solid var(--primary);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    cursor: pointer;
+    touch-action: manipulation;
+    text-decoration: none;
+    transition: background-color 0.15s ease, color 0.15s ease, transform 0.12s ease, box-shadow 0.15s ease;
+  }
+  .wt-primary-nav-btn:hover {
+    background: var(--primary);
+    color: var(--primary-foreground);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .wt-primary-nav-btn:hover,
+    .wt-chapter-pill:hover,
+    .wt-action-btn:hover {
+      transform: translateY(-1px);
+    }
+  }
+
+  .wt-nav-divider {
+    width: 1px;
+    height: 1.35rem;
+    background: var(--border);
+    margin: 0 0.15rem;
   }
 
   .wt-chapter-strip {
@@ -127,10 +177,21 @@ _SHELL_CSS = r"""
     -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
     padding-top: 0.25rem;
-    padding-bottom: 0.375rem;
+    padding-bottom: 0.4rem;
   }
   .wt-chapter-strip::-webkit-scrollbar {
     display: none;
+  }
+
+  .wt-chapter-label {
+    flex: none;
+    font-size: 0.7rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted-foreground);
+    margin-right: 0.15rem;
+    user-select: none;
   }
 
   .wt-chapter-pill {
@@ -138,28 +199,29 @@ _SHELL_CSS = r"""
     align-items: center;
     gap: 0.35rem;
     flex: none;
-    padding: 0.25rem 0.625rem;
+    padding: 0.28rem 0.68rem;
     border-radius: 9999px;
     font-size: 0.75rem;
     line-height: 1.25;
-    font-weight: 500;
+    font-weight: 600;
     white-space: nowrap;
-    color: var(--muted-foreground);
+    color: var(--foreground);
     background: var(--card);
-    border: 1px solid var(--card-border);
+    border: 1px solid var(--border);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
     cursor: pointer;
     touch-action: manipulation;
-    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
   }
   .wt-chapter-pill:hover {
-    color: var(--foreground);
-    border-color: var(--border);
+    color: var(--primary);
+    border-color: var(--primary);
     background: var(--accent);
   }
   .wt-chapter-pill[aria-current="location"] {
-    color: var(--foreground);
+    color: var(--primary);
     font-weight: 700;
-    background: var(--accent);
+    background: color-mix(in srgb, var(--primary) 13%, var(--card));
     border-color: var(--primary);
     box-shadow: inset 0 0 0 1px var(--primary);
   }
@@ -169,7 +231,7 @@ _SHELL_CSS = r"""
     align-items: center;
     justify-content: center;
     gap: 0.35rem;
-    padding: 0.375rem 0.65rem;
+    padding: 0.4rem 0.68rem;
     border-radius: 0.5rem;
     font-size: 0.75rem;
     font-weight: 600;
@@ -178,14 +240,35 @@ _SHELL_CSS = r"""
     color: var(--foreground);
     background: var(--card);
     border: 1px solid var(--border);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
     cursor: pointer;
     touch-action: manipulation;
     text-decoration: none;
-    transition: background-color 0.15s ease, border-color 0.15s ease;
+    transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
   }
   .wt-action-btn:hover {
     background: var(--accent);
     border-color: var(--primary);
+    color: var(--primary);
+  }
+
+  .wt-hero-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.35rem 1.25rem;
+    padding-bottom: 0.65rem;
+    border-bottom: 1px solid var(--card-border);
+  }
+  .wt-interactive-cue {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    font-size: 0.75rem;
+    font-weight: 500;
+    color: var(--muted-foreground);
+    white-space: nowrap;
   }
 
   @media (max-width: 400px) {
@@ -193,8 +276,9 @@ _SHELL_CSS = r"""
       padding: 0.35rem 0.52rem;
       font-size: 0.75rem;
     }
-    .wt-action-btn {
-      padding: 0.35rem 0.48rem;
+    .wt-action-btn,
+    .wt-primary-nav-btn {
+      padding: 0.35rem 0.52rem;
       font-size: 0.74rem;
     }
   }
@@ -281,7 +365,8 @@ _SHELL_CSS = r"""
 
   @media (pointer: coarse) {
     .wt-part-tab,
-    .wt-action-btn {
+    .wt-action-btn,
+    .wt-primary-nav-btn {
       min-height: 40px;
     }
     .wt-chapter-pill {
@@ -432,23 +517,28 @@ _SHELL_JS_TEMPLATE = r"""
     if (!chapterStrip) return;
     const chapters = CHAPTERS_BY_PART[activePart] || [];
     activeChapterId = '';
-    chapterStrip.innerHTML = chapters
-      .map(
-        ch =>
-          '<button type="button" class="wt-chapter-pill" data-wt-target-chapter="' +
-          escHtml(ch.id) +
-          '" title="' +
-          escHtml(ch.title) +
-          '">' +
-          '<span class="font-mono text-xs opacity-75">' +
-          escHtml(ch.number) +
-          '</span>' +
-          '<span>' +
-          escHtml(ch.short_label) +
-          '</span>' +
-          '</button>'
-      )
-      .join('');
+    const prefixLabel = '<span class="wt-chapter-label hidden sm:inline">Jump to:</span>';
+    chapterStrip.innerHTML =
+      prefixLabel +
+      chapters
+        .map(
+          ch =>
+            '<button type="button" class="wt-chapter-pill" data-wt-target-chapter="' +
+            escHtml(ch.id) +
+            '" title="Jump to Chapter ' +
+            escHtml(ch.number) +
+            ': ' +
+            escHtml(ch.title) +
+            '">' +
+            '<span class="font-mono text-xs opacity-75">' +
+            escHtml(ch.number) +
+            '</span>' +
+            '<span>' +
+            escHtml(ch.short_label) +
+            '</span>' +
+            '</button>'
+        )
+        .join('');
     chapterStrip.scrollLeft = 0;
 
     chapterStrip.querySelectorAll('[data-wt-target-chapter]').forEach(btn => {
@@ -726,11 +816,12 @@ def render_walkthrough_html(
     if inspector_href:
         safe_insp = html.escape(inspector_href, quote=True)
         inspector_nav_html = (
-            f'<a id="wt-inspector-link" href="{safe_insp}" class="wt-action-btn" '
-            'title="Open the interactive 8-Family Language Data Explorer">'
-            '<span class="sm:hidden">Data <span aria-hidden="true">↗</span></span>'
-            '<span class="hidden sm:inline">3. Live 8-Family Explorer <span aria-hidden="true">↗</span></span>'
+            f'<a id="wt-inspector-link" href="{safe_insp}" class="wt-primary-nav-btn" '
+            'title="Open the interactive 8-Family Language Family Inspector">'
+            '<span class="sm:hidden">Inspector <span aria-hidden="true">↗</span></span>'
+            '<span class="hidden sm:inline">Live 8-Family Inspector <span aria-hidden="true">↗</span></span>'
             "</a>"
+            '<span class="wt-nav-divider hidden sm:inline-block" aria-hidden="true"></span>'
         )
 
     theme_btn_html = (
@@ -765,6 +856,7 @@ def render_walkthrough_html(
         "<head>\n"
         '  <meta charset="utf-8" />\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />\n'
+        '  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%278%27 fill=%27%231d4ed8%27/%3E%3Cpath d=%27M8 16h6v-6h10M14 16v6h10%27 fill=%27none%27 stroke=%27%23fff%27 stroke-width=%273%27 stroke-linecap=%27round%27/%3E%3C/svg%3E" />\n'
         f"  <title>{safe_title}</title>\n"
         f'  <script src="{TAILWIND_SCRIPT_URL}"></script>\n'
         f"  {fallback_tag}\n"
@@ -810,9 +902,12 @@ def render_walkthrough_html(
         '    <div class="wt-scroll-progress" aria-hidden="true"></div>\n'
         "  </header>\n"
         '  <div id="wt-shell" class="max-w-6xl mx-auto pt-3 sm:pt-5 space-y-4 sm:space-y-6 min-w-0">\n'
-        '    <section aria-label="Walkthrough overview" class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 pb-2 border-b border-[var(--card-border)]">\n'
-        '      <h1 class="text-base sm:text-2xl font-bold tracking-tight text-[var(--foreground)]">Reconstructing Ancestors &amp; Evolving Synthetic Language Families</h1>\n'
-        '      <span class="text-xs text-[var(--muted-foreground)]">Visual Walkthrough · Tap diagrams to interact</span>\n'
+        '    <section aria-label="Walkthrough overview" class="wt-hero-strip">\n'
+        '      <div class="min-w-0 space-y-0.5">\n'
+        '        <h1 class="text-base sm:text-xl font-bold tracking-tight text-[var(--foreground)]">Reconstructing Ancestors &amp; Evolving Synthetic Language Families</h1>\n'
+        '        <p class="text-xs sm:text-sm text-[var(--muted-foreground)]">Walk through the unsupervised LLM harness (Part I), how SynthPhylo v0.4 generates zero-leakage families (Part II), or open the live 8-family inspector.</p>\n'
+        '      </div>\n'
+        '      <span class="wt-interactive-cue">Interactive walkthrough · Click tabs, chips &amp; sliders below</span>\n'
         "    </section>\n"
         f'    <main id="wt-panel-part-1" role="tabpanel" aria-labelledby="wt-tab-part-1" class="min-w-0"{part1_hidden_attr}>\n'
         f"{part1_html}\n"
@@ -825,7 +920,7 @@ def render_walkthrough_html(
         '      <div class="flex flex-wrap items-center gap-3">\n'
         '        <button type="button" data-wt-open-qr="true" class="wt-action-btn">Share QR Code</button>\n'
         + (
-            f'        <a href="{html.escape(inspector_href, quote=True)}" class="underline text-[var(--link)]">8-Family Data Explorer ↗</a>\n'
+            f'        <a href="{html.escape(inspector_href, quote=True)}" class="wt-primary-nav-btn">Open 8-Family Inspector <span aria-hidden="true">↗</span></a>\n'
             if inspector_href
             else ""
         )

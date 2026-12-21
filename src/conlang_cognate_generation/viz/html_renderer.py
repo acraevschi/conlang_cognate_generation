@@ -215,6 +215,8 @@ _RESPONSIVE_CSS = r"""
   .sp-tablist {
     display: flex;
     flex-wrap: nowrap;
+    gap: 0.35rem;
+    padding-top: 0.25rem;
     overflow-x: auto;
     scroll-snap-type: inline proximity;
     -webkit-overflow-scrolling: touch;
@@ -228,15 +230,171 @@ _RESPONSIVE_CSS = r"""
     flex: none;
     scroll-snap-align: start;
     white-space: nowrap;
+    cursor: pointer;
+    border-radius: 0.5rem 0.5rem 0 0;
+    border: 1px solid var(--border);
+    border-bottom: none;
+    background: var(--content);
+    color: var(--foreground);
+    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  }
+  .sp-tablist [role="tab"]:hover {
+    background: var(--accent);
+    color: var(--primary);
+    border-color: color-mix(in srgb, var(--primary) 45%, var(--border));
   }
   .sp-tablist [role="tab"][aria-selected="true"] {
     color: var(--primary);
+    background: color-mix(in srgb, var(--primary) 12%, var(--card));
+    border-color: var(--primary);
+    font-weight: 700;
   }
   .sp-tablist [role="tab"][aria-selected="true"]::after {
     content: "";
     position: absolute;
     inset: auto 0 0;
     border-block-end: 3px solid var(--primary);
+  }
+
+  /* Unmistakable interactive affordances across Inspector */
+  #sp-shell :where(button:not(:disabled), select, summary, a[href], label:has(input[type="checkbox"], input[type="file"])) {
+    cursor: pointer;
+  }
+  #sp-shell :where(button, [role="tab"], select, input, summary, a[href], [tabindex="0"]):focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+  }
+  .sp-site-nav-group {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.2rem;
+    border-radius: 0.6rem;
+    background: var(--content);
+    border: 1px solid var(--border);
+    max-width: 100%;
+  }
+  .sp-site-nav-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.38rem 0.78rem;
+    border-radius: 0.45rem;
+    font-size: 0.78rem;
+    font-weight: 700;
+    line-height: 1.2;
+    color: var(--primary);
+    background: color-mix(in srgb, var(--primary) 12%, var(--card));
+    border: 1.5px solid var(--primary);
+    text-decoration: none;
+    white-space: nowrap;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+    transition: background-color 0.15s ease, color 0.15s ease, transform 0.12s ease;
+  }
+  .sp-site-nav-btn:hover {
+    background: var(--primary);
+    color: var(--primary-foreground);
+  }
+  .sp-site-nav-active {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.38rem 0.78rem;
+    border-radius: 0.45rem;
+    font-size: 0.78rem;
+    font-weight: 700;
+    line-height: 1.2;
+    color: var(--primary-foreground);
+    background: var(--primary);
+    border: 1px solid var(--primary);
+    white-space: nowrap;
+    user-select: none;
+  }
+  .sp-fam-btn {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.05rem;
+    padding: 0.32rem 0.65rem;
+    border-radius: 0.5rem;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--foreground);
+    text-align: left;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.12s ease, box-shadow 0.14s ease;
+  }
+  .sp-fam-btn:hover {
+    background: var(--accent);
+    border-color: var(--primary);
+  }
+  .sp-fam-btn[aria-pressed="true"] {
+    background: var(--primary);
+    color: var(--primary-foreground);
+    border-color: var(--primary);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
+  }
+  .sp-hint-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+    user-select: none;
+  }
+  .sp-hint-pill::before {
+    content: "·";
+    color: var(--border);
+    font-weight: 700;
+    margin-right: 0.1rem;
+  }
+  .sp-btn {
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.12s ease;
+  }
+  .sp-btn:hover:not(:disabled) {
+    border-color: var(--primary);
+  }
+  .sp-ora-cell-btn {
+    cursor: pointer;
+    background: var(--content);
+    transition: background-color 0.12s ease, transform 0.1s ease, box-shadow 0.12s ease;
+  }
+  .sp-ora-cell-btn:hover {
+    background: var(--accent);
+    box-shadow: 0 0 0 1.5px var(--primary);
+  }
+  .sp-branch-grp,
+  .sp-node-grp,
+  .sp-geo-grp {
+    cursor: pointer;
+  }
+  .sp-branch-grp:hover .sp-branch-vis {
+    stroke: var(--primary);
+    opacity: 1;
+    stroke-width: 4.2;
+  }
+  .sp-node-grp:hover .sp-node-vis {
+    stroke: var(--primary);
+    stroke-width: 2.8;
+  }
+  .sp-node-grp:hover .sp-node-lbl {
+    fill: var(--primary);
+    font-weight: 700;
+  }
+  .sp-geo-grp:hover .sp-geo-vis {
+    stroke: var(--primary);
+    stroke-width: 2.6;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .sp-site-nav-btn:hover,
+    .sp-fam-btn:hover,
+    .sp-btn:hover:not(:disabled) {
+      transform: translateY(-1px);
+    }
   }
 
   .sp-hscroll {
@@ -1128,6 +1286,22 @@ _APP_SCRIPT_JS = r"""
   // -------------------------------------------------------------------------
   // Header + Family Switcher + KPI Bar + Tabs
   // -------------------------------------------------------------------------
+  function shortPreset(preset) {
+    const map = {
+      open: 'Open Dynamic',
+      standard: 'Agglutinative',
+      tonal_sinosphere: 'Tonal Sinosphere',
+      fusional_paradigmatic: 'Fusional',
+      high_contact_sprachbund: 'Sprachbund',
+      sprachbund: 'Sprachbund',
+      icelandic_isolate: 'Island Isolate',
+      isolate: 'Island Isolate',
+      golden_fixture: 'Golden Reference'
+    };
+    const key = String(preset || '').toLowerCase();
+    return map[key] || humanPreset(preset);
+  }
+
   function renderHeader() {
     const fam = curFam();
     const el = document.getElementById('sp-header');
@@ -1136,19 +1310,16 @@ _APP_SCRIPT_JS = r"""
 
     const switcherButtons = state.families.map((f, idx) => {
       const active = idx === state.familyIdx;
-      const cls = active
-        ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]'
-        : 'bg-[var(--card)] text-[var(--foreground)] border-[var(--border)] hover:bg-[var(--accent)]';
       const nRuns = Array.isArray(f.reconstructions) ? f.reconstructions.length : 0;
       const runBadge = nRuns > 0
-        ? '<span class="ml-1.5 px-1.5 py-0.5 rounded text-[10px] font-mono ' + (active ? 'bg-black/20' : 'bg-[var(--secondary)] text-[var(--primary)]') + '">' + esc(nRuns) + (nRuns === 1 ? ' run' : ' runs') + '</span>'
+        ? '<span class="ml-1 px-1 py-0.25 rounded text-[10px] font-mono ' + (active ? 'bg-black/20' : 'bg-[var(--secondary)] text-[var(--primary)]') + '">' + esc(nRuns) + (nRuns === 1 ? ' run' : ' runs') + '</span>'
         : '';
       return (
-        '<button type="button" data-fam-idx="' + idx + '" ' +
-        'class="shrink-0 px-3 py-1.5 rounded-md border text-xs font-medium transition-colors ' + cls + '">' +
-        '<span class="font-mono">' + esc(f.family_id) + '</span>' +
-        '<span class="ml-1.5 opacity-85">' + esc(humanPreset(f.preset)) + '</span>' +
-        runBadge +
+        '<button type="button" data-fam-idx="' + idx + '" aria-pressed="' + (active ? 'true' : 'false') + '" ' +
+        'title="' + esc(f.family_id + ' — ' + humanPreset(f.preset)) + '" ' +
+        'class="sp-fam-btn text-xs">' +
+        '<span class="font-mono text-[11px] font-bold leading-tight">' + esc(f.family_id) + runBadge + '</span>' +
+        '<span class="text-[11px] leading-tight ' + (active ? 'opacity-90' : 'text-[var(--muted-foreground)]') + '">' + esc(shortPreset(f.preset)) + '</span>' +
         '</button>'
       );
     }).join('');
@@ -1175,19 +1346,19 @@ _APP_SCRIPT_JS = r"""
       (hasParCellSpan ? (' Paradigm cells: ' + parCellSpanStr + ' (+' + String(s.paradigm_feature_gains || 0) + ' gains, −' + String(s.paradigm_feature_losses || 0) + ' losses).') : '');
 
     const kpis = [
-      { label: 'Daughter Languages', value: String(s.num_leaves ?? '—'), tip: 'Number of extant leaf languages in this simulated family.' },
+      { label: 'Daughters', value: String(s.num_leaves ?? '—'), tip: 'Number of extant leaf languages in this simulated family.' },
       { label: 'Concepts', value: String(s.num_concepts ?? '—'), tip: 'Core vocabulary concepts tracked across the phylogeny.' },
-      { label: 'Time Depth', value: fmtNum(s.root_depth_ky, 2) + ' ky', tip: 'Total phylogenetic root-to-tip depth in thousands of years (ky).' },
+      { label: 'Depth', value: fmtNum(s.root_depth_ky, 2) + ' ky', tip: 'Total phylogenetic root-to-tip depth in thousands of years (ky).' },
       { label: 'Morphology', value: morphKpiVal, tip: morphKpiTip },
       { label: 'Borrowings', value: pct(s.loan_fraction) + ' (' + String(s.loan_count || 0) + ')', tip: 'Share and count of leaf forms introduced via horizontal language contact.' },
-      { label: 'Tonal System', value: tonalVal, tip: 'Whether lexical tone is present at the root or emerged via tonogenesis.' },
-      { label: 'Reconstructible Proto-Forms', value: pct(s.validated_target_rate), tip: 'Share of ancestral (node × concept) proto-forms uniquely identifiable from daughter languages alone.' }
+      { label: 'Tone', value: tonalVal, tip: 'Whether lexical tone is present at the root or emerged via tonogenesis.' },
+      { label: 'Reconstructible', value: pct(s.validated_target_rate), tip: 'Share of ancestral (node × concept) proto-forms uniquely identifiable from daughter languages alone.' }
     ];
 
-    const kpiHtml = kpis.map(k => (
-      '<div title="' + esc(k.tip) + '" class="bg-[var(--card)] border border-[var(--card-border)] rounded-md px-3 py-2 min-w-0">' +
-      '<div class="text-xs text-[var(--muted-foreground)] truncate">' + esc(k.label) + '</div>' +
-      '<div class="text-sm font-semibold font-mono tabular-nums text-[var(--foreground)] truncate mt-0.5">' + esc(k.value) + '</div>' +
+    const kpiHtml = kpis.map((k, i) => (
+      '<div title="' + esc(k.tip) + '" class="flex items-baseline gap-1.5 px-2.5 py-0.5 ' + (i > 0 ? 'sm:border-l sm:border-[var(--card-border)]' : '') + '">' +
+      '<span class="text-[11px] text-[var(--muted-foreground)] whitespace-nowrap">' + esc(k.label) + '</span>' +
+      '<span class="text-xs font-semibold font-mono tabular-nums text-[var(--foreground)] whitespace-nowrap">' + esc(k.value) + '</span>' +
       '</div>'
     )).join('');
 
@@ -1209,19 +1380,15 @@ _APP_SCRIPT_JS = r"""
 
     const tabHtml = tabs.map(t => {
       const active = state.tab === t.id;
-      const cls = active
-        ? 'text-[var(--primary)]'
-        : 'text-[var(--muted-foreground)] hover:text-[var(--foreground)]';
       return (
         '<button type="button" role="tab" id="sp-tab-' + t.id + '" data-tab="' + t.id + '" aria-selected="' + (active ? 'true' : 'false') + '" ' +
-        'class="px-3 py-2.5 text-xs font-medium transition-colors ' + cls + '">' + esc(t.label) + '</button>'
+        'class="px-3.5 py-2 text-xs font-semibold">' + esc(t.label) + '</button>'
       );
     }).join('');
 
     const subtitleCore =
-      esc(fam.family_id) + ' · ' + esc(humanMorphology(s.morphology_profile)) +
-      (hasParCellSpan ? (' · Paradigm cells: ' + esc(parCellSpanStr)) : '') +
-      ' · ' + esc(s.num_leaves) + ' daughter languages · ' + esc(s.num_rules) + ' sound laws';
+      esc(fam.family_id) + ' · ' + esc(humanPreset(fam.preset)) +
+      ' · ' + esc(s.num_rules) + ' sound laws';
     const seedPill = !state.presentationMode
       ? ' <span class="ml-1 px-1.5 py-0.5 rounded bg-[var(--secondary)] text-[var(--muted-foreground)] font-mono text-[11px]" title="Simulation random seed and total logged events">seed ' + esc(fam.seed) + ' · ' + esc(s.num_events) + ' events</span>'
       : '';
@@ -1234,7 +1401,7 @@ _APP_SCRIPT_JS = r"""
     const themeNow = currentStandaloneTheme();
     const themeBtnHtml = showThemeBtn
       ? '<button id="sp-theme-btn" type="button" aria-label="Switch color theme" title="Switch color theme" ' +
-        'class="px-3 py-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--foreground)] inline-flex items-center gap-1.5">' +
+        'class="sp-btn px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--accent)] text-xs font-semibold text-[var(--foreground)] inline-flex items-center gap-1.5">' +
         (themeNow === 'dark'
           ? '<span aria-hidden="true">☀</span><span>Light</span>'
           : '<span aria-hidden="true">☾</span><span>Dark</span>') +
@@ -1243,42 +1410,45 @@ _APP_SCRIPT_JS = r"""
 
     const headerActionBtns =
       themeBtnHtml +
-      '<button id="sp-presentation-btn" type="button" title="Toggle compact projector/demo layout and hide technical IDs" class="px-3 py-1.5 rounded-md border text-xs font-medium transition-colors ' + presBtnCls + '">' +
+      '<button id="sp-presentation-btn" type="button" title="Toggle compact projector/demo layout and hide technical IDs" class="sp-btn px-2.5 py-1.5 rounded-md border text-xs font-semibold ' + presBtnCls + '">' +
       (state.presentationMode ? 'Exit Presentation' : 'Presentation View') +
       '</button>' +
-      '<label class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--foreground)] cursor-pointer">' +
+      '<label class="sp-btn inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--accent)] text-xs font-semibold text-[var(--foreground)] cursor-pointer">' +
       '  <span>Load JSON</span>' +
       '  <input id="sp-file-input" type="file" accept=".json,application/json" class="hidden" />' +
       '</label>';
 
     el.innerHTML =
-      '<div class="flex flex-wrap items-center justify-between gap-2 pb-1.5">' +
+      '<div class="flex flex-wrap items-center justify-between gap-2 pb-1">' +
       '  <div class="order-1 flex-1 min-w-0">' +
-      '    <h1 class="text-base font-semibold text-[var(--foreground)] leading-snug" title="De-contaminated forward-simulated language family with known ground-truth history.">' + esc(document.title) + '</h1>' +
+      '    <h1 class="text-base sm:text-lg font-bold text-[var(--foreground)] leading-snug" title="De-contaminated forward-simulated language family with known ground-truth history.">' + esc(document.title) + '</h1>' +
       '    <p class="hidden sm:block text-xs text-[var(--muted-foreground)]">' + subtitleCore + seedPill + '</p>' +
       '  </div>' +
       '  <button id="sp-mobile-header-btn" type="button" aria-expanded="' + (state.mobileHeaderOpen ? 'true' : 'false') + '" aria-controls="sp-header-actions" ' +
-      '    class="order-2 sm:hidden shrink-0 px-3 py-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--foreground)]">' +
+      '    class="sp-btn order-2 sm:hidden shrink-0 px-3 py-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] hover:bg-[var(--accent)] text-xs font-semibold text-[var(--foreground)]">' +
       '    Info &amp; Actions <span aria-hidden="true">' + (state.mobileHeaderOpen ? '▴' : '▾') + '</span>' +
       '  </button>' +
       (state.families.length > 1
-        ? '<div class="order-3 w-full sm:hidden min-w-0">' +
-          '  <label for="sp-family-select" class="sr-only">Select language family</label>' +
-          '  <select id="sp-family-select" aria-label="Select language family" class="w-full px-3 py-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] text-xs font-medium text-[var(--foreground)]">' + familySelectOptions + '</select>' +
+        ? '<div class="order-3 w-full sm:hidden min-w-0 max-w-full flex items-center gap-2">' +
+          '  <label for="sp-family-select" class="text-xs font-semibold text-[var(--muted-foreground)] shrink-0">Family:</label>' +
+          '  <select id="sp-family-select" aria-label="Select language family" class="flex-1 min-w-0 max-w-full w-full px-3 py-1.5 rounded-md border border-[var(--border)] bg-[var(--card)] text-xs font-semibold text-[var(--foreground)]">' + familySelectOptions + '</select>' +
           '</div>'
         : '') +
-      '  <div id="sp-header-actions" class="order-4 sm:order-2 w-full sm:w-auto ' + (state.mobileHeaderOpen ? 'flex' : 'hidden') + ' sm:flex flex-wrap items-center gap-2 shrink-0 min-w-0">' +
+      '  <div id="sp-header-actions" class="order-4 sm:order-2 w-full sm:w-auto ' + (state.mobileHeaderOpen ? 'flex' : 'hidden') + ' sm:flex flex-wrap items-center gap-1.5 shrink-0 min-w-0">' +
       '    <p class="sm:hidden w-full text-xs text-[var(--muted-foreground)]">' + subtitleCore + seedPill + '</p>' +
       headerActionBtns +
       '  </div>' +
       '</div>' +
       (state.families.length > 1
-        ? '<div class="hidden sm:flex items-center gap-2 overflow-x-auto whitespace-nowrap pb-1.5">' + switcherButtons + '</div>'
+        ? '<div class="hidden sm:flex flex-wrap items-center gap-1.5 pb-1" role="group" aria-label="Select language family">' +
+          '  <span class="text-[11px] font-bold uppercase tracking-wider text-[var(--muted-foreground)] mr-0.5 select-none">Family (' + esc(state.familyIdx + 1) + '/' + esc(state.families.length) + '):</span>' +
+          switcherButtons +
+          '</div>'
         : '') +
       (!state.presentationMode
-        ? '<div class="' + (state.mobileHeaderOpen ? 'grid' : 'hidden') + ' sm:grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 pb-2">' + kpiHtml + '</div>'
+        ? '<div class="' + (state.mobileHeaderOpen ? 'flex' : 'hidden') + ' sm:flex flex-wrap items-center gap-y-1 bg-[var(--card)] border border-[var(--card-border)] rounded-lg px-1.5 py-1.5 mb-1">' + kpiHtml + '</div>'
         : '') +
-      '<div id="sp-tablist" role="tablist" aria-label="Inspector sections" class="sp-tablist items-center gap-1 border-b border-[var(--border)]">' + tabHtml + '</div>';
+      '<div id="sp-tablist" role="tablist" aria-label="Inspector sections" class="sp-tablist items-end border-b border-[var(--border)]">' + tabHtml + '</div>';
 
     if (state.tabUserChanged) {
       state.tabUserChanged = false;
@@ -1547,20 +1717,22 @@ _APP_SCRIPT_JS = r"""
       const stroke = selected ? cPrimary : (isIslandClade ? cWarn : cChart1);
       const d = 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1) + ' L ' + x1.toFixed(1) + ' ' + y2.toFixed(1) + ' L ' + x2.toFixed(1) + ' ' + y2.toFixed(1);
 
+      svg += '<g class="sp-branch-grp">';
       svg += '<path d="' + d + '" fill="none" stroke="' + stroke + '" stroke-width="' + (selected ? sw + 1.5 : sw).toFixed(1) + '"' +
         (isJump && !selected ? ' stroke-dasharray="6 2.5"' : '') +
-        ' opacity="' + (selected ? '1' : '0.84') + '" />';
+        ' opacity="' + (selected ? '1' : '0.84') + '" class="sp-branch-vis" />';
 
       // Wide invisible hit targets for easy clicking and touch tapping (elbow + horizontal line)
       const morphTipParts = [];
       if (Number(b.paradigm_cells_gained || 0) > 0) morphTipParts.push('+' + b.paradigm_cells_gained + ' cells');
       if (Number(b.paradigm_cells_lost || 0) > 0) morphTipParts.push('−' + b.paradigm_cells_lost + ' cells');
       if (Number(b.paradigm_class_splits || 0) > 0) morphTipParts.push(b.paradigm_class_splits + ' class split' + (Number(b.paradigm_class_splits) === 1 ? '' : 's'));
-      const branchTitle = esc(b.parent_id + ' → ' + b.child_id + ' | ' + b.rule_count + ' sound laws | sound-change rate rₑ=' + fmtNum(rate, 2) + (morphTipParts.length ? (' | ' + morphTipParts.join(', ')) : '') + (isJump ? ' | Island jump dispersal' : (isIslandClade ? ' | Island clade' : '')));
+      const branchTitle = esc('Click to inspect ' + b.parent_id + ' → ' + b.child_id + ' | ' + b.rule_count + ' sound laws | sound-change rate rₑ=' + fmtNum(rate, 2) + (morphTipParts.length ? (' | ' + morphTipParts.join(', ')) : '') + (isJump ? ' | Island jump dispersal' : (isIslandClade ? ' | Island clade' : '')));
       svg += '<path data-branch-id="' + esc(b.id) + '" d="' + d + '" fill="none" stroke="transparent" stroke-width="16" class="cursor-pointer">' +
         '<title>' + branchTitle + '</title></path>';
       svg += '<line data-branch-id="' + esc(b.id) + '" x1="' + x1.toFixed(1) + '" y1="' + y2.toFixed(1) + '" x2="' + x2.toFixed(1) + '" y2="' + y2.toFixed(1) + '" stroke="transparent" stroke-width="16" stroke-linecap="round" class="cursor-pointer">' +
         '<title>' + branchTitle + '</title></line>';
+      svg += '</g>';
 
       const spanW = x2 - x1;
       if (b.rule_count > 0 && spanW >= 32) {
@@ -1637,16 +1809,17 @@ _APP_SCRIPT_JS = r"""
       const fill = selected ? cPrimary : (isIsland ? (n.is_leaf || isJump ? cWarn : cCard) : (n.is_leaf ? cChart1 : cCard));
       const stroke = selected ? cFg : (isIsland ? cWarn : cChart1);
 
-      const nodeTip = esc(n.id + ' (t=' + fmtNum(n.t_end_ky, 2) + ' ky, ' + (n.inventory || []).length + ' phonemes' + (isIsland ? ', island clade' : '') + ')');
-      svg += '<circle cx="' + cx.toFixed(1) + '" cy="' + cy.toFixed(1) + '" r="' + r + '" fill="' + fill + '" stroke="' + stroke + '" stroke-width="2" class="pointer-events-none" />';
+      const nodeTip = esc('Click to inspect ' + n.id + ' (t=' + fmtNum(n.t_end_ky, 2) + ' ky, ' + (n.inventory || []).length + ' phonemes' + (isIsland ? ', island clade' : '') + ')');
+      svg += '<g class="sp-node-grp">';
+      svg += '<circle cx="' + cx.toFixed(1) + '" cy="' + cy.toFixed(1) + '" r="' + r + '" fill="' + fill + '" stroke="' + stroke + '" stroke-width="2" class="sp-node-vis pointer-events-none" />';
       svg += '<circle data-node-id="' + esc(n.id) + '" cx="' + cx.toFixed(1) + '" cy="' + cy.toFixed(1) + '" r="15" fill="transparent" class="cursor-pointer">' +
         '<title>' + nodeTip + '</title></circle>';
 
       if (n.is_leaf) {
         const toneMark = (n.tones && Object.keys(n.tones).length) ? ' ♪' : '';
-        svg += '<text data-node-id="' + esc(n.id) + '" x="' + (cx + 9).toFixed(1) + '" y="' + (cy + 4).toFixed(1) + '" text-anchor="start" font-size="12" font-weight="' + (selected ? '700' : '500') + '" fill="' + (selected ? cPrimary : cFg) + '" style="' + haloStyle + '" class="cursor-pointer">' + esc(n.id + toneMark) + '</text>';
+        svg += '<text data-node-id="' + esc(n.id) + '" x="' + (cx + 9).toFixed(1) + '" y="' + (cy + 4).toFixed(1) + '" text-anchor="start" font-size="12" font-weight="' + (selected ? '700' : '500') + '" fill="' + (selected ? cPrimary : cFg) + '" style="' + haloStyle + '" class="sp-node-lbl cursor-pointer">' + esc(n.id + toneMark) + '</text>';
       } else if (n.is_root) {
-        svg += '<text data-node-id="' + esc(n.id) + '" x="' + (cx - 9).toFixed(1) + '" y="' + (cy + 4).toFixed(1) + '" text-anchor="end" font-size="12" font-weight="' + (selected ? '700' : '600') + '" fill="' + (selected ? cPrimary : cMuted) + '" style="' + haloStyle + '" class="cursor-pointer">' + esc(n.id) + '</text>';
+        svg += '<text data-node-id="' + esc(n.id) + '" x="' + (cx - 9).toFixed(1) + '" y="' + (cy + 4).toFixed(1) + '" text-anchor="end" font-size="12" font-weight="' + (selected ? '700' : '600') + '" fill="' + (selected ? cPrimary : cMuted) + '" style="' + haloStyle + '" class="sp-node-lbl cursor-pointer">' + esc(n.id) + '</text>';
       } else {
         const nodeLblW = Math.max(20, String(n.id || '').length * 7.0);
         const childNodes = (n.children || []).map(cid => nodeById[cid]).filter(Boolean);
@@ -1704,8 +1877,9 @@ _APP_SCRIPT_JS = r"""
           }
         }
         placedBoxes.push(bestBox);
-        svg += '<text data-node-id="' + esc(n.id) + '" x="' + best.x.toFixed(1) + '" y="' + best.y.toFixed(1) + '" text-anchor="' + best.anchor + '" font-size="11.5" font-weight="' + (selected ? '700' : '500') + '" fill="' + (selected ? cPrimary : cMuted) + '" style="' + haloStyle + '" class="cursor-pointer">' + esc(n.id) + '</text>';
+        svg += '<text data-node-id="' + esc(n.id) + '" x="' + best.x.toFixed(1) + '" y="' + best.y.toFixed(1) + '" text-anchor="' + best.anchor + '" font-size="11.5" font-weight="' + (selected ? '700' : '500') + '" fill="' + (selected ? cPrimary : cMuted) + '" style="' + haloStyle + '" class="sp-node-lbl cursor-pointer">' + esc(n.id) + '</text>';
       }
+      svg += '</g>';
     });
 
     svg += '</svg>';
@@ -2037,6 +2211,7 @@ _APP_SCRIPT_JS = r"""
       const isoDesc = fmtNum(a.isolation, 2) + ' (' + isolationLevel(a.isolation) + (a.isolation >= 0.65 ? ', low contact' : '') + ')';
       const tipText = a.id + ' | Isolation: ' + isoDesc + (a.jump ? ' | Island jump' : (a.isIsland ? ' | Island clade' : ' | Mainland'));
 
+      svg += '<g class="sp-geo-grp">';
       if (a.isIsland) {
         // Distinct rotated diamond for island clade lineages (colorblind-safe encoding!)
         const d = dotR + 1.4;
@@ -2044,12 +2219,13 @@ _APP_SCRIPT_JS = r"""
           (px + d).toFixed(1) + ',' + py.toFixed(1) + ' ' +
           px.toFixed(1) + ',' + (py + d).toFixed(1) + ' ' +
           (px - d).toFixed(1) + ',' + py.toFixed(1);
-        svg += '<polygon points="' + pts + '" fill="' + col + '" stroke="' + cFg + '" stroke-width="' + (selected ? '2' : '1.2') + '" class="pointer-events-none" />';
+        svg += '<polygon points="' + pts + '" fill="' + col + '" stroke="' + cFg + '" stroke-width="' + (selected ? '2' : '1.2') + '" class="sp-geo-vis pointer-events-none" />';
       } else {
-        svg += '<circle cx="' + px.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="' + dotR + '" fill="' + col + '" stroke="' + cFg + '" stroke-width="' + (selected ? '2' : '1.1') + '" class="pointer-events-none" />';
+        svg += '<circle cx="' + px.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="' + dotR + '" fill="' + col + '" stroke="' + cFg + '" stroke-width="' + (selected ? '2' : '1.1') + '" class="sp-geo-vis pointer-events-none" />';
       }
       svg += '<circle data-geo-node="' + esc(a.id) + '" data-geo-branch="' + esc(a.branchId || '') + '" cx="' + px.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="15" fill="transparent" class="cursor-pointer">' +
-        '<title>' + esc(tipText) + '</title></circle>';
+        '<title>' + esc('Click to inspect ' + tipText) + '</title></circle>';
+      svg += '</g>';
 
       labelInputs.push({ ax: px, ay: py, dotR, label: a.id, selected });
     });
@@ -2147,7 +2323,7 @@ _APP_SCRIPT_JS = r"""
           const cBtns = (e.concepts || []).slice(0, 5).map(cid => (
             '<button type="button" data-jump-concept="' + esc(cid) + '" data-jump-node="' + esc(targetNodeForJump) + '" ' +
             'title="Open ' + esc(cid) + ' in Tab 2 Derivation Trace" ' +
-            'class="px-1.5 py-0.5 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] hover:text-[var(--primary)] font-mono text-[11px] transition-colors">' + esc(cid) + '</button>'
+            'class="sp-btn px-2 py-0.5 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] hover:text-[var(--primary)] font-mono text-[11px] font-semibold">' + esc(cid) + ' <span aria-hidden="true">→</span></button>'
           )).join(' ');
           const extraCnt = Number(e.num_concepts) > 5 ? '<span class="text-[11px] font-mono text-[var(--muted-foreground)]">+' + esc(Number(e.num_concepts) - 5) + '</span>' : '';
           const det = e.details || {};
@@ -2258,13 +2434,16 @@ _APP_SCRIPT_JS = r"""
       '    <div class="' + cladoSpan + ' ' + cladoVisCls + ' bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0 flex-col justify-between">' +
       '      <div class="min-w-0">' +
       '        <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">' +
-      '          <h2 class="text-sm font-semibold text-[var(--foreground)]">Time-Calibrated Cladogram</h2>' +
+      '          <div class="flex flex-wrap items-center gap-2">' +
+      '            <h2 class="text-sm font-semibold text-[var(--foreground)]">Time-Calibrated Cladogram</h2>' +
+      '            <span class="sp-hint-pill">Click any node or branch ↓</span>' +
+      '          </div>' +
       '          <div class="flex flex-wrap items-center gap-2">' +
       '            <div class="sm:hidden inline-flex rounded overflow-hidden border border-[var(--border)]" role="group" aria-label="Cladogram mobile width">' +
-      '              <button id="sp-clado-scroll-btn" type="button" aria-pressed="' + (!state.mobileTreeFit ? 'true' : 'false') + '" class="px-2 py-1 text-xs font-medium ' + treeScrollCls + '">Scroll 1:1</button>' +
-      '              <button id="sp-clado-fit-btn" type="button" aria-pressed="' + (state.mobileTreeFit ? 'true' : 'false') + '" class="px-2 py-1 text-xs font-medium ' + treeFitCls + '">Fit Width</button>' +
+      '              <button id="sp-clado-scroll-btn" type="button" aria-pressed="' + (!state.mobileTreeFit ? 'true' : 'false') + '" class="px-2 py-1 text-xs font-semibold ' + treeScrollCls + '">Scroll 1:1</button>' +
+      '              <button id="sp-clado-fit-btn" type="button" aria-pressed="' + (state.mobileTreeFit ? 'true' : 'false') + '" class="px-2 py-1 text-xs font-semibold ' + treeFitCls + '">Fit Width</button>' +
       '            </div>' +
-      '            <label class="inline-flex items-center gap-1.5 text-xs text-[var(--muted-foreground)] cursor-pointer">' +
+      '            <label class="sp-btn inline-flex items-center gap-1.5 px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--foreground)] cursor-pointer">' +
       '              <input id="sp-toggle-loans" type="checkbox" class="accent-[var(--primary)]"' + (state.showLoanArcs ? ' checked' : '') + ' />' +
       '              <span>Borrowing arcs (' + esc((fam.loans || []).length) + ')</span>' +
       '            </label>' +
@@ -2288,23 +2467,26 @@ _APP_SCRIPT_JS = r"""
     const mapCardHtml =
       '    <div class="' + mapSpan + ' ' + mapVisCls + ' bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0 flex-col justify-between">' +
       '      <div class="min-w-0">' +
-      '        <div class="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-[var(--card-border)]">' +
-      '          <div class="min-w-0">' +
-      '            <h2 class="text-sm font-semibold text-[var(--foreground)]">Spatial Dispersal &amp; Geographic Isolation</h2>' +
-      '            <p class="text-xs text-[var(--muted-foreground)]">Simulated 2D migration from the Proto-Root homeland (★); dashed amber arcs show long-range island jumps.</p>' +
+      '        <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">' +
+      '          <div class="min-w-0 space-y-0.5">' +
+      '            <div class="flex flex-wrap items-center gap-2">' +
+      '              <h2 class="text-sm font-semibold text-[var(--foreground)]">Spatial Dispersal &amp; Geographic Isolation</h2>' +
+      '              <span class="sp-hint-pill">Click dots · Drag to pan</span>' +
+      '            </div>' +
+      '            <p class="text-xs text-[var(--muted-foreground)]">2D migration from Proto-Root (★); dashed amber arcs mark island jumps.</p>' +
       '          </div>' +
       '          <div class="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">' +
-      '            <div class="inline-flex rounded overflow-hidden border border-[var(--border)]">' +
-      '              <button id="sp-geo-mode-fit" type="button" class="px-2 py-1 text-xs font-medium ' + fitCls + '">Fit Clade</button>' +
-      '              <button id="sp-geo-mode-world" type="button" class="px-2 py-1 text-xs font-medium ' + worldCls + '">' + esc(worldBtnLabel) + '</button>' +
+      '            <div class="inline-flex rounded-md overflow-hidden border border-[var(--border)]">' +
+      '              <button id="sp-geo-mode-fit" type="button" aria-pressed="' + (state.geoViewMode === 'fit' ? 'true' : 'false') + '" class="px-2.5 py-1 text-xs font-semibold ' + fitCls + '">Fit Clade</button>' +
+      '              <button id="sp-geo-mode-world" type="button" aria-pressed="' + (state.geoViewMode === 'world' ? 'true' : 'false') + '" class="px-2.5 py-1 text-xs font-semibold ' + worldCls + '">' + esc(worldBtnLabel) + '</button>' +
       '            </div>' +
       '            <div class="inline-flex items-center gap-1">' +
-      '              <button id="sp-geo-zoom-in" type="button" aria-label="Zoom in map" title="Zoom in" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-mono text-[var(--foreground)]">+</button>' +
-      '              <button id="sp-geo-zoom-out" type="button" aria-label="Zoom out map" title="Zoom out" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-mono text-[var(--foreground)]">−</button>' +
-      '              <button id="sp-geo-zoom-reset" type="button" title="Reset zoom and pan" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs text-[var(--foreground)]">Reset</button>' +
+      '              <button id="sp-geo-zoom-in" type="button" aria-label="Zoom in map" title="Zoom in" class="sp-btn px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-mono font-bold text-[var(--foreground)]">+</button>' +
+      '              <button id="sp-geo-zoom-out" type="button" aria-label="Zoom out map" title="Zoom out" class="sp-btn px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-mono font-bold text-[var(--foreground)]">−</button>' +
+      '              <button id="sp-geo-zoom-reset" type="button" title="Reset zoom and pan" class="sp-btn px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-semibold text-[var(--foreground)]">Reset</button>' +
       '            </div>' +
-      '            <button id="sp-map-expand-btn" type="button" class="hidden lg:inline-flex px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--foreground)]">' + (state.mapExpanded ? 'Split' : 'Expand Map') + '</button>' +
-      '            <button id="sp-play-btn" type="button" class="px-2.5 py-1 rounded border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-medium">' + (state.playing ? 'Pause' : 'Play') + '</button>' +
+      '            <button id="sp-map-expand-btn" type="button" class="sp-btn hidden lg:inline-flex px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-semibold text-[var(--foreground)]">' + (state.mapExpanded ? 'Split' : 'Expand Map') + '</button>' +
+      '            <button id="sp-play-btn" type="button" class="sp-btn px-3 py-1 rounded border border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold">' + (state.playing ? '⏸ Pause' : '▶ Play') + '</button>' +
       '          </div>' +
       '        </div>' +
       '        <div id="sp-geo-wrap" class="pt-2" style="touch-action:none;">' + geoRes.svg + '</div>' +
@@ -2618,7 +2800,7 @@ _APP_SCRIPT_JS = r"""
     if (geoWrap) geoWrap.innerHTML = buildGeoMapSvg(fam).svg;
     if (readout) readout.textContent = 't = ' + state.timeKy.toFixed(2) + ' / ' + maxT.toFixed(2) + ' ky';
     if (syncSlider && slider) slider.value = state.timeKy.toFixed(3);
-    if (playBtn) playBtn.textContent = state.playing ? 'Pause' : 'Play';
+    if (playBtn) playBtn.textContent = state.playing ? '⏸ Pause' : '▶ Play';
     wirePhyloSvgHandlers(fam);
   }
 
@@ -2816,9 +2998,9 @@ _APP_SCRIPT_JS = r"""
     ].map(f => {
       const act = state.conceptFilter === f.id;
       const cls = act
-        ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]'
-        : 'bg-[var(--content)] text-[var(--muted-foreground)] border-[var(--border)]';
-      return '<button type="button" data-cfilter="' + f.id + '" class="shrink-0 px-2.5 py-1 rounded border text-xs whitespace-nowrap ' + cls + '">' + esc(f.label) + '</button>';
+        ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-semibold'
+        : 'bg-[var(--content)] text-[var(--foreground)] border-[var(--border)] hover:bg-[var(--accent)] font-medium';
+      return '<button type="button" data-cfilter="' + f.id + '" aria-pressed="' + (act ? 'true' : 'false') + '" class="sp-btn shrink-0 px-2.5 py-1 rounded-md border text-xs whitespace-nowrap ' + cls + '">' + esc(f.label) + '</button>';
     }).join('');
 
     const conceptOptions = filtered.length
@@ -2851,8 +3033,11 @@ _APP_SCRIPT_JS = r"""
       return flist.map((f, fIdx) => {
         const cogLabel = state.showGroundTruth ? (f.etymon_id || '—') : (f.blind_cog_id || '—');
         const fPills = collectV03ProvenancePills(f);
+        const actionBadge = isTraceTarget
+          ? '<span class="ml-1.5 inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]">Tracing ✓</span>'
+          : '<span class="ml-1.5 text-[11px] font-medium text-[var(--primary)] opacity-70">Trace →</span>';
         return (
-          '<tr data-trace-node="' + esc(n.id) + '" class="sp-row-hoverable cursor-pointer ' + rowCls + '">' +
+          '<tr data-trace-node="' + esc(n.id) + '" tabindex="0" role="button" aria-label="Trace derivation to ' + esc(n.id) + '" class="sp-row-hoverable cursor-pointer ' + rowCls + '">' +
           '  <td class="py-1.5 px-2 text-xs font-mono whitespace-nowrap" style="padding-left:' + (8 + indentPx) + 'px">' +
           '    <span class="' + (n.is_leaf ? 'font-semibold text-[var(--foreground)]' : (onAncestorPath ? 'font-medium text-[var(--primary)]' : 'text-[var(--muted-foreground)]')) + '">' +
           (n.is_leaf ? '└ ' : '▸ ') + esc(n.id) + (fIdx > 0 ? ' (syn)' : '') + '</span>' +
@@ -2864,6 +3049,7 @@ _APP_SCRIPT_JS = r"""
           '    <span class="font-mono text-[var(--muted-foreground)] mr-1.5">' + esc(cogLabel) + '</span>' +
           renderBadges(f.badges) +
           (fPills.length ? ' ' + fPills.join(' ') : '') +
+          actionBadge +
           '  </td>' +
           '</tr>'
         );
@@ -2980,7 +3166,10 @@ _APP_SCRIPT_JS = r"""
           mobilePaneSwitcher +
           '  <div class="grid grid-cols-1 lg:grid-cols-12 gap-3">' +
           '    <div id="sp-concept-forms-card" class="' + formsPaneVisCls + ' lg:col-span-6 xl:col-span-7 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0">' +
-          '      <h2 class="text-sm font-semibold text-[var(--foreground)] pb-2 border-b border-[var(--card-border)]">Forms Across Tree (' + esc(cid || '—') + ') — click any row to trace</h2>' +
+          '      <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">' +
+          '        <h2 class="text-sm font-semibold text-[var(--foreground)]">Forms Across Tree (' + esc(cid || '—') + ')</h2>' +
+          '        <span class="sp-hint-pill">Click any row to trace →</span>' +
+          '      </div>' +
           '      <div class="sp-table-scroll" role="region" tabindex="0" aria-label="Forms across tree">' +
           '        <table class="sp-sticky-table sp-has-sticky-col w-full text-left">' +
           '          <thead><tr class="text-xs text-[var(--muted-foreground)]">' +
@@ -3021,13 +3210,13 @@ _APP_SCRIPT_JS = r"""
       '    </div>' +
       '    <div class="sp-hscroll items-center gap-1.5 pb-0.5" role="group" aria-label="Concept filters">' + filterButtons + '</div>' +
       '    <div id="sp-concept-secondary" class="' + (state.mobileFiltersOpen ? 'flex' : 'hidden') + ' sm:flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--card-border)]">' +
-      '      <div class="flex flex-wrap items-center gap-3">' +
-      '        <label class="inline-flex items-center gap-1.5 text-xs text-[var(--foreground)] cursor-pointer">' +
+      '      <div class="flex flex-wrap items-center gap-2">' +
+      '        <label class="sp-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--foreground)] cursor-pointer">' +
       '          <input id="sp-toggle-truth" type="checkbox" class="accent-[var(--primary)]"' + (state.showGroundTruth ? ' checked' : '') + ' />' +
       '          <span>' + esc(revealLabel) + '</span>' +
       '        </label>' +
       (!state.presentationMode
-        ? '        <label class="inline-flex items-center gap-1.5 text-xs text-[var(--muted-foreground)] cursor-pointer">' +
+        ? '        <label class="sp-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--muted-foreground)] cursor-pointer">' +
           '          <input id="sp-toggle-tech-ids" type="checkbox" class="accent-[var(--primary)]"' + (state.showTechIds ? ' checked' : '') + ' />' +
           '          <span>Show technical IDs</span>' +
           '        </label>'
@@ -3100,12 +3289,19 @@ _APP_SCRIPT_JS = r"""
       });
     });
     document.querySelectorAll('[data-trace-node]').forEach(tr => {
-      tr.addEventListener('click', () => {
+      const activateRow = () => {
         state.traceTargetNodeId = tr.getAttribute('data-trace-node');
         const narrow = isNarrowViewport();
         if (narrow) state.mobileConceptPane = 'trace';
         renderContent();
         if (narrow) smoothScrollToId('sp-concept-trace-card');
+      };
+      tr.addEventListener('click', activateRow);
+      tr.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          activateRow();
+        }
       });
     });
     const traceSel = document.getElementById('sp-trace-node-select');
@@ -3394,9 +3590,9 @@ _APP_SCRIPT_JS = r"""
         const ring = isSel ? 'ring-2 ring-[var(--primary)] font-bold' : '';
         return (
           '<td class="p-1 text-center">' +
-          '  <button type="button" data-ora-key="' + esc(key) + '" ' +
-          '    title="' + esc(nid + ' × ' + c.id + ': ' + humanValidityLabel(cell.v) + ' (' + cell.fs + ' candidate(s))') + '" ' +
-          '    class="w-full min-w-[44px] px-1.5 py-1 rounded text-xs font-mono border ' + ring + '" ' +
+          '  <button type="button" data-ora-key="' + esc(key) + '" aria-pressed="' + (isSel ? 'true' : 'false') + '" ' +
+          '    title="' + esc('Click to inspect ' + nid + ' × ' + c.id + ': ' + humanValidityLabel(cell.v) + ' (' + cell.fs + ' candidate(s))') + '" ' +
+          '    class="sp-ora-cell-btn w-full min-w-[44px] px-1.5 py-1 rounded text-xs font-mono font-semibold border ' + ring + '" ' +
           '    style="border-color:' + colVar + ';color:' + colVar + ';">' +
           (isVal ? '✓' : (isUnd ? '×' : '~')) + ' F' + esc(cell.fs) +
           '  </button>' +
@@ -3502,6 +3698,7 @@ _APP_SCRIPT_JS = r"""
       '    <div id="sp-oracle-matrix" class="lg:col-span-6 bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0 space-y-2">' +
       '      <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">' +
       '        <h2 class="text-sm font-semibold text-[var(--foreground)]">Proto-Node × Concept Reconstructibility Matrix</h2>' +
+      '        <span class="sp-hint-pill">Click any cell to inspect →</span>' +
       '      </div>' +
       '      <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--muted-foreground)]">' +
       '        <span><strong style="color:var(--success)">✓</strong> Unique (1 proto-form)</span>' +
@@ -3639,10 +3836,13 @@ def render_family_inspector_html(
         safe_wt = html.escape(walkthrough_href, quote=True)
         walkthrough_banner = (
             '    <nav aria-label="Walkthrough navigation" class="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-[var(--card)] border border-[var(--border)] text-xs">\n'
-            f'      <a href="{safe_wt}" class="inline-flex items-center gap-1.5 font-semibold text-[var(--link)] hover:underline">'
-            '<span aria-hidden="true">←</span> Visual Walkthrough: Part I (LLM Harness) &amp; Part II (SynthPhylo v0.4)'
+            '      <div class="sp-site-nav-group">\n'
+            f'        <a href="{safe_wt}" class="sp-site-nav-btn" title="Open the Part I (LLM Harness) and Part II (SynthPhylo Pipeline) visual walkthrough">'
+            '<span aria-hidden="true">←</span> Visual Walkthrough <span class="hidden sm:inline">(Part I &amp; II)</span>'
             "</a>\n"
-            '      <span class="text-[var(--muted-foreground)] hidden sm:inline">Part III · Live 8-Family Data Explorer</span>\n'
+            '        <span aria-current="page" class="sp-site-nav-active">Live 8-Family Inspector</span>\n'
+            "      </div>\n"
+            '      <span class="text-[var(--muted-foreground)] hidden lg:inline">Inspect forward-simulated trees, sound laws, paradigms &amp; identifiability bounds</span>\n'
             "    </nav>\n"
         )
 
@@ -3652,6 +3852,7 @@ def render_family_inspector_html(
         "<head>\n"
         '  <meta charset="utf-8" />\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />\n'
+        '  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Crect width=%2732%27 height=%2732%27 rx=%278%27 fill=%27%231d4ed8%27/%3E%3Cpath d=%27M8 16h6v-6h10M14 16v6h10%27 fill=%27none%27 stroke=%27%23fff%27 stroke-width=%273%27 stroke-linecap=%27round%27/%3E%3C/svg%3E" />\n'
         f"  <title>{safe_title}</title>\n"
         f'  <script src="{TAILWIND_SCRIPT_URL}"></script>\n'
         f"  {_RESPONSIVE_CSS}\n"

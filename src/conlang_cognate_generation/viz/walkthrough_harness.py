@@ -1324,21 +1324,21 @@ def _render_ch4() -> str:
               <path d="M 338 68 Q 282 90 222 68" fill="none" class="wt1-svg-line-ok" marker-end="url(#wt1-arr-loop-ok)" />
               <text x="280" y="102" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-ok" id="wt1-svg-active-tool">01 · summarize_correspondences</text>
 
-              <!-- 5-Step Tool Rail -->
-              <rect x="14" y="116" width="96" height="28" rx="6" class="wt1-svg-box-focus" data-wt1-rail="summarize_correspondences" />
-              <text x="62" y="135" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-primary" data-wt1-rail-txt="summarize_correspondences">01 Screen</text>
+              <!-- 5-Step Tool Rail (clickable — synced with tool pills below) -->
+              <rect x="14" y="116" width="96" height="28" rx="6" class="wt1-svg-box-focus wt1-svg-clickable" data-wt1-rail="summarize_correspondences" role="button" tabindex="0" aria-label="Inspect tool 01 Screen: summarize_correspondences" />
+              <text x="62" y="135" text-anchor="middle" font-size="12" font-weight="700" class="wt1-svg-primary wt1-svg-clickable" data-wt1-rail-txt="summarize_correspondences">01 Screen</text>
 
-              <rect x="122" y="116" width="96" height="28" rx="6" class="wt1-svg-box-muted" data-wt1-rail="get_alignments" />
-              <text x="170" y="135" text-anchor="middle" font-size="12" font-weight="600" class="wt1-svg-muted" data-wt1-rail-txt="get_alignments">02 Align</text>
+              <rect x="122" y="116" width="96" height="28" rx="6" class="wt1-svg-box-muted wt1-svg-clickable" data-wt1-rail="get_alignments" role="button" tabindex="0" aria-label="Inspect tool 02 Align: get_alignments" />
+              <text x="170" y="135" text-anchor="middle" font-size="12" font-weight="600" class="wt1-svg-muted wt1-svg-clickable" data-wt1-rail-txt="get_alignments">02 Align</text>
 
-              <rect x="230" y="116" width="96" height="28" rx="6" class="wt1-svg-box-muted" data-wt1-rail="polarize" />
-              <text x="278" y="135" text-anchor="middle" font-size="12" font-weight="600" class="wt1-svg-muted" data-wt1-rail-txt="polarize">03 Polarize</text>
+              <rect x="230" y="116" width="96" height="28" rx="6" class="wt1-svg-box-muted wt1-svg-clickable" data-wt1-rail="polarize" role="button" tabindex="0" aria-label="Inspect tool 03 Polarize: polarize" />
+              <text x="278" y="135" text-anchor="middle" font-size="12" font-weight="600" class="wt1-svg-muted wt1-svg-clickable" data-wt1-rail-txt="polarize">03 Polarize</text>
 
-              <rect x="338" y="116" width="96" height="28" rx="6" class="wt1-svg-box-muted" data-wt1-rail="test_proto_assembly" />
-              <text x="386" y="135" text-anchor="middle" font-size="12" font-weight="600" class="wt1-svg-muted" data-wt1-rail-txt="test_proto_assembly">04 Dry-Run</text>
+              <rect x="338" y="116" width="96" height="28" rx="6" class="wt1-svg-box-muted wt1-svg-clickable" data-wt1-rail="test_proto_assembly" role="button" tabindex="0" aria-label="Inspect tool 04 Dry-Run: test_proto_assembly" />
+              <text x="386" y="135" text-anchor="middle" font-size="12" font-weight="600" class="wt1-svg-muted wt1-svg-clickable" data-wt1-rail-txt="test_proto_assembly">04 Dry-Run</text>
 
-              <rect x="446" y="116" width="100" height="28" rx="6" class="wt1-svg-box-muted" data-wt1-rail="commit_reconstruction" />
-              <text x="496" y="135" text-anchor="middle" font-size="12" font-weight="600" class="wt1-svg-muted" data-wt1-rail-txt="commit_reconstruction">05 Commit</text>
+              <rect x="446" y="116" width="100" height="28" rx="6" class="wt1-svg-box-muted wt1-svg-clickable" data-wt1-rail="commit_reconstruction" role="button" tabindex="0" aria-label="Inspect tool 05 Commit: commit_reconstruction" />
+              <text x="496" y="135" text-anchor="middle" font-size="12" font-weight="600" class="wt1-svg-muted wt1-svg-clickable" data-wt1-rail-txt="commit_reconstruction">05 Commit</text>
             </svg>
           </div>
         </div>
@@ -1968,17 +1968,20 @@ def render_part1_css() -> str:
   color: var(--foreground);
   font-size: max(12px, 0.8rem);
   font-weight: 600;
-  padding: 0.4rem 0.7rem;
+  padding: 0.42rem 0.72rem;
   text-align: left;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease;
 }
 .wt1-toggle-btn:hover {
   background: var(--accent);
+  border-color: var(--primary);
 }
 .wt1-toggle-btn[aria-pressed="true"] {
   background: var(--primary);
   border-color: var(--primary);
   color: var(--primary-foreground);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
 }
 
 .wt1-pill-strip {
@@ -1992,22 +1995,39 @@ def render_part1_css() -> str:
   flex-wrap: wrap;
   max-inline-size: 100%;
   gap: 0.28rem;
-  padding: 0.3rem 0.6rem;
+  padding: 0.32rem 0.65rem;
   border-radius: 9999px;
   border: 1px solid var(--border);
-  background: var(--content);
+  background: var(--card);
   color: var(--foreground);
   font-size: max(12px, 0.78rem);
   font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.12s ease;
 }
 .wt1-pill-btn:hover {
   background: var(--accent);
+  border-color: var(--primary);
+  color: var(--primary);
 }
 .wt1-pill-btn[aria-pressed="true"] {
   border-color: var(--primary);
-  background: color-mix(in srgb, var(--primary) 16%, transparent);
+  background: color-mix(in srgb, var(--primary) 16%, var(--card));
   color: var(--primary);
   box-shadow: inset 0 0 0 1px var(--primary);
+}
+.wt1-svg-clickable {
+  cursor: pointer;
+}
+.wt1-svg-clickable:hover {
+  stroke: var(--primary);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .wt1-toggle-btn:hover,
+  .wt1-pill-btn:hover,
+  .wt1-seg-btn:hover {
+    transform: translateY(-1px);
+  }
 }
 .wt1-pill-arrow {
   color: var(--muted-foreground);
@@ -2307,8 +2327,8 @@ def render_part1_css() -> str:
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 1.55rem;
-  padding: 0.15rem 0.35rem;
+  min-width: 1.6rem;
+  padding: 0.16rem 0.38rem;
   border-radius: 0.375rem;
   border: 1px solid var(--border);
   background: var(--card);
@@ -2316,10 +2336,13 @@ def render_part1_css() -> str:
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: max(12px, 0.82rem);
   font-weight: 700;
+  box-shadow: 0 1.5px 0 var(--border);
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, transform 0.12s ease;
 }
 .wt1-seg-btn:hover {
   border-color: var(--primary);
   background: var(--accent);
+  color: var(--primary);
 }
 .wt1-seg-btn[aria-pressed="true"],
 .wt1-seg-btn.wt1-seg-active {
@@ -2594,6 +2617,20 @@ def render_part1_css() -> str:
   transform: rotate(-45deg);
   margin-right: 0.15rem;
 }
+.wt1-details-summary::after {
+  content: "Expand";
+  margin-left: auto;
+  padding: 0.12rem 0.5rem;
+  border-radius: 9999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 10%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--primary) 35%, var(--border));
+}
+.wt1-details[open] > .wt1-details-summary::after {
+  content: "Collapse";
+}
 .wt1-details[open] > .wt1-details-summary::before { transform: rotate(45deg); }
 @media (prefers-reduced-motion: no-preference) {
   .wt1-details-summary::before { transition: transform 0.2s ease; }
@@ -2833,11 +2870,11 @@ def render_part1_js() -> str:
       if (svgLbl) svgLbl.textContent = t.step + ' \u00b7 ' + t.title;
       root.querySelectorAll('[data-wt1-rail]').forEach(box => {
         const hit = box.getAttribute('data-wt1-rail') === ch4Tool;
-        box.setAttribute('class', hit ? 'wt1-svg-box-focus' : 'wt1-svg-box-muted');
+        box.setAttribute('class', (hit ? 'wt1-svg-box-focus' : 'wt1-svg-box-muted') + ' wt1-svg-clickable');
       });
       root.querySelectorAll('[data-wt1-rail-txt]').forEach(txt => {
         const hit = txt.getAttribute('data-wt1-rail-txt') === ch4Tool;
-        txt.setAttribute('class', hit ? 'wt1-svg-primary' : 'wt1-svg-muted');
+        txt.setAttribute('class', (hit ? 'wt1-svg-primary' : 'wt1-svg-muted') + ' wt1-svg-clickable');
         txt.setAttribute('font-weight', hit ? '700' : '600');
       });
       if (nameEl) nameEl.textContent = t.title;
@@ -2853,6 +2890,19 @@ def render_part1_js() -> str:
       btn.addEventListener('click', () => {
         ch4Tool = btn.getAttribute('data-wt1-tool') || 'summarize_correspondences';
         syncTool();
+      });
+    });
+    root.querySelectorAll('[data-wt1-rail], [data-wt1-rail-txt]').forEach(el => {
+      const pick = () => {
+        ch4Tool = el.getAttribute('data-wt1-rail') || el.getAttribute('data-wt1-rail-txt') || 'summarize_correspondences';
+        syncTool();
+      };
+      el.addEventListener('click', pick);
+      el.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          pick();
+        }
       });
     });
 

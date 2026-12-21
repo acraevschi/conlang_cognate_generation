@@ -231,3 +231,16 @@ def test_cli_walkthrough_and_inspector_backlink(tmp_path: Path, capsys: pytest.C
     insp_text = insp_out.read_text(encoding="utf-8")
     assert 'aria-label="Walkthrough navigation"' in insp_text
     assert 'href="./"' in insp_text
+    assert 'class="sp-site-nav-btn"' in insp_text
+
+
+def test_walkthrough_primary_nav_and_interactive_affordances() -> None:
+    """Verify prominent primary site navigation, clickable SVG tool rail, and accordion cues."""
+    doc = render_walkthrough_html(antigravity_ui=False, inspector_href="inspector.html")
+    assert 'class="wt-primary-nav-btn"' in doc
+    assert "wt1-svg-clickable" in doc
+    assert 'data-wt1-rail="polarize" role="button" tabindex="0"' in doc
+    assert ".wt1-details-summary::after" in doc
+    assert ".wt2-hood-summary::after" in doc
+    assert 'rel="icon"' in doc
+

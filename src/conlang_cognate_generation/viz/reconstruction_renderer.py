@@ -177,9 +177,11 @@ _RECON_TAB_JS = r"""
       const stroke = isSel ? cPrimary : (isSynced ? cSuccess : cChart1);
       const sw = isSel ? 3.8 : (isSynced ? 3.2 : 2.1);
       const d = 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1) + ' L ' + x1.toFixed(1) + ' ' + y2.toFixed(1) + ' L ' + x2.toFixed(1) + ' ' + y2.toFixed(1);
-      svg += '<path d="' + d + '" fill="none" stroke="' + stroke + '" stroke-width="' + sw + '" opacity="' + (isSel || isSynced ? '1' : '0.82') + '" />';
-      const bTip = b.parent_id + ' → ' + b.child_id + ' | ' + fmtNum(b.duration_ky, 2) + ' ky | ' + (b.rule_count || 0) + ' true sound rules';
+      svg += '<g class="sp-branch-grp">';
+      svg += '<path d="' + d + '" fill="none" stroke="' + stroke + '" stroke-width="' + sw + '" opacity="' + (isSel || isSynced ? '1' : '0.82') + '" class="sp-branch-vis" />';
+      const bTip = 'Click to inspect ' + b.parent_id + ' → ' + b.child_id + ' | ' + fmtNum(b.duration_ky, 2) + ' ky | ' + (b.rule_count || 0) + ' true sound rules';
       svg += '<path data-recon-gt-branch="' + esc(b.id) + '" d="' + d + '" fill="none" stroke="transparent" stroke-width="16" class="cursor-pointer"><title>' + esc(bTip) + '</title></path>';
+      svg += '</g>';
 
       const spanW = x2 - x1;
       if (spanW >= 34) {
@@ -287,9 +289,10 @@ _RECON_TAB_JS = r"""
       const stroke = isSel ? cPrimary : (hasR07 ? cWarn : (isMapped ? cSuccess : cMuted));
       const sw = isSel ? 3.8 : (Number(b.rule_count || 0) > 0 ? 2.6 : 1.7);
       const d = 'M ' + x1.toFixed(1) + ' ' + y1.toFixed(1) + ' L ' + x1.toFixed(1) + ' ' + y2.toFixed(1) + ' L ' + x2.toFixed(1) + ' ' + y2.toFixed(1);
-      svg += '<path d="' + d + '" fill="none" stroke="' + stroke + '" stroke-width="' + sw + '"' + (!isMapped && !isSel ? ' stroke-dasharray="5 3"' : '') + ' opacity="' + (isSel ? '1' : '0.88') + '" />';
+      svg += '<g class="sp-branch-grp">';
+      svg += '<path d="' + d + '" fill="none" stroke="' + stroke + '" stroke-width="' + sw + '"' + (!isMapped && !isSel ? ' stroke-dasharray="5 3"' : '') + ' opacity="' + (isSel ? '1' : '0.88') + '" class="sp-branch-vis" />';
 
-      const tipParts = [b.parent_id + ' → ' + b.child_id, (b.rule_count || 0) + ' rules'];
+      const tipParts = ['Click to inspect ' + b.parent_id + ' → ' + b.child_id, (b.rule_count || 0) + ' rules'];
       if (isMapped) tipParts.push('True path: ' + b.matched_true_path.join(' + '));
       else tipParts.push('Unmatched edge');
       if (b.forward_exact_rate !== null && b.forward_exact_rate !== undefined) {
@@ -298,6 +301,7 @@ _RECON_TAB_JS = r"""
       if (hasR07) tipParts.push('R07 advisory flagged');
 
       svg += '<path data-recon-model-branch="' + esc(b.id) + '" d="' + d + '" fill="none" stroke="transparent" stroke-width="16" class="cursor-pointer"><title>' + esc(tipParts.join(' | ')) + '</title></path>';
+      svg += '</g>';
 
       const spanW = x2 - x1;
       const mx = ((x1 + x2) * 0.5).toFixed(1);
@@ -742,9 +746,9 @@ _RECON_TAB_JS = r"""
     const filterPillsHtml = filterDefs.map(fd => {
       const act = state.reconConceptFilter === fd.id;
       const cls = act
-        ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]'
-        : 'bg-[var(--content)] text-[var(--muted-foreground)] border-[var(--border)] hover:bg-[var(--accent)]';
-      return '<button type="button" data-recon-cfilter="' + esc(fd.id) + '" class="shrink-0 px-2.5 py-1 rounded border text-xs whitespace-nowrap transition-colors ' + cls + '">' + esc(fd.label) + '</button>';
+        ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-semibold'
+        : 'bg-[var(--content)] text-[var(--foreground)] border-[var(--border)] hover:bg-[var(--accent)] font-medium';
+      return '<button type="button" data-recon-cfilter="' + esc(fd.id) + '" aria-pressed="' + (act ? 'true' : 'false') + '" class="sp-btn shrink-0 px-2.5 py-1 rounded-md border text-xs whitespace-nowrap ' + cls + '">' + esc(fd.label) + '</button>';
     }).join('');
 
     // Master table rows
@@ -786,7 +790,7 @@ _RECON_TAB_JS = r"""
             : '<span class="text-[11px] font-mono text-[var(--muted-foreground)]">—</span>');
 
       return (
-        '<tr data-recon-cid="' + esc(c.id) + '" class="sp-row-hoverable cursor-pointer ' + (isSel ? 'sp-row-active' : '') + '">' +
+        '<tr data-recon-cid="' + esc(c.id) + '" tabindex="0" role="button" aria-label="Inspect concept ' + esc(c.id) + '" class="sp-row-hoverable cursor-pointer ' + (isSel ? 'sp-row-active' : '') + '">' +
         '  <td class="py-1.5 px-2 text-xs font-mono whitespace-nowrap">' +
         '    <span class="font-semibold text-[var(--foreground)]">' + esc(c.id) + '</span>' +
         (flags.length ? ' <span class="inline-flex gap-0.5 ml-1">' + flags.join('') + '</span>' : '') +
@@ -921,7 +925,7 @@ _RECON_TAB_JS = r"""
         (selConcept.debug_gloss ? ' <span class="ml-1.5 text-xs text-[var(--muted-foreground)]">(' + esc(selConcept.debug_gloss) + ')</span>' : '') +
         (selConcept.root_etymon_id ? ' <span class="ml-1.5 text-xs font-mono text-[var(--muted-foreground)]">' + esc(selConcept.root_etymon_id) + '</span>' : '') +
         '    </div>' +
-        '    <button type="button" data-recon-jump-tab2="' + esc(cid) + '" class="px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-medium text-[var(--primary)]">Open in Derivation Trace →</button>' +
+        '    <button type="button" data-recon-jump-tab2="' + esc(cid) + '" class="sp-btn px-2.5 py-1 rounded-md border border-[var(--primary)] bg-[var(--content)] hover:bg-[var(--accent)] text-xs font-semibold text-[var(--primary)]">Open in Derivation Trace →</button>' +
         '  </div>' +
         '  <div class="space-y-1.5">' +
         '    <h3 class="text-xs font-semibold uppercase tracking-wide text-[var(--muted-foreground)]">Node-by-Node Proto-Form Comparison</h3>' +
@@ -1153,9 +1157,9 @@ _RECON_TAB_JS = r"""
         recons.map((r, idx) => {
           const act = idx === state.reconRunIdx;
           const cls = act
-            ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]'
-            : 'bg-[var(--content)] text-[var(--foreground)] border-[var(--border)] hover:bg-[var(--accent)]';
-          return '<button type="button" data-recon-run-idx="' + idx + '" class="px-2.5 py-1 rounded-md border text-xs font-mono font-medium transition-colors ' + cls + '">' + esc(r.label || r.submission_id) + '</button>';
+            ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-semibold'
+            : 'bg-[var(--content)] text-[var(--foreground)] border-[var(--border)] hover:bg-[var(--accent)] font-medium';
+          return '<button type="button" data-recon-run-idx="' + idx + '" aria-pressed="' + (act ? 'true' : 'false') + '" class="sp-btn px-2.5 py-1 rounded-md border text-xs font-mono ' + cls + '">' + esc(r.label || r.submission_id) + '</button>';
         }).join('') +
         '</div>'
       : '<div class="flex flex-wrap items-center gap-1.5 text-xs">' +
@@ -1171,9 +1175,9 @@ _RECON_TAB_JS = r"""
     ].map(sv => {
       const act = state.reconSubView === sv.id;
       const cls = act
-        ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)]'
-        : 'bg-[var(--content)] text-[var(--muted-foreground)] border-[var(--border)] hover:bg-[var(--accent)]';
-      return '<button type="button" data-recon-subview="' + esc(sv.id) + '" class="px-2.5 py-1 rounded border text-xs font-medium transition-colors ' + cls + '">' + esc(sv.label) + '</button>';
+        ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-semibold'
+        : 'bg-[var(--content)] text-[var(--foreground)] border-[var(--border)] hover:bg-[var(--accent)] font-medium';
+      return '<button type="button" data-recon-subview="' + esc(sv.id) + '" aria-pressed="' + (act ? 'true' : 'false') + '" class="sp-btn px-2.5 py-1 rounded-md border text-xs ' + cls + '">' + esc(sv.label) + '</button>';
     }).join('');
 
     const showTrees = state.reconSubView === 'all' || state.reconSubView === 'trees';
@@ -1251,10 +1255,17 @@ _RECON_TAB_JS = r"""
     });
 
     document.querySelectorAll('[data-recon-cid]').forEach(tr => {
-      tr.addEventListener('click', () => {
+      const pick = () => {
         state.reconSelectedConceptId = tr.getAttribute('data-recon-cid');
         renderContent();
         if (isNarrowViewport()) smoothScrollToId('sp-recon-concept-detail');
+      };
+      tr.addEventListener('click', pick);
+      tr.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          pick();
+        }
       });
     });
 

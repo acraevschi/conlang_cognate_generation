@@ -940,6 +940,22 @@ def render_part2_css() -> str:
   transform: rotate(0deg);
 }
 
+#wt2-root .wt2-hood-summary::after {
+  content: "Expand";
+  margin-left: auto;
+  padding: 0.12rem 0.5rem;
+  border-radius: 9999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 10%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--primary) 35%, var(--border));
+}
+
+#wt2-root .wt2-hood[open] > .wt2-hood-summary::after {
+  content: "Collapse";
+}
+
 #wt2-root .wt2-hood[open] > .wt2-hood-summary::before {
   transform: rotate(90deg);
 }
@@ -989,26 +1005,29 @@ def render_part2_css() -> str:
   align-items: center;
   justify-content: center;
   gap: 0.35rem;
-  padding: 0.45rem 0.8rem;
+  padding: 0.48rem 0.85rem;
   border-radius: 0.5rem;
   font-size: 12.5px;
   font-weight: 600;
   border: 1px solid var(--border);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
   cursor: pointer;
-  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease, transform 0.12s ease;
 }
 
 #wt2-root .wt2-seg-btn,
 #wt2-root .wt2-step-pill,
 #wt2-root .wt2-btn-secondary {
-  background: var(--content);
+  background: var(--card);
   color: var(--foreground);
 }
 
-#wt2-root .wt2-seg-btn:hover,
-#wt2-root .wt2-step-pill:hover,
-#wt2-root .wt2-btn-secondary:hover {
+#wt2-root .wt2-seg-btn:hover:not(:disabled),
+#wt2-root .wt2-step-pill:hover:not(:disabled),
+#wt2-root .wt2-btn-secondary:hover:not(:disabled) {
   background: var(--accent);
+  border-color: var(--primary);
+  color: var(--primary);
 }
 
 #wt2-root .wt2-seg-btn.wt2-seg-active,
@@ -1017,10 +1036,20 @@ def render_part2_css() -> str:
   background: var(--primary);
   border-color: var(--primary);
   color: var(--primary-foreground);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
 }
 
 #wt2-root .wt2-btn-primary:hover:not(:disabled) {
   opacity: 0.92;
+}
+@media (prefers-reduced-motion: no-preference) {
+  #wt2-root .wt2-seg-btn:hover:not(:disabled),
+  #wt2-root .wt2-step-pill:hover:not(:disabled),
+  #wt2-root .wt2-btn-secondary:hover:not(:disabled),
+  #wt2-root .wt2-btn-primary:hover:not(:disabled),
+  #wt2-root .wt2-tab-btn:hover {
+    transform: translateY(-1px);
+  }
 }
 
 #wt2-root button:disabled {
@@ -1043,6 +1072,8 @@ def render_part2_css() -> str:
 #wt2-root .wt2-tablist {
   display: flex;
   flex-wrap: nowrap;
+  gap: 0.35rem;
+  padding-bottom: 0.5rem;
   overflow-x: auto;
   overscroll-behavior-x: contain;
   scroll-snap-type: inline proximity;
@@ -1059,28 +1090,29 @@ def render_part2_css() -> str:
   flex: none;
   scroll-snap-align: start;
   white-space: nowrap;
-  padding: 0.6rem 0.85rem;
+  padding: 0.48rem 0.85rem;
+  border-radius: 0.5rem;
   font-size: 12.5px;
   font-weight: 600;
-  color: var(--muted-foreground);
-  background: transparent;
-  border: 0;
+  color: var(--foreground);
+  background: var(--content);
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
   cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, transform 0.12s ease;
 }
 
 #wt2-root .wt2-tab-btn:hover {
-  color: var(--foreground);
+  color: var(--primary);
+  background: var(--accent);
+  border-color: var(--primary);
 }
 
 #wt2-root .wt2-tab-btn[aria-selected="true"] {
-  color: var(--primary);
-}
-
-#wt2-root .wt2-tab-btn[aria-selected="true"]::after {
-  content: "";
-  position: absolute;
-  inset: auto 0 0;
-  border-block-end: 3px solid var(--primary);
+  color: var(--primary-foreground);
+  background: var(--primary);
+  border-color: var(--primary);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
 }
 
 /* Native Range Sliders */

@@ -3241,5 +3241,27 @@ def test_reconstruction_tab_jsc_rendering_multi_run_and_xss_hygiene(tmp_path: Pa
         assert "OK_RECON_JSC_XSS" in res.stdout
 
 
+def test_inspector_navigation_and_interactive_affordance_markers(golden_bundle_dir: Path) -> None:
+    """Verify segmented site navigation, wrapping family picker, SVG hover groups, and keyboard-accessible rows."""
+    payload = extract_family_view_payload(golden_bundle_dir)
+    html_text = render_family_inspector_html(payload, walkthrough_href="./", antigravity_ui=False)
+    _assert_antigravity_token_hygiene(html_text)
+    for marker in (
+        'class="sp-site-nav-group"',
+        'class="sp-site-nav-btn"',
+        'class="sp-site-nav-active"',
+        ".sp-fam-btn",
+        ".sp-branch-grp:hover .sp-branch-vis",
+        ".sp-node-grp:hover .sp-node-lbl",
+        ".sp-ora-cell-btn",
+        'tabindex="0" role="button"',
+        "Click any node or branch",
+        "Click any cell to inspect",
+        'rel="icon"',
+    ):
+        assert marker in html_text, f"Missing interactive affordance marker: {marker}"
+
+
+
 
 
