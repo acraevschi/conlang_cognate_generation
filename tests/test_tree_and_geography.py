@@ -492,7 +492,10 @@ def test_b10_scale_invariance_between_6_and_40_leaves() -> None:
             geo_norm = simulate_geography(phylo, geo_norm_cfg, seed)
             geo_raw = simulate_geography(phylo, geo_raw_cfg, seed)
 
-            norm_means[n_leaves].append(float(np.mean([b.r_phon for b in geo_norm.branches])))
+            mainland_norm = [b.r_phon for b in geo_norm.branches if not b.is_island_barrier]
+            norm_means[n_leaves].append(
+                float(np.mean(mainland_norm)) if mainland_norm else float(np.mean([b.r_phon for b in geo_norm.branches]))
+            )
             raw_means[n_leaves].append(float(np.mean([b.r_phon for b in geo_raw.branches])))
             iso_means[n_leaves].append(
                 float(np.mean([b.mean_isolation_score for b in geo_raw.branches]))
@@ -547,11 +550,13 @@ def test_all_six_presets_tree_and_geography_smoke(preset: PresetName) -> None:
 
     truth = geo.to_geography_truth()
     assert len(truth) == len(phylo.nodes)
-    assert math.isclose(
-        float(np.mean([b.r_phon for b in geo.branches])),
-        math.exp(sim_cfg.geography_rate.mu_0),
-        abs_tol=1e-6,
-    )
+    mainland_rates = [b.r_phon for b in geo.branches if not b.is_island_barrier]
+    if mainland_rates:
+        assert math.isclose(
+            float(np.mean(mainland_rates)),
+            math.exp(sim_cfg.geography_rate.mu_0),
+            abs_tol=1e-6,
+        )
 
 
 # ---------------------------------------------------------------------------

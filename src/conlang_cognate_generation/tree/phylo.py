@@ -30,6 +30,9 @@ from conlang_cognate_generation.schemas.config import TreeConfig
 
 _TIME_EPS: float = 1e-12
 _OUTGROUP_STEM_FRACTION: float = 0.25
+_MAX_NON_SINGLETON_BASAL_FRACTION: float = 0.55
+_BALANCED_BASAL_MIN_LEAVES: int = 5
+_BALANCED_BASAL_MAX_ATTEMPTS: int = 50
 
 
 class PhyloNode(SynthPhyloModel):
@@ -612,10 +615,15 @@ def simulate_phylogeny(
     crown_age = float(config.root_depth_ky)
     delta = float(config.min_branch_length_ky)
 
-    # Attempt up to 16 draws if a rare caterpillar topology exceeds crown_age / delta
-    # (including when max_polytomy_degree caps collapsing under polytomy_probability > 0).
-    max_attempts = 16
+    # For N >= 5-leaf trees, apply deterministic substream rejection-resampling (<= 50 tries)
+    # enforcing max_non_singleton_basal_branch <= 0.55 * root_depth_ky (singleton basal outgroup
+    # leaves are exempt) so primary clades split early enough for realistic N00 identifiability.
+    enforce_basal_cap = n >= _BALANCED_BASAL_MIN_LEAVES
+    max_attempts = _BALANCED_BASAL_MAX_ATTEMPTS if enforce_basal_cap else 16
+    basal_cap_ky = _MAX_NON_SINGLETON_BASAL_FRACTION * crown_age
     draft_root: _DraftNode | None = None
+    best_key: tuple[int, float] | None = None
+
     for _ in range(max_attempts):
         forward_times = _sample_stadler_speciation_times(
             num_internal_nonroot=n - 2,
@@ -634,8 +642,18 @@ def simulate_phylogeny(
             rng=rng,
         )
         satisfied = _enforce_min_branch_lengths(candidate, crown_age, delta)
-        draft_root = candidate
-        if satisfied:
+        non_singleton_basal = [
+            child.time_from_root_ky for child in candidate.children if not child.is_leaf
+        ]
+        max_basal = max(non_singleton_basal) if non_singleton_basal else 0.0
+        basal_ok = (not enforce_basal_cap) or (max_basal <= basal_cap_ky + 1e-9)
+
+        cand_key = (0 if satisfied else 1, max_basal)
+        if best_key is None or cand_key < best_key:
+            best_key = cand_key
+            draft_root = candidate
+        if satisfied and basal_ok:
+            draft_root = candidate
             break
 
     assert draft_root is not None

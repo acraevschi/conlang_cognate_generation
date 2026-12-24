@@ -132,6 +132,11 @@
       "additionalProperties": false,
       "description": "Bounded 2D Ornstein-Uhlenbeck habitat, island jumps, and shifted lognormal clock.\n\nBranch evolutionary rates follow the shifted lognormal hyperdistribution:\n``log r_e ~ Normal(mu_0 - beta_iso * s_e, sigma_clock^2)``, optionally\nmean-normalized across contemporaneous branches. Coordinates stay strictly\ninternal / in ``truth/`` and are never exposed in blind ``languages.csv``.",
       "properties": {
+        "basal_island_isolate": {
+          "default": false,
+          "title": "Basal Island Isolate",
+          "type": "boolean"
+        },
         "beta_iso": {
           "default": 0.45,
           "minimum": 0.0,
@@ -1062,13 +1067,13 @@
       "description": "Time-calibrated phylogeny and polytomy parameters.",
       "properties": {
         "birth_rate": {
-          "default": 0.8,
+          "default": 0.3,
           "exclusiveMinimum": 0.0,
           "title": "Birth Rate",
           "type": "number"
         },
         "death_rate": {
-          "default": 0.2,
+          "default": 0.05,
           "minimum": 0.0,
           "title": "Death Rate",
           "type": "number"

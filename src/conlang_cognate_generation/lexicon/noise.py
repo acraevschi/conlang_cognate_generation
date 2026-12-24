@@ -23,6 +23,7 @@ from conlang_cognate_generation.lexicon.initializer import (
 )
 from conlang_cognate_generation.phonology.features import (
     ALL_BIPA_SEGMENTS,
+    FEATURE_NAMES,
     STANDARD_NATURAL_CLASSES,
     canonicalize_bipa_token,
     feature_distance,
@@ -52,7 +53,9 @@ from conlang_cognate_generation.schemas.word_state import (
     DerivationEdge,
     EdgeTag,
     LexemeEntry,
+    MorphRole,
     ParadigmCell,
+    SegSlot,
     ToneAuto,
     WordForm,
 )
@@ -91,26 +94,82 @@ _MILLER_NICELY_NEIGHBORS: Final[dict[str, tuple[str, ...]]] = {
     # Glides (strictly non-syllabic perceptual neighbors; no cross-syllabic vowels)
     "w": ("ʋ", "β", "j"),
     "j": ("ʝ", "ɲ", "w"),
-    # Vowels (height / tenseness / rounding / length diacritic slips)
-    "i": ("ɪ", "e", "y", "iː"),
+    # Vowels (strictly height / tenseness / length slips; no front<->back or high-vowel rounding flips)
+    "i": ("ɪ", "e", "iː"),
     "ɪ": ("i", "e", "ɛ"),
-    "e": ("ɛ", "i", "ɪ", "eː", "ø"),
+    "e": ("ɛ", "i", "ɪ", "eː"),
     "ɛ": ("e", "æ", "a", "ə"),
     "æ": ("ɛ", "a", "ɑ"),
     "a": ("ɑ", "ɐ", "ɛ", "aː", "a\u0303"),
     "ɑ": ("a", "ɒ", "ɔ", "ɑː"),
     "ɔ": ("o", "ɑ", "ʌ", "ɔː"),
-    "o": ("ɔ", "u", "ʊ", "oː", "ø"),
+    "o": ("ɔ", "u", "ʊ", "oː"),
     "ʊ": ("u", "o", "ɔ"),
-    "u": ("ʊ", "o", "y", "ɯ", "uː"),
-    "y": ("i", "u", "ø", "ʏ"),
-    "ø": ("e", "o", "y", "œ"),
+    "u": ("ʊ", "o", "uː"),
+    "y": ("ʏ", "ø", "yː"),
+    "ø": ("œ", "y", "øː"),
     "ə": ("ɐ", "ɛ", "ʌ", "ɨ"),
-    "ɨ": ("i", "ɯ", "ə"),
-    "ɯ": ("u", "ɨ", "ɤ"),
+    "ɨ": ("ə", "ɨː"),
+    "ɯ": ("ɤ", "ɯː"),
 }
 
 _LIQUID_BUNDLE = STANDARD_NATURAL_CLASSES["LIQUID"]
+_SONORANT_C_BUNDLE = {"syllabic": "-", "sonorant": "+"}
+_NASAL_BUNDLE = STANDARD_NATURAL_CLASSES["NASAL"]
+_SIBILANT_BUNDLE = STANDARD_NATURAL_CLASSES["SIBILANT"]
+_ORAL_STOP_BUNDLE = {"syllabic": "-", "sonorant": "-", "continuant": "-", "delayed_release": "-"}
+_OOV_VOWEL_VARIANT_FEATURES: Final[frozenset[str]] = frozenset(
+    {"high", "low", "tense", "long", "back"}
+)
+_OOV_CONSONANT_VARIANT_FEATURES: Final[frozenset[str]] = frozenset(
+    {"spread_glottis", "distributed", "anterior", "tap", "long", "continuant"}
+)
+
+
+def _is_valid_vowel_slip(canon: str, cand: str) -> bool:
+    """Forbid front<->back / rounding flips on high/mid vowels and 2-step height jumps."""
+    fv = get_feature_vector(canon)
+    cv = get_feature_vector(cand)
+    if fv["syllabic"] != "+" or cv["syllabic"] != "+":
+        return False
+    # Forbid 2-step height jumps (high <-> low, e.g. i <-> a, u <-> a)
+    if (fv["high"] == "+" and cv["low"] == "+") or (fv["low"] == "+" and cv["high"] == "+"):
+        return False
+    # High vowels: never change back or round (bans i <-> u, i <-> y, u <-> ɯ, i <-> ɨ)
+    if fv["high"] == "+" or cv["high"] == "+":
+        if fv["back"] != cv["back"] or fv["round"] != cv["round"]:
+            return False
+    # Mid vowels (non-low): never flip front (-) <-> back (+) or flip round across backness
+    if fv["low"] == "-":
+        if fv["back"] in ("+", "-") and cv["back"] in ("+", "-") and fv["back"] != cv["back"]:
+            return False
+        if fv["round"] != cv["round"] and fv["back"] != cv["back"]:
+            return False
+        if fv["high"] == "-" and cv["high"] == "-" and fv["round"] != cv["round"]:
+            return False
+    return True
+
+
+def _is_allowed_oov_transcriptional_variant(canon: str, cand: str) -> bool:
+    """Allow OOV transcriptional variants only for 1-feature height/tense/length or subtle diacritics."""
+    fv = get_feature_vector(canon)
+    cv = get_feature_vector(cand)
+    if fv["syllabic"] != cv["syllabic"]:
+        return False
+    diffs = {k for k in FEATURE_NAMES if fv[k] != cv[k]}
+    if not diffs:
+        return False
+    if fv["syllabic"] == "+":
+        if not _is_valid_vowel_slip(canon, cand):
+            return False
+        if fv["round"] != cv["round"]:
+            return False
+        if not (diffs <= _OOV_VOWEL_VARIANT_FEATURES):
+            return False
+        # Allow 1-feature tense/length/height shift (or simultaneous high/low=1 step)
+        return len(diffs) <= 1 or diffs == {"high", "low"} or diffs == {"low", "back"} or diffs == {"tense", "low"}
+    # Consonants: strictly 1 subtle sub-phonemic/diacritic feature (e.g. w/ʋ, t/t̪, p/pʰ, r/ɾ)
+    return len(diffs) == 1 and bool(diffs <= _OOV_CONSONANT_VARIANT_FEATURES)
 
 
 class NoiseApplicationResult(SynthPhyloModel):
@@ -243,146 +302,175 @@ def sample_miller_nicely_confusion(
     rng: np.random.Generator,
     *,
     inventory: Sequence[str] | None = None,
+    noise_level: NoiseLevel | None = None,
 ) -> str:
-    """Sample a perceptually confusable canonical BIPA segment (place/voicing/vowel/diacritic slip)."""
+    """Sample a perceptually confusable canonical BIPA segment (place/voicing/vowel/diacritic slip).
+
+    Forbids front<->back and rounding flips on high/mid vowels (e.g. ``i <-> u``), and
+    restricts targets to in-inventory segments (allowing subtle 1-feature OOV transcriptional
+    variants such as ``i/ɪ, e/ɛ, u/ʊ, a/ɑ, w/ʋ`` only under ``NoiseLevel.FIELDWORK_NOISY``).
+    """
     canon = validate_bipa_token(symbol, allow_chao_tone=False)
     fv = get_feature_vector(canon)
     is_vowel = fv["syllabic"] == "+"
+    allow_oov = noise_level is NoiseLevel.FIELDWORK_NOISY
 
-    # 1. Start from Miller-Nicely curated perceptual neighbors of matching syllabicity.
+    def _valid_pair(cand: str) -> bool:
+        if cand == canon or not is_known_bipa_segment(cand):
+            return False
+        if (get_feature_vector(cand)["syllabic"] == "+") != is_vowel:
+            return False
+        if is_vowel and not _is_valid_vowel_slip(canon, cand):
+            return False
+        return True
+
+    # 1. Curated Miller-Nicely perceptual neighbors passing vowel-hygiene checks.
     curated: list[str] = []
     for cand in _MILLER_NICELY_NEIGHBORS.get(canon, ()):
         c_norm = canonicalize_bipa_token(cand)
-        if c_norm != canon and is_known_bipa_segment(c_norm):
-            if (get_feature_vector(c_norm)["syllabic"] == "+") == is_vowel:
-                curated.append(c_norm)
+        if _valid_pair(c_norm):
+            curated.append(c_norm)
 
-    # 2. If inventory is provided, prioritize inventory-internal close neighbors + diacritic slips.
+    # 2. Inventory-internal close neighbors (strictly preferred when inventory is supplied).
     inv_neighbors: list[tuple[float, str]] = []
+    inv_all_valid: list[tuple[float, str]] = []
+    clean_inv_set: set[str] = set()
     if inventory is not None:
         clean_inv = sorted({canonicalize_bipa_token(s) for s in inventory if is_known_bipa_segment(s)})
+        clean_inv_set = set(clean_inv)
         for cand in clean_inv:
-            if cand == canon:
-                continue
-            if (get_feature_vector(cand)["syllabic"] == "+") != is_vowel:
+            if not _valid_pair(cand):
                 continue
             d = feature_distance(canon, cand)
-            if d <= 0.25:
+            inv_all_valid.append((d, cand))
+            if d <= 0.25 and (is_vowel or get_feature_vector(cand)["sonorant"] == fv["sonorant"]):
                 inv_neighbors.append((d, cand))
         inv_neighbors.sort(key=lambda item: (item[0], item[1]))
+        inv_all_valid.sort(key=lambda item: (item[0], item[1]))
 
-    # Blend curated Miller-Nicely confusions (including subtle diacritic slips like a->aː, p->pʰ)
-    # with close inventory neighbors.
     candidates: list[str] = []
     seen: set[str] = set()
-    for _, cand in inv_neighbors[:4]:
-        if cand not in seen:
-            seen.add(cand)
-            candidates.append(cand)
-    for cand in curated:
-        if cand not in seen:
-            seen.add(cand)
-            candidates.append(cand)
+    if inventory is not None:
+        # Prefer curated Miller-Nicely perceptual neighbors in inventory first, then close same-sonority neighbors.
+        for cand in curated:
+            if cand in clean_inv_set and cand not in seen:
+                seen.add(cand)
+                candidates.append(cand)
+        for _, cand in inv_neighbors[:4]:
+            if cand not in seen:
+                seen.add(cand)
+                candidates.append(cand)
+        # In fieldwork_noisy, also allow 1-feature OOV transcriptional variants (e.g. i/ɪ, e/ɛ, u/ʊ, a/ɑ).
+        if allow_oov:
+            for cand in curated:
+                if cand not in seen and _is_allowed_oov_transcriptional_variant(canon, cand):
+                    seen.add(cand)
+                    candidates.append(cand)
+        # Fallback within inventory if no curated or close same-sonority match existed.
+        if not candidates:
+            same_son = [
+                (d, cand)
+                for d, cand in inv_all_valid
+                if is_vowel or get_feature_vector(cand)["sonorant"] == fv["sonorant"]
+            ]
+            for _, cand in (same_son or inv_all_valid)[:4]:
+                if cand not in seen:
+                    seen.add(cand)
+                    candidates.append(cand)
+    else:
+        for cand in curated:
+            if cand not in seen:
+                seen.add(cand)
+                candidates.append(cand)
 
     if not candidates:
-        # Nearest same-class segment across the full BIPA closure.
-        scored = [
+        # Final fallback: 1-feature transcriptional variants across BIPA closure, then nearest valid same-class.
+        oov_scored = [
             (feature_distance(canon, seg), seg)
             for seg in ALL_BIPA_SEGMENTS
-            if seg != canon and (get_feature_vector(seg)["syllabic"] == "+") == is_vowel
+            if _valid_pair(seg) and _is_allowed_oov_transcriptional_variant(canon, seg)
         ]
-        scored.sort(key=lambda item: (item[0], item[1]))
-        candidates = [seg for _, seg in scored[:5]]
+        oov_scored.sort(key=lambda item: (item[0], item[1]))
+        if oov_scored:
+            candidates = [seg for _, seg in oov_scored[:5]]
+        else:
+            scored = [
+                (feature_distance(canon, seg), seg)
+                for seg in ALL_BIPA_SEGMENTS
+                if _valid_pair(seg)
+            ]
+            scored.sort(key=lambda item: (item[0], item[1]))
+            if scored:
+                candidates = [seg for _, seg in scored[:5]]
+            else:
+                any_same = [
+                    (feature_distance(canon, seg), seg)
+                    for seg in ALL_BIPA_SEGMENTS
+                    if seg != canon and (get_feature_vector(seg)["syllabic"] == "+") == is_vowel
+                ]
+                any_same.sort(key=lambda item: (item[0], item[1]))
+                candidates = [seg for _, seg in any_same[:5]]
 
-    # Weight exponentially toward smaller perceptual feature distance.
+    # Weight exponentially toward smaller perceptual feature distance (slightly preferring in-inventory).
     dists = np.array([feature_distance(canon, c) for c in candidates], dtype=np.float64)
     weights = np.exp(-8.0 * dists)
+    if inventory is not None and clean_inv_set:
+        inv_bonus = np.array([1.0 if c in clean_inv_set else 0.45 for c in candidates], dtype=np.float64)
+        weights *= inv_bonus
     weights /= float(np.sum(weights))
     return candidates[int(rng.choice(len(candidates), p=weights))]
 
 
-def _mutate_form_sporadically(
+def _stem_slot_indices(form: WordForm) -> list[int]:
+    """Return indices of slots belonging to stem/lexicalized morphs (fallback: all slots)."""
+    stem_mids = {
+        m.morph_id
+        for m in form.morphs
+        if m.role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM, MorphRole.REDUPLICANT)
+        or m.lexicalized
+    }
+    idxs = [i for i, s in enumerate(form.slots) if s.morph_id in stem_mids]
+    return idxs if idxs else list(range(len(form.slots)))
+
+
+def _count_hiatus_pairs(slots_seq: Sequence[SegSlot]) -> int:
+    return sum(
+        1
+        for i in range(len(slots_seq) - 1)
+        if get_feature_vector(slots_seq[i].symbol)["syllabic"] == "+"
+        and get_feature_vector(slots_seq[i + 1].symbol)["syllabic"] == "+"
+    )
+
+
+def _apply_stem_mutation_to_form(
     form: WordForm,
     *,
     new_form_id: str,
-    inventory: Sequence[str] | None,
-    rng: np.random.Generator,
-    kind: Literal["metathesis", "liquid_dissimilation", "auto"] = "auto",
+    op_desc: tuple[str, int, str, str],
     grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
-) -> tuple[WordForm, str, tuple[str, ...], tuple[str, ...]] | None:
-    """Apply either liquid dissimilation or adjacent stem metathesis to ``form``.
-
-    When ``grammar`` is provided, rejects any candidate mutation that introduces
-    ``find_phonotactic_violations``, adjacent double laryngeals, or identical adjacent
-    consonants (preventing illegal collapses like ``b s e dz n -> b e s dz n``).
-    """
+) -> tuple[WordForm, tuple[str, ...], tuple[str, ...]] | None:
+    """Apply a stem-relative sporadic mutation descriptor cleanly to a paradigm cell form."""
+    op_type, rel_idx, exp_sym_a, arg_b = op_desc
+    stem_idxs = _stem_slot_indices(form)
     slots = list(form.slots)
-    if len(slots) < 2:
-        return None
-
-    def _is_candidate_licit(cand_slots: Sequence[SegSlot]) -> bool:
-        for i in range(len(cand_slots) - 1):
-            a = cand_slots[i].symbol
-            b = cand_slots[i + 1].symbol
-            if a in LARYNGEAL_SYMBOLS and b in LARYNGEAL_SYMBOLS:
-                return False
-            if a == b and get_feature_vector(a)["syllabic"] == "-":
-                return False
-        if grammar is not None and find_phonotactic_violations(cand_slots, form.boundaries, grammar):
-            return False
-        return True
-
-    # Check for liquid dissimilation (two identical liquids in the same word -> dissimilate second).
-    liquid_positions = [
-        idx for idx, s in enumerate(slots) if matches_feature_bundle(s.symbol, _LIQUID_BUNDLE)
-    ]
-    can_dissim = False
-    dissim_idx = -1
-    dissim_replacement = ""
-    if len(liquid_positions) >= 2:
-        by_sym: dict[str, list[int]] = {}
-        for pos in liquid_positions:
-            by_sym.setdefault(slots[pos].symbol, []).append(pos)
-        repeated = [(sym, idxs) for sym, idxs in by_sym.items() if len(idxs) >= 2]
-        if repeated:
-            sym, idxs = repeated[0]
-            alt_liquids = [
-                cand
-                for cand in (inventory if inventory is not None else ("l", "r", "ɾ"))
-                if cand != sym
-                and is_known_bipa_segment(cand)
-                and matches_feature_bundle(cand, _LIQUID_BUNDLE)
-            ]
-            if not alt_liquids:
-                alt_liquids = [cand for cand in ("l", "r", "ɾ") if cand != sym]
-            for alt_liq in alt_liquids:
-                cand_rep = canonicalize_bipa_token(alt_liq)
-                trial = list(slots)
-                trial[idxs[-1]] = slots[idxs[-1]].model_copy(update={"symbol": cand_rep})
-                if _is_candidate_licit(trial):
-                    can_dissim = True
-                    dissim_idx = idxs[-1]
-                    dissim_replacement = cand_rep
-                    break
-
-    chosen_kind: Literal["metathesis", "liquid_dissimilation"]
-    if kind == "liquid_dissimilation":
-        if not can_dissim:
-            return None
-        chosen_kind = "liquid_dissimilation"
-    elif kind == "metathesis":
-        chosen_kind = "metathesis"
-    else:
-        chosen_kind = "liquid_dissimilation" if can_dissim and float(rng.random()) < 0.75 else "metathesis"
-
     safe_fid = sanitize_id_fragment(new_form_id)
+    merged_channels = tuple(
+        ch for ch in ("diffusion", "sporadic", "fieldwork")
+        if ch == "sporadic" or ch in form.noise_channels
+    )
 
-    if chosen_kind == "liquid_dissimilation":
-        old_slot = slots[dissim_idx]
-        new_sid = f"S_{safe_fid}_dissim_{dissim_idx}"
-        new_slot = old_slot.model_copy(update={"slot_id": new_sid, "symbol": dissim_replacement})
-        slots[dissim_idx] = new_slot
+    if op_type == "sub":
+        if rel_idx < 0 or rel_idx >= len(stem_idxs):
+            return None
+        abs_idx = stem_idxs[rel_idx]
+        old_slot = slots[abs_idx]
+        if old_slot.symbol != exp_sym_a:
+            return None
+        new_sid = f"S_{safe_fid}_sp_{abs_idx}"
+        slots[abs_idx] = old_slot.model_copy(update={"slot_id": new_sid, "symbol": arg_b})
+        if grammar is not None and find_phonotactic_violations(slots, form.boundaries, grammar):
+            return None
         new_tones = tuple(
             t.model_copy(update={"docked_nucleus_slot_id": new_sid})
             if t.docked_nucleus_slot_id == old_slot.slot_id
@@ -408,6 +496,7 @@ def _mutate_form_sporadically(
             is_loan=form.is_loan,
             loan_event_id=form.loan_event_id,
             has_noise=True,
+            noise_channels=merged_channels,
             lexical_stress_slot_id=new_lex_sid,
             lexical_stress_syllable_index=form.lexical_stress_syllable_index,
         )
@@ -415,79 +504,285 @@ def _mutate_form_sporadically(
             mutated = syllabify_fn(mutated)
         elif form.syllables:
             mutated = syllabify_word(mutated, grammar=grammar)
-        return mutated, "liquid_dissimilation", (old_slot.slot_id,), (new_sid,)
+        return mutated, (old_slot.slot_id,), (new_sid,)
 
-    # Adjacent non-identical metathesis within a single morpheme (never crosses morph boundary).
-    boundary_after = {b.after_slot_index for b in form.boundaries}
-    swappable = [
-        idx
-        for idx in range(len(slots) - 1)
-        if idx not in boundary_after
-        and slots[idx].morph_id == slots[idx + 1].morph_id
-        and slots[idx].symbol != slots[idx + 1].symbol
+    if op_type == "swap":
+        if rel_idx < 0 or rel_idx + 1 >= len(stem_idxs):
+            return None
+        pos = stem_idxs[rel_idx]
+        pos2 = stem_idxs[rel_idx + 1]
+        if pos2 != pos + 1:
+            return None
+        s_left = slots[pos]
+        s_right = slots[pos + 1]
+        if s_left.symbol != exp_sym_a or s_right.symbol != arg_b or s_left.morph_id != s_right.morph_id:
+            return None
+        new_left_id = f"S_{safe_fid}_meta_{pos}"
+        new_right_id = f"S_{safe_fid}_meta_{pos + 1}"
+        slots[pos] = s_right.model_copy(update={"slot_id": new_left_id})
+        slots[pos + 1] = s_left.model_copy(update={"slot_id": new_right_id})
+        if grammar is not None and find_phonotactic_violations(slots, form.boundaries, grammar):
+            return None
+        remap = {s_right.slot_id: new_left_id, s_left.slot_id: new_right_id}
+        new_tones = tuple(
+            t.model_copy(
+                update={
+                    "docked_nucleus_slot_id": remap.get(
+                        t.docked_nucleus_slot_id, t.docked_nucleus_slot_id
+                    )
+                }
+            )
+            if t.docked_nucleus_slot_id is not None
+            else t
+            for t in form.tones
+        )
+        new_lex_sid = (
+            remap.get(form.lexical_stress_slot_id, form.lexical_stress_slot_id)
+            if form.lexical_stress_slot_id is not None
+            else None
+        )
+        mutated = WordForm(
+            form_id=validate_safe_identifier(new_form_id, field_name="form_id"),
+            variety_id=form.variety_id,
+            concept_id=form.concept_id,
+            cell_id=form.cell_id,
+            slots=tuple(slots),
+            boundaries=form.boundaries,
+            morphs=form.morphs,
+            tones=new_tones,
+            syllables=(),
+            etymon_id=form.etymon_id,
+            is_loan=form.is_loan,
+            loan_event_id=form.loan_event_id,
+            has_noise=True,
+            noise_channels=merged_channels,
+            lexical_stress_slot_id=new_lex_sid,
+            lexical_stress_syllable_index=form.lexical_stress_syllable_index,
+        )
+        if syllabify_fn is not None:
+            mutated = syllabify_fn(mutated)
+        elif form.syllables:
+            mutated = syllabify_word(mutated, grammar=grammar)
+        return mutated, (s_left.slot_id, s_right.slot_id), (new_left_id, new_right_id)
+
+    return None
+
+
+def _mutate_form_sporadically(
+    form: WordForm,
+    *,
+    new_form_id: str,
+    inventory: Sequence[str] | None,
+    rng: np.random.Generator,
+    kind: Literal["metathesis", "liquid_dissimilation", "auto"] = "auto",
+    grammar: SyllabificationGrammar | None = None,
+    syllabify_fn: SyllabifyFn | None = None,
+) -> tuple[WordForm, str, tuple[str, ...], tuple[str, ...], tuple[str, int, str, str]] | None:
+    """Apply sporadic stem dissimilation, distant assimilation, or non-hiatus CC/liquid metathesis.
+
+    Restricts mutations to stem morphs, bans hiatus-creating ``CV <-> VC`` swaps, and
+    returns a stem-relative mutation descriptor so all paradigm cells stay 100% coherent.
+    """
+    slots = list(form.slots)
+    if len(slots) < 2:
+        return None
+    stem_idxs = _stem_slot_indices(form)
+    if len(stem_idxs) < 2:
+        return None
+    stem_idx_set = set(stem_idxs)
+    abs_to_rel = {abs_i: rel_i for rel_i, abs_i in enumerate(stem_idxs)}
+    orig_hiatus = _count_hiatus_pairs(slots)
+    clean_inv = tuple(
+        sorted({canonicalize_bipa_token(s) for s in inventory if is_known_bipa_segment(s)})
+    ) if inventory is not None else ()
+
+    def _is_candidate_licit(cand_slots: Sequence[SegSlot]) -> bool:
+        for i in range(len(cand_slots) - 1):
+            a = cand_slots[i].symbol
+            b = cand_slots[i + 1].symbol
+            if a in LARYNGEAL_SYMBOLS and b in LARYNGEAL_SYMBOLS:
+                return False
+            if a == b and get_feature_vector(a)["syllabic"] == "-":
+                return False
+        if _count_hiatus_pairs(cand_slots) > orig_hiatus:
+            return False
+        if grammar is not None and find_phonotactic_violations(cand_slots, form.boundaries, grammar):
+            return False
+        return True
+
+    # Candidate 1: Liquid dissimilation (two identical liquids in stem -> dissimilate second).
+    liq_cand: tuple[int, str, str] | None = None
+    liquid_positions = [
+        idx for idx in stem_idxs if matches_feature_bundle(slots[idx].symbol, _LIQUID_BUNDLE)
     ]
-    if not swappable:
-        return None
+    if len(liquid_positions) >= 2:
+        by_sym: dict[str, list[int]] = {}
+        for pos in liquid_positions:
+            by_sym.setdefault(slots[pos].symbol, []).append(pos)
+        repeated = [(sym, idxs) for sym, idxs in by_sym.items() if len(idxs) >= 2]
+        if repeated:
+            sym, idxs = repeated[0]
+            alt_liquids = [
+                cand
+                for cand in (clean_inv if clean_inv else ("l", "r", "ɾ"))
+                if cand != sym and matches_feature_bundle(cand, _LIQUID_BUNDLE)
+            ]
+            if not alt_liquids:
+                alt_liquids = [cand for cand in ("l", "r", "ɾ") if cand != sym]
+            for alt_liq in alt_liquids:
+                cand_rep = canonicalize_bipa_token(alt_liq)
+                trial = list(slots)
+                trial[idxs[-1]] = slots[idxs[-1]].model_copy(update={"symbol": cand_rep})
+                if _is_candidate_licit(trial):
+                    liq_cand = (idxs[-1], sym, cand_rep)
+                    break
 
-    perm = rng.permutation(len(swappable))
-    chosen_pos: int | None = None
-    for p_i in perm:
-        cand_pos = swappable[int(p_i)]
+    # Candidate 2: Distant consonant dissimilation (repeated nasal / stop / sibilant in stem).
+    dist_dissim_cands: list[tuple[int, str, str]] = []
+    if clean_inv:
+        for bundle in (_NASAL_BUNDLE, _SIBILANT_BUNDLE, _ORAL_STOP_BUNDLE):
+            c_positions = [
+                idx for idx in stem_idxs if matches_feature_bundle(slots[idx].symbol, bundle)
+            ]
+            if len(c_positions) >= 2:
+                by_c: dict[str, list[int]] = {}
+                for pos in c_positions:
+                    by_c.setdefault(slots[pos].symbol, []).append(pos)
+                for sym, idxs in by_c.items():
+                    if len(idxs) < 2:
+                        continue
+                    alts = [
+                        cand
+                        for cand in clean_inv
+                        if cand != sym
+                        and matches_feature_bundle(cand, bundle)
+                        and feature_distance(sym, cand) <= 0.28
+                    ]
+                    alts.sort(key=lambda c: (feature_distance(sym, c), c))
+                    for alt in alts:
+                        trial = list(slots)
+                        trial[idxs[-1]] = slots[idxs[-1]].model_copy(update={"symbol": alt})
+                        if _is_candidate_licit(trial):
+                            dist_dissim_cands.append((idxs[-1], sym, alt))
+                            break
+
+    # Candidate 3: Distant consonant assimilation (non-adjacent same-manner consonants harmonize).
+    dist_assim_cands: list[tuple[int, str, str]] = []
+    for bundle in (_NASAL_BUNDLE, _SIBILANT_BUNDLE, _ORAL_STOP_BUNDLE):
+        c_positions = [
+            idx for idx in stem_idxs if matches_feature_bundle(slots[idx].symbol, bundle)
+        ]
+        if len(c_positions) >= 2:
+            for p_i in range(len(c_positions) - 1):
+                i_a = c_positions[p_i]
+                i_b = c_positions[p_i + 1]
+                if i_b <= i_a + 1:
+                    continue
+                sym_a = slots[i_a].symbol
+                sym_b = slots[i_b].symbol
+                if sym_a == sym_b:
+                    continue
+                if feature_distance(sym_a, sym_b) <= 0.28:
+                    # Regressive assimilation: assimilate first to second (or second to first).
+                    for target_idx, src_sym, dst_sym in ((i_a, sym_a, sym_b), (i_b, sym_b, sym_a)):
+                        if clean_inv and dst_sym not in clean_inv:
+                            continue
+                        trial = list(slots)
+                        trial[target_idx] = slots[target_idx].model_copy(update={"symbol": dst_sym})
+                        if _is_candidate_licit(trial):
+                            dist_assim_cands.append((target_idx, src_sym, dst_sym))
+                            break
+
+    # Candidate 4: Non-hiatus CC or liquid/sonorant metathesis within a single stem morph.
+    boundary_after = {b.after_slot_index for b in form.boundaries}
+    tier1_meta_positions: list[int] = []
+    tier2_meta_positions: list[int] = []
+    for idx in stem_idxs:
+        if (idx + 1) not in stem_idx_set:
+            continue
+        if idx in boundary_after or slots[idx].morph_id != slots[idx + 1].morph_id:
+            continue
+        sym_l = slots[idx].symbol
+        sym_r = slots[idx + 1].symbol
+        if sym_l == sym_r:
+            continue
         trial = list(slots)
-        trial[cand_pos], trial[cand_pos + 1] = trial[cand_pos + 1], trial[cand_pos]
-        if _is_candidate_licit(trial):
-            chosen_pos = cand_pos
-            break
-    if chosen_pos is None:
-        return None
+        trial[idx], trial[idx + 1] = trial[idx + 1], trial[idx]
+        if not _is_candidate_licit(trial):
+            continue
+        fv_l = get_feature_vector(sym_l)
+        fv_r = get_feature_vector(sym_r)
+        is_cc = fv_l["syllabic"] == "-" and fv_r["syllabic"] == "-"
+        has_liq_or_son = (
+            matches_feature_bundle(sym_l, _LIQUID_BUNDLE)
+            or matches_feature_bundle(sym_r, _LIQUID_BUNDLE)
+            or (
+                (fv_l["syllabic"] == "+" or fv_r["syllabic"] == "+")
+                and (
+                    matches_feature_bundle(sym_l, _SONORANT_C_BUNDLE)
+                    or matches_feature_bundle(sym_r, _SONORANT_C_BUNDLE)
+                )
+            )
+        )
+        if is_cc or has_liq_or_son:
+            tier1_meta_positions.append(idx)
+        else:
+            tier2_meta_positions.append(idx)
 
-    pos = chosen_pos
-    s_left = slots[pos]
-    s_right = slots[pos + 1]
-    new_left_id = f"S_{safe_fid}_meta_{pos}"
-    new_right_id = f"S_{safe_fid}_meta_{pos + 1}"
-    # Swap symbols while preserving morph_id and remapping any docked tones cleanly.
-    slots[pos] = s_right.model_copy(update={"slot_id": new_left_id})
-    slots[pos + 1] = s_left.model_copy(update={"slot_id": new_right_id})
-    remap = {s_right.slot_id: new_left_id, s_left.slot_id: new_right_id}
-    new_tones = tuple(
-        t.model_copy(update={"docked_nucleus_slot_id": remap.get(t.docked_nucleus_slot_id, t.docked_nucleus_slot_id)})
-        if t.docked_nucleus_slot_id is not None
-        else t
-        for t in form.tones
+    chosen_op: tuple[str, tuple[str, int, str, str]] | None = None
+    if kind == "liquid_dissimilation":
+        if liq_cand is None:
+            return None
+        abs_i, old_s, new_s = liq_cand
+        chosen_op = ("liquid_dissimilation", ("sub", abs_to_rel[abs_i], old_s, new_s))
+    elif kind == "metathesis":
+        pool_meta = tier1_meta_positions if tier1_meta_positions else tier2_meta_positions
+        if not pool_meta:
+            return None
+        pos = pool_meta[int(rng.integers(0, len(pool_meta)))]
+        chosen_op = (
+            "sporadic_metathesis",
+            ("swap", abs_to_rel[pos], slots[pos].symbol, slots[pos + 1].symbol),
+        )
+    else:
+        options: list[tuple[float, str, tuple[str, int, str, str]]] = []
+        if liq_cand is not None:
+            abs_i, old_s, new_s = liq_cand
+            options.append((3.0, "liquid_dissimilation", ("sub", abs_to_rel[abs_i], old_s, new_s)))
+        if dist_dissim_cands:
+            abs_i, old_s, new_s = dist_dissim_cands[int(rng.integers(0, len(dist_dissim_cands)))]
+            options.append((1.6, "distant_dissimilation", ("sub", abs_to_rel[abs_i], old_s, new_s)))
+        if dist_assim_cands:
+            abs_i, old_s, new_s = dist_assim_cands[int(rng.integers(0, len(dist_assim_cands)))]
+            options.append((1.6, "distant_assimilation", ("sub", abs_to_rel[abs_i], old_s, new_s)))
+        if tier1_meta_positions:
+            pos = tier1_meta_positions[int(rng.integers(0, len(tier1_meta_positions)))]
+            options.append(
+                (
+                    1.2,
+                    "sporadic_metathesis",
+                    ("swap", abs_to_rel[pos], slots[pos].symbol, slots[pos + 1].symbol),
+                )
+            )
+        if not options:
+            return None
+        w_arr = np.array([opt[0] for opt in options], dtype=np.float64)
+        w_arr /= float(np.sum(w_arr))
+        pick = options[int(rng.choice(len(options), p=w_arr))]
+        chosen_op = (pick[1], pick[2])
+
+    applied_kind, op_desc = chosen_op
+    applied = _apply_stem_mutation_to_form(
+        form,
+        new_form_id=new_form_id,
+        op_desc=op_desc,
+        grammar=grammar,
+        syllabify_fn=syllabify_fn,
     )
-    new_lex_sid = (
-        remap.get(form.lexical_stress_slot_id, form.lexical_stress_slot_id)
-        if form.lexical_stress_slot_id is not None
-        else None
-    )
-    mutated = WordForm(
-        form_id=validate_safe_identifier(new_form_id, field_name="form_id"),
-        variety_id=form.variety_id,
-        concept_id=form.concept_id,
-        cell_id=form.cell_id,
-        slots=tuple(slots),
-        boundaries=form.boundaries,
-        morphs=form.morphs,
-        tones=new_tones,
-        syllables=(),
-        etymon_id=form.etymon_id,
-        is_loan=form.is_loan,
-        loan_event_id=form.loan_event_id,
-        has_noise=True,
-        lexical_stress_slot_id=new_lex_sid,
-        lexical_stress_syllable_index=form.lexical_stress_syllable_index,
-    )
-    if syllabify_fn is not None:
-        mutated = syllabify_fn(mutated)
-    elif form.syllables:
-        mutated = syllabify_word(mutated, grammar=grammar)
-    return (
-        mutated,
-        "sporadic_metathesis",
-        (s_left.slot_id, s_right.slot_id),
-        (new_left_id, new_right_id),
-    )
+    if applied is None:
+        return None
+    mutated, src_sids, tgt_sids = applied
+    return mutated, applied_kind, src_sids, tgt_sids, op_desc
 
 
 def apply_sporadic_branch_mutation(
@@ -552,7 +847,7 @@ def apply_sporadic_branch_mutation(
         )
         if res is None:
             continue
-        mutated_form, applied_kind, src_sids, tgt_sids = res
+        mutated_form, applied_kind, src_sids, tgt_sids, op_desc = res
         kinds_applied.add(applied_kind)
 
         new_par = entry.paradigm
@@ -562,7 +857,36 @@ def apply_sporadic_branch_mutation(
                 if c.cell_id == new_par.citation_cell_id:
                     new_cells.append(c.model_copy(update={"form": mutated_form}))
                 else:
-                    new_cells.append(c)
+                    cell_fid = (
+                        f"F_{sanitize_id_fragment(c.form.variety_id)}_"
+                        f"{sanitize_id_fragment(cid)}_{sanitize_id_fragment(c.cell_id)}_sp{step_order}"
+                    )
+                    cell_mut = _apply_stem_mutation_to_form(
+                        c.form,
+                        new_form_id=cell_fid,
+                        op_desc=op_desc,
+                        grammar=grammar,
+                        syllabify_fn=syllabify_fn,
+                    )
+                    if cell_mut is not None:
+                        c_form_mut, c_src, c_tgt = cell_mut
+                        new_cells.append(c.model_copy(update={"form": c_form_mut}))
+                        edges.append(
+                            DerivationEdge(
+                                edge_id=f"E_{safe_branch}_{step_order}_NOISE_{edge_counter}",
+                                branch_id=branch_id,
+                                event_id=event_id,
+                                tag=EdgeTag.NOISE,
+                                source_form_id=c.form.form_id,
+                                target_form_id=c_form_mut.form_id,
+                                source_slot_ids=c_src,
+                                target_slot_ids=c_tgt,
+                                note=f"sporadic:{applied_kind}:cell={c.cell_id}",
+                            )
+                        )
+                        edge_counter += 1
+                    else:
+                        new_cells.append(c)
             new_par = new_par.model_copy(update={"cells": tuple(new_cells)})
 
         updated[cid] = entry.model_copy(
@@ -622,10 +946,15 @@ def _apply_transcription_slip_to_form(
     new_form_id: str,
     inventory: Sequence[str] | None,
     rng: np.random.Generator,
+    noise_level: NoiseLevel | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> tuple[WordForm, str, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """Apply one fieldwork transcription slip (tone slip or Miller-Nicely segment confusion)."""
     safe_fid = sanitize_id_fragment(new_form_id)
+    merged_channels = tuple(
+        ch for ch in ("diffusion", "sporadic", "fieldwork")
+        if ch == "fieldwork" or ch in form.noise_channels
+    )
 
     # 25% chance of a tone transcription slip when the form carries surface Chao tones.
     chao_tone_indices = [idx for idx, t in enumerate(form.tones) if t.surface_chao is not None]
@@ -649,6 +978,7 @@ def _apply_transcription_slip_to_form(
                 "tones": tuple(new_tones),
                 "syllables": () if syllabify_fn is not None else new_syls,
                 "has_noise": True,
+                "noise_channels": merged_channels,
             }
         )
         if syllabify_fn is not None:
@@ -665,7 +995,12 @@ def _apply_transcription_slip_to_form(
     # Segmental Miller-Nicely perceptual confusion (place / voicing / vowel / diacritic slip).
     slot_idx = int(rng.integers(0, len(form.slots)))
     old_slot = form.slots[slot_idx]
-    confused_sym = sample_miller_nicely_confusion(old_slot.symbol, rng, inventory=inventory)
+    confused_sym = sample_miller_nicely_confusion(
+        old_slot.symbol,
+        rng,
+        inventory=inventory,
+        noise_level=noise_level,
+    )
     new_sid = f"S_{safe_fid}_ns_{slot_idx}"
 
     new_slots = list(form.slots)
@@ -689,6 +1024,7 @@ def _apply_transcription_slip_to_form(
             "tones": new_tones,
             "syllables": (),
             "has_noise": True,
+            "noise_channels": merged_channels,
             "lexical_stress_slot_id": new_lex_sid,
         }
     )
@@ -716,18 +1052,13 @@ def apply_leaf_transcription_noise(
     respect_existing_noise: bool = True,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> NoiseApplicationResult:
-    """Apply leaf-only fieldwork transcription noise calibrated to ``NoiseConfig``.
+    """Apply leaf-only fieldwork transcription noise calibrated to ``transcription_slip_rate``.
 
     Under ``NoiseLevel.STERILE`` (or ``transcription_slip_rate <= 0.0``), returns the input
-    lexicon untouched with zero edges and zero events. Under ``LIGHT_DEFAULT`` (~``2.5%``)
-    and ``FIELDWORK_NOISY`` (~``8.0%``), combines ``transcription_slip_rate`` and the total
-    ``leaf_word_noise_rate`` budget without double-inflating canonical presets:
-    - Scaling ``transcription_slip_rate`` down below the preset default reduces the effective
-      leaf slip target proportionally (reaching ``0.0`` at ``transcription_slip_rate == 0.0``).
-    - Raising ``transcription_slip_rate`` above ``leaf_word_noise_rate`` honors the higher
-      ``transcription_slip_rate`` directly.
-    - When ``respect_existing_noise=True``, existing noisy forms count toward the budget so
-      total affected leaf words match the calibrated target.
+    lexicon untouched with zero edges and zero events. Counts ONLY existing ``"fieldwork"``
+    transcription slips toward ``transcription_slip_rate`` (never starved by historical
+    ``"diffusion"`` or ``"sporadic"`` flags!), guaranteeing every leaf gets its calibrated
+    fieldwork slip rate (~1.0% ``light_default``, ~3.5% ``fieldwork_noisy``).
     """
     slip_rate = float(noise_config.transcription_slip_rate)
     leaf_rate = float(noise_config.leaf_word_noise_rate)
@@ -738,15 +1069,16 @@ def apply_leaf_transcription_noise(
     if all_forms_count == 0:
         return NoiseApplicationResult(lexemes=dict(leaf_lexemes))
 
-    canonical_slip = float(NoiseConfig.for_level(noise_config.level).transcription_slip_rate)
-    slip_scale = min(1.0, slip_rate / canonical_slip) if canonical_slip > 0.0 else 1.0
-    effective_target = min(1.0, max(slip_rate, leaf_rate * slip_scale))
+    effective_target = min(1.0, slip_rate)
 
     if respect_existing_noise:
-        already_noisy = sum(
-            1 for ent in leaf_lexemes.values() for f in ent.citation_forms if f.has_noise
+        already_fieldwork = sum(
+            1
+            for ent in leaf_lexemes.values()
+            for f in ent.citation_forms
+            if "fieldwork" in f.noise_channels
         )
-        already_rate = already_noisy / float(all_forms_count)
+        already_rate = already_fieldwork / float(all_forms_count)
         if already_rate >= effective_target:
             return NoiseApplicationResult(lexemes=dict(leaf_lexemes))
         p_slip = min(1.0, (effective_target - already_rate) / max(1e-9, 1.0 - already_rate))
@@ -768,7 +1100,7 @@ def apply_leaf_transcription_noise(
         changed_entry = False
 
         for f_idx, form in enumerate(entry.citation_forms):
-            if respect_existing_noise and form.has_noise:
+            if respect_existing_noise and "fieldwork" in form.noise_channels:
                 new_cit_forms.append(form)
                 continue
             if float(rng.random()) >= p_slip:
@@ -781,6 +1113,7 @@ def apply_leaf_transcription_noise(
                 new_form_id=new_fid,
                 inventory=inventory,
                 rng=rng,
+                noise_level=noise_config.level,
                 syllabify_fn=syllabify_fn,
             )
             new_cit_forms.append(noisy_form)

@@ -33,8 +33,8 @@ class TreeConfig(SynthPhyloModel):
 
     num_leaves: int = Field(default=12, ge=3, le=200)
     root_depth_ky: float = Field(default=4.0, gt=0.1, le=20.0)
-    birth_rate: PosFloat = Field(default=0.8)
-    death_rate: NonNegFloat = Field(default=0.2)
+    birth_rate: PosFloat = Field(default=0.30)
+    death_rate: NonNegFloat = Field(default=0.05)
     polytomy_probability: float = Field(default=0.08, ge=0.0, le=0.5)
     max_polytomy_degree: int = Field(default=4, ge=3, le=8)
     min_branch_length_ky: PosFloat = Field(default=0.15)
@@ -69,6 +69,7 @@ class GeographyRateConfig(SynthPhyloModel):
     mean_preserving_rate_norm: bool = True
     expose_geography_in_truth: bool = True
     prestige_drift_sigma: NonNegFloat = Field(default=0.45)
+    basal_island_isolate: bool = False
 
 
 class PhonologyConfig(SynthPhyloModel):
@@ -749,11 +750,14 @@ def sample_open_simulation_config(
             }
         )
 
+    rng_depth = SeedHierarchy(seed).generator("open_config", subkey="root_depth")
+    open_root_depth_ky = round(float(rng_depth.uniform(3.2, 3.5)), 2)
+
     base_kwargs: dict[str, Any] = {
         "family_id": family_id if family_id is not None else f"SYNTH_OPEN_{seed:03d}",
         "seed": seed,
         "preset": PresetName.OPEN,
-        "tree": TreeConfig(num_leaves=12, root_depth_ky=4.0),
+        "tree": TreeConfig(num_leaves=12, root_depth_ky=open_root_depth_ky),
         "geography_rate": GeographyRateConfig(
             domain_radius=domain_radius,
             island_jump_probability=island_jump_prob,
@@ -832,6 +836,7 @@ def _preset_icelandic_isolate() -> dict[str, Any]:
             beta_iso=0.95,
             sigma_clock=0.40,
             contact_bandwidth=2.2,
+            basal_island_isolate=True,
         ),
         "phonology": PhonologyConfig(
             rule_rate_per_ky=3.2,

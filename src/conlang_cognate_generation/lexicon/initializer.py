@@ -1298,22 +1298,27 @@ def ensure_inventory_coverage(
     keep_reduced_presyllables_toneless: bool = True,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> tuple[str, ...]:
-    """Deterministically seed any unattested root inventory segments into ``latent_pool`` stems.
+    """Deterministically seed any unattested root inventory segments into ``core_lexicon`` first.
 
-    Guarantees 100% attestation of every consonant and vowel across ``core_lexicon ∪ latent_pool``
-    at ``t = 0`` without introducing homophony, phonotactic grammar violations, or un-attesting
-    any already-attested segment. Returns the tuple of segments that were seeded.
+    Guarantees every legally placeable consonant and vowel in ``(consonants, vowels)`` appears
+    ``>= 1`` time in ``core_lexicon`` itself at ``t = 0`` without introducing homophony,
+    phonotactic grammar violations, ``VVV+``/identical ``V_i V_i`` hiatus, or un-attesting
+    any already-attested ``core_lexicon`` segment. Returns the tuple of segments that were seeded.
     """
-    seg_counts: Counter[str] = Counter()
-    for lex in (core_lexicon, latent_pool):
-        for ent in lex.values():
-            for slot in ent.citation_forms[0].slots:
-                seg_counts[slot.symbol] += 1
+    core_counts: Counter[str] = Counter()
+    for ent in core_lexicon.values():
+        for slot in ent.citation_forms[0].slots:
+            core_counts[slot.symbol] += 1
 
-    missing: list[str] = [c for c in consonants if seg_counts[c] == 0] + [
-        v for v in vowels if seg_counts[v] == 0
+    total_counts: Counter[str] = Counter(core_counts)
+    for ent in latent_pool.values():
+        for slot in ent.citation_forms[0].slots:
+            total_counts[slot.symbol] += 1
+
+    missing_core: list[str] = [c for c in consonants if core_counts[c] == 0] + [
+        v for v in vowels if core_counts[v] == 0
     ]
-    if not missing:
+    if not missing_core:
         return ()
 
     seeded: list[str] = []
@@ -1333,12 +1338,31 @@ def ensure_inventory_coverage(
         right_c = idx + 1 < n_s and get_feature_vector(slots_seq[idx + 1].symbol)["syllabic"] == "-"
         return not left_c and not right_c
 
+    def _creates_bad_vowel_run(slots_seq: Sequence[SegSlot], idx: int, new_v: str) -> bool:
+        n_s = len(slots_seq)
+        if idx > 0 and slots_seq[idx - 1].symbol == new_v:
+            return True
+        if idx + 1 < n_s and slots_seq[idx + 1].symbol == new_v:
+            return True
+        run = 1
+        k = idx - 1
+        while k >= 0 and get_feature_vector(slots_seq[k].symbol)["syllabic"] == "+":
+            run += 1
+            k -= 1
+        k = idx + 1
+        while k < n_s and get_feature_vector(slots_seq[k].symbol)["syllabic"] == "+":
+            run += 1
+            k += 1
+        return run >= 3
+
     def _try_seed_in_lexicon(
         target_lex: dict[str, LexemeEntry],
         ordered_keys: list[str],
         seg: str,
         need_vowel: bool,
         *,
+        active_counts: Counter[str],
+        is_core_target: bool,
         require_count_ge_2: bool,
         singleton_c_only: bool = False,
         respect_donor_coda: bool = True,
@@ -1363,15 +1387,23 @@ def ensure_inventory_coverage(
                     continue
                 if (get_feature_vector(old_sym)["syllabic"] == "+") != need_vowel:
                     continue
-                if require_count_ge_2 and seg_counts[old_sym] < 2:
+                if require_count_ge_2 and active_counts[old_sym] < 2:
                     continue
-                if not need_vowel:
+                if need_vowel:
+                    if _creates_bad_vowel_run(form.slots, s_idx, seg):
+                        continue
+                else:
                     is_singleton = _is_singleton_c_slot(form.slots, s_idx)
                     if singleton_c_only and not is_singleton:
                         continue
                     # Never create adjacent identical consonants or laryngeal-consonant clusters (e.g. *ʔrama).
                     if (s_idx > 0 and form.slots[s_idx - 1].symbol == seg) or (
                         s_idx + 1 < n_slots and form.slots[s_idx + 1].symbol == seg
+                    ):
+                        continue
+                    if is_laryngeal and (
+                        (s_idx > 0 and form.slots[s_idx - 1].symbol in LARYNGEAL_SYMBOLS)
+                        or (s_idx + 1 < n_slots and form.slots[s_idx + 1].symbol in LARYNGEAL_SYMBOLS)
                     ):
                         continue
                     if is_laryngeal and grammar is not None and not is_singleton:
@@ -1401,8 +1433,11 @@ def ensure_inventory_coverage(
 
                 seen_surfaces.discard(old_surface)
                 seen_surfaces.add(new_surface)
-                seg_counts[old_sym] -= 1
-                seg_counts[seg] += 1
+                total_counts[old_sym] -= 1
+                total_counts[seg] += 1
+                if is_core_target:
+                    core_counts[old_sym] -= 1
+                    core_counts[seg] += 1
                 target_lex[key] = entry.model_copy(
                     update={"citation_forms": (candidate,) + entry.citation_forms[1:]}
                 )
@@ -1415,8 +1450,11 @@ def ensure_inventory_coverage(
         ordered_keys: list[str],
         seg: str,
         need_vowel: bool,
+        *,
+        active_counts: Counter[str],
+        is_core_target: bool,
     ) -> bool:
-        """Fallback: replace an eligible pool/core entry with a guaranteed-licit CVCV/CV stem."""
+        """Fallback: replace an eligible core/pool entry with a guaranteed-licit CVCV stem."""
         if not consonants or not vowels:
             return False
         local_rng = rng if rng is not None else np.random.default_rng(0)
@@ -1428,7 +1466,7 @@ def ensure_inventory_coverage(
             entry = target_lex[key]
             old_form = entry.citation_forms[0]
             old_c = Counter(s.symbol for s in old_form.slots)
-            if any(seg_counts[sym] - cnt <= 0 for sym, cnt in old_c.items()):
+            if any(active_counts[sym] - cnt <= 0 for sym, cnt in old_c.items()):
                 continue
             old_surface = old_form.serialize_tokens()
             for attempt in range(24):
@@ -1464,8 +1502,12 @@ def ensure_inventory_coverage(
                     continue
                 seen_surfaces.discard(old_surface)
                 seen_surfaces.add(new_surface)
-                seg_counts.subtract(old_c)
-                seg_counts.update(Counter(s.symbol for s in candidate.slots))
+                new_c = Counter(s.symbol for s in candidate.slots)
+                total_counts.subtract(old_c)
+                total_counts.update(new_c)
+                if is_core_target:
+                    core_counts.subtract(old_c)
+                    core_counts.update(new_c)
                 target_lex[key] = entry.model_copy(
                     update={"citation_forms": (candidate,) + entry.citation_forms[1:]}
                 )
@@ -1473,41 +1515,85 @@ def ensure_inventory_coverage(
                 return True
         return False
 
-    for seg in missing:
-        if seg_counts[seg] > 0:
+    # Seed every missing inventory segment into core_lexicon FIRST so 0 phantom phonemes exist at N00.
+    for seg in missing_core:
+        if core_counts[seg] > 0:
             continue
         need_vowel = get_feature_vector(seg)["syllabic"] == "+"
         placed = False
-        if not need_vowel:
-            # First pass: strictly singleton onset/intervocalic slots respecting donor coda licensing.
-            placed = _try_seed_in_lexicon(
-                latent_pool, pool_keys, seg, need_vowel, require_count_ge_2=True, singleton_c_only=True
-            )
+        if core_keys:
+            if not need_vowel:
+                placed = _try_seed_in_lexicon(
+                    core_lexicon,
+                    core_keys,
+                    seg,
+                    need_vowel,
+                    active_counts=core_counts,
+                    is_core_target=True,
+                    require_count_ge_2=True,
+                    singleton_c_only=True,
+                )
             if not placed:
                 placed = _try_seed_in_lexicon(
-                    core_lexicon, core_keys, seg, need_vowel, require_count_ge_2=True, singleton_c_only=True
+                    core_lexicon,
+                    core_keys,
+                    seg,
+                    need_vowel,
+                    active_counts=core_counts,
+                    is_core_target=True,
+                    require_count_ge_2=True,
                 )
-        if not placed:
-            placed = _try_seed_in_lexicon(
-                latent_pool, pool_keys, seg, need_vowel, require_count_ge_2=True
-            )
-        if not placed:
-            placed = _try_seed_in_lexicon(
-                core_lexicon, core_keys, seg, need_vowel, require_count_ge_2=True
-            )
-        if not placed:
-            placed = _try_seed_in_lexicon(
-                latent_pool,
-                pool_keys,
-                seg,
-                need_vowel,
-                require_count_ge_2=False,
-                respect_donor_coda=False,
-            )
-        if not placed:
-            placed = _try_replace_with_licit_cv_stem(latent_pool, pool_keys, seg, need_vowel)
-        if not placed:
-            placed = _try_replace_with_licit_cv_stem(core_lexicon, core_keys, seg, need_vowel)
+            if not placed:
+                placed = _try_replace_with_licit_cv_stem(
+                    core_lexicon,
+                    core_keys,
+                    seg,
+                    need_vowel,
+                    active_counts=core_counts,
+                    is_core_target=True,
+                )
+            if not placed:
+                placed = _try_seed_in_lexicon(
+                    core_lexicon,
+                    core_keys,
+                    seg,
+                    need_vowel,
+                    active_counts=core_counts,
+                    is_core_target=True,
+                    require_count_ge_2=True,
+                    respect_donor_coda=False,
+                )
+        if not placed and pool_keys and total_counts[seg] == 0:
+            if not need_vowel:
+                placed = _try_seed_in_lexicon(
+                    latent_pool,
+                    pool_keys,
+                    seg,
+                    need_vowel,
+                    active_counts=total_counts,
+                    is_core_target=False,
+                    require_count_ge_2=True,
+                    singleton_c_only=True,
+                )
+            if not placed:
+                placed = _try_seed_in_lexicon(
+                    latent_pool,
+                    pool_keys,
+                    seg,
+                    need_vowel,
+                    active_counts=total_counts,
+                    is_core_target=False,
+                    require_count_ge_2=True,
+                )
+            if not placed:
+                placed = _try_replace_with_licit_cv_stem(
+                    latent_pool,
+                    pool_keys,
+                    seg,
+                    need_vowel,
+                    active_counts=total_counts,
+                    is_core_target=False,
+                )
         if placed:
             seeded.append(seg)
 
@@ -1621,6 +1707,7 @@ def _clone_root_form_for_target(
         is_loan=base_form.is_loan,
         loan_event_id=base_form.loan_event_id,
         has_noise=base_form.has_noise,
+        noise_channels=base_form.noise_channels,
         lexical_stress_slot_id=remapped_stress_sid,
         lexical_stress_syllable_index=base_form.lexical_stress_syllable_index,
     )
@@ -1814,10 +1901,9 @@ def _apply_initial_clics3_links(
         return 0, 0
 
     seg_counts: Counter[str] = Counter()
-    for lex in (core_lexicon, latent_pool):
-        for ent in lex.values():
-            for slot in ent.citation_forms[0].slots:
-                seg_counts[slot.symbol] += 1
+    for ent in core_lexicon.values():
+        for slot in ent.citation_forms[0].slots:
+            seg_counts[slot.symbol] += 1
 
     prof_by_cid = {p.concept_id: p for p in core_profiles}
     clustered_cids = [p.concept_id for p in core_profiles if p.semantic_cluster_id >= 0]

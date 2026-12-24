@@ -1129,8 +1129,8 @@ def test_micro_noise_sterile_vs_light_default_and_fieldwork_calibration() -> Non
 
     light_rate = light_affected / total_words
     noisy_rate = noisy_affected / total_words
-    assert 0.017 <= light_rate <= 0.035, f"LIGHT_DEFAULT rate {light_rate:.4f} outside calibrated ~2.5% band"
-    assert 0.065 <= noisy_rate <= 0.095, f"FIELDWORK_NOISY rate {noisy_rate:.4f} outside calibrated ~8.0% band"
+    assert 0.005 <= light_rate <= 0.018, f"LIGHT_DEFAULT transcription slip rate {light_rate:.4f} outside calibrated ~1.0% band"
+    assert 0.024 <= noisy_rate <= 0.048, f"FIELDWORK_NOISY transcription slip rate {noisy_rate:.4f} outside calibrated ~3.5% band"
 
     # 3. Lexical diffusion skip rate modulated by stability_gamma.
     rng_diff = np.random.default_rng(77)

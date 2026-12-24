@@ -469,6 +469,7 @@ def _simulate_branch_ou_path(
     geo_config: GeographyRateConfig,
     dt_ky: float,
     rng: np.random.Generator,
+    forced_island_jump: bool | None = None,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -484,7 +485,14 @@ def _simulate_branch_ou_path(
     jump_prob = float(geo_config.island_jump_probability)
     jump_dist = float(geo_config.island_jump_distance)
 
-    did_jump = jump_prob > 0.0 and jump_dist > 0.0 and float(rng.random()) < jump_prob
+    # Prevent secondary child island_jump re-splits inside an existing island_group so
+    # sisters on the same archipelago remain in one shared island_group.
+    if parent_island_group is not None:
+        did_jump = False
+    elif forced_island_jump is not None:
+        did_jump = bool(forced_island_jump) and jump_dist > 0.0
+    else:
+        did_jump = jump_prob > 0.0 and jump_dist > 0.0 and float(rng.random()) < jump_prob
     if did_jump:
         r_p = math.hypot(parent_x, parent_y)
         if r_p > 1e-9:
@@ -569,6 +577,27 @@ def simulate_geography(
     branch_did_jump: dict[str, bool] = {}
     branch_island_group: dict[str, str | None] = {}
 
+    # Identify optional deterministic basal island isolate branch (e.g., icelandic_isolate):
+    # earliest-diverging singleton leaf or smallest basal clade directly off ingroup root.
+    basal_isolate_branch_id: str | None = None
+    if (
+        bool(getattr(geo_config, "basal_island_isolate", False))
+        and float(geo_config.island_jump_probability) > 0.0
+        and float(geo_config.island_jump_distance) > 0.0
+    ):
+        basal_edges = phylogeny.outgoing_edges(phylogeny.ingroup_root_id)
+        if basal_edges:
+            target_basal = min(
+                basal_edges,
+                key=lambda e: (
+                    len(phylogeny.descendant_leaves(e.child_id)),
+                    0 if e.is_terminal else 1,
+                    -e.duration_ky,
+                    e.branch_id,
+                ),
+            )
+            basal_isolate_branch_id = target_basal.branch_id
+
     for edge in phylogeny.preorder_edges():
         px, py = node_end_xy[edge.parent_id]
         p_anchor = node_anchor[edge.parent_id]
@@ -578,6 +607,9 @@ def simulate_geography(
             branch_id=edge.branch_id,
             subkey="ou_path",
         )
+        forced_jump: bool | None = None
+        if basal_isolate_branch_id is not None:
+            forced_jump = edge.branch_id == basal_isolate_branch_id
         t_grid, xs, ys, did_jump, island_group, anchor = _simulate_branch_ou_path(
             edge,
             parent_x=px,
@@ -587,6 +619,7 @@ def simulate_geography(
             geo_config=geo_config,
             dt_ky=dt_ky,
             rng=rng_ou,
+            forced_island_jump=forced_jump,
         )
         branch_t_grids[edge.branch_id] = t_grid
         branch_x_trajs[edge.branch_id] = xs
@@ -701,6 +734,15 @@ def simulate_geography(
         z1, z2 = rng_rate.standard_normal(2)
         z_phon = float(z1)
         loc = mu_0 - beta_iso * mean_iso
+        if (
+            basal_isolate_branch_id is not None
+            and branch_island_group[bid] == basal_isolate_branch_id
+        ):
+            # Conservative Icelandic-isolate phonological & lexical-replacement clock (~0.20-0.35x).
+            z_lex = float(rho * z1 + sqrt_one_minus_rho2 * z2)
+            raw_phon_by_branch[bid] = min(0.35, max(0.20, math.exp(math.log(0.27) + 0.14 * z_phon)))
+            raw_lex_by_branch[bid] = min(0.35, max(0.20, math.exp(math.log(0.27) + 0.14 * z_lex)))
+            continue
         raw_phon_by_branch[bid] = math.exp(loc + sigma_clock * z_phon)
 
         epoch_ky = float(getattr(geo_config, "piecewise_rate_epoch_ky", 1.25))
@@ -726,17 +768,30 @@ def simulate_geography(
             z_lex = float(rho * z1 + sqrt_one_minus_rho2 * z2)
             raw_lex_by_branch[bid] = math.exp(loc + sigma_clock * z_lex)
 
-    # Optional mean-preserving normalization (computed over ingroup branches so the ingroup
-    # mean r_phon/r_lex stays pinned to exp(mu_0) when an outgroup is attached; note that
-    # attaching an outgroup still shifts ingroup OU trajectories via N_SUPERROOT->N00 drift
-    # and OUT01 peer contact density).
+    # Optional mean-preserving normalization (computed over non-island mainland ingroup branches
+    # so conservative is_island_barrier branches never inflate mainland sister trunks to 1.5-1.9x).
+    has_mainland_ingroup = False
     if geo_config.mean_preserving_rate_norm:
+        mainland_ingroup_bids = [
+            e.branch_id
+            for e in phylogeny.edges
+            if (
+                not e.is_outgroup
+                and e.parent_id != "N_SUPERROOT"
+                and branch_island_group[e.branch_id] is None
+            )
+        ]
+        has_mainland_ingroup = bool(mainland_ingroup_bids)
         ingroup_bids = [
             e.branch_id
             for e in phylogeny.edges
             if (not e.is_outgroup and e.parent_id != "N_SUPERROOT")
         ]
-        norm_bids = ingroup_bids if ingroup_bids else [e.branch_id for e in phylogeny.edges]
+        norm_bids = (
+            mainland_ingroup_bids
+            if mainland_ingroup_bids
+            else (ingroup_bids if ingroup_bids else [e.branch_id for e in phylogeny.edges])
+        )
         target_mean = math.exp(mu_0)
         mean_raw_phon = float(np.mean([raw_phon_by_branch[bid] for bid in norm_bids]))
         mean_raw_lex = float(np.mean([raw_lex_by_branch[bid] for bid in norm_bids]))
@@ -790,9 +845,13 @@ def simulate_geography(
         p_traj = prestige_traj_by_branch[bid]
         raw_r_phon = raw_phon_by_branch[bid]
         raw_r_lex = raw_lex_by_branch[bid]
-        r_phon = raw_r_phon * scale_phon
-        r_lex = raw_r_lex * scale_lex
         island_group = branch_island_group[bid]
+        if island_group is not None and has_mainland_ingroup:
+            r_phon = raw_r_phon
+            r_lex = raw_r_lex
+        else:
+            r_phon = raw_r_phon * scale_phon
+            r_lex = raw_r_lex * scale_lex
 
         branch_states.append(
             BranchGeographyState(

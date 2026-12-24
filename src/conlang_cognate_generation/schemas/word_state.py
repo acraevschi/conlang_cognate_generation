@@ -9,6 +9,7 @@ from pydantic import Field, field_validator, model_validator
 
 from conlang_cognate_generation.phonology.features import (
     FEATURE_NAMES,
+    get_feature_vector,
     is_chao_tone_token,
     validate_bipa_token,
 )
@@ -21,6 +22,12 @@ from conlang_cognate_generation.schemas.common import (
 
 FeatureVal = Literal["+", "-", "0"]
 ToneLevelVal = Literal["H", "M", "L"]
+NoiseChannel = Literal["diffusion", "sporadic", "fieldwork"]
+_CANONICAL_NOISE_CHANNEL_ORDER: tuple[NoiseChannel, ...] = (
+    "diffusion",
+    "sporadic",
+    "fieldwork",
+)
 
 
 class MorphRole(StrEnum):
@@ -109,6 +116,7 @@ class Morph(SynthPhyloModel):
     gloss: NonEmptyStr | None = None
     is_borrowed: bool = False
     donor_node_id: NonEmptyStr | None = None
+    lexicalized: bool = False
 
 
 class ToneAuto(SynthPhyloModel):
@@ -170,8 +178,21 @@ class WordForm(SynthPhyloModel):
     is_loan: bool = False
     loan_event_id: NonEmptyStr | None = None
     has_noise: bool = False
+    noise_channels: tuple[NoiseChannel, ...] = ()
     lexical_stress_slot_id: NonEmptyStr | None = None
     lexical_stress_syllable_index: int | None = Field(default=None, ge=0)
+
+    def with_noise_channel(self, channel: NoiseChannel) -> WordForm:
+        """Return a copy of this form tagged with ``channel`` and ``has_noise=True``."""
+        merged = tuple(
+            ch for ch in _CANONICAL_NOISE_CHANNEL_ORDER if ch == channel or ch in self.noise_channels
+        )
+        return self.model_copy(update={"has_noise": True, "noise_channels": merged})
+
+    @property
+    def has_fieldwork_noise(self) -> bool:
+        """Return True iff this form carries a leaf fieldwork transcription slip."""
+        return "fieldwork" in self.noise_channels
 
     @field_validator("form_id", "variety_id", "concept_id", mode="after")
     @classmethod
@@ -180,6 +201,15 @@ class WordForm(SynthPhyloModel):
 
     @model_validator(mode="after")
     def _validate_graph_consistency(self) -> WordForm:
+        if self.noise_channels:
+            canonical_channels = tuple(
+                ch for ch in _CANONICAL_NOISE_CHANNEL_ORDER if ch in self.noise_channels
+            )
+            if canonical_channels != self.noise_channels:
+                object.__setattr__(self, "noise_channels", canonical_channels)
+            if not self.has_noise:
+                object.__setattr__(self, "has_noise", True)
+
         slot_ids = [s.slot_id for s in self.slots]
         if len(slot_ids) != len(set(slot_ids)):
             raise ValueError("WordForm.slots must have unique slot_id values")
@@ -288,6 +318,63 @@ class WordForm(SynthPhyloModel):
         # Map slot index -> list of (chao_token, owner_morph_id) emitted right after that slot.
         tones_after_slot: dict[int, list[tuple[str, str]]] = {}
         emitted_tone_ids: set[str] = set()
+        syl_by_slot: dict[str, DerivedSyllable] = {}
+        for syl in self.syllables:
+            for sid in syl.all_slot_ids():
+                syl_by_slot[sid] = syl
+
+        def _post_coda_emit_idx(nuc_id: str, syl: DerivedSyllable | None) -> int:
+            owner_morph = slot_morph[nuc_id]
+            nuc_pos = slot_pos[nuc_id]
+            if syl is not None:
+                same_morph_indices = [
+                    slot_pos[sid]
+                    for sid in syl.all_slot_ids()
+                    if slot_morph[sid] == owner_morph
+                ]
+                # Never emit a tone past a morpheme boundary or across another morpheme's slots.
+                bounded_indices = [
+                    pos
+                    for pos in same_morph_indices
+                    if pos >= nuc_pos
+                    and all(
+                        k not in boundary_after and self.slots[k + 1].morph_id == owner_morph
+                        for k in range(nuc_pos, pos)
+                    )
+                ]
+                if bounded_indices:
+                    return max(bounded_indices)
+                if same_morph_indices:
+                    return max(same_morph_indices)
+                return nuc_pos
+
+            # Fallback when `self.syllables` is empty (e.g. directly after redocking):
+            # emit post-coda after tautomorphic coda consonants within the same morph/domain.
+            n_slots = len(self.slots)
+            run_end = nuc_pos
+            while (
+                run_end + 1 < n_slots
+                and run_end not in boundary_after
+                and self.slots[run_end + 1].morph_id == owner_morph
+                and get_feature_vector(self.slots[run_end + 1].symbol)["syllabic"] != "+"
+            ):
+                run_end += 1
+            n_following_c = run_end - nuc_pos
+            if n_following_c == 0:
+                return nuc_pos
+            # Check if a vowel immediately follows within the same morph and without a boundary.
+            next_is_same_domain_vowel = (
+                run_end + 1 < n_slots
+                and run_end not in boundary_after
+                and self.slots[run_end + 1].morph_id == owner_morph
+                and get_feature_vector(self.slots[run_end + 1].symbol)["syllabic"] == "+"
+            )
+            if not next_is_same_domain_vowel:
+                return run_end
+            # Medial cluster before another vowel: reserve final consonant as next syllable's onset.
+            if n_following_c >= 2:
+                return run_end - 1
+            return nuc_pos
 
         for syl in self.syllables:
             if syl.tone_id is None or syl.tone_id in emitted_tone_ids:
@@ -297,28 +384,7 @@ class WordForm(SynthPhyloModel):
                 continue
             nuc_id = tone.docked_nucleus_slot_id or syl.nucleus_slot_ids[0]
             owner_morph = slot_morph[nuc_id]
-            nuc_pos = slot_pos[nuc_id]
-            same_morph_indices = [
-                slot_pos[sid]
-                for sid in syl.all_slot_ids()
-                if slot_morph[sid] == owner_morph
-            ]
-            # Never emit a tone past a morpheme boundary or across another morpheme's slots.
-            bounded_indices = [
-                pos
-                for pos in same_morph_indices
-                if pos >= nuc_pos
-                and all(
-                    k not in boundary_after and self.slots[k + 1].morph_id == owner_morph
-                    for k in range(nuc_pos, pos)
-                )
-            ]
-            if bounded_indices:
-                emit_idx = max(bounded_indices)
-            elif same_morph_indices:
-                emit_idx = max(same_morph_indices)
-            else:
-                emit_idx = nuc_pos
+            emit_idx = _post_coda_emit_idx(nuc_id, syl)
             tones_after_slot.setdefault(emit_idx, []).append((tone.surface_chao, owner_morph))
             emitted_tone_ids.add(tone.tone_id)
 
@@ -327,9 +393,11 @@ class WordForm(SynthPhyloModel):
                 continue
             if tone.docked_nucleus_slot_id is None:
                 continue
-            emit_idx = slot_pos[tone.docked_nucleus_slot_id]
-            owner_morph = slot_morph[tone.docked_nucleus_slot_id]
+            nuc_id = tone.docked_nucleus_slot_id
+            owner_morph = slot_morph[nuc_id]
+            emit_idx = _post_coda_emit_idx(nuc_id, syl_by_slot.get(nuc_id))
             tones_after_slot.setdefault(emit_idx, []).append((tone.surface_chao, owner_morph))
+            emitted_tone_ids.add(tone.tone_id)
 
         result: list[tuple[str, str | None]] = []
         for idx, slot in enumerate(self.slots):
@@ -490,6 +558,7 @@ __all__ = [
     "LexemeEntry",
     "Morph",
     "MorphRole",
+    "NoiseChannel",
     "ParadigmCell",
     "SegSlot",
     "ToneAuto",

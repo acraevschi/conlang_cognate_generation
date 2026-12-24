@@ -220,6 +220,11 @@
           "title": "Is Borrowed",
           "type": "boolean"
         },
+        "lexicalized": {
+          "default": false,
+          "title": "Lexicalized",
+          "type": "boolean"
+        },
         "morph_id": {
           "minLength": 1,
           "title": "Morph Id",
@@ -532,6 +537,19 @@
           },
           "minItems": 1,
           "title": "Morphs",
+          "type": "array"
+        },
+        "noise_channels": {
+          "default": [],
+          "items": {
+            "enum": [
+              "diffusion",
+              "sporadic",
+              "fieldwork"
+            ],
+            "type": "string"
+          },
+          "title": "Noise Channels",
           "type": "array"
         },
         "slots": {

@@ -22,6 +22,7 @@ Mechanisms:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import hashlib
 import math
 from typing import Any, Literal
 
@@ -174,16 +175,47 @@ def compute_coupled_replacement_rate(
 
 
 def _stem_slot_count(form: WordForm) -> int:
-    """Return segmental slot count belonging to stem morphs (excluding inflectional affixes)."""
+    """Return segmental slot count belonging to stem and lexicalized morphs."""
     stem_mids = {
         m.morph_id
         for m in form.morphs
         if m.role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM, MorphRole.REDUPLICANT)
+        or m.lexicalized
     }
     if not stem_mids:
         return len(form.slots)
     count = sum(1 for s in form.slots if s.morph_id in stem_mids)
     return count if count > 0 else len(form.slots)
+
+
+def _deterministic_timestamp_jitter(
+    jitter_seed: int | None,
+    branch_id: str,
+    event_id: str,
+    t_lo_ky: float | None,
+    t_hi_ky: float | None,
+    fallback_t: float,
+) -> float:
+    """Stateless SHA-256 continuous timestamp jitter in ``(t_lo_ky, t_hi_ky)`` (0 main RNG draws)."""
+    if (
+        jitter_seed is None
+        or t_lo_ky is None
+        or t_hi_ky is None
+        or float(t_hi_ky) <= float(t_lo_ky) + 1e-6
+    ):
+        return float(fallback_t)
+    lo = float(t_lo_ky)
+    hi = float(t_hi_ky)
+    margin = min(1e-4, 0.01 * (hi - lo))
+    eff_lo = lo + margin
+    eff_hi = hi - margin
+    if eff_hi <= eff_lo:
+        return float(fallback_t)
+    digest = hashlib.sha256(
+        f"{int(jitter_seed)}|lexrep_time|{branch_id}|{event_id}".encode("utf-8")
+    ).digest()
+    u = int.from_bytes(digest[:8], "big") / float(1 << 64)
+    return eff_lo + u * (eff_hi - eff_lo)
 
 
 def _cluster_adjacency_weight(
@@ -214,9 +246,12 @@ def _extract_stem_only_form(
     concept_id: str,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> WordForm:
-    """Strip inflectional prefixes/suffixes, keeping root/compound stem slots and tones."""
+    """Strip active inflectional prefixes/suffixes, keeping root/compound/lexicalized morphs intact."""
     stem_morphs = [
-        m for m in form.morphs if m.role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM, MorphRole.REDUPLICANT)
+        m
+        for m in form.morphs
+        if m.role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM, MorphRole.REDUPLICANT)
+        or m.lexicalized
     ]
     if not stem_morphs:
         stem_morphs = [form.morphs[0]]
@@ -278,6 +313,7 @@ def _extract_stem_only_form(
         is_loan=form.is_loan,
         loan_event_id=form.loan_event_id,
         has_noise=form.has_noise,
+        noise_channels=form.noise_channels,
         lexical_stress_slot_id=kept_stress_sid,
         lexical_stress_syllable_index=form.lexical_stress_syllable_index,
     )
@@ -356,6 +392,7 @@ def _clone_form_for_concept(
         is_loan=form.is_loan,
         loan_event_id=form.loan_event_id,
         has_noise=form.has_noise,
+        noise_channels=form.noise_channels,
         lexical_stress_slot_id=remapped_stress_sid,
         lexical_stress_syllable_index=form.lexical_stress_syllable_index,
     )
@@ -519,6 +556,11 @@ def _build_compound_stem_form(
         is_loan=False,
         loan_event_id=None,
         has_noise=left_stem.has_noise or right_stem.has_noise,
+        noise_channels=tuple(
+            ch
+            for ch in ("diffusion", "sporadic", "fieldwork")
+            if ch in left_stem.noise_channels or ch in right_stem.noise_channels
+        ),
         lexical_stress_slot_id=cmpd_stress_sid,
         lexical_stress_syllable_index=cmpd_stress_idx,
     )
@@ -730,6 +772,7 @@ def _build_derived_core_stem_form(
         is_loan=cloned.is_loan,
         loan_event_id=cloned.loan_event_id,
         has_noise=cloned.has_noise,
+        noise_channels=cloned.noise_channels,
         lexical_stress_slot_id=cloned.lexical_stress_slot_id,
         lexical_stress_syllable_index=cloned.lexical_stress_syllable_index,
     )
@@ -812,6 +855,9 @@ def replace_single_concept(
     sampler: PhonotacticSampler | None = None,
     stress_system: str | None = None,
     syllabify_fn: SyllabifyFn | None = None,
+    t_lo_ky: float | None = None,
+    t_hi_ky: float | None = None,
+    jitter_seed: int | None = None,
 ) -> LexicalReplacementResult:
     """Replace one core concept via pool shift, compounding, or fresh coinage."""
     if target_concept_id not in core_lexicon:
@@ -1373,11 +1419,19 @@ def replace_single_concept(
         }
     )
 
+    event_t_ky = _deterministic_timestamp_jitter(
+        jitter_seed,
+        branch_id,
+        event_id,
+        t_lo_ky,
+        t_hi_ky,
+        time_from_root_ky,
+    )
     event = SimulationEventTruth(
         event_id=event_id,
         branch_id=branch_id,
         step_order=step_order,
-        time_from_root_ky=time_from_root_ky,
+        time_from_root_ky=event_t_ky,
         event_kind="semantic_shift",
         affected_concept_ids=(target_concept_id,),
         affected_form_ids=(new_primary_form.form_id,),
@@ -1429,6 +1483,9 @@ def trigger_lexical_replacement(
     sampler: PhonotacticSampler | None = None,
     stress_system: str | None = None,
     syllabify_fn: SyllabifyFn | None = None,
+    t_lo_ky: float | None = None,
+    t_hi_ky: float | None = None,
+    jitter_seed: int | None = None,
 ) -> LexicalReplacementResult:
     """Sweep core concepts on one branch/interval and trigger replacements by concept stability.
 
@@ -1527,6 +1584,9 @@ def trigger_lexical_replacement(
             sampler=sampler,
             stress_system=stress_system,
             syllabify_fn=syllabify_fn,
+            t_lo_ky=t_lo_ky,
+            t_hi_ky=t_hi_ky,
+            jitter_seed=jitter_seed,
         )
         current_core = dict(res.core_lexicon)
         current_pool = dict(res.latent_pool)
