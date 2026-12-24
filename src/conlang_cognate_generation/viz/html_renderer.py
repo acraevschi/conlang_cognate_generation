@@ -979,6 +979,91 @@ _APP_SCRIPT_JS = r"""
     return /^[¹²³⁴⁵]{1,3}$/.test(tok || '');
   }
 
+  function humanStressSystem(sys) {
+    const map = {
+      lexical: 'Lexical',
+      penultimate: 'Penultimate',
+      weight_sensitive: 'Weight-sensitive',
+      initial: 'Initial',
+      final: 'Final',
+      none: 'None'
+    };
+    const key = String(sys || '').trim().toLowerCase();
+    return map[key] || titleFromCode(sys);
+  }
+
+  function stressSystemColorVar(sys) {
+    const key = String(sys || '').trim().toLowerCase();
+    switch (key) {
+      case 'lexical': return 'var(--chart-5)';
+      case 'weight_sensitive': return 'var(--chart-4)';
+      case 'penultimate': return 'var(--chart-1)';
+      case 'initial': return 'var(--chart-2)';
+      case 'final': return 'var(--chart-3)';
+      case 'none': return 'var(--muted-foreground)';
+      default: return 'var(--muted-foreground)';
+    }
+  }
+
+  function renderStressSystemBadge(sys) {
+    if (!sys) return '';
+    return pillHtml(
+      'Stress: ' + humanStressSystem(sys),
+      stressSystemColorVar(sys),
+      'Stress system: ' + String(sys)
+    );
+  }
+
+  function renderSyllableGrammarBadge(sg) {
+    if (!sg || typeof sg !== 'object') return '';
+    const hasMo = sg.max_onset !== undefined && sg.max_onset !== null;
+    const hasMc = sg.max_coda !== undefined && sg.max_coda !== null;
+    const sgLbl = sg.label || ('O≤' + sg.max_onset + '/C≤' + sg.max_coda);
+    const tuplePart = (hasMo && hasMc) ? (' (' + sg.max_onset + ',' + sg.max_coda + ')') : '';
+    return pillHtml(
+      'Syllables: ' + sgLbl + tuplePart,
+      'var(--chart-2)',
+      'Syllable grammar: max_onset=' + sg.max_onset + ', max_coda=' + sg.max_coda
+    );
+  }
+
+  function renderLeafStressTranscribedBadge(val) {
+    if (val === true) {
+      return pillHtml('ˈ transcribed', 'var(--chart-5)', 'Primary stress (ˈ) transcribed in leaf doculect forms');
+    }
+    if (val === false) {
+      return pillHtml('unmarked', 'var(--muted-foreground)', 'Primary stress not transcribed in leaf doculect forms');
+    }
+    return '';
+  }
+
+  function renderProsodyReasonPill(reason) {
+    const r = String(reason || '').trim().toLowerCase();
+    if (!r) return '';
+    if (r === 'standalone_stress_shift') {
+      return pillHtml('Standalone stress shift', 'var(--chart-5)', 'Independent diachronic stress-system reanalysis');
+    }
+    if (r === 'syllable_grammar_drift') {
+      return pillHtml('Syllable-template drift', 'var(--chart-2)', 'Diachronic change in syllable onset/coda bounds');
+    }
+    return pillHtml(r.replace(/_/g, ' '), 'var(--chart-6)', 'Prosody shift mechanism: ' + reason);
+  }
+
+  function renderPrimaryStressText(text) {
+    const str = String(text || '');
+    if (!str.includes('ˈ')) return esc(str);
+    return str.split('ˈ').map(esc).join('<span class="text-[var(--chart-5)] font-bold" title="Primary stress">ˈ</span>');
+  }
+
+  function renderFormSurfaceHtml(f, isLeaf) {
+    if (!f) return '';
+    const rawForm = String(f.form || '');
+    const displayForm = rawForm.includes('ˈ')
+      ? rawForm
+      : (f.stress_marked_form ? String(f.stress_marked_form) : rawForm);
+    return (isLeaf ? '' : '*') + renderPrimaryStressText(displayForm);
+  }
+
   function roleColorVar(role) {
     switch (role) {
       case 'root': return 'var(--chart-1)';
@@ -1027,10 +1112,16 @@ _APP_SCRIPT_JS = r"""
     }
   }
 
-  // Unified color-coded morpheme chips with integrated Chao tone superscripts
-  function renderMorphTokens(tokens, slices, nowrap) {
+  // Unified color-coded morpheme chips with integrated Chao tone superscripts & primary stress (ˈ)
+  function renderMorphTokens(tokens, slices, nowrap, stressedTokenIdx) {
     const toks = tokens || [];
     if (!toks.length) return '';
+
+    const hasExplicitStressIdx =
+      stressedTokenIdx !== null &&
+      stressedTokenIdx !== undefined &&
+      !Number.isNaN(Number(stressedTokenIdx));
+    const stressIdxNum = hasExplicitStressIdx ? Number(stressedTokenIdx) : -1;
 
     const orderedSlices = (slices || []).slice().sort((a, b) => a.start - b.start);
     const items = [];
@@ -1038,7 +1129,7 @@ _APP_SCRIPT_JS = r"""
     if (!orderedSlices.length) {
       // Fallback: group contiguous non-boundary tokens into chips
       let buf = [];
-      toks.forEach(tok => {
+      toks.forEach((tok, idx) => {
         if (tok === '+' || tok === '-') {
           if (buf.length) {
             items.push({ kind: 'slice', role: 'root', toks: buf, sl: null });
@@ -1046,7 +1137,7 @@ _APP_SCRIPT_JS = r"""
           }
           items.push({ kind: 'boundary', sym: tok });
         } else {
-          buf.push(tok);
+          buf.push({ tok: tok, idx: idx });
         }
       });
       if (buf.length) items.push({ kind: 'slice', role: 'root', toks: buf, sl: null });
@@ -1058,11 +1149,16 @@ _APP_SCRIPT_JS = r"""
           if (tok === '+' || tok === '-') {
             items.push({ kind: 'boundary', sym: tok });
           } else {
-            items.push({ kind: 'slice', role: 'root', toks: [tok], sl: null });
+            items.push({ kind: 'slice', role: 'root', toks: [{ tok: tok, idx: cursor - 1 }], sl: null });
           }
           cursor++;
         }
-        const sliceToks = toks.slice(Math.max(0, sl.start - 1), Math.min(toks.length, sl.end));
+        const s0 = Math.max(0, sl.start - 1);
+        const e0 = Math.min(toks.length, sl.end);
+        const sliceToks = [];
+        for (let ti = s0; ti < e0; ti++) {
+          sliceToks.push({ tok: toks[ti], idx: ti });
+        }
         if (sliceToks.length) {
           items.push({ kind: 'slice', role: sl.role || 'root', toks: sliceToks, sl: sl });
         }
@@ -1073,7 +1169,7 @@ _APP_SCRIPT_JS = r"""
         if (tok === '+' || tok === '-') {
           items.push({ kind: 'boundary', sym: tok });
         } else {
-          items.push({ kind: 'slice', role: 'root', toks: [tok], sl: null });
+          items.push({ kind: 'slice', role: 'root', toks: [{ tok: tok, idx: cursor - 1 }], sl: null });
         }
         cursor++;
       }
@@ -1093,9 +1189,17 @@ _APP_SCRIPT_JS = r"""
       if (cogHint) tipParts.push(cogHint);
       if (sl && sl.doubt) tipParts.push('uncertain cognacy');
 
-      const innerHtml = it.toks.map(tok => {
+      const innerHtml = it.toks.map(entry => {
+        const tok = entry.tok;
+        const ti = entry.idx;
         if (isChaoTone(tok)) {
           return '<span class="text-[0.95em] font-semibold opacity-95 ml-[0.5px]">' + esc(tok) + '</span>';
+        }
+        if (String(tok || '').startsWith('ˈ')) {
+          return '<span class="text-[var(--chart-5)] font-bold" title="Primary stress">ˈ</span>' + esc(String(tok).slice(1));
+        }
+        if (hasExplicitStressIdx && ti === stressIdxNum) {
+          return '<span class="text-[var(--chart-5)] font-bold" title="Primary stress">ˈ</span>' + esc(tok);
         }
         return esc(tok);
       }).join('');
@@ -1354,6 +1458,27 @@ _APP_SCRIPT_JS = r"""
       { label: 'Tone', value: tonalVal, tip: 'Whether lexical tone is present at the root or emerged via tonogenesis.' },
       { label: 'Reconstructible', value: pct(s.validated_target_rate), tip: 'Share of ancestral (node × concept) proto-forms uniquely identifiable from daughter languages alone.' }
     ];
+    if (Array.isArray(s.stress_systems) && s.stress_systems.length) {
+      const stressShort = s.stress_systems.map(humanStressSystem).join(' / ');
+      const stressTrNote = (s.stress_transcribed_leaf_count !== null && s.stress_transcribed_leaf_count !== undefined)
+        ? (' (' + String(s.stress_transcribed_leaf_count) + '/' + String(s.num_leaves ?? '?') + ' ˈ)')
+        : '';
+      const psNote = Number(s.prosody_shift_count || 0) > 0
+        ? (' · ' + String(s.prosody_shift_count) + ' prosody shift' + (Number(s.prosody_shift_count) === 1 ? '' : 's'))
+        : '';
+      kpis.push({
+        label: 'Stress',
+        value: stressShort + stressTrNote,
+        tip: 'Node stress systems across tree: ' + s.stress_systems.join(', ') + psNote + '.'
+      });
+    }
+    if (Array.isArray(s.syllable_grammars) && s.syllable_grammars.length) {
+      kpis.push({
+        label: 'Syllables',
+        value: s.syllable_grammars.join(' / '),
+        tip: 'Distinct syllable grammars (max_onset, max_coda) across nodes in this family.'
+      });
+    }
 
     const kpiHtml = kpis.map((k, i) => (
       '<div title="' + esc(k.tip) + '" class="flex items-baseline gap-1.5 px-2.5 py-0.5 ' + (i > 0 ? 'sm:border-l sm:border-[var(--card-border)]' : '') + '">' +
@@ -1644,7 +1769,8 @@ _APP_SCRIPT_JS = r"""
       nodeDots.push({ id: n.id, cx, cy, r });
       if (n.is_leaf) {
         const toneMark = (n.tones && Object.keys(n.tones).length) ? ' ♪' : '';
-        const w = Math.max(20, String(n.id + toneMark).length * 7.2);
+        const stressMark = n.stress_transcribed === true ? ' ˈ' : '';
+        const w = Math.max(20, String(n.id + toneMark + stressMark).length * 7.2);
         placedBoxes.push({ x1: cx + 9, y1: cy - 7, x2: cx + 9 + w, y2: cy + 6 });
       } else if (n.is_root) {
         const w = Math.max(20, String(n.id).length * 7.2);
@@ -1727,11 +1853,18 @@ _APP_SCRIPT_JS = r"""
       if (Number(b.paradigm_cells_gained || 0) > 0) morphTipParts.push('+' + b.paradigm_cells_gained + ' cells');
       if (Number(b.paradigm_cells_lost || 0) > 0) morphTipParts.push('−' + b.paradigm_cells_lost + ' cells');
       if (Number(b.paradigm_class_splits || 0) > 0) morphTipParts.push(b.paradigm_class_splits + ' class split' + (Number(b.paradigm_class_splits) === 1 ? '' : 's'));
+      const psList = Array.isArray(b.prosody_shifts) ? b.prosody_shifts : [];
+      if (psList.length) morphTipParts.push('Prosody: ' + psList.map(ps => ps.summary).join('; '));
       const branchTitle = esc('Click to inspect ' + b.parent_id + ' → ' + b.child_id + ' | ' + b.rule_count + ' sound laws | sound-change rate rₑ=' + fmtNum(rate, 2) + (morphTipParts.length ? (' | ' + morphTipParts.join(', ')) : '') + (isJump ? ' | Island jump dispersal' : (isIslandClade ? ' | Island clade' : '')));
       svg += '<path data-branch-id="' + esc(b.id) + '" d="' + d + '" fill="none" stroke="transparent" stroke-width="16" class="cursor-pointer">' +
         '<title>' + branchTitle + '</title></path>';
       svg += '<line data-branch-id="' + esc(b.id) + '" x1="' + x1.toFixed(1) + '" y1="' + y2.toFixed(1) + '" x2="' + x2.toFixed(1) + '" y2="' + y2.toFixed(1) + '" stroke="transparent" stroke-width="16" stroke-linecap="round" class="cursor-pointer">' +
         '<title>' + branchTitle + '</title></line>';
+      if (psList.length && (x2 - x1) >= 18) {
+        const psX = x1 + (x2 - x1) * 0.25;
+        const cPs = cssVar('--chart-6', '#0369a1');
+        svg += '<polygon points="' + psX.toFixed(1) + ',' + (y2 - 4.5).toFixed(1) + ' ' + (psX + 4.5).toFixed(1) + ',' + y2.toFixed(1) + ' ' + psX.toFixed(1) + ',' + (y2 + 4.5).toFixed(1) + ' ' + (psX - 4.5).toFixed(1) + ',' + y2.toFixed(1) + '" fill="' + cPs + '" stroke="' + cCard + '" stroke-width="1" class="pointer-events-none" />';
+      }
       svg += '</g>';
 
       const spanW = x2 - x1;
@@ -1809,7 +1942,19 @@ _APP_SCRIPT_JS = r"""
       const fill = selected ? cPrimary : (isIsland ? (n.is_leaf || isJump ? cWarn : cCard) : (n.is_leaf ? cChart1 : cCard));
       const stroke = selected ? cFg : (isIsland ? cWarn : cChart1);
 
-      const nodeTip = esc('Click to inspect ' + n.id + ' (t=' + fmtNum(n.t_end_ky, 2) + ' ky, ' + (n.inventory || []).length + ' phonemes' + (isIsland ? ', island clade' : '') + ')');
+      const nodeTipParts = [
+        't=' + fmtNum(n.t_end_ky, 2) + ' ky',
+        (n.inventory || []).length + ' phonemes'
+      ];
+      if (n.stress_system) nodeTipParts.push('stress=' + n.stress_system);
+      if (n.syllable_grammar) {
+        nodeTipParts.push('syllables=' + (n.syllable_grammar.label || '') + ' (' + n.syllable_grammar.max_onset + ',' + n.syllable_grammar.max_coda + ')');
+      }
+      if (n.is_leaf && n.stress_transcribed !== undefined) {
+        nodeTipParts.push(n.stress_transcribed ? 'ˈ transcribed' : 'stress unmarked');
+      }
+      if (isIsland) nodeTipParts.push('island clade');
+      const nodeTip = esc('Click to inspect ' + n.id + ' (' + nodeTipParts.join(', ') + ')');
       svg += '<g class="sp-node-grp">';
       svg += '<circle cx="' + cx.toFixed(1) + '" cy="' + cy.toFixed(1) + '" r="' + r + '" fill="' + fill + '" stroke="' + stroke + '" stroke-width="2" class="sp-node-vis pointer-events-none" />';
       svg += '<circle data-node-id="' + esc(n.id) + '" cx="' + cx.toFixed(1) + '" cy="' + cy.toFixed(1) + '" r="15" fill="transparent" class="cursor-pointer">' +
@@ -1817,7 +1962,8 @@ _APP_SCRIPT_JS = r"""
 
       if (n.is_leaf) {
         const toneMark = (n.tones && Object.keys(n.tones).length) ? ' ♪' : '';
-        svg += '<text data-node-id="' + esc(n.id) + '" x="' + (cx + 9).toFixed(1) + '" y="' + (cy + 4).toFixed(1) + '" text-anchor="start" font-size="12" font-weight="' + (selected ? '700' : '500') + '" fill="' + (selected ? cPrimary : cFg) + '" style="' + haloStyle + '" class="sp-node-lbl cursor-pointer">' + esc(n.id + toneMark) + '</text>';
+        const stressMark = n.stress_transcribed === true ? ' ˈ' : '';
+        svg += '<text data-node-id="' + esc(n.id) + '" x="' + (cx + 9).toFixed(1) + '" y="' + (cy + 4).toFixed(1) + '" text-anchor="start" font-size="12" font-weight="' + (selected ? '700' : '500') + '" fill="' + (selected ? cPrimary : cFg) + '" style="' + haloStyle + '" class="sp-node-lbl cursor-pointer">' + esc(n.id + toneMark + stressMark) + '</text>';
       } else if (n.is_root) {
         svg += '<text data-node-id="' + esc(n.id) + '" x="' + (cx - 9).toFixed(1) + '" y="' + (cy + 4).toFixed(1) + '" text-anchor="end" font-size="12" font-weight="' + (selected ? '700' : '600') + '" fill="' + (selected ? cPrimary : cMuted) + '" style="' + haloStyle + '" class="sp-node-lbl cursor-pointer">' + esc(n.id) + '</text>';
       } else {
@@ -2289,6 +2435,7 @@ _APP_SCRIPT_JS = r"""
 
     const bRules = selBranch ? ((fam.branch_rules && fam.branch_rules[selBranch.id]) || []) : [];
     const bEvents = selBranch ? (fam.events || []).filter(e => e.branch_id === selBranch.id) : [];
+    const targetNodeForJump = selBranch ? selBranch.child_id : (selNode ? selNode.id : '');
 
     const rulesHtml = bRules.length
       ? bRules.map(r => {
@@ -2298,11 +2445,36 @@ _APP_SCRIPT_JS = r"""
           if (r.tonogenesis) flags.push('<span class="px-1.5 py-0.5 rounded text-xs border border-[var(--chart-4)] text-[var(--chart-4)]">Tonogenesis</span>');
           if (r.areal_source_branch_id) flags.push(pillHtml('Sprachbund ← ' + r.areal_source_branch_id, 'var(--chart-4)', 'Areal sound-change diffusion (Sprachbund)'));
           if (r.linkage_origin_branch_id || r.linkage_group_id) flags.push(pillHtml('Linkage ↔ ' + (r.linkage_origin_branch_id || r.linkage_group_id), 'var(--chart-6)', 'Post-split dialect-continuum linkage'));
+          const ext = r.extension || null;
+          if (ext) {
+            const opTxt = ext.operation ? (' · ' + ext.operation.replace(/_/g, ' ')) : '';
+            flags.push(pillHtml(
+              String(ext.firing_count) + (Number(ext.firing_count) === 1 ? ' firing' : ' firings') +
+              ' (' + String(ext.concept_count) + (Number(ext.concept_count) === 1 ? ' concept' : ' concepts') + ')' + opTxt,
+              'var(--primary)',
+              'Exact rule firings recorded in truth/rule_extensions.json'
+            ));
+          }
           const deltaStr = Object.entries(r.delta || {}).map(([k, v]) => v + k).join(', ');
           const classHints = (r.classes || []).map(cid => {
             const mem = (classMap[cid] || []).slice(0, 10).join(' ');
             return '<span class="text-xs text-[var(--muted-foreground)] font-mono break-words">$' + esc(cid) + '={' + esc(mem) + '}</span>';
           }).join(' ');
+          const extSamples = (ext && Array.isArray(ext.samples)) ? ext.samples : [];
+          const extSamplesHtml = extSamples.length
+            ? '<div class="flex flex-wrap items-center gap-1 pt-1 border-t border-[var(--card-border)]">' +
+              '<span class="text-[11px] font-medium text-[var(--muted-foreground)] mr-0.5">Firings:</span>' +
+              extSamples.map(ex => (
+                '<button type="button" data-jump-concept="' + esc(ex.concept_id) + '" data-jump-node="' + esc(targetNodeForJump) + '" ' +
+                'title="Trace ' + esc(ex.concept_id) + ' in Tab 2 (' + esc(ex.before) + ' → ' + esc(ex.after) + ')" ' +
+                'class="sp-btn px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] hover:bg-[var(--accent)] font-mono text-[11px] text-[var(--muted-foreground)]">' +
+                esc(ex.concept_id) + ': <span class="text-[var(--foreground)] font-semibold">' + esc(ex.before) + ' → ' + esc(ex.after) + '</span></button>'
+              )).join('') +
+              (Number(ext.firing_count || 0) > extSamples.length
+                ? '<span class="text-[11px] font-mono text-[var(--muted-foreground)]">+' + esc(Number(ext.firing_count) - extSamples.length) + ' more</span>'
+                : '') +
+              '</div>'
+            : '';
           return (
             '<div class="p-2.5 rounded border border-[var(--card-border)] bg-[var(--content)] space-y-1 min-w-0">' +
             '  <div class="flex flex-wrap items-center justify-between gap-2 min-w-0">' +
@@ -2311,13 +2483,35 @@ _APP_SCRIPT_JS = r"""
             '  </div>' +
             (deltaStr || flags.length ? '<div class="flex flex-wrap items-center gap-1.5 text-xs">' + (deltaStr ? '<span class="font-mono text-[var(--code-foreground)]">Δ[' + esc(deltaStr) + ']</span>' : '') + flags.join(' ') + '</div>' : '') +
             (classHints ? '<div class="flex flex-wrap gap-2">' + classHints + '</div>' : '') +
+            extSamplesHtml +
             '</div>'
           );
         }).join('')
       : '<p class="text-xs text-[var(--muted-foreground)]">No regular sound laws on this branch.</p>';
 
     const nonRuleEvents = bEvents.filter(e => e.kind !== 'sound_change');
-    const targetNodeForJump = selBranch ? selBranch.child_id : (selNode ? selNode.id : '');
+    const branchProsodyEvents = bEvents.filter(e => e.kind === 'prosody_shift');
+    const branchProsodyCalloutHtml = branchProsodyEvents.length
+      ? '<div class="p-2.5 rounded border border-[var(--chart-6)] bg-[var(--content)] space-y-1.5">' +
+        '  <div class="flex flex-wrap items-center justify-between gap-2">' +
+        '    <span class="text-xs font-semibold text-[var(--chart-6)]">Prosody &amp; Syllable-Template Shifts on Branch (' + esc(branchProsodyEvents.length) + ')</span>' +
+        '  </div>' +
+        branchProsodyEvents.map(pe => {
+          const pDet = pe.details || {};
+          const reasonPill = renderProsodyReasonPill(pDet.reason);
+          const affCnt = Number(pe.num_concepts || 0);
+          return (
+            '<div class="flex flex-wrap items-center justify-between gap-2 text-xs">' +
+            '  <div class="flex flex-wrap items-center gap-1.5">' +
+            reasonPill +
+            '    <span class="font-mono text-[var(--foreground)]">' + esc(pe.summary || 'Prosodic / syllable reanalysis') + '</span>' +
+            '  </div>' +
+            '  <span class="font-mono text-[11px] text-[var(--muted-foreground)]">t=' + fmtNum(pe.time_ky, 2) + ' ky' + (affCnt > 0 ? (' · ' + esc(affCnt) + ' concepts') : '') + '</span>' +
+            '</div>'
+          );
+        }).join('') +
+        '</div>'
+      : '';
     const eventsHtml = nonRuleEvents.length
       ? nonRuleEvents.map(e => {
           const cBtns = (e.concepts || []).slice(0, 5).map(cid => (
@@ -2344,7 +2538,9 @@ _APP_SCRIPT_JS = r"""
           }
           let evKindHtml;
           if (e.kind === 'prosody_shift') {
+            const psReasonPill = renderProsodyReasonPill(det.reason);
             evKindHtml = '<span class="px-1.5 py-0.5 rounded font-semibold border ' + badgeColorClass('PROSODY_SHIFT') + '">' + esc(humanTag('PROSODY_SHIFT')) + '</span>' +
+              (psReasonPill ? ' ' + psReasonPill : '') +
               (e.summary ? ' <span class="text-[var(--muted-foreground)]">' + esc(e.summary) + '</span>' : '');
           } else if (e.kind === 'morphology' && (evOp === 'paradigm_feature_gain' || evOp === 'paradigm_feature_loss' || evOp === 'paradigm_class_split')) {
             const mTag = evOp === 'paradigm_feature_gain' ? 'CELL_GAIN' : (evOp === 'paradigm_feature_loss' ? 'CELL_LOSS' : 'CLASS_SPLIT');
@@ -2397,12 +2593,13 @@ _APP_SCRIPT_JS = r"""
       nodeMetaPills.push(pillHtml('Prestige: ' + formatSignedPrestige(selNode.geo.prestige_score), 'var(--chart-3)', 'Asymmetric sociolinguistic prestige score'));
     }
     if (selNode && selNode.syllable_grammar) {
-      const sg = selNode.syllable_grammar;
-      const sgLbl = sg.label || ('O≤' + sg.max_onset + '/C≤' + sg.max_coda);
-      nodeMetaPills.push(pillHtml('Syllables: ' + sgLbl, 'var(--chart-2)', 'Max onset ' + sg.max_onset + ', max coda ' + sg.max_coda));
+      nodeMetaPills.push(renderSyllableGrammarBadge(selNode.syllable_grammar));
     }
     if (selNode && selNode.stress_system) {
-      nodeMetaPills.push(pillHtml('Stress: ' + titleFromCode(selNode.stress_system), 'var(--muted-foreground)', 'Stress system: ' + selNode.stress_system));
+      nodeMetaPills.push(renderStressSystemBadge(selNode.stress_system));
+    }
+    if (selNode && selNode.is_leaf && selNode.stress_transcribed !== undefined) {
+      nodeMetaPills.push(renderLeafStressTranscribedBadge(selNode.stress_transcribed));
     }
     if (selNode && Array.isArray(selNode.marginal_inventory) && selNode.marginal_inventory.length) {
       nodeMetaPills.push(pillHtml('Marginal: ' + selNode.marginal_inventory.map(s => '/' + s + '/').join(', '), 'var(--chart-4)', 'Prestige-gated marginal loan phonemes'));
@@ -2457,6 +2654,8 @@ _APP_SCRIPT_JS = r"""
       '        <span>Thickness = Sound-change rate (rₑ)</span>' +
       '        <span class="inline-flex items-center gap-1"><span style="color:var(--chart-4)">┄▸</span>Borrowing (donor → recipient)</span>' +
       '        <span>♪ Tonal</span>' +
+      ((fam.tree.nodes || []).some(n => n.is_leaf && n.stress_transcribed === true) ? '        <span><span style="color:var(--chart-5);font-weight:700">ˈ</span> Stress transcribed</span>' : '') +
+      ((fam.tree.branches || []).some(b => Number(b.prosody_shift_count || 0) > 0) ? '        <span><span style="color:var(--chart-6)">◆</span> Prosody shift</span>' : '') +
       '        <span>N rules = Sound laws</span>' +
       '      </div>' +
       '    </div>';
@@ -2546,7 +2745,64 @@ _APP_SCRIPT_JS = r"""
       if (Number(selBranch.paradigm_class_splits || 0) > 0) {
         branchMorphPills.push(pillHtml(selBranch.paradigm_class_splits + (Number(selBranch.paradigm_class_splits) === 1 ? ' class split' : ' class splits'), 'var(--chart-5)', 'Inflectional class splits on this branch'));
       }
+      if (Number(selBranch.prosody_shift_count || 0) > 0) {
+        branchMorphPills.push(pillHtml(selBranch.prosody_shift_count + (Number(selBranch.prosody_shift_count) === 1 ? ' prosody shift' : ' prosody shifts'), 'var(--chart-6)', 'Stress shift or syllable-template drift on this branch'));
+      }
     }
+
+    const allTreeNodes = fam.tree.nodes || [];
+    const hasAnyProsodyMeta = allTreeNodes.some(n => n.stress_system || n.syllable_grammar || n.stress_transcribed !== undefined);
+    const hasAnyLeafStressFlag = allTreeNodes.some(n => n.is_leaf && n.stress_transcribed !== undefined);
+    const prosodyMatrixHtml = hasAnyProsodyMeta
+      ? '<details class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0"' + (hasAnyLeafStressFlag || Number((fam.summary && fam.summary.prosody_shift_count) || 0) > 0 ? ' open' : '') + '>' +
+        '  <summary class="cursor-pointer flex flex-wrap items-center justify-between gap-2 text-sm font-semibold text-[var(--foreground)] select-none">' +
+        '    <span>Node &amp; Leaf Prosody / Syllable Grammar Overview (' + esc(allTreeNodes.length) + ' lineages)</span>' +
+        '    <span class="sp-hint-pill">Click any lineage row to inspect ↑</span>' +
+        '  </summary>' +
+        '  <div class="sp-table-scroll mt-2" role="region" tabindex="0" aria-label="Node and leaf prosody and syllable grammar table">' +
+        '    <table class="sp-sticky-table sp-has-sticky-col w-full text-left">' +
+        '      <thead><tr class="text-xs text-[var(--muted-foreground)]">' +
+        '        <th class="py-1.5 px-2 whitespace-nowrap">Lineage</th>' +
+        '        <th class="py-1.5 px-2 whitespace-nowrap">Role</th>' +
+        '        <th class="py-1.5 px-2 whitespace-nowrap">Stress System</th>' +
+        '        <th class="py-1.5 px-2 whitespace-nowrap">Syllable Grammar (O,C)</th>' +
+        (hasAnyLeafStressFlag ? '<th class="py-1.5 px-2 whitespace-nowrap">Leaf Stress Marking</th>' : '') +
+        '        <th class="py-1.5 px-2 whitespace-nowrap">Incoming Branch Prosody Shifts</th>' +
+        '      </tr></thead>' +
+        '      <tbody>' +
+        allTreeNodes.map(n => {
+          const isSel = selNode && selNode.id === n.id;
+          const inBid = n.parent_id ? (n.parent_id + '->' + n.id) : null;
+          const inB = inBid ? branchById[inBid] : null;
+          const bPs = (inB && Array.isArray(inB.prosody_shifts)) ? inB.prosody_shifts : [];
+          const indentPx = (Number(n.depth) || 0) * 12;
+          const roleLbl = n.is_root ? 'Proto-Root' : (n.is_leaf ? 'Daughter' : 'Proto-Node');
+          const blindTag = n.blind_id ? (' <span class="text-[11px] text-[var(--muted-foreground)]">(Blind ' + esc(n.blind_id) + ')</span>') : '';
+          const psCellHtml = bPs.length
+            ? '<div class="flex flex-wrap items-center gap-1">' + bPs.map(ps => (
+                renderProsodyReasonPill(ps.reason) + ' <span class="font-mono text-[11px] text-[var(--foreground)]">' + esc(ps.summary) + '</span>'
+              )).join(' ') + '</div>'
+            : '<span class="text-xs text-[var(--muted-foreground)]">—</span>';
+          return (
+            '<tr data-select-lineage="' + esc(n.id) + '" tabindex="0" role="button" aria-label="Select lineage ' + esc(n.id) + '" class="sp-row-hoverable cursor-pointer ' + (isSel ? 'sp-row-active' : '') + '">' +
+            '  <td class="py-1.5 px-2 text-xs font-mono whitespace-nowrap" style="padding-left:' + (8 + indentPx) + 'px">' +
+            '    <span class="' + (n.is_leaf ? 'font-semibold text-[var(--foreground)]' : 'text-[var(--muted-foreground)]') + '">' + (n.is_leaf ? '└ ' : '▸ ') + esc(n.id) + '</span>' + blindTag +
+            '  </td>' +
+            '  <td class="py-1.5 px-2 text-xs text-[var(--muted-foreground)] whitespace-nowrap">' + esc(roleLbl) + '</td>' +
+            '  <td class="py-1.5 px-2 whitespace-nowrap">' + (n.stress_system ? renderStressSystemBadge(n.stress_system) : '<span class="text-xs text-[var(--muted-foreground)]">—</span>') + '</td>' +
+            '  <td class="py-1.5 px-2 whitespace-nowrap">' + (n.syllable_grammar ? renderSyllableGrammarBadge(n.syllable_grammar) : '<span class="text-xs text-[var(--muted-foreground)]">—</span>') + '</td>' +
+            (hasAnyLeafStressFlag
+              ? '  <td class="py-1.5 px-2 whitespace-nowrap">' + (n.is_leaf ? (renderLeafStressTranscribedBadge(n.stress_transcribed) || '<span class="text-xs text-[var(--muted-foreground)]">—</span>') : '<span class="text-xs text-[var(--muted-foreground)]">—</span>') + '</td>'
+              : '') +
+            '  <td class="py-1.5 px-2">' + psCellHtml + '</td>' +
+            '</tr>'
+          );
+        }).join('') +
+        '      </tbody>' +
+        '    </table>' +
+        '  </div>' +
+        '</details>'
+      : '';
 
     return (
       '<div class="space-y-3">' +
@@ -2576,10 +2832,12 @@ _APP_SCRIPT_JS = r"""
       '        <h3 class="text-sm font-semibold text-[var(--foreground)]">Ordered Sound Changes on Branch: ' + esc(selBranch ? (selBranch.parent_id + ' → ' + selBranch.child_id) : 'Proto-Root (no incoming branch)') + '</h3>' +
       '        <div class="flex flex-wrap items-center gap-1.5"><span class="text-xs font-mono text-[var(--muted-foreground)]">' + esc(bRules.length) + ' sound laws · ' + esc(nonRuleEvents.length) + ' other events</span>' + (branchMorphPills.length ? ' ' + branchMorphPills.join(' ') : '') + '</div>' +
       '      </div>' +
+      branchProsodyCalloutHtml +
       '      <div class="space-y-1.5">' + rulesHtml + '</div>' +
       '      <div class="pt-2 border-t border-[var(--card-border)]"><div class="text-xs font-medium text-[var(--muted-foreground)] mb-1">Branch Events (Contact, Morphology, Shifts — click a concept to trace)</div>' + eventsHtml + '</div>' +
       '    </div>' +
       '  </div>' +
+      prosodyMatrixHtml +
       '</div>'
     );
   }
@@ -2894,7 +3152,7 @@ _APP_SCRIPT_JS = r"""
       });
     }
 
-    // Cross-tab continuity: jump from Branch Events concept button straight into Tab 2
+    // Cross-tab continuity: jump from Branch Events or Rule Extension samples straight into Tab 2
     container.querySelectorAll('[data-jump-concept]').forEach(btn => {
       btn.addEventListener('click', () => {
         stopPlayback();
@@ -2910,6 +3168,25 @@ _APP_SCRIPT_JS = r"""
         state.tabUserChanged = true;
         if (isNarrowViewport()) state.mobileConceptPane = 'trace';
         renderAll();
+      });
+    });
+
+    // Clickable rows in Node & Leaf Prosody / Syllable Grammar Overview table
+    container.querySelectorAll('[data-select-lineage]').forEach(tr => {
+      const activateLineage = () => {
+        const nid = tr.getAttribute('data-select-lineage');
+        if (!nid) return;
+        state.selectedNodeId = nid;
+        const node = (fam.tree.nodes || []).find(n => n.id === nid);
+        state.selectedBranchId = (node && node.parent_id) ? (node.parent_id + '->' + node.id) : null;
+        renderContent();
+      };
+      tr.addEventListener('click', activateLineage);
+      tr.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          activateLineage();
+        }
       });
     });
 
@@ -3036,15 +3313,20 @@ _APP_SCRIPT_JS = r"""
         const actionBadge = isTraceTarget
           ? '<span class="ml-1.5 inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]">Tracing ✓</span>'
           : '<span class="ml-1.5 text-[11px] font-medium text-[var(--primary)] opacity-70">Trace →</span>';
+        const nodeStressHint = (n.is_leaf && n.stress_transcribed === true)
+          ? ' <span class="text-[var(--chart-5)] font-bold" title="Primary stress (ˈ) transcribed in leaf doculect">ˈ</span>'
+          : ((!n.is_leaf && n.stress_system === 'lexical')
+              ? ' <span class="text-[10px] text-[var(--chart-5)]" title="Lexical contrastive stress node">ˈlex</span>'
+              : '');
         return (
           '<tr data-trace-node="' + esc(n.id) + '" tabindex="0" role="button" aria-label="Trace derivation to ' + esc(n.id) + '" class="sp-row-hoverable cursor-pointer ' + rowCls + '">' +
           '  <td class="py-1.5 px-2 text-xs font-mono whitespace-nowrap" style="padding-left:' + (8 + indentPx) + 'px">' +
           '    <span class="' + (n.is_leaf ? 'font-semibold text-[var(--foreground)]' : (onAncestorPath ? 'font-medium text-[var(--primary)]' : 'text-[var(--muted-foreground)]')) + '">' +
-          (n.is_leaf ? '└ ' : '▸ ') + esc(n.id) + (fIdx > 0 ? ' (syn)' : '') + '</span>' +
+          (n.is_leaf ? '└ ' : '▸ ') + esc(n.id) + (fIdx > 0 ? ' (syn)' : '') + '</span>' + nodeStressHint +
           '  </td>' +
           '  <td class="py-1.5 px-2 text-xs font-mono tabular-nums text-[var(--muted-foreground)] whitespace-nowrap">' + fmtNum(n.t_end_ky, 2) + ' ky</td>' +
-          '  <td class="py-1.5 px-2 text-xs font-mono font-semibold text-[var(--foreground)] whitespace-nowrap">' + (n.is_leaf ? '' : '*') + esc(f.form) + '</td>' +
-          '  <td class="py-1.5 px-2 whitespace-nowrap">' + renderMorphTokens(f.tokens, f.slices, true) + '</td>' +
+          '  <td class="py-1.5 px-2 text-xs font-mono font-semibold text-[var(--foreground)] whitespace-nowrap">' + renderFormSurfaceHtml(f, n.is_leaf) + '</td>' +
+          '  <td class="py-1.5 px-2 whitespace-nowrap">' + renderMorphTokens(f.tokens, f.slices, true, f.stressed_token_index) + '</td>' +
           '  <td class="py-1.5 px-2 text-xs whitespace-nowrap">' +
           '    <span class="font-mono text-[var(--muted-foreground)] mr-1.5">' + esc(cogLabel) + '</span>' +
           renderBadges(f.badges) +
@@ -3089,7 +3371,7 @@ _APP_SCRIPT_JS = r"""
                 const starAfter = (!node.is_leaf) ? '*' : '';
                 const arrowHtml = (st.before_form && st.after_form)
                   ? '<div class="font-mono text-xs text-[var(--foreground)] font-semibold break-words">' +
-                    esc(starBefore + st.before_form) + ' <span class="text-[var(--primary)] mx-1">→</span> ' + esc(starAfter + st.after_form) +
+                    renderPrimaryStressText(starBefore + st.before_form) + ' <span class="text-[var(--primary)] mx-1">→</span> ' + renderPrimaryStressText(starAfter + st.after_form) +
                     '</div>'
                   : '';
                 const summaryText = st.summary || st.note || '';
@@ -3122,16 +3404,20 @@ _APP_SCRIPT_JS = r"""
         : '';
 
       const nodeCardPills = f ? collectV03ProvenancePills(f) : [];
+      const nodeProsodyBits = [];
+      if (node.stress_system) nodeProsodyBits.push(humanStressSystem(node.stress_system));
+      if (node.syllable_grammar) nodeProsodyBits.push((node.syllable_grammar.label || '') + ' (' + node.syllable_grammar.max_onset + ',' + node.syllable_grammar.max_coda + ')');
+      if (node.is_leaf && node.stress_transcribed !== undefined) nodeProsodyBits.push(node.stress_transcribed ? 'ˈ transcribed' : 'unmarked');
       const nodeCard =
         '<div class="p-2.5 rounded border border-[var(--card-border)] bg-[var(--content)] overflow-hidden min-w-0">' +
         '  <div class="flex flex-wrap items-center justify-between gap-2">' +
         '    <span class="text-xs font-mono font-semibold text-[var(--foreground)]">' + esc(node.id) + (node.is_root ? ' (Proto-Root)' : (node.is_leaf ? ' (Daughter)' : ' (Proto-Node)')) + '</span>' +
-        '    <span class="text-xs font-mono text-[var(--muted-foreground)]">t = ' + fmtNum(node.t_end_ky, 2) + ' ky</span>' +
+        '    <span class="text-xs font-mono text-[var(--muted-foreground)]">' + (nodeProsodyBits.length ? (esc(nodeProsodyBits.join(' · ')) + ' · ') : '') + 't = ' + fmtNum(node.t_end_ky, 2) + ' ky</span>' +
         '  </div>' +
         (f
           ? '<div class="mt-1.5 flex flex-wrap items-center gap-2">' +
-            '  <span class="text-sm font-mono font-bold text-[var(--foreground)]">' + (node.is_leaf ? '' : '*') + esc(f.form) + '</span>' +
-            '  <div>' + renderMorphTokens(f.tokens, f.slices) + '</div>' +
+            '  <span class="text-sm font-mono font-bold text-[var(--foreground)]">' + renderFormSurfaceHtml(f, node.is_leaf) + '</span>' +
+            '  <div>' + renderMorphTokens(f.tokens, f.slices, false, f.stressed_token_index) + '</div>' +
             renderBadges(f.badges) +
             (nodeCardPills.length ? nodeCardPills.join(' ') : '') +
             '</div>'
@@ -3437,19 +3723,23 @@ _APP_SCRIPT_JS = r"""
         return (
           '<td class="py-2 px-2 align-top whitespace-nowrap ' + (isCit ? 'bg-[var(--accent)]' : '') + '">' +
           '  <div class="text-xs font-mono font-semibold text-[var(--foreground)]">' +
-          (n.is_leaf ? '' : '*') + esc(cell.form) +
+          renderFormSurfaceHtml(cell, n.is_leaf) +
           (isCit ? ' <span class="text-[var(--primary)]" title="Citation cell">★</span>' : '') +
           '  </div>' +
-          '  <div class="mt-1">' + renderMorphTokens(cell.tokens, cell.slices, true) + '</div>' +
+          '  <div class="mt-1">' + renderMorphTokens(cell.tokens, cell.slices, true, cell.stressed_token_index) + '</div>' +
           '</td>'
         );
       }).join('');
+
+      const leafStressPill = (n.is_leaf && n.stress_transcribed === true)
+        ? renderLeafStressTranscribedBadge(true)
+        : '';
 
       return (
         '<tr>' +
         '  <td class="py-2 px-2 text-xs font-mono min-w-[130px] max-w-[200px] sm:max-w-none" style="padding-left:' + (8 + indentPx) + 'px">' +
         '    <div class="whitespace-nowrap ' + (n.is_leaf ? 'font-semibold text-[var(--foreground)]' : 'text-[var(--muted-foreground)]') + '">' + esc(n.id) + '</div>' +
-        '    <div class="mt-0.5 flex flex-wrap items-center gap-1">' + clsPillHtml + cellCntPillHtml + renderBadges(rowBadges) + '</div>' +
+        '    <div class="mt-0.5 flex flex-wrap items-center gap-1">' + clsPillHtml + cellCntPillHtml + leafStressPill + renderBadges(rowBadges) + '</div>' +
         '  </td>' +
         cellTds +
         '</tr>'
@@ -3608,7 +3898,10 @@ _APP_SCRIPT_JS = r"""
     let detailHtml = '<p class="text-xs text-[var(--muted-foreground)]">Click any cell in the matrix to inspect per-position candidates, competing proto-forms, and baseline reconstructions.</p>';
     if (selRec && selCell) {
       const protoForms = (fam.forms && fam.forms[selRec.concept_id] && fam.forms[selRec.concept_id][selRec.node_id]) || [];
-      const trueFormStr = protoForms.length ? protoForms[0].tokens.join(' ') : '—';
+      const pf0 = protoForms.length ? protoForms[0] : null;
+      const trueFormStr = pf0
+        ? (pf0.tokens || []).map((tok, ti) => (pf0.stressed_token_index !== null && pf0.stressed_token_index !== undefined && ti === Number(pf0.stressed_token_index) && !String(tok).startsWith('ˈ')) ? ('ˈ' + tok) : tok).join(' ')
+        : '—';
       const isVal = selCell.v === 'validated_target';
       const vCol = isVal ? 'var(--success)' : (selCell.v === 'underdetermined' ? 'var(--error)' : 'var(--warning)');
 

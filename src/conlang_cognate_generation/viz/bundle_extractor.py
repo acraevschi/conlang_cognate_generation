@@ -19,6 +19,7 @@ import re
 from typing import Any
 
 from conlang_cognate_generation.phonology.features import (
+    get_feature_vector,
     is_boundary_token,
     is_chao_tone_token,
 )
@@ -30,6 +31,7 @@ from conlang_cognate_generation.viz.reconstruction_extractor import (
 
 INSPECTOR_SCHEMA_VERSION = "synthphylo-inspector-v1"
 _MAX_SLOT_CANDIDATES_DISPLAY = 6
+_MAX_RULE_EXTENSION_SAMPLES = 6
 
 
 def _round_opt(val: Any, digits: int = 4) -> float | None:
@@ -705,8 +707,124 @@ def _format_syllable_template_label(max_onset: int, max_coda: int) -> str:
     return f"{onset}V{coda}"
 
 
+def _resolve_stressed_token_index(
+    tokens: Sequence[str],
+    stressed_vowel_index: int | None,
+) -> int | None:
+    """Resolve 0-based ``stressed_vowel_index`` among syllabic nuclei to its 0-based index in ``tokens``."""
+    if stressed_vowel_index is None or stressed_vowel_index < 0:
+        return None
+    v_ord = 0
+    for idx, tok in enumerate(tokens):
+        if is_boundary_token(tok) or is_chao_tone_token(tok):
+            continue
+        bare = tok.lstrip("ˈˌ")
+        if not bare:
+            continue
+        try:
+            if get_feature_vector(bare)["syllabic"] == "+":
+                if v_ord == stressed_vowel_index:
+                    return idx
+                v_ord += 1
+        except KeyError:
+            continue
+    return None
+
+
+def _find_marked_stress_token_index(tokens: Sequence[str]) -> int | None:
+    """Return the first 0-based index of a token carrying a leading primary stress mark ``ˈ``."""
+    for idx, tok in enumerate(tokens):
+        if tok.startswith("ˈ"):
+            return idx
+    return None
+
+
+def _format_stress_marked_surface(
+    tokens: Sequence[str],
+    stressed_token_index: int | None,
+) -> str:
+    """Format a surface string with primary stress ``ˈ`` prefixed onto ``tokens[stressed_token_index]``."""
+    parts: list[str] = []
+    for idx, tok in enumerate(tokens):
+        if is_boundary_token(tok):
+            continue
+        if stressed_token_index is not None and idx == stressed_token_index and not tok.startswith("ˈ"):
+            parts.append("ˈ" + tok)
+        else:
+            parts.append(tok)
+    return "".join(parts)
+
+
+def _select_rule_extension_samples(
+    triples: Sequence[Sequence[Any]],
+    *,
+    max_samples: int = _MAX_RULE_EXTENSION_SAMPLES,
+) -> list[dict[str, str]]:
+    """Select up to ``max_samples`` concrete ``(concept_id, before, after)`` rule firings, favoring shift diversity."""
+    cleaned: list[tuple[str, str, str]] = []
+    for raw in triples:
+        if not isinstance(raw, (list, tuple)) or len(raw) < 3:
+            continue
+        cleaned.append((str(raw[0]), str(raw[1]), str(raw[2])))
+    if not cleaned or max_samples <= 0:
+        return []
+
+    chosen_idx: list[int] = []
+    chosen_set: set[int] = set()
+    seen_shifts: set[tuple[str, str]] = set()
+    seen_concepts: set[str] = set()
+
+    # Pass 1: distinct (before, after) shifts (preferring distinct concepts too)
+    for idx, (cid, bef, aft) in enumerate(cleaned):
+        if len(chosen_idx) >= max_samples:
+            break
+        shift_key = (bef, aft)
+        if shift_key not in seen_shifts and cid not in seen_concepts:
+            chosen_idx.append(idx)
+            chosen_set.add(idx)
+            seen_shifts.add(shift_key)
+            seen_concepts.add(cid)
+
+    # Pass 2: remaining unseen (before, after) shifts even if concept repeats
+    for idx, (cid, bef, aft) in enumerate(cleaned):
+        if len(chosen_idx) >= max_samples:
+            break
+        if idx in chosen_set:
+            continue
+        shift_key = (bef, aft)
+        if shift_key not in seen_shifts:
+            chosen_idx.append(idx)
+            chosen_set.add(idx)
+            seen_shifts.add(shift_key)
+            seen_concepts.add(cid)
+
+    # Pass 3: fill remaining slots with unseen concepts
+    for idx, (cid, _bef, _aft) in enumerate(cleaned):
+        if len(chosen_idx) >= max_samples:
+            break
+        if idx in chosen_set:
+            continue
+        if cid not in seen_concepts:
+            chosen_idx.append(idx)
+            chosen_set.add(idx)
+            seen_concepts.add(cid)
+
+    # Pass 4: fill any remaining slots in order
+    for idx in range(len(cleaned)):
+        if len(chosen_idx) >= max_samples:
+            break
+        if idx not in chosen_set:
+            chosen_idx.append(idx)
+            chosen_set.add(idx)
+
+    return [
+        {"concept_id": cleaned[i][0], "before": cleaned[i][1], "after": cleaned[i][2]}
+        for i in chosen_idx
+    ]
+
+
 def _format_prosody_shift_summary(details: Mapping[str, Any]) -> str:
-    """Format a v0.3 prosody_shift event's details into a readable summary string."""
+    """Format a v0.3/v2 prosody_shift event's details into a readable summary string."""
     parts: list[str] = []
     prev_stress = details.get("previous_stress_system")
     new_stress = details.get("reanalyzed_stress_system")
@@ -720,10 +838,21 @@ def _format_prosody_shift_summary(details: Mapping[str, Any]) -> str:
     new_onset = details.get("max_onset")
     prev_coda = details.get("previous_max_coda")
     new_coda = details.get("max_coda")
-    if prev_coda is not None and new_coda is not None and prev_coda != new_coda:
+    coda_changed = prev_coda is not None and new_coda is not None and prev_coda != new_coda
+    onset_changed = prev_onset is not None and new_onset is not None and prev_onset != new_onset
+    if coda_changed:
         parts.append(f"syllable drift: max_coda {prev_coda} → {new_coda}")
-    if prev_onset is not None and new_onset is not None and prev_onset != new_onset:
+    if onset_changed:
         parts.append(f"syllable drift: max_onset {prev_onset} → {new_onset}")
+    if (coda_changed or onset_changed) and all(v is not None for v in (prev_onset, new_onset, prev_coda, new_coda)):
+        try:
+            po, no, pc, nc = int(prev_onset), int(new_onset), int(prev_coda), int(new_coda)
+            parts[-1] += (
+                f" ({_format_syllable_template_label(po, pc)} ({po},{pc}) → "
+                f"{_format_syllable_template_label(no, nc)} ({no},{nc}))"
+            )
+        except (TypeError, ValueError):
+            pass
 
     if parts:
         return "; ".join(parts)
@@ -1287,7 +1416,11 @@ def _slices_from_blind_paradigm_tokens(
     return slices
 
 
-def _compact_paradigm_wordform(wf: Mapping[str, Any]) -> dict[str, Any]:
+def _compact_paradigm_wordform(
+    wf: Mapping[str, Any],
+    *,
+    include_stress: bool = True,
+) -> dict[str, Any]:
     """Serialize a ``WordForm`` JSON dict from ``truth/paradigms.json`` without bulky slot features."""
     slots = wf.get("slots") or []
     boundaries = wf.get("boundaries") or []
@@ -1299,6 +1432,13 @@ def _compact_paradigm_wordform(wf: Mapping[str, Any]) -> dict[str, Any]:
     slot_morph = {s["slot_id"]: s["morph_id"] for s in slots}
     tone_by_id = {t["tone_id"]: t for t in tones}
     boundary_after = {int(b["after_slot_index"]): str(b["symbol"]) for b in boundaries}
+
+    stressed_nucleus_sid: str | None = None
+    if include_stress:
+        for syl in syllables:
+            if syl.get("stressed") and syl.get("nucleus_slot_ids"):
+                stressed_nucleus_sid = str(syl["nucleus_slot_ids"][0])
+                break
 
     tones_after_slot: dict[int, list[tuple[str, str]]] = defaultdict(list)
     emitted_tones: set[str] = set()
@@ -1342,8 +1482,26 @@ def _compact_paradigm_wordform(wf: Mapping[str, Any]) -> dict[str, Any]:
 
     tokens: list[str] = []
     owners: list[str | None] = []
+    stressed_token_index: int | None = None
+    stressed_vowel_index: int | None = None
+    vowel_ord = 0
     for idx, slot in enumerate(slots):
-        tokens.append(str(slot["symbol"]))
+        sym = str(slot["symbol"])
+        tok_pos = len(tokens)
+        if stressed_nucleus_sid is not None:
+            bare = sym.lstrip("ˈˌ")
+            is_v = False
+            try:
+                is_v = bool(bare) and get_feature_vector(bare)["syllabic"] == "+"
+            except KeyError:
+                is_v = False
+            if str(slot.get("slot_id")) == stressed_nucleus_sid:
+                stressed_token_index = tok_pos
+                if is_v:
+                    stressed_vowel_index = vowel_ord
+            if is_v:
+                vowel_ord += 1
+        tokens.append(sym)
         owners.append(str(slot["morph_id"]))
         for chao, owner in tones_after_slot.get(idx, ()):
             tokens.append(chao)
@@ -1396,7 +1554,7 @@ def _compact_paradigm_wordform(wf: Mapping[str, Any]) -> dict[str, Any]:
         )
 
     surface = "".join(tok for tok in tokens if not is_boundary_token(tok))
-    return {
+    out: dict[str, Any] = {
         "form_id": str(wf.get("form_id", "")),
         "form": surface,
         "tokens": tokens,
@@ -1404,6 +1562,12 @@ def _compact_paradigm_wordform(wf: Mapping[str, Any]) -> dict[str, Any]:
         "is_loan": bool(wf.get("is_loan", False)),
         "has_noise": bool(wf.get("has_noise", False)),
     }
+    if stressed_token_index is not None:
+        out["stressed_token_index"] = stressed_token_index
+        out["stress_marked_form"] = _format_stress_marked_surface(tokens, stressed_token_index)
+        if stressed_vowel_index is not None:
+            out["stressed_vowel_index"] = stressed_vowel_index
+    return out
 
 
 def _attach_submissions_to_family(
@@ -1473,6 +1637,7 @@ def extract_family_view_payload(
     # Load sidecars (auto-detecting standard vs --blind-leaf-bundle paths)
     proto_lexicons = _load_json_if_exists(truth_dir / "proto_lexicons.json") or {}
     branch_rules_file = _load_json_if_exists(truth_dir / "branch_rules.json") or {}
+    rule_extensions_file = _load_json_if_exists(truth_dir / "rule_extensions.json") or {}
     events_file = _load_json_if_exists(truth_dir / "events.json") or {}
     traces_file = _load_json_if_exists(truth_dir / "derivation_traces.json") or {}
     paradigms_file = _load_json_if_exists(truth_dir / "paradigms.json") or {}
@@ -1602,6 +1767,11 @@ def extract_family_view_payload(
         for k, v in (proto_lexicons.get("node_stress_systems") or {}).items()
         if v not in (None, "")
     }
+    leaf_stress_transcribed: dict[str, bool] = {
+        str(k): bool(v)
+        for k, v in (proto_lexicons.get("leaf_stress_transcribed") or {}).items()
+        if k not in (None, "")
+    }
     node_syllable_grammars: dict[str, dict[str, Any]] = {}
     for k, raw_sg in (proto_lexicons.get("node_syllable_grammars") or {}).items():
         if isinstance(raw_sg, Mapping) and ("max_onset" in raw_sg or "max_coda" in raw_sg):
@@ -1654,6 +1824,8 @@ def extract_family_view_payload(
             node["marginal_inventory"] = node_marginal_inventories[nid]
         if nid in node_stress_systems:
             node["stress_system"] = node_stress_systems[nid]
+        if node.get("is_leaf") and nid in leaf_stress_transcribed:
+            node["stress_transcribed"] = leaf_stress_transcribed[nid]
         if nid in node_syllable_grammars:
             node["syllable_grammar"] = node_syllable_grammars[nid]
         node["tones"] = tone_realizations.get(nid, {})
@@ -1680,6 +1852,30 @@ def extract_family_view_payload(
         }
         for c in (phoneme_classes_file.get("classes") or [])
     ]
+
+    # Index exact v2 rule extensions (truth/rule_extensions.json) when available
+    rext_by_branch_rule: dict[tuple[str, str], dict[str, Any]] = {}
+    rext_by_rule: dict[str, dict[str, Any]] = {}
+    for rext in rule_extensions_file.get("rule_extensions") or []:
+        rbid = str(rext.get("branch_id") or "")
+        rrid = str(rext.get("rule_id") or "")
+        if not rrid:
+            continue
+        triples = rext.get("extension_triples") or []
+        aff_cids = rext.get("affected_concept_ids") or []
+        concept_count = (
+            len({str(c) for c in aff_cids if c})
+            if aff_cids
+            else len({str(t[0]) for t in triples if isinstance(t, (list, tuple)) and len(t) >= 3})
+        )
+        ext_rec = {
+            "operation": str(rext.get("operation") or ""),
+            "firing_count": len(triples),
+            "concept_count": concept_count,
+            "samples": _select_rule_extension_samples(triples, max_samples=_MAX_RULE_EXTENSION_SAMPLES),
+        }
+        rext_by_branch_rule[(rbid, rrid)] = ext_rec
+        rext_by_rule.setdefault(rrid, ext_rec)
 
     # Branch rules
     rules_by_branch: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -1720,6 +1916,9 @@ def extract_family_view_payload(
             rule_rec["areal_label"] = f"Sprachbund ← {areal_src_bid}"
         if linkage_orig_bid or linkage_gid:
             rule_rec["linkage_label"] = f"Linkage ↔ {linkage_orig_bid or linkage_gid}"
+        matched_ext = rext_by_branch_rule.get((bid, rid)) or rext_by_rule.get(rid)
+        if matched_ext is not None:
+            rule_rec["extension"] = matched_ext
         rule_by_id[rid] = rule_rec
         rules_by_branch[bid].append(rule_rec)
     for bid in rules_by_branch:
@@ -1767,6 +1966,7 @@ def extract_family_view_payload(
     branch_class_split_counts: dict[str, int] = defaultdict(int)
     branch_cells_gained: dict[str, int] = defaultdict(int)
     branch_cells_lost: dict[str, int] = defaultdict(int)
+    branch_prosody_shifts: dict[str, list[dict[str, Any]]] = defaultdict(list)
     total_feature_gains = 0
     total_feature_losses = 0
     total_class_splits = 0
@@ -1822,7 +2022,17 @@ def extract_family_view_payload(
                 "details": details,
             }
             if kind_lower == "prosody_shift":
-                ev_rec["summary"] = _format_prosody_shift_summary(details)
+                ps_summary = _format_prosody_shift_summary(details)
+                ev_rec["summary"] = ps_summary
+                branch_prosody_shifts[bid].append(
+                    {
+                        "event_id": eid,
+                        "time_ky": time_ky,
+                        "reason": str(details.get("reason") or ""),
+                        "summary": ps_summary,
+                        "num_concepts": len(core_concepts),
+                    }
+                )
             elif kind_lower == "morphology" and op_lower:
                 ev_rec["operation"] = op_lower
                 if op_lower in ("paradigm_feature_gain", "paradigm_feature_loss", "paradigm_class_split"):
@@ -1961,6 +2171,10 @@ def extract_family_view_payload(
         branch["paradigm_class_splits"] = branch_class_split_counts.get(bid, 0)
         branch["paradigm_cells_gained"] = branch_cells_gained.get(bid, 0)
         branch["paradigm_cells_lost"] = branch_cells_lost.get(bid, 0)
+        ps_list = branch_prosody_shifts.get(bid) or []
+        branch["prosody_shift_count"] = len(ps_list)
+        if ps_list:
+            branch["prosody_shifts"] = ps_list
         branch["rate_mult"] = child_geo.get("rate_mult", 1.0)
         branch["island_jump"] = bool(child_geo.get("island_jump", False))
 
@@ -1990,18 +2204,31 @@ def extract_family_view_payload(
             },
         )
         cells_map: dict[str, dict[str, Any]] = {}
+        vid_node = node_by_id.get(vid)
+        vid_is_leaf = bool(vid_node and vid_node.get("is_leaf"))
+        include_par_stress = (
+            bool(leaf_stress_transcribed.get(vid, False))
+            if vid_is_leaf
+            else True
+        )
         for cell in p.get("cells") or []:
             cell_id = str(cell["cell_id"])
             if cell_id not in entry["cells_order"]:
                 entry["cells_order"].append(cell_id)
-            wf_compact = _compact_paradigm_wordform(cell["form"])
-            cells_map[cell_id] = {
+            wf_compact = _compact_paradigm_wordform(cell["form"], include_stress=include_par_stress)
+            cell_rec: dict[str, Any] = {
                 "form": wf_compact["form"],
                 "tokens": wf_compact["tokens"],
                 "slices": wf_compact["slices"],
                 "is_citation": bool(cell.get("is_citation", cell_id == cit_cell)),
                 "features": [str(f) for f in (cell.get("features") or [])],
             }
+            if "stressed_token_index" in wf_compact:
+                cell_rec["stressed_token_index"] = wf_compact["stressed_token_index"]
+                cell_rec["stress_marked_form"] = wf_compact["stress_marked_form"]
+                if "stressed_vowel_index" in wf_compact:
+                    cell_rec["stressed_vowel_index"] = wf_compact["stressed_vowel_index"]
+            cells_map[cell_id] = cell_rec
             if cell_id == cit_cell:
                 leaf_truth_slice_roles[(vid, cid)] = {
                     (s["start"], s["end"]): s["role"] for s in wf_compact["slices"]
@@ -2065,13 +2292,17 @@ def extract_family_view_payload(
                     row_raw_ety,
                     citation_stem_tokens=cit_tokens if not is_cit else None,
                 )
-                cells_map[cell_id] = {
+                cell_rec_blind: dict[str, Any] = {
                     "form": surface,
                     "tokens": tokens,
                     "slices": cell_slices,
                     "is_citation": is_cit,
                     "features": [],
                 }
+                blind_st_idx = _find_marked_stress_token_index(tokens)
+                if blind_st_idx is not None:
+                    cell_rec_blind["stressed_token_index"] = blind_st_idx
+                cells_map[cell_id] = cell_rec_blind
             class_id = str(cit_row.get("Class_ID") or cit_row.get("class_id") or "default").strip() or "default"
             entry["by_node"][vid] = {
                 "citation_cell_id": cit_cell,
@@ -2211,20 +2442,31 @@ def extract_family_view_payload(
             if "COMPOUND" not in badges:
                 badges.append("COMPOUND")
 
-        forms_by_concept[cid][nid].append(
-            {
-                "form_id": fid,
-                "truth_form_id": fid,
-                "node_id": nid,
-                "is_leaf": False,
-                "form": "".join(tok for tok in tokens if not is_boundary_token(tok)),
-                "tokens": tokens,
-                "slices": slices,
-                "etymon_id": etymon,
-                "blind_cog_id": blind_cog,
-                "badges": sorted(set(badges)),
-            }
-        )
+        proto_entry: dict[str, Any] = {
+            "form_id": fid,
+            "truth_form_id": fid,
+            "node_id": nid,
+            "is_leaf": False,
+            "form": "".join(tok for tok in tokens if not is_boundary_token(tok)),
+            "tokens": tokens,
+            "slices": slices,
+            "etymon_id": etymon,
+            "blind_cog_id": blind_cog,
+            "badges": sorted(set(badges)),
+        }
+        raw_svi = pf.get("stressed_vowel_index")
+        if raw_svi is not None:
+            try:
+                svi = int(raw_svi)
+            except (TypeError, ValueError):
+                svi = -1
+            if svi >= 0:
+                proto_entry["stressed_vowel_index"] = svi
+                st_tok_idx = _resolve_stressed_token_index(tokens, svi)
+                if st_tok_idx is not None:
+                    proto_entry["stressed_token_index"] = st_tok_idx
+                    proto_entry["stress_marked_form"] = _format_stress_marked_surface(tokens, st_tok_idx)
+        forms_by_concept[cid][nid].append(proto_entry)
 
         for vr in pf.get("validity_by_view") or []:
             reg = str(vr["regime"])
@@ -2244,6 +2486,7 @@ def extract_family_view_payload(
     }
     total_leaf_forms = 0
     loan_leaf_forms = 0
+    leaves_with_stress_marks: set[str] = set()
     for row in forms_rows:
         cid = str(row["Parameter_ID"])
         if cid not in known_concepts:
@@ -2330,9 +2573,23 @@ def extract_family_view_payload(
         }
         if blind_leaf_id_map:
             form_entry["blind_node_id"] = blind_lid
+        leaf_st_idx = _find_marked_stress_token_index(tokens)
+        if leaf_st_idx is not None:
+            form_entry["stressed_token_index"] = leaf_st_idx
+            form_entry["has_stress_mark"] = True
+            leaves_with_stress_marks.add(nid)
+        elif "ˈ" in surface:
+            form_entry["has_stress_mark"] = True
+            leaves_with_stress_marks.add(nid)
         if loan_meta:
             form_entry.update(loan_meta)
         forms_by_concept[cid][nid].append(form_entry)
+
+    # Blind-only fallback: if proto_lexicons lacked leaf_stress_transcribed but any leaf carried ˈ, annotate leaves
+    if not leaf_stress_transcribed and leaves_with_stress_marks:
+        for node in tree["nodes"]:
+            if node.get("is_leaf") and "stress_transcribed" not in node:
+                node["stress_transcribed"] = node["id"] in leaves_with_stress_marks
 
     # Track citation cell IDs per (node_id, concept_id) and known cells per concept
     citation_cell_by_node_concept: dict[tuple[str, str], str] = {}
@@ -3019,6 +3276,24 @@ def extract_family_view_payload(
     internal_nodes = [n["id"] for n in tree["nodes"] if not n["is_leaf"]]
     leaf_nodes = [n["id"] for n in tree["nodes"] if n["is_leaf"]]
 
+    distinct_stress_systems = sorted(
+        {str(n["stress_system"]) for n in tree["nodes"] if n.get("stress_system")}
+    )
+    distinct_syllable_grammars = sorted(
+        {
+            f"{n['syllable_grammar']['label']} ({n['syllable_grammar']['max_onset']},{n['syllable_grammar']['max_coda']})"
+            for n in tree["nodes"]
+            if isinstance(n.get("syllable_grammar"), Mapping)
+        }
+    )
+    leaves_with_stress_flag = [n for n in tree["nodes"] if n.get("is_leaf") and "stress_transcribed" in n]
+    stress_transcribed_leaf_count = (
+        sum(1 for n in leaves_with_stress_flag if n["stress_transcribed"])
+        if leaves_with_stress_flag
+        else None
+    )
+    total_prosody_shifts = sum(len(v) for v in branch_prosody_shifts.values())
+
     geo_radius = round(max(10.0, max_geo_dist * 1.12), 2) if geo_by_node else 10.0
     loan_fraction = round(loan_leaf_forms / total_leaf_forms, 4) if total_leaf_forms > 0 else 0.0
     validated_rate = round(validated_count / primary_rv_counted, 4) if primary_rv_counted > 0 else None
@@ -3059,6 +3334,15 @@ def extract_family_view_payload(
             "paradigm_feature_gains": total_feature_gains,
             "paradigm_feature_losses": total_feature_losses,
             "paradigm_class_splits": total_class_splits,
+            "has_rule_extensions": bool(rext_by_branch_rule),
+            "prosody_shift_count": total_prosody_shifts,
+            **({"stress_systems": distinct_stress_systems} if distinct_stress_systems else {}),
+            **({"syllable_grammars": distinct_syllable_grammars} if distinct_syllable_grammars else {}),
+            **(
+                {"stress_transcribed_leaf_count": stress_transcribed_leaf_count}
+                if stress_transcribed_leaf_count is not None
+                else {}
+            ),
             **({"tone_meta": family_tone_meta} if family_tone_meta else {}),
         },
         "tree": tree,

@@ -3262,6 +3262,326 @@ def test_inspector_navigation_and_interactive_affordance_markers(golden_bundle_d
         assert marker in html_text, f"Missing interactive affordance marker: {marker}"
 
 
+# ---------------------------------------------------------------------------
+# 10. v2 Phonotactics, Prosodic Stress & rule_extensions.json Inspector Tests
+# ---------------------------------------------------------------------------
+
+
+def test_v2_prosody_stress_grammar_and_rule_extensions_extraction_and_jsc(
+    golden_bundle_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """Verify v2 stress_system, syllable_grammar, leaf_stress_transcribed, ˈ rendering, prosody_shift, rule_extensions, and v1 fallback."""
+    import shutil
+    from conlang_cognate_generation.viz.html_renderer import _APP_SCRIPT_JS
+
+    # 1. Build a realistic v2 blind-leaf bundle directly from the simulator (with lexical stress + leaf ˈ transcription + rule_extensions.json)
+    base = SimulationConfig.from_preset(PresetName.FUSIONAL_PARADIGMATIC.value)
+    cfg = base.model_copy(
+        update={
+            "family_id": "SYNTH_V2_TEST_01",
+            "seed": 202,
+            "tree": base.tree.model_copy(update={"num_leaves": 4}),
+            "lexicon": base.lexicon.model_copy(update={"num_core_concepts": 12}),
+            "phonology": base.phonology.model_copy(
+                update={
+                    "stress_system": "lexical",
+                    "leaf_stress_transcription_probability": 0.5,
+                }
+            ),
+            "emit_workbench_payload": False,
+        }
+    )
+    sim_bundle = simulate_family(cfg)
+    v2_dir = export_simulation_bundle(
+        sim_bundle,
+        tmp_path / "v2_blind",
+        emit_workbench_payload=False,
+        export_paradigms=True,
+        export_schemas=False,
+        blind_leaf_bundle=True,
+    ).bundle_root
+
+    # Ensure deterministic prosody_shift (standalone stress shift + syllable drift), lexical root stress, and leaf_stress_transcribed mix
+    pl_path = v2_dir / "truth" / "proto_lexicons.json"
+    pl_data = json.loads(pl_path.read_text(encoding="utf-8"))
+    pl_data["node_stress_systems"]["N00"] = "lexical"
+    pl_data["leaf_stress_transcribed"] = {"L01": True, "L02": False, "L03": True, "L04": False}
+    pl_path.write_text(json.dumps(pl_data, ensure_ascii=False), encoding="utf-8")
+
+    # Ensure L01's blind form carries explicit ˈ in solver_input/cldf/forms.csv
+    true_to_blind = {v: k for k, v in pl_data["blind_leaf_id_map"].items()}
+    l01_blind = true_to_blind["L01"]
+    forms_csv = v2_dir / "solver_input" / "cldf" / "forms.csv"
+    import csv as _csv
+
+    with forms_csv.open("r", encoding="utf-8", newline="") as fh:
+        f_rows = list(_csv.DictReader(fh))
+        f_fieldnames = list(f_rows[0].keys())
+    injected_leaf_stress = False
+    for r in f_rows:
+        if r["Language_ID"] == l01_blind and "ˈ" not in r["Form"]:
+            toks = r["Segments"].split()
+            for idx, tok in enumerate(toks):
+                if tok in ("a", "e", "i", "o", "u", "aː", "eː", "iː", "oː", "uː"):
+                    toks[idx] = "ˈ" + tok
+                    r["Segments"] = " ".join(toks)
+                    r["Form"] = "".join(t for t in toks if t not in ("+", "-"))
+                    injected_leaf_stress = True
+                    break
+            if injected_leaf_stress:
+                break
+    with forms_csv.open("w", encoding="utf-8", newline="") as fh:
+        w = _csv.DictWriter(fh, fieldnames=f_fieldnames)
+        w.writeheader()
+        w.writerows(f_rows)
+
+    # Inject both standalone_stress_shift & syllable_grammar_drift events on first branch
+    br_data = json.loads((v2_dir / "truth" / "branch_rules.json").read_text(encoding="utf-8"))
+    first_branch_id = br_data["rules"][0]["branch_id"]
+    ev_path = v2_dir / "truth" / "events.json"
+    ev_data = json.loads(ev_path.read_text(encoding="utf-8"))
+    ev_data["events"].extend(
+        [
+            {
+                "event_id": "EVT_V2_STRESS_SHIFT",
+                "branch_id": first_branch_id,
+                "step_order": 90,
+                "time_from_root_ky": 0.85,
+                "event_kind": "prosody_shift",
+                "rule_id": None,
+                "donor_node_id": None,
+                "affected_concept_ids": ["CONCEPT_001"],
+                "affected_form_ids": [],
+                "details": {
+                    "previous_stress_system": "lexical",
+                    "reanalyzed_stress_system": "penultimate",
+                    "previous_max_onset": 2,
+                    "max_onset": 2,
+                    "previous_max_coda": 1,
+                    "max_coda": 1,
+                    "reason": "standalone_stress_shift",
+                },
+            },
+            {
+                "event_id": "EVT_V2_SYL_DRIFT",
+                "branch_id": first_branch_id,
+                "step_order": 91,
+                "time_from_root_ky": 1.45,
+                "event_kind": "prosody_shift",
+                "rule_id": None,
+                "donor_node_id": None,
+                "affected_concept_ids": [],
+                "affected_form_ids": [],
+                "details": {
+                    "previous_stress_system": "penultimate",
+                    "reanalyzed_stress_system": "penultimate",
+                    "previous_max_onset": 2,
+                    "max_onset": 1,
+                    "previous_max_coda": 1,
+                    "max_coda": 0,
+                    "reason": "syllable_grammar_drift",
+                },
+            },
+        ]
+    )
+    ev_path.write_text(json.dumps(ev_data, ensure_ascii=False), encoding="utf-8")
+
+    payload = extract_family_view_payload(v2_dir)
+
+    # Summary checks
+    assert payload["summary"]["has_rule_extensions"] is True
+    assert payload["summary"]["stress_transcribed_leaf_count"] == 2
+    assert payload["summary"]["prosody_shift_count"] >= 2
+    assert "lexical" in payload["summary"]["stress_systems"]
+    assert payload["summary"]["syllable_grammars"]
+
+    # Node & leaf prosody metadata
+    nodes = {n["id"]: n for n in payload["tree"]["nodes"]}
+    assert nodes["N00"]["stress_system"] == "lexical"
+    assert {"max_onset", "max_coda", "label"} <= set(nodes["N00"]["syllable_grammar"])
+    assert nodes["L01"]["stress_transcribed"] is True
+    assert nodes["L02"]["stress_transcribed"] is False
+
+    # Branch prosody shifts metadata
+    branches = {b["id"]: b for b in payload["tree"]["branches"]}
+    assert branches[first_branch_id]["prosody_shift_count"] >= 2
+    ps_summaries = [ps["summary"] for ps in branches[first_branch_id]["prosody_shifts"]]
+    assert any("stress shift: lexical → penultimate" in s for s in ps_summaries)
+    assert any("syllable drift: max_coda 1 → 0" in s for s in ps_summaries)
+
+    # Exact rule_extensions.json attached to branch rules
+    ext_rules = [
+        r for rlist in payload["branch_rules"].values() for r in rlist if "extension" in r
+    ]
+    assert ext_rules, "Expected truth/rule_extensions.json attached to branch rules"
+    with_samples = [r for r in ext_rules if r["extension"]["firing_count"] > 0]
+    assert with_samples
+    sample_ext = with_samples[0]["extension"]
+    assert sample_ext["firing_count"] >= len(sample_ext["samples"]) >= 1
+    assert len(sample_ext["samples"]) <= 6
+    assert {"concept_id", "before", "after"} <= set(sample_ext["samples"][0])
+
+    # Proto-forms carry stressed_vowel_index + stressed_token_index + stress_marked_form WITHOUT mutating raw form/tokens
+    root_c1 = payload["forms"]["CONCEPT_001"]["N00"][0]
+    assert root_c1["stressed_vowel_index"] is not None
+    assert root_c1["stressed_token_index"] is not None
+    assert "ˈ" in root_c1["stress_marked_form"]
+    assert "ˈ" not in root_c1["form"]
+
+    # Stress-transcribed leaf forms carry ˈ directly from solver_input/cldf/forms.csv
+    l01_forms = [
+        f
+        for by_node in payload["forms"].values()
+        for f in by_node.get("L01", ())
+        if f.get("has_stress_mark")
+    ]
+    assert l01_forms, "Expected stress-transcribed L01 leaf forms with ˈ"
+
+    # Paradigms carry stressed_token_index on proto-nodes and transcribed leaves (not unmarked leaves)
+    par_c1 = payload["paradigms"]["by_concept"]["CONCEPT_001"]["by_node"]
+    n00_cit_cell = par_c1["N00"]["citation_cell_id"]
+    assert "stressed_token_index" in par_c1["N00"]["cells"][n00_cit_cell]
+    l01_cit_cell = par_c1["L01"]["citation_cell_id"]
+    assert "stressed_token_index" in par_c1["L01"]["cells"][l01_cit_cell]
+    l02_cit_cell = par_c1["L02"]["citation_cell_id"]
+    assert "stressed_token_index" not in par_c1["L02"]["cells"][l02_cit_cell]
+
+    # 2. Backward compatibility: strip rule_extensions.json and leaf_stress_transcribed (v1 bundle)
+    v1_dir = tmp_path / "v1_compat"
+    shutil.copytree(golden_bundle_dir, v1_dir)
+    if (v1_dir / "truth" / "rule_extensions.json").is_file():
+        (v1_dir / "truth" / "rule_extensions.json").unlink()
+    v1_pl_path = v1_dir / "truth" / "proto_lexicons.json"
+    v1_pl = json.loads(v1_pl_path.read_text(encoding="utf-8"))
+    v1_pl.pop("leaf_stress_transcribed", None)
+    v1_pl_path.write_text(json.dumps(v1_pl, ensure_ascii=False), encoding="utf-8")
+
+    v1_payload = extract_family_view_payload(v1_dir)
+    assert v1_payload["summary"]["has_rule_extensions"] is False
+    assert "stress_transcribed_leaf_count" not in v1_payload["summary"]
+    assert all("stress_transcribed" not in n for n in v1_payload["tree"]["nodes"] if n["is_leaf"])
+    assert all("extension" not in r for rlist in v1_payload["branch_rules"].values() for r in rlist)
+
+    # 3. HTML hygiene + headless JavaScriptCore rendering & XSS verification
+    html_text = render_family_inspector_html([payload, v1_payload][0], antigravity_ui=True)
+    _assert_antigravity_token_hygiene(html_text)
+
+    jsc = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+    if jsc.is_file():
+        app_p = tmp_path / "app_v2.js"
+        pay_p = tmp_path / "pay_v2.json"
+        v1_p = tmp_path / "pay_v1.json"
+        xss_p = tmp_path / "pay_v2_xss.json"
+
+        xss_payload = json.loads(json.dumps(payload))
+        evil = "<script>alert('v2_xss')</script>"
+        for rlist in xss_payload["branch_rules"].values():
+            for r in rlist:
+                if "extension" in r and r["extension"]["samples"]:
+                    r["extension"]["samples"][0]["before"] = evil
+                    r["extension"]["samples"][0]["after"] = evil
+                    break
+
+        app_p.write_text(_APP_SCRIPT_JS, encoding="utf-8")
+        pay_p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        v1_p.write_text(json.dumps(v1_payload, ensure_ascii=False), encoding="utf-8")
+        xss_p.write_text(json.dumps(xss_payload, ensure_ascii=False), encoding="utf-8")
+
+        target_branch_js = json.dumps(first_branch_id)
+        harness = f"""
+        const appSrc = read({str(app_p)!r});
+        const v2Fam = JSON.parse(read({str(pay_p)!r}));
+        const v1Fam = JSON.parse(read({str(v1_p)!r}));
+        const xssFam = JSON.parse(read({str(xss_p)!r}));
+        new Function(appSrc);
+
+        globalThis.window = globalThis;
+        globalThis.addEventListener = function() {{}};
+        globalThis.getComputedStyle = function() {{ return {{ getPropertyValue() {{ return '#3b82f6'; }} }}; }};
+        globalThis.document = {{
+          title: 'V2 JSC Audit',
+          readyState: 'complete',
+          documentElement: {{ style: {{ setProperty() {{}} }}, getAttribute() {{ return 'dark'; }} }},
+          getElementById() {{ return null; }},
+          querySelectorAll() {{ return []; }},
+          addEventListener() {{}},
+        }};
+        eval(appSrc.replace(
+          "  boot();",
+          "  globalThis.__SP_V2__ = {{ state, initFamilyDefaults, renderPhyloTab, renderConceptTab, renderParadigmTab, renderOracleTab }};"
+        ));
+        const app = globalThis.__SP_V2__;
+        app.state.families = [v2Fam, v1Fam];
+        app.initFamilyDefaults(v2Fam);
+        app.state.selectedBranchId = {target_branch_js};
+        app.state.selectedNodeId = 'L01';
+
+        const tab1 = app.renderPhyloTab(v2Fam);
+        for (const m of [
+          'Stress: ',
+          'Syllables: ',
+          'ˈ transcribed',
+          'unmarked',
+          'Standalone stress shift',
+          'Syllable-template drift',
+          'Prosody &amp; Syllable-Template Shifts on Branch',
+          'Node &amp; Leaf Prosody / Syllable Grammar Overview',
+          'Firings:',
+        ]) {{
+          if (!tab1.includes(m)) throw new Error('Missing v2 Tab 1 marker: ' + m);
+        }}
+        if (tab1.includes('NaN') || tab1.includes('undefined')) {{
+          throw new Error('v2 Tab 1 contains NaN/undefined');
+        }}
+
+        app.state.selectedConceptId = 'CONCEPT_001';
+        app.state.traceTargetNodeId = 'L01';
+        const tab2 = app.renderConceptTab(v2Fam);
+        if (!tab2.includes('title="Primary stress">ˈ</span>')) {{
+          throw new Error('Missing primary stress ˈ highlight in Tab 2');
+        }}
+        if (tab2.includes('NaN') || tab2.includes('undefined')) {{
+          throw new Error('v2 Tab 2 contains NaN/undefined');
+        }}
+
+        app.state.paradigmConceptId = 'CONCEPT_001';
+        const tab3 = app.renderParadigmTab(v2Fam);
+        if (!tab3.includes('title="Primary stress">ˈ</span>')) {{
+          throw new Error('Missing primary stress ˈ highlight in Tab 3');
+        }}
+
+        // v1 backward-compatible family renders cleanly without v2-only fields
+        app.state.familyIdx = 1;
+        app.initFamilyDefaults(v1Fam);
+        const v1Tab1 = app.renderPhyloTab(v1Fam);
+        if (v1Tab1.includes('NaN') || v1Tab1.includes('undefined')) {{
+          throw new Error('v1 Tab 1 contains NaN/undefined');
+        }}
+
+        // XSS escaping on rule_extensions samples
+        app.state.families = [xssFam];
+        app.state.familyIdx = 0;
+        app.initFamilyDefaults(xssFam);
+        const xssBranch = Object.keys(xssFam.branch_rules).find(bid =>
+          (xssFam.branch_rules[bid] || []).some(r => r.extension && r.extension.samples && r.extension.samples.length)
+        );
+        app.state.selectedBranchId = xssBranch;
+        const xTab1 = app.renderPhyloTab(xssFam);
+        if (xTab1.includes("<script>alert('v2_xss')</script>")) {{
+          throw new Error('Unescaped XSS in rule_extensions sample!');
+        }}
+        if (!xTab1.includes('&lt;script&gt;alert(&#39;v2_xss&#39;)&lt;/script&gt;')) {{
+          throw new Error('Missing escaped XSS string in rule_extensions sample!');
+        }}
+        print('OK_V2_JSC_AUDIT');
+        """
+        res = subprocess.run([str(jsc), "-e", harness], capture_output=True, text=True)
+        assert res.returncode == 0, f"JSC v2 audit failed:\nstdout={res.stdout}\nstderr={res.stderr}"
+        assert "OK_V2_JSC_AUDIT" in res.stdout
+
+
+
 
 
 

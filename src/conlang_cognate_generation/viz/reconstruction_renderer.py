@@ -548,6 +548,22 @@ _RECON_TAB_JS = r"""
             if (r.merger) flags.push(pillHtml('Merger', 'var(--error)', 'Caused phonological merger'));
             if (r.split) flags.push(pillHtml('Split', 'var(--chart-2)', 'Caused phonological split'));
             if (recHit) flags.push(pillHtml('✓ Matched ' + recHit.model_rule_id + ' (sim ' + fmtNum(recHit.similarity, 2) + ')', 'var(--success)', 'Recovered by model as ' + recHit.model_branch + ':' + recHit.model_rule_id + ' (' + recHit.model_dsl + ')'));
+            const ext = r.extension || null;
+            if (ext) {
+              flags.push(pillHtml(
+                String(ext.firing_count) + (Number(ext.firing_count) === 1 ? ' firing' : ' firings') +
+                ' (' + String(ext.concept_count) + 'c)',
+                'var(--primary)',
+                'Exact ground-truth rule firings from truth/rule_extensions.json'
+              ));
+            }
+            const extSamples = (ext && Array.isArray(ext.samples)) ? ext.samples : [];
+            const extHtml = extSamples.length
+              ? '<div class="flex flex-wrap gap-1 pt-0.5">' + extSamples.map(ex => (
+                  '<span class="px-1.5 py-0.5 rounded bg-[var(--content)] border border-[var(--card-border)] font-mono text-[11px] text-[var(--muted-foreground)]">' +
+                  esc(ex.concept_id) + ': <span class="text-[var(--foreground)]">' + esc(ex.before) + ' → ' + esc(ex.after) + '</span></span>'
+                )).join('') + (Number(ext.firing_count || 0) > extSamples.length ? '<span class="text-[11px] font-mono text-[var(--muted-foreground)] self-center">+' + esc(Number(ext.firing_count) - extSamples.length) + ' more</span>' : '') + '</div>'
+              : '';
             return (
               '<div class="p-2 rounded border ' + (recHit ? 'border-[var(--success)]' : 'border-[var(--card-border)]') + ' bg-[var(--card)] space-y-1">' +
               '  <div class="flex flex-wrap items-center justify-between gap-1.5">' +
@@ -555,6 +571,7 @@ _RECON_TAB_JS = r"""
               '    <span class="font-mono text-[11px] text-[var(--muted-foreground)]">t=' + fmtNum(r.time_ky, 2) + ' ky · ' + esc(humanRuleFamily(r.family)) + ' · ' + esc(r.affected) + ' forms</span>' +
               '  </div>' +
               (flags.length ? '<div class="flex flex-wrap gap-1">' + flags.join(' ') + '</div>' : '') +
+              extHtml +
               '</div>'
             );
           }).join('')
@@ -869,8 +886,8 @@ _RECON_TAB_JS = r"""
           : '<span class="font-semibold text-[var(--foreground)]">' + esc(trueLid) + '</span>';
 
         const morphHtml = f
-          ? '<div class="font-mono text-xs font-bold text-[var(--foreground)]">' + esc(f.form) + '</div>' +
-            '<div class="mt-0.5">' + renderMorphTokens(f.tokens, f.slices, true) + '</div>' +
+          ? '<div class="font-mono text-xs font-bold text-[var(--foreground)]">' + renderFormSurfaceHtml(f, true) + '</div>' +
+            '<div class="mt-0.5">' + renderMorphTokens(f.tokens, f.slices, true, f.stressed_token_index) + '</div>' +
             (Array.isArray(la.morpheme_boundaries) && la.morpheme_boundaries.length
               ? '<div class="mt-0.5 font-mono text-[10px] text-[var(--chart-2)]">Model bounds: [' + esc(la.morpheme_boundaries.join(', ')) + ']</div>'
               : '')
