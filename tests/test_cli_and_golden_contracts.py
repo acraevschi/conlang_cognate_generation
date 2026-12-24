@@ -549,6 +549,7 @@ def _assert_downstream_bundle_contract(bundle_root: Path, family_id: str) -> Non
     cr_ingestion_cldf = pytest.importorskip("cognate_reconstruction.ingestion.cldf")
     cr_ingestion_service = pytest.importorskip("cognate_reconstruction.ingestion.service")
     cr_rules_parser = pytest.importorskip("cognate_reconstruction.rules.parser")
+    cr_forward_engine = pytest.importorskip("cognate_reconstruction.rules.forward_engine")
     cr_schemas_ingestion = pytest.importorskip("cognate_reconstruction.schemas.ingestion")
     cr_schemas_pc = pytest.importorskip("cognate_reconstruction.schemas.phoneme_classes")
     cr_tree = pytest.importorskip("cognate_reconstruction.tree")
@@ -612,10 +613,13 @@ def _assert_downstream_bundle_contract(bundle_root: Path, family_id: str) -> Non
         for ref_cid in rule.referenced_class_ids:
             assert ref_cid in parser_map, f"Referenced ${ref_cid} missing from phoneme_classes.json"
         # Concrete non-epenthesis rules (including $CLASS_ID environments like `k > tʃ / _ $FRONT_VOWEL`)
-        # must parse directly in downstream parse_rule(..., phoneme_class_mode="file").
+        # must parse directly in downstream parse_rule(..., phoneme_class_mode="file"), while
+        # B2.2 feature-bracket rules (e.g. `[-syllabic, +voice]`, `[+continuant, -syllabic]`)
+        # must parse cleanly via ForwardRuleEngine (`parse_forward_rule`).
         lhs_rhs = rule.dsl_projection.split("/", 1)[0]
         if (
-            "$" not in lhs_rhs
+            "[" not in rule.dsl_projection
+            and "$" not in lhs_rhs
             and "{" not in lhs_rhs
             and not lhs_rhs.lstrip().startswith(("Ø", "∅"))
         ):
@@ -626,6 +630,14 @@ def _assert_downstream_bundle_contract(bundle_root: Path, family_id: str) -> Non
                 phoneme_class_mode="file",
             )
             assert parsed.rule_id == rule.rule_id
+            parsed_count += 1
+        elif "[" in rule.dsl_projection:
+            parsed_fwd = cr_forward_engine.parse_forward_rule(
+                rule.dsl_projection,
+                rule_id=rule.rule_id,
+                phoneme_classes=parser_map,
+            )
+            assert parsed_fwd.rule_id == rule.rule_id
             parsed_count += 1
     assert parsed_count >= 1
 

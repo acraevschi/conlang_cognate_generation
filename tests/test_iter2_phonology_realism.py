@@ -207,7 +207,9 @@ def test_c1_validate_post_rule_inventory_floors() -> None:
     ok, reason = validate_post_rule_inventory_floors(healthy_pre, healthy_pre)
     assert ok is True and reason == "ok"
 
-    # (1) Plain unaspirated voiceless stop floor: aspirated/ejective/prenasalized/kp/geminates do NOT count!
+    # (1) Strict tail plain unaspirated voiceless stop floor (enforced on Martinet escapes & areal copies; #277 Q1):
+    #     aspirated/ejective/prenasalized/kp/geminates do NOT count under strict_tail=True, while Tier-(a)
+    #     hard floor still enforces >= 2 oral stops across >= 2 places (so single-place {t, ʈ} or {kp, t} fail).
     for bad_stops in (
         {"pʰ", "tʰ", "kʰ", "b", "d", "g", "s", "m", "n", "a", "e", "i", "o", "u"},
         {"pʼ", "tʼ", "kʼ", "b", "d", "g", "s", "m", "n", "a", "e", "i", "o", "u"},
@@ -216,25 +218,26 @@ def test_c1_validate_post_rule_inventory_floors() -> None:
         {"pː", "tː", "kː", "b", "d", "g", "s", "m", "n", "a", "e", "i", "o", "u"},
         {"t", "ʈ", "b", "d", "g", "s", "m", "n", "a", "e", "i", "o", "u"},
     ):
-        ok_s, r_s = validate_post_rule_inventory_floors(bad_stops, healthy_pre)
-        assert ok_s is False, f"Expected plain-stop rejection for {bad_stops}, got {(ok_s, r_s)}"
+        ok_s, r_s = validate_post_rule_inventory_floors(bad_stops, healthy_pre, strict_tail=True)
+        assert ok_s is False, f"Expected strict plain-stop rejection for {bad_stops}, got {(ok_s, r_s)}"
 
-    # (2) Labial floor + no 100% wipeout of labial obstruents or supralaryngeal fricatives+affricates.
+    # (2) Tier-(b) soft tail priors (strict_tail=True rejects; Tier-(a) default allows via WALS soft penalty #277 Q1):
     ok_lab, _ = validate_post_rule_inventory_floors(
-        {"t", "k", "d", "g", "s", "n", "ŋ", "l", "a", "e", "i", "o", "u"}, healthy_pre
+        {"t", "k", "d", "g", "s", "n", "ŋ", "l", "a", "e", "i", "o", "u"}, healthy_pre, strict_tail=True
     )
     assert ok_lab is False
     ok_lab_obs, r_lo = validate_post_rule_inventory_floors(
-        {"t", "k", "d", "g", "s", "m", "n", "l", "a", "e", "i", "o", "u"}, healthy_pre
+        {"t", "k", "d", "g", "s", "m", "n", "l", "a", "e", "i", "o", "u"}, healthy_pre, strict_tail=True
     )
-    assert ok_lab_obs is False and r_lo == "labial_obstruent_wipeout"
+    assert ok_lab_obs is False and "no_labial_obstruents" in r_lo
     ok_fric, r_fr = validate_post_rule_inventory_floors(
         {"p", "t", "k", "b", "d", "g", "h", "ʔ", "m", "n", "l", "a", "e", "i", "o", "u"},
         healthy_pre,
+        strict_tail=True,
     )
-    assert ok_fric is False and r_fr == "supralaryngeal_fricative_affricate_wipeout"
+    assert ok_fric is False and "no_supralaryngeal_fricative_affricate" in r_fr
 
-    # (3) Plain singleton nasal floor: prenasalized stops and geminate-only nasals do NOT count!
+    # (3) Plain singleton nasal floor (Tier-(a) hard): prenasalized stops and geminate-only nasals do NOT count!
     for bad_nas in (
         {"p", "t", "k", "ᵐb", "ⁿd", "s", "l", "a", "e", "i", "o", "u"},
         {"p", "t", "k", "b", "d", "g", "nː", "mː", "s", "l", "a", "e", "i", "o", "u"},
@@ -242,7 +245,7 @@ def test_c1_validate_post_rule_inventory_floors() -> None:
         ok_n, _ = validate_post_rule_inventory_floors(bad_nas, healthy_pre)
         assert ok_n is False
 
-    # (4) >= 3 short modal vowels across >= 2 heights + >= 1 mid vowel when >= 5 vowels.
+    # (4) >= 3 short modal vowels across >= 2 heights (Tier-(a) hard) + mid vowel in >=5V (Tier-(b) strict_tail).
     ok_all_long, r_al = validate_post_rule_inventory_floors(
         {"p", "t", "k", "b", "d", "g", "s", "m", "n", "aː", "eː", "iː", "oː", "uː"},
         healthy_pre,
@@ -251,8 +254,9 @@ def test_c1_validate_post_rule_inventory_floors() -> None:
     ok_zero_mid, r_zm = validate_post_rule_inventory_floors(
         {"p", "t", "k", "b", "d", "g", "s", "m", "n", "æ", "a", "ɑ", "i", "ɯ", "u", "y"},
         healthy_pre,
+        strict_tail=True,
     )
-    assert ok_zero_mid is False and r_zm == "vowel_mid_height_floor"
+    assert ok_zero_mid is False and "no_mid_vowel_in_5v_system" in r_zm
     # Healthy 3-vowel {a, i, u} (< 5 vowels) is valid without a mid vowel!
     ok_3v, _ = validate_post_rule_inventory_floors(
         {"p", "t", "k", "b", "d", "g", "s", "m", "n", "a", "i", "u"},

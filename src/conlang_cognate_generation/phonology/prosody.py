@@ -121,7 +121,7 @@ DEFAULT_STAGE2_CHAO: Final[dict[str, str]] = {
 
 _SINGLE_DIGIT_CHAO_TONES: Final[tuple[str, ...]] = ("⁵", "⁴", "³", "²", "¹")
 _LARYNGEAL_CODA_SEGMENTS: Final[frozenset[str]] = frozenset({"ʔ", "h", "ɦ"})
-_REDUCED_MINOR_VOWELS: Final[frozenset[str]] = frozenset({"ə", "ɨ", "ɐ", "ɘ", "ɜ"})
+_REDUCED_MINOR_VOWELS: Final[frozenset[str]] = frozenset({"ə", "ɨ"})
 _AFFIX_MORPH_ROLES: Final[frozenset[MorphRole]] = frozenset(
     {MorphRole.PREFIX, MorphRole.SUFFIX, MorphRole.INFIX}
 )
@@ -3088,36 +3088,41 @@ def apply_onset_registrogenesis_to_form(
             is_affix = role in _AFFIX_MORPH_ROLES
             is_minor = is_reduced_minor_presyllable(syl, domain_len, syl_pos, slot_by_id, prosody_cfg)
 
-            onset_slot = slot_by_id[syl.onset_slot_ids[0]] if syl.onset_slot_ids else None
-            is_voiced_obstruent = False
-            is_low_register = False
-
-            if onset_slot is not None:
-                fv = get_feature_vector(onset_slot.symbol)
-                if _is_implosive_segment(onset_slot.symbol):
+            onset_slots = [slot_by_id[sid] for sid in syl.onset_slot_ids]
+            voiced_obstruent_slots: list[SegSlot] = []
+            has_implosive_onset = False
+            for o_slot in onset_slots:
+                if _is_implosive_segment(o_slot.symbol):
                     # Gedney law: glottalized/implosive (*ʔ, *ɓ, *ɗ) pattern with Series 1
                     # (high register) and NEVER devoice to ejectives pʼ, tʼ + low register!
-                    is_voiced_obstruent = False
-                    is_low_register = False
-                elif fv["sonorant"] == "-" and fv["voice"] == "+":
-                    is_voiced_obstruent = True
-                    is_low_register = True
-                elif fv["sonorant"] == "+" and fv["voice"] == "+":
+                    has_implosive_onset = True
+                    continue
+                o_fv = get_feature_vector(o_slot.symbol)
+                if o_fv["sonorant"] == "-" and o_fv["voice"] == "+":
+                    voiced_obstruent_slots.append(o_slot)
+
+            is_voiced_obstruent = bool(voiced_obstruent_slots)
+            is_low_register = False
+            if voiced_obstruent_slots:
+                is_low_register = True
+            elif has_implosive_onset:
+                is_low_register = False
+            elif onset_slots:
+                fv0 = get_feature_vector(onset_slots[0].symbol)
+                if fv0["sonorant"] == "+" and fv0["voice"] == "+":
                     is_low_register = sonorant_pattern == "low"
                 else:
                     is_low_register = False
 
-            # Helper to devoice voiced obstruent onset (runs even on minor/affix syllables!).
-            def _compute_devoiced(slot: SegSlot) -> str | None:
-                return devoice_obstruent_for_registrogenesis(
-                    slot.symbol, aspirate_devoiced=aspirate_devoiced
-                )
-
-            if is_minor or is_affix:
-                if is_voiced_obstruent and onset_slot is not None:
-                    devoiced = _compute_devoiced(onset_slot)
-                    if devoiced is not None and devoiced != onset_slot.symbol:
-                        updated_slot_symbols[onset_slot.slot_id] = devoiced
+            # Helper to devoice EVERY voiced obstruent in the syllable's onset (B4.2: #CC / .CC clusters!).
+            def _devoice_all_onset_obstruents() -> None:
+                nonlocal changed
+                for v_slot in voiced_obstruent_slots:
+                    devoiced = devoice_obstruent_for_registrogenesis(
+                        v_slot.symbol, aspirate_devoiced=aspirate_devoiced
+                    )
+                    if devoiced is not None and devoiced != v_slot.symbol:
+                        updated_slot_symbols[v_slot.slot_id] = devoiced
                         changed = True
                         edges.append(
                             DerivationEdge(
@@ -3127,11 +3132,15 @@ def apply_onset_registrogenesis_to_form(
                                 tag=EdgeTag.SUB,
                                 source_form_id=form.form_id,
                                 target_form_id=tgt_form_id,
-                                source_slot_ids=(onset_slot.slot_id,),
-                                target_slot_ids=(onset_slot.slot_id,),
-                                note=f"onset devoicing {onset_slot.symbol} > {devoiced}",
+                                source_slot_ids=(v_slot.slot_id,),
+                                target_slot_ids=(v_slot.slot_id,),
+                                note=f"onset devoicing {v_slot.symbol} > {devoiced}",
                             )
                         )
+
+            if is_minor or is_affix:
+                if is_voiced_obstruent:
+                    _devoice_all_onset_obstruents()
                 continue
 
             if is_denovo_simple:
@@ -3139,24 +3148,8 @@ def apply_onset_registrogenesis_to_form(
                 if eff_domain in (ToneDomain.WORD_CULMINATIVE, ToneDomain.SYLLABLE_PRIVATIVE) and "L" not in tone_map:
                     # Privative H/Ø: voiceless onset -> H ('⁵'), voiced/low -> Ø.
                     if is_low_register:
-                        if is_voiced_obstruent and onset_slot is not None:
-                            devoiced = _compute_devoiced(onset_slot)
-                            if devoiced is not None and devoiced != onset_slot.symbol:
-                                updated_slot_symbols[onset_slot.slot_id] = devoiced
-                                changed = True
-                                edges.append(
-                                    DerivationEdge(
-                                        edge_id=next_edge_id(),
-                                        branch_id=branch_id,
-                                        event_id=event_id,
-                                        tag=EdgeTag.SUB,
-                                        source_form_id=form.form_id,
-                                        target_form_id=tgt_form_id,
-                                        source_slot_ids=(onset_slot.slot_id,),
-                                        target_slot_ids=(onset_slot.slot_id,),
-                                        note=f"onset devoicing {onset_slot.symbol} > {devoiced}",
-                                    )
-                                )
+                        if is_voiced_obstruent:
+                            _devoice_all_onset_obstruents()
                         continue
                     new_cat = "H"
                 else:
@@ -3259,8 +3252,8 @@ def apply_onset_registrogenesis_to_form(
             if tone_mutated:
                 changed = True
 
-            if is_voiced_obstruent and onset_slot is not None:
-                devoiced = _compute_devoiced(onset_slot)
+            if is_voiced_obstruent and voiced_obstruent_slots:
+                onset_label = " ".join(s.symbol for s in voiced_obstruent_slots)
                 edges.append(
                     DerivationEdge(
                         edge_id=next_edge_id(),
@@ -3269,29 +3262,14 @@ def apply_onset_registrogenesis_to_form(
                         tag=EdgeTag.TRANSPHON,
                         source_form_id=form.form_id,
                         target_form_id=tgt_form_id,
-                        source_slot_ids=(onset_slot.slot_id,),
+                        source_slot_ids=tuple(s.slot_id for s in voiced_obstruent_slots),
                         target_slot_ids=(nuc_id,),
                         source_tone_ids=(existing.tone_id,) if existing is not None else (),
                         target_tone_ids=(tone_id,),
-                        note=f"voiced onset {onset_slot.symbol} -> register {new_cat} ({chao})",
+                        note=f"voiced onset {onset_label} -> register {new_cat} ({chao})",
                     )
                 )
-                if devoiced is not None and devoiced != onset_slot.symbol:
-                    updated_slot_symbols[onset_slot.slot_id] = devoiced
-                    changed = True
-                    edges.append(
-                        DerivationEdge(
-                            edge_id=next_edge_id(),
-                            branch_id=branch_id,
-                            event_id=event_id,
-                            tag=EdgeTag.SUB,
-                            source_form_id=form.form_id,
-                            target_form_id=tgt_form_id,
-                            source_slot_ids=(onset_slot.slot_id,),
-                            target_slot_ids=(onset_slot.slot_id,),
-                            note=f"onset devoicing {onset_slot.symbol} > {devoiced}",
-                        )
-                    )
+                _devoice_all_onset_obstruents()
             elif tone_mutated:
                 # Lossless DAG edge for EVERY nucleus whose tone is initialized or split.
                 edges.append(

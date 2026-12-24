@@ -406,48 +406,52 @@ def test_rc1_martinet_push_chain_guards() -> None:
 
 
 def test_rc1_post_rule_inventory_floors_and_grandfathering() -> None:
-    base_pre = frozenset({"p", "t", "k", "b", "d", "g", "m", "n", "s", "l", "a", "e", "i", "o", "u"})
+    from conlang_cognate_generation.phonology.rules import score_typology_tail
 
-    # 1. Coronal stop span floor (0/5 /t, d/ extinction rejected; voiceless coronal stop required if pre had one).
-    ok, reason = validate_post_rule_inventory_floors(base_pre - {"t", "d"}, base_pre)
-    assert not ok and reason == "coronal_oral_stop_floor"
-    ok, reason = validate_post_rule_inventory_floors(base_pre - {"t"}, base_pre)
-    assert not ok and reason == "voiceless_coronal_stop_floor"
-    # Grandfathered if pre already lacked coronal stops:
+    base_pre = frozenset({"p", "t", "k", "b", "d", "g", "m", "n", "s", "l", "h", "a", "e", "i", "o", "u"})
+
+    # 1. Coronal stop span: Tier-(b) soft penalty (mult < 1.0) & strict_tail=True hard reject (escapes/areal).
+    ok, reason = validate_post_rule_inventory_floors(base_pre - {"t", "d"}, base_pre, strict_tail=True)
+    assert not ok and "no_coronal_oral_stops" in reason
+    mult_c0, tags_c0 = score_typology_tail(base_pre - {"t", "d"}, base_pre)
+    assert 0.0 < mult_c0 < 1.0 and "no_coronal_oral_stops" in tags_c0
+    ok, reason = validate_post_rule_inventory_floors(base_pre - {"t"}, base_pre, strict_tail=True)
+    assert not ok and "no_voiceless_coronal_stop" in reason
+    # Grandfathered if pre already lacked /t/:
     pre_no_t = base_pre - {"t"}
-    ok_gf, _ = validate_post_rule_inventory_floors(pre_no_t, pre_no_t)
+    ok_gf, _ = validate_post_rule_inventory_floors(pre_no_t, pre_no_t, strict_tail=True)
     assert ok_gf
 
-    # 2. Dorsal stop span floor.
-    ok, reason = validate_post_rule_inventory_floors(base_pre - {"k", "g"}, base_pre)
-    assert not ok and reason == "dorsal_oral_stop_floor"
-    ok, reason = validate_post_rule_inventory_floors(base_pre - {"k"}, base_pre)
-    assert not ok and reason == "voiceless_dorsal_stop_floor"
+    # 2. Dorsal stop span: Tier-(b) soft penalty & strict_tail=True hard reject.
+    ok, reason = validate_post_rule_inventory_floors(base_pre - {"k", "g"}, base_pre, strict_tail=True)
+    assert not ok and "no_dorsal_oral_stops" in reason
+    ok, reason = validate_post_rule_inventory_floors(base_pre - {"k"}, base_pre, strict_tail=True)
+    assert not ok and "no_voiceless_dorsal_stop" in reason
 
-    # 3. Labial stop or /f/ floor (FAM_04 p > w wipeout rejected; keeping /f/ passes; β-only also rejected).
-    ok, reason = validate_post_rule_inventory_floors((base_pre - {"p", "b"}) | {"w"}, base_pre)
-    assert not ok and reason in ("labial_obstruent_wipeout", "labial_stop_or_f_floor")
-    ok_beta, reason_beta = validate_post_rule_inventory_floors((base_pre - {"p", "b"}) | {"β"}, base_pre)
-    assert not ok_beta and reason_beta == "labial_stop_or_f_floor"
-    ok_f, _ = validate_post_rule_inventory_floors((base_pre - {"p", "b"}) | {"f"}, base_pre)
+    # 3. Labial stop or /f/ tier: p/b -> w rejected under strict_tail=True; keeping /f/ passes; β-only soft-penalized.
+    ok, reason = validate_post_rule_inventory_floors((base_pre - {"p", "b"}) | {"w"}, base_pre, strict_tail=True)
+    assert not ok and "no_labial_obstruents" in reason
+    ok_beta, reason_beta = validate_post_rule_inventory_floors((base_pre - {"p", "b"}) | {"β"}, base_pre, strict_tail=True)
+    assert not ok_beta and "no_plain_labial_stop_or_f" in reason_beta
+    ok_f, _ = validate_post_rule_inventory_floors((base_pre - {"p", "b"}) | {"f"}, base_pre, strict_tail=True)
     assert ok_f
 
-    # 4. Short low vowel floor (FAM_01 9-vowel /a/-less collapse rejected; grandfathered if pre lacked one).
-    ok, reason = validate_post_rule_inventory_floors((base_pre - {"a"}) | {"ɔ", "ɛ", "ø", "y"}, base_pre)
-    assert not ok and reason == "short_low_vowel_floor"
+    # 4. Short low vowel tier: soft penalty & strict_tail=True reject (grandfathered if pre lacked one).
+    ok, reason = validate_post_rule_inventory_floors((base_pre - {"a"}) | {"ɔ", "ɛ", "ø", "y"}, base_pre, strict_tail=True)
+    assert not ok and "no_short_low_vowel" in reason
     pre_no_a = (base_pre - {"a"}) | {"ɔ"}
-    ok_gf_a, _ = validate_post_rule_inventory_floors(pre_no_a, pre_no_a)
+    ok_gf_a, _ = validate_post_rule_inventory_floors(pre_no_a, pre_no_a, strict_tail=True)
     assert ok_gf_a
 
-    # 5. Implicational floors: ɮ/ɬʼ => ɬ; z/ʒ => {s,ʃ,ʂ,ɕ}; orphan non-peripheral long vowel on unconditioned rule.
-    ok, reason = validate_post_rule_inventory_floors(base_pre | {"ɮ"}, base_pre)
-    assert not ok and reason == "lateral_fricative_implication_floor"
-    ok_lat, _ = validate_post_rule_inventory_floors(base_pre | {"ɬ", "ɮ"}, base_pre)
+    # 5. Implicational tiers (strict_tail=True + score_typology_tail) & Tier-(a) hard orphan long vowel.
+    ok, reason = validate_post_rule_inventory_floors(base_pre | {"ɮ"}, base_pre, strict_tail=True)
+    assert not ok and "lateral_fricative_without_voiceless" in reason
+    ok_lat, _ = validate_post_rule_inventory_floors(base_pre | {"ɬ", "ɮ"}, base_pre, strict_tail=True)
     assert ok_lat
 
-    ok, reason = validate_post_rule_inventory_floors((base_pre - {"s"}) | {"z"}, base_pre)
-    assert not ok and reason == "voiced_sibilant_implication_floor"
-    ok_sib, _ = validate_post_rule_inventory_floors(base_pre | {"z"}, base_pre)
+    ok, reason = validate_post_rule_inventory_floors((base_pre - {"s"}) | {"z"}, base_pre, strict_tail=True)
+    assert not ok and "voiced_sibilant_without_voiceless" in reason
+    ok_sib, _ = validate_post_rule_inventory_floors(base_pre | {"z"}, base_pre, strict_tail=True)
     assert ok_sib
 
     r_uncond_len = ExecutableSoundRule(
