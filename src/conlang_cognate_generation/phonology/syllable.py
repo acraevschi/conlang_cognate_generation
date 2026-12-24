@@ -53,6 +53,7 @@ class SyllabificationGrammar:
     allow_syllabic_sonorant_nucleus: bool = True
     medial_glide_only: bool = False
     licensed_onset_classes: tuple[str, ...] = ()
+    allow_initial_geminates: bool = False
 
     def __post_init__(self) -> None:
         if self.max_onset < 0:
@@ -65,12 +66,18 @@ class SyllabificationGrammar:
         *,
         max_onset: int | None = None,
         max_coda: int | None = None,
+        allow_initial_geminates: bool | None = None,
+        allow_medial_glide: bool | None = None,
     ) -> SyllabificationGrammar:
         """Return a copy of this grammar with updated ``max_onset`` / ``max_coda`` bounds."""
         return SyllabificationGrammar(
             max_onset=self.max_onset if max_onset is None else int(max_onset),
             max_coda=self.max_coda if max_coda is None else int(max_coda),
-            allow_medial_glide=self.allow_medial_glide,
+            allow_medial_glide=(
+                self.allow_medial_glide
+                if allow_medial_glide is None
+                else bool(allow_medial_glide)
+            ),
             allow_medial_liquid=self.allow_medial_liquid,
             allowed_medial_symbols=self.allowed_medial_symbols,
             compound_boundary_opaque=self.compound_boundary_opaque,
@@ -79,6 +86,11 @@ class SyllabificationGrammar:
             allow_syllabic_sonorant_nucleus=self.allow_syllabic_sonorant_nucleus,
             medial_glide_only=self.medial_glide_only,
             licensed_onset_classes=self.licensed_onset_classes,
+            allow_initial_geminates=(
+                self.allow_initial_geminates
+                if allow_initial_geminates is None
+                else bool(allow_initial_geminates)
+            ),
         )
 
     def medial_symbols(self) -> frozenset[str]:
@@ -405,6 +417,36 @@ def _syllabify_domain(
         if m == 0:
             continue
         cluster = domain_slots[left_nuc + 1 : right_nuc]
+
+        # Iter-6 A3.2: Morphosyllabic tone-boundary preservation (e.g. omnisyllabic_contour
+        # after EVT_FUSION on `f j o n ³¹ + j u ³⁵`): when two distinct morphs carry distinct
+        # docked syllable tones, never pull morph 1's coda consonant rightward across its tone
+        # boundary into morph 2's onset (`f j o ³¹ n j u ³⁵`).
+        if docked_tone_by_slot:
+            left_nuc_slot = domain_slots[left_nuc]
+            right_nuc_slot = domain_slots[right_nuc]
+            if (
+                left_nuc_slot.morph_id != right_nuc_slot.morph_id
+                and left_nuc_slot.slot_id in docked_tone_by_slot
+                and right_nuc_slot.slot_id in docked_tone_by_slot
+            ):
+                morph_break = 0
+                while morph_break < m and cluster[morph_break].morph_id == left_nuc_slot.morph_id:
+                    morph_break += 1
+                left_part = cluster[:morph_break]
+                right_part = cluster[morph_break:]
+                if (
+                    all(s.morph_id != left_nuc_slot.morph_id for s in right_part)
+                    and len(left_part) <= grammar.max_coda
+                    and (
+                        len(right_part) <= 1
+                        or _is_licit_onset_cluster(right_part, grammar)
+                    )
+                ):
+                    codas[k] = left_part
+                    pre_nuclears[k + 1] = right_part
+                    continue
+
         if m == 1:
             if max_onset >= 1:
                 pre_nuclears[k + 1] = cluster
@@ -470,7 +512,7 @@ def _syllabify_domain(
 
     # Assemble DerivedSyllable records.
     syllables: list[DerivedSyllable] = []
-    mc = DerivedSyllable.model_construct
+    new_ds = _fast_derived_syllable
     tone_get = docked_tone_by_slot.get
     for k, nuc_pos in enumerate(nucleus_positions):
         pn = pre_nuclears[k]
@@ -493,18 +535,97 @@ def _syllabify_domain(
         else:
             coda_ids = tuple(s.slot_id for s in coda)
         syllables.append(
-            mc(
-                syllable_index=start_syllable_index + k,
-                onset_slot_ids=onset_ids,
-                medial_slot_ids=medial_ids,
-                nucleus_slot_ids=(nuc_slot.slot_id,),
-                coda_slot_ids=coda_ids,
-                stressed=(k == stressed_idx),
-                tone_id=tone_get(nuc_slot.slot_id),
-                heavy=heavy_flags[k],
+            new_ds(
+                start_syllable_index + k,
+                onset_ids,
+                medial_ids,
+                (nuc_slot.slot_id,),
+                coda_ids,
+                k == stressed_idx,
+                tone_get(nuc_slot.slot_id),
+                heavy_flags[k],
             )
         )
     return syllables
+
+
+_OBJ_NEW = object.__new__
+_OBJ_SETATTR = object.__setattr__
+_DERIVED_SYL_FIELDS: frozenset[str] = frozenset(DerivedSyllable.model_fields.keys())
+
+
+def _fast_derived_syllable(
+    syllable_index: int,
+    onset_slot_ids: tuple[str, ...],
+    medial_slot_ids: tuple[str, ...],
+    nucleus_slot_ids: tuple[str, ...],
+    coda_slot_ids: tuple[str, ...],
+    stressed: bool,
+    tone_id: str | None,
+    heavy: bool,
+) -> DerivedSyllable:
+    """Fast zero-overhead Pydantic v2 constructor for already-validated ``DerivedSyllable``."""
+    m = _OBJ_NEW(DerivedSyllable)
+    _OBJ_SETATTR(
+        m,
+        "__dict__",
+        {
+            "syllable_index": syllable_index,
+            "onset_slot_ids": onset_slot_ids,
+            "medial_slot_ids": medial_slot_ids,
+            "nucleus_slot_ids": nucleus_slot_ids,
+            "coda_slot_ids": coda_slot_ids,
+            "stressed": stressed,
+            "tone_id": tone_id,
+            "heavy": heavy,
+        },
+    )
+    _OBJ_SETATTR(m, "__pydantic_fields_set__", set(_DERIVED_SYL_FIELDS))
+    _OBJ_SETATTR(m, "__pydantic_extra__", None)
+    _OBJ_SETATTR(m, "__pydantic_private__", None)
+    return m
+
+
+def _fast_update_word_form_syllables(
+    form: WordForm,
+    derived_tuple: tuple[DerivedSyllable, ...],
+    *,
+    lexical_stress_slot_id: str | None = None,
+    lexical_stress_syllable_index: int | None = None,
+    update_lexical: bool = False,
+) -> WordForm:
+    """Return ``form`` with updated ``syllables`` (and optional lexical stress) via fast clone."""
+    if not update_lexical:
+        if form.syllables == derived_tuple:
+            return form
+        m = _OBJ_NEW(WordForm)
+        d = form.__dict__.copy()
+        d["syllables"] = derived_tuple
+        _OBJ_SETATTR(m, "__dict__", d)
+        fset = form.__pydantic_fields_set__.copy()
+        fset.add("syllables")
+        _OBJ_SETATTR(m, "__pydantic_fields_set__", fset)
+        _OBJ_SETATTR(m, "__pydantic_extra__", None)
+        _OBJ_SETATTR(m, "__pydantic_private__", None)
+        return m
+    if (
+        form.syllables == derived_tuple
+        and form.lexical_stress_slot_id == lexical_stress_slot_id
+        and form.lexical_stress_syllable_index == lexical_stress_syllable_index
+    ):
+        return form
+    m = _OBJ_NEW(WordForm)
+    d = form.__dict__.copy()
+    d["syllables"] = derived_tuple
+    d["lexical_stress_slot_id"] = lexical_stress_slot_id
+    d["lexical_stress_syllable_index"] = lexical_stress_syllable_index
+    _OBJ_SETATTR(m, "__dict__", d)
+    fset = form.__pydantic_fields_set__.copy()
+    fset.update(("syllables", "lexical_stress_slot_id", "lexical_stress_syllable_index"))
+    _OBJ_SETATTR(m, "__pydantic_fields_set__", fset)
+    _OBJ_SETATTR(m, "__pydantic_extra__", None)
+    _OBJ_SETATTR(m, "__pydantic_private__", None)
+    return m
 
 
 _DEFAULT_SYLLABLE_GRAMMAR = SyllabificationGrammar()
@@ -551,13 +672,18 @@ def syllabify_word(
             lexical_stress_syllable_index=form.lexical_stress_syllable_index,
             prev_stressed_slot_ids=prev_stressed_nucs,
         )
-        updates: dict[str, Any] = {"syllables": tuple(derived)}
+        derived_tuple = tuple(derived)
         if stress_system == "lexical":
-            first_st = next((s for s in derived if s.stressed and s.nucleus_slot_ids), None)
+            first_st = next((s for s in derived_tuple if s.stressed and s.nucleus_slot_ids), None)
             if first_st is not None:
-                updates["lexical_stress_slot_id"] = first_st.nucleus_slot_ids[0]
-                updates["lexical_stress_syllable_index"] = first_st.syllable_index
-        return form.model_copy(update=updates)
+                return _fast_update_word_form_syllables(
+                    form,
+                    derived_tuple,
+                    lexical_stress_slot_id=first_st.nucleus_slot_ids[0],
+                    lexical_stress_syllable_index=first_st.syllable_index,
+                    update_lexical=True,
+                )
+        return _fast_update_word_form_syllables(form, derived_tuple)
 
     derived_all: list[DerivedSyllable] = []
     for start, end in _domain_spans(form, gram):
@@ -573,13 +699,18 @@ def syllabify_word(
         )
         derived_all.extend(domain_syls)
 
-    updates = {"syllables": tuple(derived_all)}
+    derived_all_tuple = tuple(derived_all)
     if stress_system == "lexical":
-        first_st = next((s for s in derived_all if s.stressed and s.nucleus_slot_ids), None)
+        first_st = next((s for s in derived_all_tuple if s.stressed and s.nucleus_slot_ids), None)
         if first_st is not None:
-            updates["lexical_stress_slot_id"] = first_st.nucleus_slot_ids[0]
-            updates["lexical_stress_syllable_index"] = first_st.syllable_index
-    return form.model_copy(update=updates)
+            return _fast_update_word_form_syllables(
+                form,
+                derived_all_tuple,
+                lexical_stress_slot_id=first_st.nucleus_slot_ids[0],
+                lexical_stress_syllable_index=first_st.syllable_index,
+                update_lexical=True,
+            )
+    return _fast_update_word_form_syllables(form, derived_all_tuple)
 
 
 def primary_stressed_syllable_index(form: WordForm) -> int | None:
@@ -682,6 +813,19 @@ def find_phonotactic_violations(
         ]
         if not nuc_indices:
             run_indices = tuple(range(start, end))
+            if (
+                not grammar.allow_initial_geminates
+                and run_indices
+                and _fast_fv(slots[run_indices[0]].symbol)["syllabic"] == "-"
+                and _fast_fv(slots[run_indices[0]].symbol)["long"] == "+"
+            ):
+                violations.append(
+                    {
+                        "kind": "initial_geminate",
+                        "slot_indices": (run_indices[0],),
+                        "excess_count": 1,
+                    }
+                )
             if len(run_indices) > grammar.max_onset:
                 violations.append(
                     {
@@ -694,6 +838,16 @@ def find_phonotactic_violations(
 
         onset_indices = tuple(range(start, nuc_indices[0]))
         if onset_indices:
+            if not grammar.allow_initial_geminates:
+                first_fv = _fast_fv(slots[onset_indices[0]].symbol)
+                if first_fv["syllabic"] == "-" and first_fv["long"] == "+":
+                    violations.append(
+                        {
+                            "kind": "initial_geminate",
+                            "slot_indices": (onset_indices[0],),
+                            "excess_count": 1,
+                        }
+                    )
             onset_slots = [slots[i] for i in onset_indices]
             licit_cgv = (
                 len(onset_slots) == 2

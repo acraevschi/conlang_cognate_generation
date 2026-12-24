@@ -26,6 +26,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+import hashlib
 import inspect
 import json
 import math
@@ -77,6 +78,12 @@ from conlang_cognate_generation.lexicon.noise import (
     should_skip_rule_diffusion,
 )
 from conlang_cognate_generation.lexicon.replacement import (
+    _build_compound_stem_form,
+    _build_derived_core_stem_form,
+    _build_tone_derived_core_stem_form,
+    _clone_form_for_concept,
+    _extract_stem_only_form,
+    _resolve_active_modal_citation_cell,
     trigger_lexical_replacement,
 )
 from conlang_cognate_generation.morphology.innovations import (
@@ -97,6 +104,7 @@ from conlang_cognate_generation.morphology.paradigms import (
     evolve_paradigm_templates_by_rule,
     inflect_stem,
     initialize_paradigms,
+    repair_form_phonotactic_violations,
     synchronize_lexicon_paradigms_to_templates,
 )
 from conlang_cognate_generation.oracle import compute_identifiability_oracle
@@ -169,6 +177,7 @@ from conlang_cognate_generation.schemas.common import (
     SandhiRegime,
     ToneDomain,
     ToneRegime,
+    validate_safe_identifier,
 )
 from conlang_cognate_generation.schemas.config import ProsodyToneConfig, SimulationConfig
 from conlang_cognate_generation.schemas.sidecars import (
@@ -945,6 +954,7 @@ def _reindex_chronological_step_orders(
     reindexed_events: list[SimulationEventTruth] = []
     rule_step_map: dict[tuple[str, str], int] = {}
     rule_time_map: dict[tuple[str, str], float] = {}
+    rule_aff_count_map: dict[tuple[str, str], int] = {}
 
     for bid in sorted(by_branch):
         items = by_branch[bid]
@@ -1001,15 +1011,32 @@ def _reindex_chronological_step_orders(
             if ev.rule_id is not None and ev.event_kind in ("sound_change", "tonogenesis"):
                 rule_step_map[(bid, ev.rule_id)] = new_step
                 rule_time_map[(bid, ev.rule_id)] = float(ev.time_from_root_ky)
+                raw_aff = ev.details.get("affected_form_count")
+                rule_aff_count_map[(bid, ev.rule_id)] = (
+                    int(raw_aff)
+                    if isinstance(raw_aff, int) and not isinstance(raw_aff, bool)
+                    else len(ev.affected_form_ids)
+                )
 
     reindexed_rules: list[ChronologicalRuleTruth] = []
     for rt in rule_truths:
         key = (rt.branch_id, rt.rule_id)
         new_step = rule_step_map.get(key, rt.step_order)
         new_t = rule_time_map.get(key, rt.time_from_root_ky)
-        if new_step != rt.step_order or abs(new_t - rt.time_from_root_ky) > 1e-12:
+        new_aff = rule_aff_count_map.get(key, rt.affected_form_count)
+        if (
+            new_step != rt.step_order
+            or abs(new_t - rt.time_from_root_ky) > 1e-12
+            or new_aff != rt.affected_form_count
+        ):
             reindexed_rules.append(
-                rt.model_copy(update={"step_order": new_step, "time_from_root_ky": new_t})
+                rt.model_copy(
+                    update={
+                        "step_order": new_step,
+                        "time_from_root_ky": new_t,
+                        "affected_form_count": new_aff,
+                    }
+                )
             )
         else:
             reindexed_rules.append(rt)
@@ -1171,6 +1198,605 @@ class _ActiveBranchState:
     concept_loan_counts: dict[str, int] = field(default_factory=dict)
     promoted_core_segments: set[str] = field(default_factory=set)
     had_phonological_mutation: bool = False
+    active_citation_cell_by_pos: dict[PartOfSpeech, str] = field(default_factory=dict)
+
+
+def _attested_core_segments_split(
+    lexicon: Mapping[str, LexemeEntry],
+    inventory: PhonemeInventory,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return ``(attested_consonants, attested_vowels)`` currently attested in ``lexicon`` (core + live paradigm cells).
+
+    Deterministic (0 RNG draws) so sporadic mutations, cls_archaic metaphony, and paradigm
+    feature evolution never resurrect unattested pool/extinct segments.
+    """
+    bipa_contains = BIPA_INVENTORY.__contains__
+    attested: set[str] = set()
+    add = attested.add
+    for ent in lexicon.values():
+        for cf in ent.citation_forms:
+            if cf.noise_channels and "fieldwork" in cf.noise_channels:
+                continue
+            for sl in cf.slots:
+                sym = sl.symbol
+                add(sym if bipa_contains(sym) else canonicalize_bipa_token(sym))
+        par = ent.paradigm
+        if par is not None:
+            for pc in par.cells:
+                pf = pc.form
+                if pf.noise_channels and "fieldwork" in pf.noise_channels:
+                    continue
+                for sl in pf.slots:
+                    sym = sl.symbol
+                    add(sym if bipa_contains(sym) else canonicalize_bipa_token(sym))
+    att_c = tuple(
+        c for c in inventory.consonants if (c if bipa_contains(c) else canonicalize_bipa_token(c)) in attested
+    )
+    att_v = tuple(
+        v for v in inventory.vowels if (v if bipa_contains(v) else canonicalize_bipa_token(v)) in attested
+    )
+    return (att_c or inventory.consonants), (att_v or inventory.vowels)
+
+
+def _replay_live_lexical_replacement_event(
+    *,
+    cid_r: str,
+    ta_entry: LexemeEntry,
+    ev_r: SimulationEventTruth,
+    ev_edges: Sequence[DerivationEdge],
+    pre_ety: str | None,
+    st: _ActiveBranchState,
+    bid: str,
+    config: SimulationConfig,
+    priors: BundledPriors,
+    branch_syllabify: Any,
+) -> tuple[LexemeEntry, SimulationEventTruth, tuple[DerivationEdge, ...]] | None:
+    """Replay one Track-A ``lexical_replacement`` event against LIVE Track-B/C ``st.core_lexicon``.
+
+    Iter-6 A1.1: Rebuilds source-referencing mechanisms (``compound``, ``core_colex_shift``
+    across colexification / derivation / tone_derivation / compound_derivation) directly from
+    live Track-C source entries (preserving morph/affix templates, bare-stem compounding,
+    stress, tones, and live synonym retention) while updating event details and derivation
+    edges to match Track C's realized surface. Uses only isolated deterministic child RNGs
+    if fallback draws are ever needed so downstream Track-C RNG streams have 0 drift.
+    """
+    if cid_r in st.same_branch_borrowed_concepts:
+        return None
+
+    live_entry = st.core_lexicon.get(cid_r)
+    live_old = live_entry.citation_forms[0] if live_entry is not None else None
+    mech = str(ev_r.details.get("mechanism") or "")
+    target_pos = live_entry.pos if live_entry is not None else ta_entry.pos
+    variety_id = st.edge.child_id
+    safe_vid = sanitize_id_fragment(variety_id)
+    safe_cid = sanitize_id_fragment(cid_r)
+    safe_bid = sanitize_id_fragment(bid)
+
+    retained_syn = len(ta_entry.citation_forms) > 1 or bool(ev_r.details.get("retained_synonym"))
+
+    def _attach_live_synonyms(primary_new: WordForm) -> tuple[WordForm, ...]:
+        if not retained_syn or live_entry is None:
+            return (primary_new,)
+        live_syns: list[WordForm] = [primary_new]
+        seen_fids = {primary_new.form_id}
+        seen_toks = {primary_new.serialize_tokens()}
+        cap = max(2, len(ta_entry.citation_forms))
+        for lf in live_entry.citation_forms:
+            if len(live_syns) >= cap:
+                break
+            lf_v = (
+                lf.model_copy(update={"variety_id": variety_id})
+                if lf.variety_id != variety_id
+                else lf
+            )
+            if lf_v.form_id not in seen_fids and lf_v.serialize_tokens() not in seen_toks:
+                live_syns.append(lf_v)
+                seen_fids.add(lf_v.form_id)
+                seen_toks.add(lf_v.serialize_tokens())
+        return tuple(live_syns)
+
+    eff_tone_map = st.inventory.tone_realization_map or None
+    t_targets = _build_tone_targets_map(
+        st.inventory.tone_realization_map, st.prosody_cfg.max_targets_per_tbu
+    )
+    eff_domain = st.inventory.tone_domain
+    eff_policy = st.inventory.affix_tone_policy
+    eff_checked = tuple(st.inventory.checked_tone_categories)
+    use_paradigms = st.templates is not None and ta_entry.paradigm is not None
+
+    def _get_attested_cv() -> tuple[tuple[str, ...], tuple[str, ...]]:
+        return _attested_core_segments_split(st.core_lexicon, st.inventory)
+
+    def _finalize_entry(
+        primary_form: WordForm,
+        paradigm_obj: InflectionalParadigm | None,
+    ) -> LexemeEntry:
+        base_ent = live_entry if live_entry is not None else ta_entry
+        ent_out = base_ent.model_copy(
+            update={
+                "citation_forms": _attach_live_synonyms(primary_form),
+                "paradigm": paradigm_obj,
+            }
+        )
+        if st.inventory.is_tonal:
+            ent_out = _apply_intraword_constraints_to_entry(
+                ent_out, st.inventory, st.prosody_cfg, st.grammar
+            )
+        return ent_out
+
+    if mech == "compound":
+        left_cid = ev_r.details.get("left_source_concept_id")
+        right_cid = ev_r.details.get("right_source_concept_id")
+        if not isinstance(left_cid, str) or not isinstance(right_cid, str):
+            return None
+        # Only rebuild from live core_lexicon when both components are core concepts;
+        # if a required core concept is absent, keep live Track-C entry and skip cleanly.
+        left_is_pool = left_cid.startswith("POOL_")
+        right_is_pool = right_cid.startswith("POOL_")
+        if not left_is_pool and left_cid not in st.core_lexicon:
+            return None
+        if not right_is_pool and right_cid not in st.core_lexicon:
+            return None
+        if not left_is_pool and not right_is_pool:
+            _, att_v = _get_attested_cv()
+            live_left = st.core_lexicon[left_cid]
+            live_right = st.core_lexicon[right_cid]
+            live_left_form = live_left.citation_forms[0]
+            live_right_form = live_right.citation_forms[0]
+            cmpd_etymon = str(
+                ev_r.details.get("new_etymon_id") or ta_entry.citation_forms[0].etymon_id
+            )
+            cmpd_stem_fid = f"F_{safe_vid}_{safe_cid}_cmpd{ev_r.step_order}"
+            cmpd_stem, l_src, l_tgt, r_src, r_tgt = _build_compound_stem_form(
+                live_left_form,
+                live_right_form,
+                new_form_id=cmpd_stem_fid,
+                variety_id=variety_id,
+                concept_id=cid_r,
+                compound_etymon_id=cmpd_etymon,
+                left_paradigm=live_left.paradigm,
+                right_paradigm=live_right.paradigm,
+                grammar=st.grammar,
+                available_vowels=att_v,
+                tone_realization_map=eff_tone_map,
+                tone_targets_map=t_targets,
+                checked_tone_categories=eff_checked,
+                tone_domain=eff_domain,
+                syllabify_fn=branch_syllabify if not use_paradigms else None,
+            )
+            new_paradigm: InflectionalParadigm | None = None
+            if use_paradigms:
+                new_paradigm = inflect_stem(
+                    cmpd_stem,
+                    st.templates.for_pos(target_pos),
+                    variety_id=variety_id,
+                    concept_id=cid_r,
+                    form_id_prefix=cmpd_stem_fid,
+                    available_vowels=att_v,
+                    affix_tone_policy=eff_policy,
+                    tone_realization_map=eff_tone_map,
+                    tone_targets_map=t_targets,
+                    checked_tone_categories=eff_checked,
+                    tone_domain=eff_domain,
+                    grammar=st.grammar,
+                    syllabify_fn=branch_syllabify,
+                )
+                new_paradigm, new_primary_form = _resolve_active_modal_citation_cell(
+                    st.core_lexicon,
+                    target_pos,
+                    new_paradigm,
+                    active_citation_cell_by_pos=st.active_citation_cell_by_pos or None,
+                )
+                morph_roles = {m.morph_id: m.role for m in new_primary_form.morphs}
+                stem_tgt_sids = tuple(
+                    s.slot_id
+                    for s in new_primary_form.slots
+                    if morph_roles.get(s.morph_id) not in (MorphRole.PREFIX, MorphRole.SUFFIX)
+                )
+                l_edge_tgt = stem_tgt_sids[: len(l_tgt)]
+                r_edge_tgt = stem_tgt_sids[len(l_tgt) : len(l_tgt) + len(r_tgt)]
+            else:
+                new_primary_form = cmpd_stem
+                l_edge_tgt = l_tgt
+                r_edge_tgt = r_tgt
+
+            rebuilt_entry = _finalize_entry(new_primary_form, new_paradigm)
+            final_primary = rebuilt_entry.citation_forms[0]
+            cmpd_morph_etymons = {m.etymon_id for m in cmpd_stem.morphs}
+            logged_left_etymon = (
+                live_left_form.etymon_id
+                if live_left_form.etymon_id in cmpd_morph_etymons
+                else cmpd_stem.morphs[0].etymon_id
+            )
+            logged_right_etymon = (
+                live_right_form.etymon_id
+                if live_right_form.etymon_id in cmpd_morph_etymons
+                else cmpd_stem.morphs[-1].etymon_id
+            )
+
+            upd_det = dict(ev_r.details)
+            if live_old is not None:
+                upd_det["old_etymon_id"] = live_old.etymon_id
+            upd_det["left_etymon_id"] = logged_left_etymon
+            upd_det["right_etymon_id"] = logged_right_etymon
+            upd_det["retained_synonym"] = len(rebuilt_entry.citation_forms) > 1
+            upd_ev = ev_r.model_copy(
+                update={
+                    "affected_form_ids": (final_primary.form_id,),
+                    "details": upd_det,
+                }
+            )
+
+            left_eid = next(
+                (e.edge_id for e in ev_edges if (e.note or "").startswith("compound_left:")),
+                f"E_{safe_bid}_{ev_r.step_order}_COMPOUND_L_{safe_cid}",
+            )
+            right_eid = next(
+                (e.edge_id for e in ev_edges if (e.note or "").startswith("compound_right:")),
+                f"E_{safe_bid}_{ev_r.step_order}_COMPOUND_R_{safe_cid}",
+            )
+            rebuilt_edges = (
+                DerivationEdge(
+                    edge_id=left_eid,
+                    branch_id=bid,
+                    event_id=ev_r.event_id,
+                    tag=EdgeTag.COMPOUND,
+                    source_form_id=live_left_form.form_id,
+                    target_form_id=final_primary.form_id,
+                    source_slot_ids=l_src,
+                    target_slot_ids=l_edge_tgt,
+                    note=f"compound_left:{left_cid}:{logged_left_etymon}",
+                ),
+                DerivationEdge(
+                    edge_id=right_eid,
+                    branch_id=bid,
+                    event_id=ev_r.event_id,
+                    tag=EdgeTag.COMPOUND,
+                    source_form_id=live_right_form.form_id,
+                    target_form_id=final_primary.form_id,
+                    source_slot_ids=r_src,
+                    target_slot_ids=r_edge_tgt,
+                    note=f"compound_right:{right_cid}:{logged_right_etymon}",
+                ),
+            )
+            return rebuilt_entry, upd_ev, rebuilt_edges
+
+    if mech == "core_colex_shift":
+        src_cid = ev_r.details.get("source_core_concept_id")
+        src_ety = ev_r.details.get("source_etymon_id")
+        if not isinstance(src_cid, str):
+            return None
+        if src_cid in st.borrowed_concepts:
+            return None
+        live_src = st.core_lexicon.get(src_cid)
+        if live_src is None:
+            return None
+        live_src_form = live_src.citation_forms[0]
+        if live_src_form.is_loan or (
+            isinstance(src_ety, str) and live_src_form.etymon_id != src_ety
+        ):
+            return None
+
+        submode = str(ev_r.details.get("colex_mode") or "colexification")
+        att_c, att_v = _get_attested_cv()
+        src_stem = _extract_stem_only_form(
+            live_src_form,
+            new_form_id=f"F_{safe_vid}_{safe_cid}_cstem{ev_r.step_order}",
+            variety_id=variety_id,
+            concept_id=cid_r,
+            paradigm=live_src.paradigm,
+        )
+        stem_fid = f"F_{safe_vid}_{safe_cid}_colex{ev_r.step_order}"
+        digest = hashlib.sha256(
+            f"{config.seed}|trackc_lexrep|{bid}|{ev_r.event_id}".encode("utf-8")
+        ).digest()
+        local_rng = np.random.default_rng(int.from_bytes(digest[:8], "big"))
+
+        adopted_stem: WordForm
+        if submode == "colexification":
+            adopted_stem = _clone_form_for_concept(
+                src_stem,
+                new_form_id=stem_fid,
+                variety_id=variety_id,
+                concept_id=cid_r,
+                syllabify_fn=branch_syllabify if not use_paradigms else None,
+            )
+        elif submode == "compound_derivation":
+            partner_cid = ev_r.details.get("partner_source_concept_id")
+            if not isinstance(partner_cid, str) or partner_cid not in st.core_lexicon:
+                return None
+            live_partner = st.core_lexicon[partner_cid]
+            deriv_etymon_id = str(
+                ev_r.details.get("derivational_etymon_id")
+                or f"ETY_CMPD_{safe_bid}_{ev_r.step_order}_{safe_cid}"
+            )
+            adopted_stem, _, _, _, _ = _build_compound_stem_form(
+                live_src_form,
+                live_partner.citation_forms[0],
+                new_form_id=stem_fid,
+                variety_id=variety_id,
+                concept_id=cid_r,
+                compound_etymon_id=deriv_etymon_id,
+                left_paradigm=live_src.paradigm,
+                right_paradigm=live_partner.paradigm,
+                grammar=st.grammar,
+                available_vowels=att_v,
+                tone_realization_map=eff_tone_map,
+                tone_targets_map=t_targets,
+                checked_tone_categories=eff_checked,
+                tone_domain=eff_domain,
+                syllabify_fn=branch_syllabify if not use_paradigms else None,
+            )
+        elif submode == "tone_derivation":
+            cloned_td = _clone_form_for_concept(
+                src_stem,
+                new_form_id=stem_fid,
+                variety_id=variety_id,
+                concept_id=cid_r,
+                syllabify_fn=None,
+            )
+            desired_tcat = ev_r.details.get("derived_tone_category")
+            checked_set_td = set(eff_checked)
+            smooth_indices_td = [
+                idx
+                for idx, t in enumerate(cloned_td.tones)
+                if t.tone_category is None
+                or (t.tone_category not in checked_set_td and not t.tone_category.upper().startswith("D"))
+            ]
+            if (
+                isinstance(desired_tcat, str)
+                and eff_tone_map is not None
+                and desired_tcat in eff_tone_map
+                and smooth_indices_td
+                and cloned_td.tones[smooth_indices_td[-1]].tone_category != desired_tcat
+            ):
+                pick_idx = smooth_indices_td[-1]
+                new_chao = eff_tone_map[desired_tcat]
+                new_tgts = (
+                    t_targets[desired_tcat]
+                    if desired_tcat in t_targets
+                    else chao_to_targets(new_chao)
+                )
+                new_tones_td = list(cloned_td.tones)
+                new_tones_td[pick_idx] = cloned_td.tones[pick_idx].model_copy(
+                    update={
+                        "tone_category": desired_tcat,
+                        "surface_chao": new_chao,
+                        "targets": new_tgts,
+                    }
+                )
+                adopted_stem = cloned_td.model_copy(update={"tones": tuple(new_tones_td), "syllables": ()})
+                if not use_paradigms:
+                    adopted_stem = branch_syllabify(adopted_stem)
+            else:
+                adopted_stem, _ = _build_tone_derived_core_stem_form(
+                    src_stem,
+                    new_form_id=stem_fid,
+                    variety_id=variety_id,
+                    concept_id=cid_r,
+                    tone_realization_map=eff_tone_map,
+                    tone_targets_map=t_targets,
+                    checked_tone_categories=eff_checked,
+                    rng=local_rng,
+                    syllabify_fn=branch_syllabify if not use_paradigms else None,
+                )
+        else:
+            # submode == "derivation": preserve Track A's derivational suffix morph template on live Track C stem.
+            ta_f0 = ta_entry.citation_forms[0]
+            deriv_ety_raw = ev_r.details.get("derivational_etymon_id")
+            deriv_m_ta = next(
+                (
+                    m
+                    for m in ta_f0.morphs
+                    if (isinstance(deriv_ety_raw, str) and m.etymon_id == deriv_ety_raw)
+                    or m.morph_id.endswith("_deriv")
+                ),
+                None,
+            )
+            if deriv_m_ta is not None:
+                ta_d_slots = [s for s in ta_f0.slots if s.morph_id == deriv_m_ta.morph_id]
+                if ta_d_slots:
+                    cloned_d = _clone_form_for_concept(
+                        src_stem,
+                        new_form_id=stem_fid,
+                        variety_id=variety_id,
+                        concept_id=cid_r,
+                        syllabify_fn=None,
+                    )
+                    safe_sfid = sanitize_id_fragment(stem_fid)
+                    d_mid = f"M_{safe_sfid}_deriv"
+                    d_morph = deriv_m_ta.model_copy(update={"morph_id": d_mid})
+                    d_slot_map: dict[str, str] = {}
+                    d_slots: list[SegSlot] = []
+                    for d_i, ds in enumerate(ta_d_slots):
+                        nsid = f"S_{safe_sfid}_d{d_i}"
+                        d_slot_map[ds.slot_id] = nsid
+                        d_slots.append(
+                            ds.model_copy(update={"slot_id": nsid, "morph_id": d_mid})
+                        )
+                    join_b = BoundarySlot(
+                        boundary_id=f"B_{safe_sfid}_deriv",
+                        symbol="-",
+                        after_slot_index=len(cloned_d.slots) - 1,
+                        left_morph_id=cloned_d.slots[-1].morph_id,
+                        right_morph_id=d_mid,
+                    )
+                    all_t_d = list(cloned_d.tones)
+                    for d_ti, t_ta in enumerate(ta_f0.tones):
+                        if (
+                            t_ta.docked_nucleus_slot_id is not None
+                            and t_ta.docked_nucleus_slot_id in d_slot_map
+                        ):
+                            all_t_d.append(
+                                t_ta.model_copy(
+                                    update={
+                                        "tone_id": f"T_{safe_sfid}_deriv{d_ti}",
+                                        "docked_nucleus_slot_id": d_slot_map[t_ta.docked_nucleus_slot_id],
+                                    }
+                                )
+                            )
+                    adopted_stem = WordForm(
+                        form_id=validate_safe_identifier(stem_fid, field_name="form_id"),
+                        variety_id=validate_safe_identifier(variety_id, field_name="variety_id"),
+                        concept_id=validate_safe_identifier(cid_r, field_name="concept_id"),
+                        cell_id="citation",
+                        slots=cloned_d.slots + tuple(d_slots),
+                        boundaries=cloned_d.boundaries + (join_b,),
+                        morphs=cloned_d.morphs + (d_morph,),
+                        tones=tuple(all_t_d),
+                        syllables=(),
+                        etymon_id=cloned_d.etymon_id,
+                        is_loan=cloned_d.is_loan,
+                        loan_event_id=cloned_d.loan_event_id,
+                        has_noise=cloned_d.has_noise,
+                        noise_channels=cloned_d.noise_channels,
+                        lexical_stress_slot_id=cloned_d.lexical_stress_slot_id,
+                        lexical_stress_syllable_index=cloned_d.lexical_stress_syllable_index,
+                    )
+                    if find_phonotactic_violations(adopted_stem.slots, adopted_stem.boundaries, st.grammar):
+                        adopted_stem = repair_form_phonotactic_violations(
+                            adopted_stem,
+                            st.grammar,
+                            available_vowels=att_v,
+                            tone_realization_map=eff_tone_map,
+                            tone_targets_map=t_targets,
+                            checked_tone_categories=eff_checked,
+                            tone_domain=eff_domain,
+                            syllabify_fn=branch_syllabify if not use_paradigms else None,
+                        )
+                    elif not use_paradigms:
+                        adopted_stem = branch_syllabify(adopted_stem)
+                else:
+                    deriv_m_ta = None
+            if deriv_m_ta is None:
+                deriv_etymon_id = str(
+                    deriv_ety_raw or f"ETY_DERIV_{safe_bid}_{ev_r.step_order}_{safe_cid}"
+                )
+                adopted_stem = _build_derived_core_stem_form(
+                    src_stem,
+                    new_form_id=stem_fid,
+                    variety_id=variety_id,
+                    concept_id=cid_r,
+                    deriv_etymon_id=deriv_etymon_id,
+                    consonants=att_c,
+                    vowels=att_v,
+                    rng=local_rng,
+                    phonotactic=priors.phonotactic,
+                    affix_tone_policy=eff_policy,
+                    tone_realization_map=eff_tone_map,
+                    tone_targets_map=t_targets,
+                    checked_tone_categories=eff_checked,
+                    tone_domain=eff_domain,
+                    grammar=st.grammar,
+                    syllabify_fn=branch_syllabify if not use_paradigms else None,
+                )
+
+        new_par_c: InflectionalParadigm | None = None
+        if use_paradigms:
+            new_par_c = inflect_stem(
+                adopted_stem,
+                st.templates.for_pos(target_pos),
+                variety_id=variety_id,
+                concept_id=cid_r,
+                form_id_prefix=stem_fid,
+                available_vowels=att_v,
+                affix_tone_policy=eff_policy,
+                tone_realization_map=eff_tone_map,
+                tone_targets_map=t_targets,
+                checked_tone_categories=eff_checked,
+                tone_domain=eff_domain,
+                grammar=st.grammar,
+                syllabify_fn=branch_syllabify,
+            )
+            new_par_c, new_prim_c = _resolve_active_modal_citation_cell(
+                st.core_lexicon,
+                target_pos,
+                new_par_c,
+                active_citation_cell_by_pos=st.active_citation_cell_by_pos or None,
+            )
+        else:
+            if find_phonotactic_violations(adopted_stem.slots, adopted_stem.boundaries, st.grammar):
+                adopted_stem = repair_form_phonotactic_violations(
+                    adopted_stem,
+                    st.grammar,
+                    available_vowels=att_v,
+                    tone_realization_map=eff_tone_map,
+                    tone_targets_map=t_targets,
+                    checked_tone_categories=eff_checked,
+                    tone_domain=eff_domain,
+                    syllabify_fn=branch_syllabify,
+                )
+            new_prim_c = adopted_stem
+
+        rebuilt_entry = _finalize_entry(new_prim_c, new_par_c)
+        final_prim_c = rebuilt_entry.citation_forms[0]
+        upd_det_c = dict(ev_r.details)
+        if live_old is not None:
+            upd_det_c["old_etymon_id"] = live_old.etymon_id
+        upd_det_c["source_etymon_id"] = src_stem.etymon_id
+        upd_det_c["retained_synonym"] = len(rebuilt_entry.citation_forms) > 1
+        upd_ev_c = ev_r.model_copy(
+            update={
+                "affected_form_ids": (final_prim_c.form_id,),
+                "details": upd_det_c,
+            }
+        )
+        colex_eid = (
+            ev_edges[0].edge_id
+            if ev_edges
+            else f"E_{safe_bid}_{ev_r.step_order}_COLEX_{safe_cid}"
+        )
+        rebuilt_edges_c = (
+            DerivationEdge(
+                edge_id=colex_eid,
+                branch_id=bid,
+                event_id=ev_r.event_id,
+                tag=EdgeTag.SEM_SHIFT,
+                source_form_id=live_src_form.form_id,
+                target_form_id=final_prim_c.form_id,
+                source_slot_ids=tuple(s.slot_id for s in src_stem.slots),
+                target_slot_ids=tuple(s.slot_id for s in final_prim_c.slots),
+                note=f"core_colex_shift:from={src_cid}:mode={submode}",
+            ),
+        )
+        return rebuilt_entry, upd_ev_c, rebuilt_edges_c
+
+    # Non-core-source replacement (pool_shift / coinage / pool-component compound):
+    # keep Track A's new stem/paradigm, but ALWAYS retain LIVE Track-C synonyms when synonymy fired.
+    rebuilt_entry = _finalize_entry(ta_entry.citation_forms[0], ta_entry.paradigm)
+    is_diverged = (
+        live_old is not None
+        and (
+            cid_r in st.borrowed_concepts
+            or (pre_ety is not None and live_old.etymon_id != pre_ety)
+        )
+    )
+    if is_diverged and live_old is not None:
+        upd_det_o = dict(ev_r.details)
+        upd_det_o["old_etymon_id"] = live_old.etymon_id
+        upd_det_o["retained_synonym"] = len(rebuilt_entry.citation_forms) > 1
+        upd_ev_o = ev_r.model_copy(update={"details": upd_det_o})
+        upd_edges_o = tuple(
+            (
+                edge_r.model_copy(
+                    update={
+                        "source_form_id": live_old.form_id,
+                        "source_slot_ids": tuple(s.slot_id for s in live_old.slots),
+                    }
+                )
+                if edge_r.tag in (EdgeTag.SEM_SHIFT, EdgeTag.COMPOUND)
+                else edge_r
+            )
+            for edge_r in ev_edges
+        )
+        return rebuilt_entry, upd_ev_o, upd_edges_o
+
+    if bool(ev_r.details.get("retained_synonym")) != (len(rebuilt_entry.citation_forms) > 1):
+        upd_det_s = dict(ev_r.details)
+        upd_det_s["retained_synonym"] = len(rebuilt_entry.citation_forms) > 1
+        return rebuilt_entry, ev_r.model_copy(update={"details": upd_det_s}), tuple(ev_edges)
+
+    return rebuilt_entry, ev_r, tuple(ev_edges)
 
 
 # ---------------------------------------------------------------------------
@@ -1523,19 +2149,43 @@ def _nativize_lexicon_oov_segments(
         else ()
     )
 
-    def _nearest(sym: str, *, is_coda: bool = False) -> str:
+    def _nearest(sym: str, *, is_coda: bool = False, is_initial: bool = False) -> str:
         c = canonicalize_bipa_token(sym)
         if c in inv_set:
-            return c
+            if not (
+                is_initial
+                and grammar is not None
+                and not grammar.allow_initial_geminates
+                and _fast_fv(c)["syllabic"] == "-"
+                and _fast_fv(c)["long"] == "+"
+            ):
+                return c
         is_v = _fast_fv(c)["syllabic"] == "+"
         if (not is_v) and is_coda and coda_pool:
             pool = coda_pool
         else:
             pool = inv_vows if (is_v and inv_vows) else (inv_cons if (not is_v and inv_cons) else inv_all)
+        if (
+            (not is_v)
+            and is_initial
+            and grammar is not None
+            and not grammar.allow_initial_geminates
+        ):
+            non_gem_pool = tuple(cand for cand in pool if _fast_fv(cand)["long"] != "+")
+            if non_gem_pool:
+                pool = non_gem_pool
         return min(pool, key=lambda cand: (feature_distance(c, cand), cand))
 
     def _fix_form(form: WordForm) -> WordForm:
-        if all(canonicalize_bipa_token(s.symbol) in inv_set for s in form.slots):
+        has_oov = any(canonicalize_bipa_token(s.symbol) not in inv_set for s in form.slots)
+        has_bad_ig = (
+            grammar is not None
+            and not grammar.allow_initial_geminates
+            and bool(form.slots)
+            and _fast_fv(form.slots[0].symbol)["syllabic"] == "-"
+            and _fast_fv(form.slots[0].symbol)["long"] == "+"
+        )
+        if not has_oov and not has_bad_ig:
             return form
         coda_sids: set[str] = set()
         if coda_pool:
@@ -1543,8 +2193,16 @@ def _nativize_lexicon_oov_segments(
             for syl in syl_f.syllables:
                 coda_sids.update(syl.coda_slot_ids)
         new_slots = tuple(
-            s.model_copy(update={"symbol": _nearest(s.symbol, is_coda=(s.slot_id in coda_sids))})
-            for s in form.slots
+            s.model_copy(
+                update={
+                    "symbol": _nearest(
+                        s.symbol,
+                        is_coda=(s.slot_id in coda_sids),
+                        is_initial=(idx_s == 0),
+                    )
+                }
+            )
+            for idx_s, s in enumerate(form.slots)
         )
         return form.model_copy(update={"slots": new_slots})
 
@@ -1827,15 +2485,19 @@ def _has_adjacent_consonants(slots: Sequence[SegSlot]) -> bool:
     return False
 
 
+_SIM_OBJ_NEW = object.__new__
+_SIM_OBJ_SETATTR = object.__setattr__
+
+
 def _clone_slot_symbol_sim(slot: SegSlot, symbol: str) -> SegSlot:
-    return SegSlot.model_construct(
-        slot_id=slot.slot_id,
-        symbol=symbol,
-        morph_id=slot.morph_id,
-        origin_etymon_id=slot.origin_etymon_id,
-        is_borrowed=slot.is_borrowed,
-        features=slot.features,
-    )
+    m = _SIM_OBJ_NEW(SegSlot)
+    d = slot.__dict__.copy()
+    d["symbol"] = symbol
+    _SIM_OBJ_SETATTR(m, "__dict__", d)
+    _SIM_OBJ_SETATTR(m, "__pydantic_fields_set__", slot.__pydantic_fields_set__.copy())
+    _SIM_OBJ_SETATTR(m, "__pydantic_extra__", None)
+    _SIM_OBJ_SETATTR(m, "__pydantic_private__", None)
+    return m
 
 
 def _clone_form_sim(
@@ -1845,24 +2507,23 @@ def _clone_form_sim(
     tones: tuple[ToneAuto, ...] | None = None,
     syllables: tuple[Any, ...] | None = None,
 ) -> WordForm:
-    return WordForm.model_construct(
-        form_id=form.form_id,
-        variety_id=form.variety_id,
-        concept_id=form.concept_id,
-        cell_id=form.cell_id,
-        slots=form.slots if slots is None else slots,
-        boundaries=form.boundaries,
-        morphs=form.morphs,
-        tones=form.tones if tones is None else tones,
-        syllables=form.syllables if syllables is None else syllables,
-        etymon_id=form.etymon_id,
-        is_loan=form.is_loan,
-        loan_event_id=form.loan_event_id,
-        has_noise=form.has_noise,
-        noise_channels=form.noise_channels,
-        lexical_stress_slot_id=form.lexical_stress_slot_id,
-        lexical_stress_syllable_index=form.lexical_stress_syllable_index,
-    )
+    m = _SIM_OBJ_NEW(WordForm)
+    d = form.__dict__.copy()
+    fset = form.__pydantic_fields_set__.copy()
+    if slots is not None:
+        d["slots"] = slots
+        fset.add("slots")
+    if tones is not None:
+        d["tones"] = tones
+        fset.add("tones")
+    if syllables is not None:
+        d["syllables"] = syllables
+        fset.add("syllables")
+    _SIM_OBJ_SETATTR(m, "__dict__", d)
+    _SIM_OBJ_SETATTR(m, "__pydantic_fields_set__", fset)
+    _SIM_OBJ_SETATTR(m, "__pydantic_extra__", None)
+    _SIM_OBJ_SETATTR(m, "__pydantic_private__", None)
+    return m
 
 
 def _fast_apply_substitute_sim(
@@ -2981,7 +3642,7 @@ def _replay_paradigm_feature_shift_on_lexicon(
     edge_counter = 0
 
     safe_branch = sanitize_id_fragment(branch_id)
-    eff_vowels = tuple(inventory.vowels)
+    _, eff_vowels = _attested_core_segments_split(lexicon, inventory)
     eff_tone_map = inventory.tone_realization_map or None
     eff_policy = post_templates.affix_tone_policy
     if eff_policy is AffixTonePolicy.TONELESS and eff_tone_map:
@@ -5164,6 +5825,7 @@ def _run_track_a_vertical_spine(
                 st.inventory.tone_realization_map, st.prosody_cfg.max_targets_per_tbu
             )
             t_m_ev = max(st.last_event_time_ky, t_ev)
+            _, att_v_bf = _attested_core_segments_split(st.core_lexicon, st.inventory)
             res = apply_boundary_fusion(
                 st.core_lexicon,
                 branch_id=bid,
@@ -5173,7 +5835,7 @@ def _run_track_a_vertical_spine(
                 fusion_probability=0.35,
                 target_word_length_segments=float(config.phonology.target_word_length_segments),
                 mean_length_override=morph_mean_len,
-                available_vowels=st.inventory.vowels,
+                available_vowels=att_v_bf,
                 grammar=st.grammar,
                 tone_realization_map=st.inventory.tone_realization_map or None,
                 tone_targets_map=t_targets,
@@ -5216,6 +5878,7 @@ def _run_track_a_vertical_spine(
                 st.inventory.tone_realization_map, st.prosody_cfg.max_targets_per_tbu
             )
             t_m_ev = max(st.last_event_time_ky, t_ev)
+            _, att_v_lvl = _attested_core_segments_split(st.core_lexicon, st.inventory)
             new_core, lvl_edges, lvl_events, lvl_cids, lvl_leveled, lvl_migrated = _apply_analogical_leveling_isolated(
                 st.core_lexicon,
                 concept_profiles,
@@ -5230,7 +5893,7 @@ def _run_track_a_vertical_spine(
                 templates=st.templates,
                 class_migration_rate_per_ky=float(config.morphology.class_migration_rate_per_ky),
                 class_contagion_strength=float(config.morphology.class_contagion_strength),
-                available_vowels=st.inventory.vowels,
+                available_vowels=att_v_lvl,
                 tone_realization_map=st.inventory.tone_realization_map or None,
                 tone_targets_map=t_targets,
                 checked_tone_categories=st.inventory.checked_tone_categories,
@@ -5329,11 +5992,12 @@ def _run_track_a_vertical_spine(
             )
             donor_lexemes = {**st.core_lexicon, **st.latent_pool}
             t_m_ev = max(st.last_event_time_ky, t_ev)
+            att_c_pf, att_v_pf = _attested_core_segments_split(st.core_lexicon, st.inventory)
             res = apply_paradigm_feature_evolution(
                 st.core_lexicon,
                 st.templates,
-                st.inventory.consonants,
-                st.inventory.vowels,
+                att_c_pf,
+                att_v_pf,
                 branch_id=bid,
                 step_order=st.step_order,
                 time_from_root_ky=t_m_ev,
@@ -5364,7 +6028,7 @@ def _run_track_a_vertical_spine(
                     st.latent_pool = synchronize_lexicon_paradigms_to_templates(
                         st.latent_pool,
                         st.templates,
-                        available_vowels=st.inventory.vowels,
+                        available_vowels=att_v_pf,
                         tone_realization_map=st.inventory.tone_realization_map or None,
                         tone_targets_map=t_targets,
                         checked_tone_categories=st.inventory.checked_tone_categories,
@@ -5419,6 +6083,7 @@ def _run_track_a_vertical_spine(
                 if large_par_sub:
                     ei_subkey = f"{subkey}_eireg"
                     t_ei_ev = max(st.last_event_time_ky, t_ev)
+                    _, att_v_ei = _attested_core_segments_split(st.core_lexicon, st.inventory)
                     new_sub, ei_edges, ei_events, ei_cids, ei_leveled, ei_migrated = _apply_analogical_leveling_isolated(
                         large_par_sub,
                         concept_profiles,
@@ -5437,7 +6102,7 @@ def _run_track_a_vertical_spine(
                         class_contagion_strength=float(
                             config.morphology.class_contagion_strength
                         ),
-                        available_vowels=st.inventory.vowels,
+                        available_vowels=att_v_ei,
                         tone_realization_map=st.inventory.tone_realization_map or None,
                         tone_targets_map=t_targets,
                         checked_tone_categories=st.inventory.checked_tone_categories,
@@ -6015,6 +6680,7 @@ def _replay_chronological(
     node_borrowed_concepts: dict[str, set[str]] = {phylogeny.root_id: set()}
     node_loan_history: dict[str, dict[str, set[str]]] = {phylogeny.root_id: {}}
     node_loan_counts: dict[str, dict[str, int]] = {phylogeny.root_id: {}}
+    node_active_cit_by_pos: dict[str, dict[PartOfSpeech, str]] = {phylogeny.root_id: {}}
     all_edges: list[DerivationEdge] = []
     all_events: list[SimulationEventTruth] = []
     all_rule_extensions: list[RuleExtensionRecord] = []
@@ -6026,6 +6692,7 @@ def _replay_chronological(
         parent_borrowed = node_borrowed_concepts.get(parent_id, set())
         parent_hist = node_loan_history.get(parent_id, {})
         parent_counts = node_loan_counts.get(parent_id, {})
+        parent_cit_pos = node_active_cit_by_pos.get(parent_id, {})
         for child_edge in phylogeny.outgoing_edges(parent_id):
             bid = child_edge.branch_id
             active[bid] = _ActiveBranchState(
@@ -6044,6 +6711,7 @@ def _replay_chronological(
                 lineage_loan_history={c: set(etys) for c, etys in parent_hist.items()},
                 concept_loan_counts=dict(parent_counts),
                 promoted_core_segments=set(node_promoted_core.get(parent_id, set())),
+                active_citation_cell_by_pos=dict(parent_cit_pos),
             )
 
     def _sync_replay_templates(st: _ActiveBranchState) -> None:
@@ -6541,6 +7209,7 @@ def _replay_chronological(
                     t_targets_bf = _build_tone_targets_map(
                         st.inventory.tone_realization_map, st.prosody_cfg.max_targets_per_tbu
                     )
+                    _, att_v_bf_rep = _attested_core_segments_split(st.core_lexicon, st.inventory)
                     res = apply_boundary_fusion(
                         st.core_lexicon,
                         branch_id=bid,
@@ -6552,7 +7221,7 @@ def _replay_chronological(
                             config.phonology.target_word_length_segments
                         ),
                         mean_length_override=act.morph_mean_length,
-                        available_vowels=st.inventory.vowels,
+                        available_vowels=att_v_bf_rep,
                         grammar=st.grammar,
                         tone_realization_map=st.inventory.tone_realization_map or None,
                         tone_targets_map=t_targets_bf,
@@ -6588,6 +7257,7 @@ def _replay_chronological(
                         if act.morph_min_cells > 0
                         else st.core_lexicon
                     )
+                    _, att_v_lvl_rep = _attested_core_segments_split(st.core_lexicon, st.inventory)
                     new_core, lvl_edges, lvl_events, lvl_cids, _, _ = _apply_analogical_leveling_isolated(
                         lvl_input,
                         concept_profiles,
@@ -6606,7 +7276,7 @@ def _replay_chronological(
                         class_contagion_strength=float(
                             config.morphology.class_contagion_strength
                         ),
-                        available_vowels=st.inventory.vowels,
+                        available_vowels=att_v_lvl_rep,
                         tone_realization_map=st.inventory.tone_realization_map or None,
                         tone_targets_map=t_targets,
                         checked_tone_categories=st.inventory.checked_tone_categories,
@@ -6656,6 +7326,10 @@ def _replay_chronological(
                         syllabify_fn=_branch_syllabify,
                     )
                     if res.affected_concept_ids:
+                        if act.citation_shift_pos is not None and act.citation_shift_cell_id is not None:
+                            st.active_citation_cell_by_pos[act.citation_shift_pos] = (
+                                act.citation_shift_cell_id
+                            )
                         st.core_lexicon = _apply_intraword_constraints_to_lexicon_subset(
                             dict(res.lexemes),
                             res.affected_concept_ids,
@@ -6706,152 +7380,56 @@ def _replay_chronological(
 
                 elif act.kind == "lexical_replacement":
                     if act.replaced_entries:
-                        # Map each target concept_id -> replacement event for source-validity checks.
-                        ev_by_target: dict[str, SimulationEventTruth] = {}
-                        for ev_r in act.replacement_events:
-                            for ac in ev_r.affected_concept_ids:
-                                ev_by_target[ac] = ev_r
+                        pre_ety_map = act.replacement_pre_etymon_ids or {}
+                        edges_by_ev_id: dict[str, list[DerivationEdge]] = defaultdict(list)
+                        for edge_r in act.replacement_edges:
+                            edges_by_ev_id[edge_r.event_id].append(edge_r)
 
-                        # Anti-loan-clobbering & borrowed-source guard (S4): never overwrite a
-                        # concept freshly borrowed earlier on THIS branch, and never replay a
-                        # Track-A core_colex_shift whose source core concept was replaced by a loan
-                        # (on this branch or any ancestor).
-                        allowed_cids: list[str] = []
-                        for cid_r in act.replaced_entries:
-                            if cid_r in st.same_branch_borrowed_concepts:
+                        handled_cids: set[str] = set()
+                        for ev_r in act.replacement_events:
+                            target_cids = [
+                                c for c in ev_r.affected_concept_ids if c in act.replaced_entries
+                            ]
+                            if not target_cids:
                                 continue
-                            ev_r = ev_by_target.get(cid_r)
-                            if (
-                                ev_r is not None
-                                and ev_r.details.get("mechanism") == "core_colex_shift"
-                            ):
-                                src_cid = ev_r.details.get("source_core_concept_id")
-                                src_ety = ev_r.details.get("source_etymon_id")
-                                if isinstance(src_cid, str):
-                                    if src_cid in st.borrowed_concepts:
-                                        continue
-                                    live_src = st.core_lexicon.get(src_cid)
-                                    if live_src is None:
-                                        continue
-                                    live_src_form = live_src.citation_forms[0]
-                                    if live_src_form.is_loan or (
-                                        isinstance(src_ety, str)
-                                        and live_src_form.etymon_id != src_ety
-                                    ):
-                                        continue
-                            allowed_cids.append(cid_r)
-                        if allowed_cids:
-                            allowed_set = set(allowed_cids)
-                            pre_ety_map = act.replacement_pre_etymon_ids or {}
-                            live_before_map: dict[str, LexemeEntry] = {}
-                            diverged_cids: set[str] = set()
-                            for cid_r in allowed_cids:
-                                ta_entry = act.replaced_entries[cid_r]
-                                live_entry = st.core_lexicon.get(cid_r)
-                                pre_ety = pre_ety_map.get(cid_r)
-                                is_diverged = (
-                                    live_entry is not None
-                                    and (
-                                        cid_r in st.borrowed_concepts
-                                        or (
-                                            pre_ety is not None
-                                            and live_entry.citation_forms[0].etymon_id != pre_ety
-                                        )
-                                    )
-                                )
-                                if is_diverged and live_entry is not None:
-                                    live_before_map[cid_r] = live_entry
-                                    diverged_cids.add(cid_r)
-                                    ev_r = ev_by_target.get(cid_r)
-                                    retained_syn = len(ta_entry.citation_forms) > 1 or bool(
-                                        ev_r is not None and ev_r.details.get("retained_synonym")
-                                    )
-                                    if retained_syn:
-                                        # Retain the LIVE Track-B/C parent form instead of resurrecting
-                                        # Track A's extinct N00 root as a retained synonym.
-                                        primary_new = ta_entry.citation_forms[0]
-                                        live_syns: list[WordForm] = [primary_new]
-                                        seen_fids = {primary_new.form_id}
-                                        for lf in live_entry.citation_forms:
-                                            if len(live_syns) >= max(2, len(ta_entry.citation_forms)):
-                                                break
-                                            if lf.form_id not in seen_fids:
-                                                live_syns.append(lf)
-                                                seen_fids.add(lf.form_id)
-                                        st.core_lexicon[cid_r] = ta_entry.model_copy(
-                                            update={"citation_forms": tuple(live_syns)}
-                                        )
-                                    else:
-                                        st.core_lexicon[cid_r] = ta_entry
-                                    if not any(
-                                        f.is_loan for f in st.core_lexicon[cid_r].citation_forms
-                                    ):
-                                        st.borrowed_concepts.discard(cid_r)
-                                else:
-                                    st.core_lexicon[cid_r] = ta_entry
-                            if st.inventory.is_tonal:
-                                st.core_lexicon = _apply_intraword_constraints_to_lexicon_subset(
-                                    st.core_lexicon,
-                                    allowed_cids,
-                                    st.inventory,
-                                    st.prosody_cfg,
-                                    st.grammar,
-                                )
+                            cid_r = target_cids[0]
+                            handled_cids.add(cid_r)
+                            ta_entry = act.replaced_entries[cid_r]
+                            replayed = _replay_live_lexical_replacement_event(
+                                cid_r=cid_r,
+                                ta_entry=ta_entry,
+                                ev_r=ev_r,
+                                ev_edges=edges_by_ev_id.get(ev_r.event_id, ()),
+                                pre_ety=pre_ety_map.get(cid_r),
+                                st=st,
+                                bid=bid,
+                                config=config,
+                                priors=priors,
+                                branch_syllabify=_branch_syllabify,
+                            )
+                            if replayed is None:
+                                continue
+                            rebuilt_entry, upd_ev, upd_edges = replayed
+                            st.core_lexicon[cid_r] = rebuilt_entry
+                            if not any(f.is_loan for f in rebuilt_entry.citation_forms):
+                                st.borrowed_concepts.discard(cid_r)
                             if record_truth:
-                                if (
-                                    len(allowed_set) == len(act.replaced_entries)
-                                    and not diverged_cids
-                                ):
-                                    all_edges.extend(act.replacement_edges)
-                                    all_events.extend(act.replacement_events)
-                                else:
-                                    allowed_ev_ids: set[str] = set()
-                                    ev_to_div_cid: dict[str, str] = {}
-                                    for ev_r in act.replacement_events:
-                                        if not any(
-                                            c in allowed_set for c in ev_r.affected_concept_ids
-                                        ):
-                                            continue
-                                        allowed_ev_ids.add(ev_r.event_id)
-                                        div_match = next(
-                                            (
-                                                c
-                                                for c in ev_r.affected_concept_ids
-                                                if c in diverged_cids
-                                            ),
-                                            None,
-                                        )
-                                        if div_match is not None:
-                                            ev_to_div_cid[ev_r.event_id] = div_match
-                                            live_old = live_before_map[div_match].citation_forms[0]
-                                            upd_det = dict(ev_r.details)
-                                            upd_det["old_etymon_id"] = live_old.etymon_id
-                                            all_events.append(
-                                                ev_r.model_copy(update={"details": upd_det})
-                                            )
-                                        else:
-                                            all_events.append(ev_r)
-                                    for edge_r in act.replacement_edges:
-                                        if edge_r.event_id not in allowed_ev_ids:
-                                            continue
-                                        div_cid = ev_to_div_cid.get(edge_r.event_id)
-                                        if div_cid is not None and edge_r.tag in (
-                                            EdgeTag.SEM_SHIFT,
-                                            EdgeTag.COMPOUND,
-                                        ):
-                                            live_old = live_before_map[div_cid].citation_forms[0]
-                                            all_edges.append(
-                                                edge_r.model_copy(
-                                                    update={
-                                                        "source_form_id": live_old.form_id,
-                                                        "source_slot_ids": tuple(
-                                                            s.slot_id for s in live_old.slots
-                                                        ),
-                                                    }
-                                                )
-                                            )
-                                        else:
-                                            all_edges.append(edge_r)
+                                all_events.append(upd_ev)
+                                all_edges.extend(upd_edges)
+
+                        # Fallback for any replaced_entries not matched to an explicit event.
+                        for cid_r, ta_entry in act.replaced_entries.items():
+                            if cid_r in handled_cids or cid_r in st.same_branch_borrowed_concepts:
+                                continue
+                            st.core_lexicon[cid_r] = (
+                                _apply_intraword_constraints_to_entry(
+                                    ta_entry, st.inventory, st.prosody_cfg, st.grammar
+                                )
+                                if st.inventory.is_tonal
+                                else ta_entry
+                            )
+                            if not any(f.is_loan for f in st.core_lexicon[cid_r].citation_forms):
+                                st.borrowed_concepts.discard(cid_r)
 
         # 2. Contemporaneous horizontal borrowing across active branches in [t_start, t_end].
         if enable_borrowing and config.borrowing.enabled and len(active) >= 2:
@@ -7206,6 +7784,7 @@ def _replay_chronological(
 
             if enable_noise and config.noise.level is not NoiseLevel.STERILE:
                 rng_sp = seeds.branch_generator("noise", bid, subkey="sporadic")
+                att_c_sp, att_v_sp = _attested_core_segments_split(st.core_lexicon, st.inventory)
                 sp_res = apply_sporadic_branch_mutation(
                     st.core_lexicon,
                     config.noise,
@@ -7213,7 +7792,7 @@ def _replay_chronological(
                     step_order=st.step_cursor,
                     time_from_root_ky=st.edge.t_end_ky,
                     rng=rng_sp,
-                    inventory=st.inventory.all_segments,
+                    inventory=att_c_sp + att_v_sp,
                     grammar=st.grammar,
                     syllabify_fn=_end_syllabify,
                 )
@@ -7304,6 +7883,7 @@ def _replay_chronological(
                 c: set(etys) for c, etys in st.lineage_loan_history.items()
             }
             node_loan_counts[child_id] = dict(st.concept_loan_counts)
+            node_active_cit_by_pos[child_id] = dict(st.active_citation_cell_by_pos)
 
             if not st.edge.is_terminal:
                 _spawn_children(child_id)
@@ -7458,6 +8038,15 @@ def simulate_family(
         preset=config.preset,
         grammar=root_grammar,
     )
+    # Iter-6 A2.2: Word-initial singleton geminates (#Cː) default False; grant a rare ~2.5% tail
+    # license ONLY when max_onset >= 2 and root_inventory actually contains geminate consonants Cː.
+    if root_grammar.max_onset >= 2 and any(
+        _fast_fv(c)["long"] == "+" for c in root_inventory.consonants
+    ):
+        rng_ig = seeds.generator("phonology", subkey="initial_geminates_license")
+        if float(rng_ig.random()) < 0.025:
+            root_grammar = root_grammar.with_limits(allow_initial_geminates=True)
+            grammar = root_grammar
     rng_prop = seeds.generator("phonology", subkey="rule_propensities")
     family_propensities = sample_family_rule_propensities(config, resolved_priors, rng_prop)
     base_rule_rate = float(config.phonology.rule_rate_per_ky)
@@ -7503,11 +8092,10 @@ def simulate_family(
             checked_tone_categories=init_lex.checked_tone_categories,
         )
 
-    # Iter-4 B3.2: Organic N00 pruning across (core_lexicon U latent_pool) BEFORE paradigms:
-    # - Drop segments with 0 occurrences in core_lexicon U latent_pool.
-    # - Drop non-anchor secondary segments with 0 occurrences in core_lexicon and <= 2 in latent_pool,
-    #   nativizing those <= 2 latent_pool tokens at t = 0 so pool_shift can never re-import them.
-    # - Retain segments attested in core_lexicon OR >= 3 times in latent_pool.
+    # Iter-6 A2.1: Strict N00 t=0 zero-zombie pruning across (core_lexicon U N00 live paradigm cells):
+    # - Any segment with 0 occurrences in core_lexicon U live paradigm cells (`c_cnt[s] == 0`) is
+    #   nativized inside N00's latent_pool to the nearest attested N00 segment (keeping full
+    #   latent_pool cardinality — NEVER dropping pool lexemes) and pruned from root_inventory.
     sino_codas_t0 = (
         SINOSPHERE_ALLOWED_CODAS if config.preset is PresetName.TONAL_SINOSPHERE else None
     )
@@ -7532,12 +8120,17 @@ def simulate_family(
             for cf_p in ent_p.citation_forms:
                 for sl_p in cf_p.slots:
                     p_cnt[canonicalize_bipa_token(sl_p.symbol)] += 1
+            if ent_p.paradigm is not None:
+                for pc_p in ent_p.paradigm.cells:
+                    if pc_p.cell_id != ent_p.paradigm.citation_cell_id:
+                        for sl_p in pc_p.form.slots:
+                            p_cnt[canonicalize_bipa_token(sl_p.symbol)] += 1
         keep_c = tuple(
             sorted(
                 {
                     s
                     for s in set(inv_in.consonants) | {k for k in c_cnt if _fast_fv(k)["syllabic"] == "-"}
-                    if c_cnt[s] > 0 or p_cnt[s] >= 3
+                    if c_cnt[s] > 0
                 }
             )
         ) or inv_in.consonants
@@ -7546,7 +8139,7 @@ def simulate_family(
                 {
                     s
                     for s in set(inv_in.vowels) | {k for k in c_cnt if _fast_fv(k)["syllabic"] == "+"}
-                    if c_cnt[s] > 0 or p_cnt[s] >= 3
+                    if c_cnt[s] > 0
                 }
             )
         ) or inv_in.vowels
@@ -7991,6 +8584,12 @@ def simulate_family(
             nid: {
                 "max_onset": realized_node_grammar[nid].max_onset,
                 "max_coda": realized_node_grammar[nid].max_coda,
+                "allow_initial_geminates": realized_node_grammar[nid].allow_initial_geminates,
+                **(
+                    {"allow_medial_glide": True}
+                    if realized_node_grammar[nid].allow_medial_glide
+                    else {}
+                ),
             }
             for nid in sorted(realized_node_grammar)
         },

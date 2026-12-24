@@ -618,6 +618,8 @@ def _validate_iter3_truth_invariants(
                 gram_by_node[nid] = SyllabificationGrammar(
                     max_onset=int(gmap["max_onset"]),
                     max_coda=int(gmap["max_coda"]),
+                    allow_medial_glide=bool(gmap.get("allow_medial_glide", True)),
+                    allow_initial_geminates=bool(gmap.get("allow_initial_geminates", False)),
                     sonority_sequencing=False,
                 )
 

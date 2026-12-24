@@ -1187,6 +1187,10 @@ def _right_dominant_dissimilate(
 
 def _is_privative_simple_system(inventory: PhonemeInventory) -> bool:
     """Return True if ``inventory`` is a privative H/Ø system rather than equipollent H/L."""
+    if inventory.tone_realization_map:
+        overt_count = sum(1 for v in inventory.tone_realization_map.values() if str(v).strip())
+        if overt_count > 1:
+            return False
     if inventory.tone_domain is ToneDomain.WORD_CULMINATIVE:
         return True
     if len(inventory.tone_categories) <= 1:
@@ -1231,6 +1235,7 @@ def apply_intraword_tone_constraints(
     source_form_id: str | None = None,
     target_form_id: str | None = None,
     edge_counter_start: int = 0,
+    _already_syllabified: bool = False,
 ) -> tuple[WordForm, tuple[DerivationEdge, ...]]:
     """Pure, 100% deterministic, strictly idempotent 4-pass intra-word tonal phonotactics & sandhi resolver.
 
@@ -1270,7 +1275,11 @@ def apply_intraword_tone_constraints(
         cleared = syllabify_word(cleared, grammar=grammar, stress_system=prosody_cfg.stress_system)
         return cleared, tuple(del_edges)
 
-    syllabified = syllabify_word(form, grammar=grammar, stress_system=prosody_cfg.stress_system)
+    syllabified = (
+        form
+        if (_already_syllabified and form.syllables)
+        else syllabify_word(form, grammar=grammar, stress_system=prosody_cfg.stress_system)
+    )
     if not syllabified.syllables:
         return syllabified, ()
 
@@ -2828,6 +2837,7 @@ def apply_coda_tonogenesis_to_form(
         source_form_id=form.form_id,
         target_form_id=tgt_form_id,
         edge_counter_start=edge_idx,
+        _already_syllabified=True,
     )
     if constraint_edges:
         edges.extend(constraint_edges)
@@ -3010,6 +3020,8 @@ def apply_onset_registrogenesis_to_form(
     event_id: str = "ev_reg_onset",
     target_form_id: str | None = None,
     edge_counter_start: int = 0,
+    emit_edges: bool = True,
+    _already_syllabified: bool = False,
 ) -> tuple[WordForm, tuple[DerivationEdge, ...], bool]:
     """Apply onset voicing neutralization & register split to a single ``WordForm``.
 
@@ -3019,7 +3031,11 @@ def apply_onset_registrogenesis_to_form(
     - Emits lossless ``EdgeTag.TRANSPHON`` for **every** nucleus whose tone is initialized or
       split, plus ``EdgeTag.SUB`` for every devoiced obstruent onset.
     """
-    syllabified = syllabify_word(form, grammar=grammar, stress_system=prosody_cfg.stress_system)
+    syllabified = (
+        form
+        if (_already_syllabified and form.syllables)
+        else syllabify_word(form, grammar=grammar, stress_system=prosody_cfg.stress_system)
+    )
     slot_by_id: dict[str, SegSlot] = {s.slot_id: s for s in syllabified.slots}
     morph_role_by_id: dict[str, MorphRole] = {m.morph_id: m.role for m in syllabified.morphs}
     tgt_form_id = target_form_id or form.form_id
@@ -3132,19 +3148,20 @@ def apply_onset_registrogenesis_to_form(
                     if devoiced is not None and devoiced != v_slot.symbol:
                         updated_slot_symbols[v_slot.slot_id] = devoiced
                         changed = True
-                        edges.append(
-                            DerivationEdge(
-                                edge_id=next_edge_id(),
-                                branch_id=branch_id,
-                                event_id=event_id,
-                                tag=EdgeTag.SUB,
-                                source_form_id=form.form_id,
-                                target_form_id=tgt_form_id,
-                                source_slot_ids=(v_slot.slot_id,),
-                                target_slot_ids=(v_slot.slot_id,),
-                                note=f"onset devoicing {v_slot.symbol} > {devoiced}",
+                        if emit_edges:
+                            edges.append(
+                                DerivationEdge(
+                                    edge_id=next_edge_id(),
+                                    branch_id=branch_id,
+                                    event_id=event_id,
+                                    tag=EdgeTag.SUB,
+                                    source_form_id=form.form_id,
+                                    target_form_id=tgt_form_id,
+                                    source_slot_ids=(v_slot.slot_id,),
+                                    target_slot_ids=(v_slot.slot_id,),
+                                    note=f"onset devoicing {v_slot.symbol} > {devoiced}",
+                                )
                             )
-                        )
 
             if is_minor or is_affix:
                 if is_voiced_obstruent:
@@ -3243,7 +3260,7 @@ def apply_onset_registrogenesis_to_form(
                 changed = True
 
             new_tones.append(
-                ToneAuto(
+                ToneAuto.model_construct(
                     tone_id=tone_id,
                     targets=targets,
                     docked_nucleus_slot_id=nuc_id,
@@ -3261,24 +3278,25 @@ def apply_onset_registrogenesis_to_form(
                 changed = True
 
             if is_voiced_obstruent and voiced_obstruent_slots:
-                onset_label = " ".join(s.symbol for s in voiced_obstruent_slots)
-                edges.append(
-                    DerivationEdge(
-                        edge_id=next_edge_id(),
-                        branch_id=branch_id,
-                        event_id=event_id,
-                        tag=EdgeTag.TRANSPHON,
-                        source_form_id=form.form_id,
-                        target_form_id=tgt_form_id,
-                        source_slot_ids=tuple(s.slot_id for s in voiced_obstruent_slots),
-                        target_slot_ids=(nuc_id,),
-                        source_tone_ids=(existing.tone_id,) if existing is not None else (),
-                        target_tone_ids=(tone_id,),
-                        note=f"voiced onset {onset_label} -> register {new_cat} ({chao})",
+                if emit_edges:
+                    onset_label = " ".join(s.symbol for s in voiced_obstruent_slots)
+                    edges.append(
+                        DerivationEdge(
+                            edge_id=next_edge_id(),
+                            branch_id=branch_id,
+                            event_id=event_id,
+                            tag=EdgeTag.TRANSPHON,
+                            source_form_id=form.form_id,
+                            target_form_id=tgt_form_id,
+                            source_slot_ids=tuple(s.slot_id for s in voiced_obstruent_slots),
+                            target_slot_ids=(nuc_id,),
+                            source_tone_ids=(existing.tone_id,) if existing is not None else (),
+                            target_tone_ids=(tone_id,),
+                            note=f"voiced onset {onset_label} -> register {new_cat} ({chao})",
+                        )
                     )
-                )
                 _devoice_all_onset_obstruents()
-            elif tone_mutated:
+            elif tone_mutated and emit_edges:
                 # Lossless DAG edge for EVERY nucleus whose tone is initialized or split.
                 edges.append(
                     DerivationEdge(
@@ -3296,12 +3314,15 @@ def apply_onset_registrogenesis_to_form(
                     )
                 )
 
-    new_slots = tuple(
-        s.model_copy(update={"symbol": updated_slot_symbols[s.slot_id]})
-        if s.slot_id in updated_slot_symbols
-        else s
-        for s in syllabified.slots
-    )
+    if updated_slot_symbols:
+        new_slots = tuple(
+            s.model_copy(update={"symbol": updated_slot_symbols[s.slot_id]})
+            if s.slot_id in updated_slot_symbols
+            else s
+            for s in syllabified.slots
+        )
+    else:
+        new_slots = syllabified.slots
     updated = syllabified.model_copy(
         update={
             "form_id": tgt_form_id,
@@ -3320,17 +3341,29 @@ def apply_onset_registrogenesis_to_form(
         checked_map_out["D2"] = "C2" if "C2" in tone_map else ("A2" if "A2" in tone_map else next(iter(tone_map)))
 
     if inventory is not None:
-        constraint_inv = inventory.with_tonal_state(
-            is_tonal=True,
-            tone_categories=tuple(tone_map.keys()),
-            tone_realization_map=dict(tone_map),
-            tone_regime=target_regime,
-            tone_domain=eff_domain,
-            affix_tone_policy=eff_affix_policy,
-            sandhi_regime=eff_sandhi,
-            checked_tone_categories=checked_cats_out,
-            checked_opening_map=checked_map_out,
-        )
+        if (
+            inventory.is_tonal
+            and inventory.tone_realization_map == tone_map
+            and inventory.tone_regime is target_regime
+            and inventory.tone_domain is eff_domain
+            and inventory.affix_tone_policy is eff_affix_policy
+            and inventory.sandhi_regime is eff_sandhi
+            and inventory.checked_tone_categories == checked_cats_out
+            and inventory.checked_opening_map == checked_map_out
+        ):
+            constraint_inv = inventory
+        else:
+            constraint_inv = inventory.with_tonal_state(
+                is_tonal=True,
+                tone_categories=tuple(tone_map.keys()),
+                tone_realization_map=dict(tone_map),
+                tone_regime=target_regime,
+                tone_domain=eff_domain,
+                affix_tone_policy=eff_affix_policy,
+                sandhi_regime=eff_sandhi,
+                checked_tone_categories=checked_cats_out,
+                checked_opening_map=checked_map_out,
+            )
     else:
         cons_present = tuple(
             sorted(
@@ -3369,12 +3402,13 @@ def apply_onset_registrogenesis_to_form(
         constraint_inv,
         prosody_cfg,
         grammar=grammar,
-        emit_edges=True,
+        emit_edges=emit_edges,
         branch_id=branch_id,
         event_id=event_id,
         source_form_id=form.form_id,
         target_form_id=tgt_form_id,
         edge_counter_start=edge_idx,
+        _already_syllabified=True,
     )
     if constraint_edges:
         edges.extend(constraint_edges)
@@ -3822,7 +3856,18 @@ def apply_tone_merger(
             tone_map = {c0: lo_c, c1: hi_c}
         dst_chao = tone_map[dst_cat]
         new_regime = ToneRegime.SIMPLE
-        new_domain = ToneDomain.SYLLABLE_PRIVATIVE
+        # Iter-6 A4: When demoting 3+ -> 2 overt non-empty surface contours (e.g. {"A":"⁵⁵","B":"¹¹"}),
+        # do NOT switch to ToneDomain.SYLLABLE_PRIVATIVE (which treats non-H as Ø and spawns a phantom
+        # 3-way ⁵⁵/¹¹/Ø contrast on newly coined roots and paradigm cells). Keep the equipollent contour domain!
+        overt_contours = sum(1 for v in tone_map.values() if str(v).strip())
+        if overt_contours >= 2:
+            new_domain = (
+                inventory.tone_domain
+                if inventory.tone_domain not in (ToneDomain.NONE, ToneDomain.SYLLABLE_PRIVATIVE)
+                else ToneDomain.OMNISYLLABIC_CONTOUR
+            )
+        else:
+            new_domain = ToneDomain.SYLLABLE_PRIVATIVE
         new_sandhi = SandhiRegime.MEEUSSEN_LEFT
         new_checked_cats: tuple[str, ...] = ()
         new_checked_map: dict[str, str] = {}

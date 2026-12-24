@@ -1054,6 +1054,7 @@ def _build_live_coinage_sampler(
             eff_gram.allow_medial_liquid,
             eff_gram.medial_glide_only,
             eff_gram.licensed_onset_classes,
+            eff_gram.allow_initial_geminates,
         )
         if eff_gram is not None
         else None
@@ -1295,8 +1296,13 @@ def _sample_coinage_segments_with_canon(
         if _is_valid_coinage(cand, allow_vv=allow_vv):
             return cand
 
-    # Guaranteed valid fallback (strictly 1-syllable CV / CVC with core onset & licensed coda).
-    c_init = (core_onsets or eff_c)[int(rng.integers(0, len(core_onsets or eff_c)))]
+    # Guaranteed valid fallback (strictly 1-syllable CV / CVC with core non-geminate onset & licensed coda).
+    fb_onsets = core_onsets or eff_c
+    if grammar is None or not grammar.allow_initial_geminates:
+        non_gem_onsets = tuple(c for c in fb_onsets if get_feature_vector(c)["long"] != "+")
+        if non_gem_onsets:
+            fb_onsets = non_gem_onsets
+    c_init = fb_onsets[int(rng.integers(0, len(fb_onsets)))]
     v_nuc = eff_v[int(rng.integers(0, len(eff_v)))]
     if sino_codas and is_sino and (grammar is None or grammar.max_coda >= 1) and float(rng.random()) < 0.50:
         return (c_init, v_nuc, sino_codas[int(rng.integers(0, len(sino_codas)))])
@@ -1539,6 +1545,8 @@ def replace_single_concept(
             use_colex = float(rng.random()) < 0.55
             submode = "colexification" if use_colex else "derivation"
             deriv_etymon_id: str | None = None
+            partner_cid_used: str | None = None
+            derived_tone_cat_used: str | None = None
             stem_fid = f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_colex{step_order}"
 
             if use_colex:
@@ -1569,6 +1577,8 @@ def replace_single_concept(
                     )
                     if used_tone_deriv:
                         submode = "tone_derivation"
+                        if adopted_stem.tones:
+                            derived_tone_cat_used = adopted_stem.tones[-1].tone_category
                 if not used_tone_deriv:
                     partner_cands = [
                         (p_cid, p_ent)
@@ -1580,6 +1590,7 @@ def replace_single_concept(
                     ]
                     if partner_cands:
                         p_cid, p_ent = partner_cands[int(rng.integers(0, len(partner_cands)))]
+                        partner_cid_used = p_cid
                         deriv_etymon_id = f"ETY_CMPD_{safe_branch}_{step_order}_{safe_cid}"
                         adopted_stem, _, _, _, _ = _build_compound_stem_form(
                             src_core_form,
@@ -1612,6 +1623,8 @@ def replace_single_concept(
                             syllabify_fn=syllabify_fn if paradigm_templates is None else None,
                         )
                         submode = "tone_derivation" if used_tone_deriv else "colexification"
+                        if used_tone_deriv and adopted_stem.tones:
+                            derived_tone_cat_used = adopted_stem.tones[-1].tone_category
             else:
                 deriv_etymon_id = f"ETY_DERIV_{safe_branch}_{step_order}_{safe_cid}"
                 adopted_stem = _build_derived_core_stem_form(
@@ -1696,6 +1709,10 @@ def replace_single_concept(
             )
             if deriv_etymon_id is not None:
                 event_details["derivational_etymon_id"] = deriv_etymon_id
+            if partner_cid_used is not None:
+                event_details["partner_source_concept_id"] = partner_cid_used
+            if derived_tone_cat_used is not None:
+                event_details["derived_tone_category"] = derived_tone_cat_used
             core_colex_done = True
 
     # If pool_shift requested (and core_colex_shift did not fire) but pool is empty, fall back cleanly.

@@ -106,6 +106,12 @@ FORBIDDEN_EXACT_TOKENS: Final[frozenset[str]] = frozenset({"", "Ø", "∅", "<?>
 # Superscript Chao tone digits (1..5).
 CHAO_DIGITS: Final[str] = "¹²³⁴⁵"
 CHAO_DIGIT_SET: Final[frozenset[str]] = frozenset(CHAO_DIGITS)
+_ALL_CHAO_TONES_TUPLE: Final[tuple[str, ...]] = (
+    tuple(CHAO_DIGITS)
+    + tuple(d1 + d2 for d1 in CHAO_DIGITS for d2 in CHAO_DIGITS)
+    + tuple(d1 + d2 + d3 for d1 in CHAO_DIGITS for d2 in CHAO_DIGITS for d3 in CHAO_DIGITS)
+)
+_ALL_CHAO_TONES_SET: Final[frozenset[str]] = frozenset(_ALL_CHAO_TONES_TUPLE)
 _CHAO_TO_INT: Final[dict[str, int]] = {
     "¹": 1,
     "²": 2,
@@ -231,10 +237,7 @@ class FeatureVector:
         vals = self.values
         idx_map = FEATURE_INDEX
         for key, expected in bundle.items():
-            idx = idx_map.get(key)
-            if idx is None:
-                raise KeyError(f"Unknown phonological feature: {key!r}")
-            if vals[idx] != expected:
+            if vals[idx_map[key]] != expected:
                 return False
         return True
 
@@ -263,7 +266,7 @@ def is_boundary_token(token: str) -> bool:
 
 def is_chao_tone_token(token: str) -> bool:
     """Return True iff ``token`` is a standalone 1–3 digit superscript Chao tone token."""
-    return 1 <= len(token) <= 3 and all(ch in CHAO_DIGIT_SET for ch in token)
+    return token in _ALL_CHAO_TONES_SET
 
 
 def parse_chao_tone(token: str) -> tuple[int, ...]:
@@ -301,7 +304,7 @@ def _generate_all_chao_tones() -> tuple[str, ...]:
     return tuple(tones)
 
 
-ALL_CHAO_TONES: Final[tuple[str, ...]] = _generate_all_chao_tones()
+ALL_CHAO_TONES: Final[tuple[str, ...]] = _ALL_CHAO_TONES_TUPLE
 
 
 def chao_tone_distance(tone_a: str, tone_b: str) -> float:

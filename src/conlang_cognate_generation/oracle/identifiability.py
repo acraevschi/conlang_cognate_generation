@@ -187,16 +187,20 @@ _ALL_VOWELS_ORACLE: tuple[str, ...] = tuple(
 )
 
 
+_OBJ_NEW = object.__new__
+_OBJ_SETATTR = object.__setattr__
+
+
 def _clone_slot_symbol(slot: SegSlot, symbol: str) -> SegSlot:
     """Fast zero-copy Pydantic v2 clone replacing only an already-validated BIPA ``symbol``."""
-    return SegSlot.model_construct(
-        slot_id=slot.slot_id,
-        symbol=symbol,
-        morph_id=slot.morph_id,
-        origin_etymon_id=slot.origin_etymon_id,
-        is_borrowed=slot.is_borrowed,
-        features=slot.features,
-    )
+    m = _OBJ_NEW(SegSlot)
+    d = slot.__dict__.copy()
+    d["symbol"] = symbol
+    _OBJ_SETATTR(m, "__dict__", d)
+    _OBJ_SETATTR(m, "__pydantic_fields_set__", slot.__pydantic_fields_set__.copy())
+    _OBJ_SETATTR(m, "__pydantic_extra__", None)
+    _OBJ_SETATTR(m, "__pydantic_private__", None)
+    return m
 
 
 def _clone_form(
@@ -207,24 +211,23 @@ def _clone_form(
     syllables: tuple[Any, ...] | None = None,
 ) -> WordForm:
     """Fast zero-copy Pydantic v2 clone of an already-validated ``WordForm``."""
-    return WordForm.model_construct(
-        form_id=form.form_id,
-        variety_id=form.variety_id,
-        concept_id=form.concept_id,
-        cell_id=form.cell_id,
-        slots=form.slots if slots is None else slots,
-        boundaries=form.boundaries,
-        morphs=form.morphs,
-        tones=form.tones if tones is None else tones,
-        syllables=form.syllables if syllables is None else syllables,
-        etymon_id=form.etymon_id,
-        is_loan=form.is_loan,
-        loan_event_id=form.loan_event_id,
-        has_noise=form.has_noise,
-        noise_channels=form.noise_channels,
-        lexical_stress_slot_id=form.lexical_stress_slot_id,
-        lexical_stress_syllable_index=form.lexical_stress_syllable_index,
-    )
+    m = _OBJ_NEW(WordForm)
+    d = form.__dict__.copy()
+    fset = form.__pydantic_fields_set__.copy()
+    if slots is not None:
+        d["slots"] = slots
+        fset.add("slots")
+    if tones is not None:
+        d["tones"] = tones
+        fset.add("tones")
+    if syllables is not None:
+        d["syllables"] = syllables
+        fset.add("syllables")
+    _OBJ_SETATTR(m, "__dict__", d)
+    _OBJ_SETATTR(m, "__pydantic_fields_set__", fset)
+    _OBJ_SETATTR(m, "__pydantic_extra__", None)
+    _OBJ_SETATTR(m, "__pydantic_private__", None)
+    return m
 
 
 def _fast_fv(symbol: str) -> FeatureVector:
@@ -491,11 +494,23 @@ def _apply_grammar_limits_from_mapping(
         return grammar
     new_onset = _extract_grammar_int(mapping, "max_onset")
     new_coda = _extract_grammar_int(mapping, "max_coda")
-    if (new_onset is None or new_onset == grammar.max_onset) and (
-        new_coda is None or new_coda == grammar.max_coda
+    raw_ig = mapping.get("allow_initial_geminates")
+    new_ig = raw_ig if isinstance(raw_ig, bool) else None
+    raw_mg = mapping.get("allow_medial_glide")
+    new_mg = raw_mg if isinstance(raw_mg, bool) else None
+    if (
+        (new_onset is None or new_onset == grammar.max_onset)
+        and (new_coda is None or new_coda == grammar.max_coda)
+        and (new_ig is None or new_ig == grammar.allow_initial_geminates)
+        and (new_mg is None or new_mg == grammar.allow_medial_glide)
     ):
         return grammar
-    return grammar.with_limits(max_onset=new_onset, max_coda=new_coda)
+    return grammar.with_limits(
+        max_onset=new_onset,
+        max_coda=new_coda,
+        allow_initial_geminates=new_ig,
+        allow_medial_glide=new_mg,
+    )
 
 
 def _compile_rule(
@@ -1447,6 +1462,7 @@ class _CascadeEngine:
             self.subtree_trigger_sets[nid] = frozenset(sub_u) if sub_u is not None else None
 
         self._branch_cache: dict[tuple[object, ...], WordForm] = {}
+        self._decoded_tone_inv_cache: dict[tuple[str, int, int], PhonemeInventory | None] = {}
         self._path_cache: dict[tuple[str, str], tuple[str, ...]] = {}
         self._path_mutators_cache: dict[tuple[str, str], frozenset[str] | None] = {}
         self._sankoff_cache: dict[
@@ -1655,7 +1671,12 @@ class _CascadeEngine:
                         curr, grammar=eff_grammar, stress_system=eff_prosody_cfg.stress_system
                     )
                     syls_dirty = False
-                post_inv = _decode_event_tone_inventory(active_inv, step.details, child_inv)
+                inv_ckey = (branch_id, idx, id(active_inv))
+                if inv_ckey in self._decoded_tone_inv_cache:
+                    post_inv = self._decoded_tone_inv_cache[inv_ckey]
+                else:
+                    post_inv = _decode_event_tone_inventory(active_inv, step.details, child_inv)
+                    self._decoded_tone_inv_cache[inv_ckey] = post_inv
                 curr = _apply_tone_drift_to_form(
                     curr,
                     step,
@@ -1677,7 +1698,12 @@ class _CascadeEngine:
                         curr, grammar=eff_grammar, stress_system=eff_prosody_cfg.stress_system
                     )
                     syls_dirty = False
-                post_inv = _decode_event_tone_inventory(active_inv, step.event_details, child_inv)
+                inv_ckey = (branch_id, idx, id(active_inv))
+                if inv_ckey in self._decoded_tone_inv_cache:
+                    post_inv = self._decoded_tone_inv_cache[inv_ckey]
+                else:
+                    post_inv = _decode_event_tone_inventory(active_inv, step.event_details, child_inv)
+                    self._decoded_tone_inv_cache[inv_ckey] = post_inv
                 eff_tmap = (
                     dict(post_inv.tone_realization_map)
                     if (post_inv is not None and post_inv.tone_realization_map)
@@ -1712,7 +1738,12 @@ class _CascadeEngine:
                         curr, grammar=eff_grammar, stress_system=eff_prosody_cfg.stress_system
                     )
                     syls_dirty = False
-                post_inv = _decode_event_tone_inventory(active_inv, step.event_details, child_inv)
+                inv_ckey = (branch_id, idx, id(active_inv))
+                if inv_ckey in self._decoded_tone_inv_cache:
+                    post_inv = self._decoded_tone_inv_cache[inv_ckey]
+                else:
+                    post_inv = _decode_event_tone_inventory(active_inv, step.event_details, child_inv)
+                    self._decoded_tone_inv_cache[inv_ckey] = post_inv
                 eff_tmap = (
                     dict(post_inv.tone_realization_map)
                     if (post_inv is not None and post_inv.tone_realization_map)
@@ -1735,6 +1766,8 @@ class _CascadeEngine:
                     sandhi_regime=(post_inv.sandhi_regime if post_inv is not None else None),
                     inventory=post_inv,
                     branch_id=branch_id,
+                    emit_edges=False,
+                    _already_syllabified=bool(curr.syllables),
                 )
                 syls_dirty = False
                 if post_inv is not None:

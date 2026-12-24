@@ -302,7 +302,13 @@ def _get_cached_phonotactic_sampler(
     grammar: SyllabificationGrammar | None,
 ) -> PhonotacticSampler:
     g_key = (
-        (grammar.max_onset, grammar.max_coda, grammar.allow_medial_glide, grammar.allow_medial_liquid)
+        (
+            grammar.max_onset,
+            grammar.max_coda,
+            grammar.allow_medial_glide,
+            grammar.allow_medial_liquid,
+            grammar.allow_initial_geminates,
+        )
         if grammar is not None
         else None
     )
@@ -436,7 +442,22 @@ def generate_phonotactic_segments(
             pos = "medial"
 
         if kind == "C":
-            sym = clean_c[int(rng.choice(len(clean_c), p=c_weights[pos]))]
+            if (
+                idx == 0
+                and (grammar is None or not grammar.allow_initial_geminates)
+                and any(get_feature_vector(c)["long"] != "+" for c in clean_c)
+            ):
+                w_init = c_weights[pos].copy()
+                for ci, c_sym in enumerate(clean_c):
+                    if get_feature_vector(c_sym)["long"] == "+":
+                        w_init[ci] = 0.0
+                if float(w_init.sum()) > 0.0:
+                    w_init /= float(w_init.sum())
+                    sym = clean_c[int(rng.choice(len(clean_c), p=w_init))]
+                else:
+                    sym = clean_c[int(rng.choice(len(clean_c), p=c_weights[pos]))]
+            else:
+                sym = clean_c[int(rng.choice(len(clean_c), p=c_weights[pos]))]
             # Avoid identical adjacent consonant geminate sequences in root stems.
             if out and out[-1] == sym and len(clean_c) > 1:
                 for _ in range(4):
@@ -516,7 +537,10 @@ def _is_privative_tone_system(
     tone_realization_map: Mapping[str, str],
     tone_domain: ToneDomain | None = None,
 ) -> bool:
-    """Return True if the active tone system is privative/culminative (H vs Ø, no declared L)."""
+    """Return True if the active tone system is privative/culminative (H vs Ø, <=1 overt contour)."""
+    overt_count = sum(1 for v in tone_realization_map.values() if str(v).strip())
+    if overt_count > 1:
+        return False
     if tone_domain in (ToneDomain.SYLLABLE_PRIVATIVE, ToneDomain.WORD_CULMINATIVE):
         return True
     if len(smooth_cats) == 1 and smooth_cats[0] == "H":
@@ -961,7 +985,9 @@ def build_stem_word_form(
             for m_pos, syl_i in enumerate(eligible_indices):
                 _emit_tone(m_pos, syl_infos[syl_i][0], tgts, chao, cat)
 
-    elif eff_domain is ToneDomain.SYLLABLE_PRIVATIVE:
+    elif eff_domain is ToneDomain.SYLLABLE_PRIVATIVE and _is_privative_tone_system(
+        smooth_cats, eff_tone_map, eff_domain
+    ):
         h_cat = _pick_high_tone_category(smooth_cats, eff_tone_map)
         h_chao = eff_tone_map[h_cat]
         h_tgts = _resolve_targets_for_cat(h_cat, eff_tone_map, tone_targets_map)

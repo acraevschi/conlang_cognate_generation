@@ -721,11 +721,14 @@ def _is_privative_tone_system_par(
     tone_realization_map: Mapping[str, str] | None,
     tone_domain: ToneDomain | None = None,
 ) -> bool:
-    """Return True when the active tone system is privative/culminative (unaccented = zero ToneAuto)."""
+    """Return True when the active tone system is privative/culminative (<=1 overt contour, unaccented = zero ToneAuto)."""
+    if not tone_realization_map:
+        return tone_domain in (ToneDomain.SYLLABLE_PRIVATIVE, ToneDomain.WORD_CULMINATIVE)
+    overt_count = sum(1 for v in tone_realization_map.values() if str(v).strip())
+    if overt_count > 1:
+        return False
     if tone_domain in (ToneDomain.SYLLABLE_PRIVATIVE, ToneDomain.WORD_CULMINATIVE):
         return True
-    if not tone_realization_map:
-        return False
     return len(tone_realization_map) == 1 and "H" in tone_realization_map
 
 
@@ -2479,7 +2482,9 @@ def repair_form_phonotactic_violations(
         if seam_split is not None:
             ins_pos, anchor, attach_left = seam_split
         else:
-            if kind == "onset_cluster":
+            if kind == "initial_geminate":
+                ins_pos = v_idxs[0]
+            elif kind == "onset_cluster":
                 ins_pos = (v_idxs[0] + 1) if len(v_idxs) >= 2 else v_idxs[0]
             elif kind == "coda_cluster":
                 ins_pos = (

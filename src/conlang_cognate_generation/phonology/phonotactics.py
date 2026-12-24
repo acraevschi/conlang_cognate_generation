@@ -1686,13 +1686,27 @@ class PhonotacticSampler:
 
         return score
 
-    def _ffbs_draw(self, skel: str, rng: np.random.Generator) -> tuple[list[int], list[int]]:
+    def _ffbs_draw(
+        self,
+        skel: str,
+        rng: np.random.Generator,
+        *,
+        allow_initial_geminates: bool = True,
+    ) -> tuple[list[int], list[int]]:
         """Draw ``(local_ids, global_ids)`` from exact 1D chain distribution via FFBS."""
         L = len(skel)
         first_v = skel.find("V")
         last_v = skel.rfind("V")
 
         unaries = [self._unary_for_pos(skel, t, first_v, last_v) for t in range(L)]
+        if not allow_initial_geminates and L > 0 and skel[0] == "C":
+            u0 = unaries[0].copy()
+            for ci, c_sym in enumerate(self.consonants):
+                if (BIPA_INVENTORY.get(c_sym) or get_feature_vector(c_sym))["long"] == "+":
+                    u0[ci] = 0.0
+            s0 = float(u0.sum())
+            if s0 > 0.0:
+                unaries[0] = u0 / s0
         edges = [self._psi_mat[self._edge_context(skel, t, first_v, last_v)] for t in range(L - 1)]
 
         # Backward pass
@@ -1815,11 +1829,20 @@ class PhonotacticSampler:
         best_valid_score = -1e18
 
         for _ in range(max_attempts):
-            local_ids, global_ids = self._ffbs_draw(skel, rng)
+            local_ids, global_ids = self._ffbs_draw(
+                skel, rng, allow_initial_geminates=gram.allow_initial_geminates
+            )
             segs = tuple(
                 self.consonants[lid] if ch == "C" else self.vowels[lid]
                 for ch, lid in zip(skel, local_ids, strict=True)
             )
+            if (
+                not gram.allow_initial_geminates
+                and segs
+                and (BIPA_INVENTORY.get(segs[0]) or get_feature_vector(segs[0]))["syllabic"] == "-"
+                and (BIPA_INVENTORY.get(segs[0]) or get_feature_vector(segs[0]))["long"] == "+"
+            ):
+                continue
             if check_gram and self._has_grammar_or_hard_violation(segs, gram):
                 continue
 
@@ -1837,11 +1860,31 @@ class PhonotacticSampler:
 
         # Guaranteed-licit fallback on CV / CVCV (no consonant clusters -> 0 grammar violations).
         fallback_skel = "CV" if len(skel) <= 2 else "CVCV"
-        local_ids, _ = self._ffbs_draw(fallback_skel, rng)
-        return tuple(
+        local_ids, _ = self._ffbs_draw(
+            fallback_skel, rng, allow_initial_geminates=gram.allow_initial_geminates
+        )
+        fb_segs = [
             self.consonants[lid] if ch == "C" else self.vowels[lid]
             for ch, lid in zip(fallback_skel, local_ids, strict=True)
-        )
+        ]
+        if not gram.allow_initial_geminates and fb_segs:
+            fv0 = BIPA_INVENTORY.get(fb_segs[0]) or get_feature_vector(fb_segs[0])
+            if fv0["syllabic"] == "-" and fv0["long"] == "+":
+                degem = canonicalize_bipa_token(fb_segs[0].replace("ː", ""))
+                if (
+                    degem in self.consonants
+                    and (BIPA_INVENTORY.get(degem) or get_feature_vector(degem))["long"] != "+"
+                ):
+                    fb_segs[0] = degem
+                else:
+                    non_gem = [
+                        c
+                        for c in self.consonants
+                        if (BIPA_INVENTORY.get(c) or get_feature_vector(c))["long"] != "+"
+                    ]
+                    if non_gem:
+                        fb_segs[0] = non_gem[int(rng.integers(0, len(non_gem)))]
+        return tuple(fb_segs)
 
 
 # ---------------------------------------------------------------------------

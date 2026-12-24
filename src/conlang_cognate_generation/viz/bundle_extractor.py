@@ -1780,11 +1780,16 @@ def extract_family_view_payload(
                 mc = int(raw_sg.get("max_coda", 2))
             except (TypeError, ValueError):
                 continue
-            node_syllable_grammars[str(k)] = {
+            sg_out: dict[str, Any] = {
                 "max_onset": mo,
                 "max_coda": mc,
                 "label": _format_syllable_template_label(mo, mc),
             }
+            if "allow_initial_geminates" in raw_sg:
+                sg_out["allow_initial_geminates"] = bool(raw_sg["allow_initial_geminates"])
+            if "allow_medial_glide" in raw_sg:
+                sg_out["allow_medial_glide"] = bool(raw_sg["allow_medial_glide"])
+            node_syllable_grammars[str(k)] = sg_out
     node_marginal_inventories: dict[str, list[str]] = {}
     for k, raw_m in (proto_lexicons.get("node_marginal_inventories") or {}).items():
         m_list = _parse_marginal_segments(raw_m)

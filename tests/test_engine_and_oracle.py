@@ -378,7 +378,11 @@ def test_crn_invariance_toggling_noise_and_borrowing() -> None:
     assert b_sterile.geography.to_geography_truth() == b_noisy.geography.to_geography_truth()
     assert b_sterile.node_forms_by_node["N00"] == b_noisy.node_forms_by_node["N00"]
     assert b_sterile.executable_rules_by_branch == b_noisy.executable_rules_by_branch
-    assert b_sterile.branch_rules == b_noisy.branch_rules
+    # Iter-6 A1.2: branch_rules.affected_form_count reflects realized Track-C application (which
+    # varies under diffusion skips); all rule identities, ordering, timings, and DSLs stay 100% CRN-invariant.
+    assert [r.model_copy(update={"affected_form_count": 0}) for r in b_sterile.branch_rules.rules] == [
+        r.model_copy(update={"affected_form_count": 0}) for r in b_noisy.branch_rules.rules
+    ]
     assert [e.event_id for e in b_sterile.events.events if e.event_kind in vert_kinds] == [
         e.event_id for e in b_noisy.events.events if e.event_kind in vert_kinds
     ]
@@ -408,7 +412,9 @@ def test_crn_invariance_toggling_noise_and_borrowing() -> None:
     assert b_borrow.geography.to_geography_truth() == b_no_borrow.geography.to_geography_truth()
     assert b_borrow.node_forms_by_node["N00"] == b_no_borrow.node_forms_by_node["N00"]
     assert b_borrow.executable_rules_by_branch == b_no_borrow.executable_rules_by_branch
-    assert b_borrow.branch_rules == b_no_borrow.branch_rules
+    assert [r.model_copy(update={"affected_form_count": 0}) for r in b_borrow.branch_rules.rules] == [
+        r.model_copy(update={"affected_form_count": 0}) for r in b_no_borrow.branch_rules.rules
+    ]
     assert [e.event_id for e in b_borrow.events.events if e.event_kind in vert_kinds] == [
         e.event_id for e in b_no_borrow.events.events if e.event_kind in vert_kinds
     ]
@@ -2261,15 +2267,16 @@ def test_v03_prosody_shift_grammar_drift_and_oracle_counterfactual_parity() -> N
     all_nids = {n.node_id for n in bundle.phylogeny.nodes}
     assert set(bundle.proto_lexicons.node_stress_systems) == all_nids
     assert set(bundle.proto_lexicons.node_syllable_grammars) == all_nids
-    assert bundle.proto_lexicons.node_syllable_grammars[bundle.phylogeny.root_id] == {
-        "max_onset": 1,
-        "max_coda": 2,
-    }
+    root_gdict = bundle.proto_lexicons.node_syllable_grammars[bundle.phylogeny.root_id]
+    assert root_gdict["max_onset"] == 1
+    assert root_gdict["max_coda"] == 2
+    assert root_gdict["allow_initial_geminates"] is False
     ps_events = [e for e in bundle.events.events if e.event_kind == "prosody_shift"]
     assert len(ps_events) >= 1, "Expected standalone prosody_shift events"
     assert any(e.details.get("reason") == "standalone_stress_shift" for e in ps_events)
     for nid, gdict in bundle.proto_lexicons.node_syllable_grammars.items():
-        assert set(gdict) == {"max_onset", "max_coda"}
+        assert {"max_onset", "max_coda", "allow_initial_geminates"} <= set(gdict)
+        assert set(gdict) <= {"max_onset", "max_coda", "allow_initial_geminates", "allow_medial_glide"}
         assert gdict["max_onset"] >= 1 and gdict["max_coda"] >= 0
 
     engine_e2e = _CascadeEngine(
@@ -3108,7 +3115,11 @@ def test_v04_diachronic_paradigm_evolution_end_to_end_borrowing_isolating_and_cr
 
     assert b_sterile.phylogeny == b_noisy.phylogeny
     assert b_sterile.executable_rules_by_branch == b_noisy.executable_rules_by_branch
-    assert b_sterile.branch_rules == b_noisy.branch_rules
+    # Iter-6 A1.2: branch_rules.affected_form_count reflects realized Track-C application (which
+    # varies under diffusion skips); all rule identities, ordering, timings, and DSLs stay 100% CRN-invariant.
+    assert [r.model_copy(update={"affected_form_count": 0}) for r in b_sterile.branch_rules.rules] == [
+        r.model_copy(update={"affected_form_count": 0}) for r in b_noisy.branch_rules.rules
+    ]
     assert sum(1 for f in b_sterile.leaf_forms if f.has_noise) == 0
     assert sum(1 for f in b_noisy.leaf_forms if f.has_noise) > 0
 

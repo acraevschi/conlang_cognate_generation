@@ -41,6 +41,7 @@ from conlang_cognate_generation.lexicon.replacement import _extract_stem_only_fo
 from conlang_cognate_generation.morphology.paradigms import (
     ParadigmTemplateSet,
     inflect_stem,
+    resolve_seam_hiatus,
 )
 from conlang_cognate_generation.phonology.features import (
     canonicalize_bipa_token,
@@ -441,6 +442,185 @@ def _pick_epenthetic_vowel(recipient_vowels: Sequence[str]) -> str:
     return clean_v[0] if clean_v else "a"
 
 
+def _repair_collapsed_loan_seam_hiatus(
+    slots: Sequence[SegSlot],
+    boundaries: Sequence[BoundarySlot],
+    collapsed_seam_indices: Collection[int],
+    *,
+    recipient_vowels: Sequence[str],
+    recipient_consonants: Sequence[str] | None = None,
+    donor_tone_by_slot: Mapping[str, ToneAuto | None] | None = None,
+) -> tuple[tuple[SegSlot, ...], tuple[BoundarySlot, ...], dict[str, ToneAuto | None], tuple[str, ...]]:
+    """Repair ``V_i + V_i`` and ``VVV+`` hiatus exposed by collapsing multi-morph donor stems."""
+    valid_seams = sorted(
+        {int(i) for i in collapsed_seam_indices if 0 <= int(i) < len(slots) - 1}
+    )
+    tone_map_out: dict[str, ToneAuto | None] = (
+        dict(donor_tone_by_slot) if donor_tone_by_slot is not None else {}
+    )
+    if not valid_seams or len(slots) < 2:
+        return tuple(slots), tuple(boundaries), tone_map_out, ()
+
+    orig_morph_id = slots[0].morph_id
+    orig_etymon = slots[0].origin_etymon_id or "ETY_LOAN"
+    # Partition slots at collapsed seams into temporary distinct morph_ids so resolve_seam_hiatus
+    # handles identical V_i+V_i contraction, VVV+ reduction, and double-laryngeal repair identically
+    # to native compound fusion.
+    seam_set = set(valid_seams)
+    tmp_slots: list[SegSlot] = []
+    tmp_morphs: list[Morph] = []
+    part_idx = 0
+    cur_mid = f"_CLM_{part_idx}"
+    tmp_morphs.append(Morph(morph_id=cur_mid, etymon_id=orig_etymon, role=MorphRole.ROOT, is_borrowed=True))
+    for idx, sl in enumerate(slots):
+        tmp_slots.append(sl.model_copy(update={"morph_id": cur_mid}))
+        if idx in seam_set and idx + 1 < len(slots):
+            part_idx += 1
+            cur_mid = f"_CLM_{part_idx}"
+            tmp_morphs.append(
+                Morph(morph_id=cur_mid, etymon_id=orig_etymon, role=MorphRole.ROOT, is_borrowed=True)
+            )
+
+    tmp_tones: list[ToneAuto] = []
+    for t_i, sl in enumerate(tmp_slots):
+        dt = tone_map_out.get(sl.slot_id)
+        if dt is not None:
+            tmp_tones.append(
+                dt.model_copy(
+                    update={
+                        "tone_id": f"T_CL_{t_i}",
+                        "docked_nucleus_slot_id": sl.slot_id,
+                    }
+                )
+            )
+
+    res_slots, res_bounds, _, res_tones, _, notes = resolve_seam_hiatus(
+        tmp_slots,
+        boundaries,
+        tmp_morphs,
+        tmp_tones,
+        None,
+        available_vowels=recipient_vowels,
+        available_consonants=recipient_consonants,
+        seam_indices=seam_set,
+    )
+
+    # Monomorphemic fallback for collapsed loans: if any VVV+ or identical V_i V_i run
+    # still survives after resolve_seam_hiatus (e.g. two 1-vowel donor morphs with no glide/glottal
+    # buffer in recipient_consonants), contract or elide cleanly since the collapsed stem is
+    # a single monomorphemic root (always keeping >= 1 vowel).
+    cur_s = list(res_slots)
+    cur_b = list(res_bounds)
+    cur_t = list(res_tones)
+    all_notes = list(notes)
+    avail_v_set = {
+        canonicalize_bipa_token(v)
+        for v in recipient_vowels
+        if get_feature_vector(canonicalize_bipa_token(v))["syllabic"] == "+"
+    }
+
+    def _drop_vowel_mono(drop_i: int, keep_i: int) -> None:
+        nonlocal cur_s, cur_b, cur_t
+        dropped_sid = cur_s[drop_i].slot_id
+        kept_sid = cur_s[keep_i].slot_id
+        cur_s.pop(drop_i)
+        docked = {
+            t.docked_nucleus_slot_id
+            for t in cur_t
+            if t.docked_nucleus_slot_id is not None and t.docked_nucleus_slot_id != dropped_sid
+        }
+        nxt_t: list[ToneAuto] = []
+        for t in cur_t:
+            if t.docked_nucleus_slot_id == dropped_sid:
+                if kept_sid not in docked:
+                    nxt_t.append(t.model_copy(update={"docked_nucleus_slot_id": kept_sid}))
+                    docked.add(kept_sid)
+            else:
+                nxt_t.append(t)
+        cur_t = nxt_t
+        rebuilt_b: list[BoundarySlot] = []
+        for b in cur_b:
+            na = b.after_slot_index if b.after_slot_index < drop_i - 1 else (
+                drop_i - 1 if b.after_slot_index in (drop_i - 1, drop_i) else b.after_slot_index - 1
+            )
+            if 0 <= na < len(cur_s) - 1:
+                rebuilt_b.append(b.model_copy(update={"after_slot_index": na}))
+        cur_b = rebuilt_b
+
+    for _ in range(4):
+        is_v = [get_feature_vector(s.symbol)["syllabic"] == "+" for s in cur_s]
+        if sum(is_v) < 2:
+            break
+        # Check identical adjacent vowels across surviving collapsed seam boundaries.
+        did_step = False
+        for i in range(len(cur_s) - 1):
+            if (
+                is_v[i]
+                and is_v[i + 1]
+                and cur_s[i].symbol == cur_s[i + 1].symbol
+                and cur_s[i].morph_id != cur_s[i + 1].morph_id
+            ):
+                v_sym = cur_s[i].symbol
+                long_c = canonicalize_bipa_token(f"{v_sym}ː")
+                if (
+                    get_feature_vector(v_sym)["long"] == "-"
+                    and long_c != v_sym
+                    and long_c in avail_v_set
+                ):
+                    cur_s[i] = cur_s[i].model_copy(update={"symbol": long_c})
+                    _drop_vowel_mono(i + 1, i)
+                    all_notes.append(f"loan_hiatus_contract:{v_sym}+{v_sym}->{long_c}")
+                else:
+                    _drop_vowel_mono(i + 1, i)
+                    all_notes.append(f"loan_hiatus_elide_identical:{v_sym}")
+                did_step = True
+                break
+        if did_step:
+            continue
+        # Check any VVV+ run crossing a collapsed seam.
+        idx = 0
+        while idx < len(cur_s):
+            if not is_v[idx]:
+                idx += 1
+                continue
+            end = idx + 1
+            while end < len(cur_s) and is_v[end]:
+                end += 1
+            if end - idx >= 3 and any(
+                cur_s[k].morph_id != cur_s[k + 1].morph_id for k in range(idx, end - 1)
+            ):
+                seam_k = next(
+                    k for k in range(idx, end - 1) if cur_s[k].morph_id != cur_s[k + 1].morph_id
+                )
+                drop_k = seam_k + 1
+                dropped_sym = cur_s[drop_k].symbol
+                _drop_vowel_mono(drop_k, seam_k)
+                all_notes.append(f"loan_hiatus_elide_vvv:{dropped_sym}")
+                did_step = True
+                break
+            idx = end
+        if not did_step:
+            break
+
+    final_slots = tuple(s.model_copy(update={"morph_id": orig_morph_id}) for s in cur_s)
+    final_bounds = tuple(
+        b.model_copy(
+            update={
+                "left_morph_id": final_slots[b.after_slot_index].morph_id,
+                "right_morph_id": final_slots[b.after_slot_index + 1].morph_id,
+            }
+        )
+        for b in cur_b
+        if 0 <= b.after_slot_index < len(final_slots) - 1
+    )
+    remapped_tones: dict[str, ToneAuto | None] = {}
+    t_by_sid = {t.docked_nucleus_slot_id: t for t in cur_t if t.docked_nucleus_slot_id is not None}
+    for sl in final_slots:
+        if get_feature_vector(sl.symbol)["syllabic"] == "+":
+            remapped_tones[sl.slot_id] = t_by_sid.get(sl.slot_id)
+    return final_slots, final_bounds, remapped_tones, tuple(all_notes)
+
+
 def repair_borrowed_stem_phonotactics(
     slots: Sequence[SegSlot],
     boundaries: Sequence[BoundarySlot],
@@ -451,8 +631,10 @@ def repair_borrowed_stem_phonotactics(
     repair_mode: Literal["auto", "epenthesis", "deletion", "off"] = "auto",
     repair_preference: Literal["epenthesis", "deletion"] = "epenthesis",
     max_passes: int = 3,
+    collapsed_seam_indices: Collection[int] | None = None,
+    recipient_consonants: Sequence[str] | None = None,
 ) -> tuple[tuple[SegSlot, ...], tuple[BoundarySlot, ...], int, str]:
-    """Repair illicit borrowed consonant clusters/codas against ``recipient_grammar``.
+    """Repair illicit borrowed consonant clusters/codas and collapsed-seam hiatus against ``recipient_grammar``.
 
     Loops up to ``max_passes`` (default ``3``) using ``find_phonotactic_violations``:
     - Under ``"epenthesis"``, inserts a minimal recipient vowel (``ə > i > u > e > a``)
@@ -461,19 +643,48 @@ def repair_borrowed_stem_phonotactics(
     - Under ``"deletion"``, deletes an offending peripheral consonant slot while keeping
       ``>= 1`` slot in its owning ``morph_id`` and ``>= 1`` vowel in the stem (falling back
       to 1 epenthetic vowel if deletion would empty a morph).
+    - When ``collapsed_seam_indices`` is provided, resolves identical ``V_i + V_i`` and
+      ``VVV+`` hiatus exposed by collapsing multi-morph donor stems.
     """
-    if repair_mode == "off" or recipient_grammar is None or not slots:
+    if repair_mode == "off" or not slots:
         return tuple(slots), tuple(boundaries), 0, "none"
+
+    cur_slots = list(slots)
+    cur_bounds = list(sorted(boundaries, key=lambda b: b.after_slot_index))
+    hiatus_count = 0
+    if collapsed_seam_indices:
+        h_slots, h_bounds, _, h_notes = _repair_collapsed_loan_seam_hiatus(
+            cur_slots,
+            cur_bounds,
+            collapsed_seam_indices,
+            recipient_vowels=recipient_vowels,
+            recipient_consonants=recipient_consonants,
+        )
+        cur_slots = list(h_slots)
+        cur_bounds = list(h_bounds)
+        hiatus_count = len(h_notes)
+
+    if recipient_grammar is None:
+        return (
+            tuple(cur_slots),
+            tuple(cur_bounds),
+            hiatus_count,
+            "seam_hiatus" if hiatus_count > 0 else "none",
+        )
 
     eff_mode: Literal["epenthesis", "deletion"] = (
         repair_preference if repair_mode == "auto" else repair_mode
     )
     ep_vowel = _pick_epenthetic_vowel(recipient_vowels)
-    cur_slots = list(slots)
-    cur_bounds = list(sorted(boundaries, key=lambda b: b.after_slot_index))
+    recip_c_set = (
+        {canonicalize_bipa_token(c) for c in recipient_consonants}
+        if recipient_consonants
+        else set()
+    )
     ep_count = 0
     ep_id_seq = 0
     del_count = 0
+    degem_count = 0
     existing_slot_ids = {s.slot_id for s in cur_slots}
 
     def _insert_epenthetic(insert_idx: int) -> None:
@@ -526,6 +737,17 @@ def repair_borrowed_stem_phonotactics(
         )
         if remaining_vowels < 1:
             return False
+        # Do not delete a consonant if doing so creates a VVV+ hiatus run.
+        trial_v_run = 0
+        for i_chk, s_chk in enumerate(cur_slots):
+            if i_chk == drop_idx:
+                continue
+            if get_feature_vector(s_chk.symbol)["syllabic"] == "+":
+                trial_v_run += 1
+                if trial_v_run >= 3:
+                    return False
+            else:
+                trial_v_run = 0
 
         cur_slots.pop(drop_idx)
         rebuilt: list[BoundarySlot] = []
@@ -559,6 +781,8 @@ def repair_borrowed_stem_phonotactics(
         return True
 
     def _epenthesis_index(kind: str, v_indices: tuple[int, ...]) -> int:
+        if kind == "initial_geminate":
+            return v_indices[0]
         if kind == "onset_cluster":
             return (v_indices[0] + 1) if len(v_indices) >= 2 else v_indices[0]
         if kind == "medial_cluster":
@@ -587,6 +811,21 @@ def repair_borrowed_stem_phonotactics(
         if not v_indices:
             break
 
+        if kind == "initial_geminate":
+            g_idx = v_indices[0]
+            degem = canonicalize_bipa_token(cur_slots[g_idx].symbol.replace("ː", ""))
+            if (
+                degem != cur_slots[g_idx].symbol
+                and (not recip_c_set or degem in recip_c_set)
+                and get_feature_vector(degem)["syllabic"] == "-"
+                and get_feature_vector(degem)["long"] != "+"
+            ):
+                cur_slots[g_idx] = cur_slots[g_idx].model_copy(update={"symbol": degem})
+                degem_count += 1
+            else:
+                _insert_epenthetic(g_idx)
+            continue
+
         if eff_mode == "deletion":
             if kind == "onset_cluster":
                 cand_order = [v_indices[0]] + [i for i in reversed(v_indices[1:])]
@@ -604,15 +843,22 @@ def repair_borrowed_stem_phonotactics(
         else:
             _insert_epenthetic(_epenthesis_index(kind, v_indices))
 
-    total_repairs = ep_count + del_count
+    total_repairs = ep_count + del_count + degem_count + hiatus_count
     if total_repairs == 0:
         strategy = "none"
-    elif ep_count > 0 and del_count == 0:
-        strategy = "epenthesis"
-    elif del_count > 0 and ep_count == 0:
-        strategy = "deletion"
     else:
-        strategy = "mixed"
+        parts: list[str] = []
+        if ep_count > 0 and del_count == 0:
+            parts.append("epenthesis")
+        elif del_count > 0 and ep_count == 0:
+            parts.append("deletion")
+        elif ep_count > 0 and del_count > 0:
+            parts.append("mixed")
+        if degem_count > 0:
+            parts.append("degemination")
+        if hiatus_count > 0:
+            parts.append("seam_hiatus")
+        strategy = "+".join(parts) if parts else "none"
     return tuple(cur_slots), tuple(cur_bounds), total_repairs, strategy
 
 
@@ -1517,7 +1763,15 @@ def execute_borrowing_event(
     new_boundaries: list[BoundarySlot] = []
     donor_tone_by_new_slot: dict[str, ToneAuto | None] = {}
 
+    collapsed_seam_indices: set[int] = set()
     if collapse_donor_morphs:
+        donor_b_pos = {b.after_slot_index for b in donor_stem.boundaries}
+        for idx in range(len(donor_stem.slots) - 1):
+            if (
+                idx in donor_b_pos
+                or donor_stem.slots[idx].morph_id != donor_stem.slots[idx + 1].morph_id
+            ):
+                collapsed_seam_indices.add(idx)
         root_mid = f"M_{safe_fid}_loanroot"
         new_morphs.append(
             Morph(
@@ -1603,6 +1857,20 @@ def execute_borrowing_event(
                     )
                 )
 
+    collapsed_hiatus_repairs = 0
+    if collapse_donor_morphs and collapsed_seam_indices and borrowing_config.phonotactic_repair_mode != "off":
+        h_slots, h_bounds, donor_tone_by_new_slot, h_notes = _repair_collapsed_loan_seam_hiatus(
+            new_slots,
+            new_boundaries,
+            collapsed_seam_indices,
+            recipient_vowels=recipient_vowels,
+            recipient_consonants=recipient_consonants,
+            donor_tone_by_slot=donor_tone_by_new_slot,
+        )
+        new_slots = list(h_slots)
+        new_boundaries = list(h_bounds)
+        collapsed_hiatus_repairs = len(h_notes)
+
     repaired_slots, repaired_boundaries, repairs_count, repair_strategy = (
         repair_borrowed_stem_phonotactics(
             new_slots,
@@ -1612,8 +1880,16 @@ def execute_borrowing_event(
             form_id_fragment=safe_fid,
             repair_mode=borrowing_config.phonotactic_repair_mode,
             repair_preference=repair_preference,
+            recipient_consonants=recipient_consonants,
         )
     )
+    if collapsed_hiatus_repairs > 0:
+        repairs_count += collapsed_hiatus_repairs
+        repair_strategy = (
+            "seam_hiatus"
+            if repair_strategy == "none"
+            else f"{repair_strategy}+seam_hiatus"
+        )
     # Iter-5 RCC.3: Enforce Sinosphere (or explicit) licensed coda repair BEFORE tone nativization
     # so repaired codas (e.g. -l/-r -> -n, fricatives -> stops) receive exact checked/smooth tones.
     eff_allowed_codas: frozenset[str] | None = (

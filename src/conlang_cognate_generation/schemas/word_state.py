@@ -319,6 +319,11 @@ class WordForm(SynthPhyloModel):
         tones_after_slot: dict[int, list[tuple[str, str]]] = {}
         emitted_tone_ids: set[str] = set()
         syl_by_slot: dict[str, DerivedSyllable] = {}
+        toned_morph_ids: set[str] = set()
+        if len(self.morphs) > 1 and len(self.tones) > 1:
+            for t_chk in self.tones:
+                if t_chk.docked_nucleus_slot_id is not None and t_chk.surface_chao is not None:
+                    toned_morph_ids.add(slot_morph[t_chk.docked_nucleus_slot_id])
         for syl in self.syllables:
             for sid in syl.all_slot_ids():
                 syl_by_slot[sid] = syl
@@ -343,10 +348,34 @@ class WordForm(SynthPhyloModel):
                     )
                 ]
                 if bounded_indices:
-                    return max(bounded_indices)
-                if same_morph_indices:
-                    return max(same_morph_indices)
-                return nuc_pos
+                    emit_idx = max(bounded_indices)
+                elif same_morph_indices:
+                    emit_idx = max(same_morph_indices)
+                else:
+                    emit_idx = nuc_pos
+                # Iter-6 A3.2: Across a fused morphosyllabic tone boundary (no explicit boundary
+                # token and the adjacent following morph also carries a docked syllable tone, e.g.
+                # `f j o n ³¹ j u ³⁵`), keep morph 1's tone after morph 1's trailing coda consonant
+                # rather than splitting morph 1's contiguous span (`f j o ³¹ n | j u ³⁵`).
+                if len(toned_morph_ids) > 1:
+                    n_slots = len(self.slots)
+                    run_end = emit_idx
+                    while (
+                        run_end + 1 < n_slots
+                        and run_end not in boundary_after
+                        and self.slots[run_end + 1].morph_id == owner_morph
+                        and get_feature_vector(self.slots[run_end + 1].symbol)["syllabic"] != "+"
+                    ):
+                        run_end += 1
+                    if (
+                        run_end > emit_idx
+                        and run_end not in boundary_after
+                        and run_end + 1 < n_slots
+                        and self.slots[run_end + 1].morph_id != owner_morph
+                        and self.slots[run_end + 1].morph_id in toned_morph_ids
+                    ):
+                        emit_idx = run_end
+                return emit_idx
 
             # Fallback when `self.syllables` is empty (e.g. directly after redocking):
             # emit post-coda after tautomorphic coda consonants within the same morph/domain.

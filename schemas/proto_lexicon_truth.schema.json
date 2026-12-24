@@ -432,7 +432,14 @@
     "node_syllable_grammars": {
       "additionalProperties": {
         "additionalProperties": {
-          "type": "integer"
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "integer"
+            }
+          ]
         },
         "propertyNames": {
           "minLength": 1

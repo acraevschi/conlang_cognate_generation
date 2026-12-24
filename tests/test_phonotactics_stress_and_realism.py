@@ -1397,10 +1397,13 @@ def test_crn_invariance_oracle_parity_and_rule_extensions_e2e(tmp_path: Path) ->
         )
     )
 
-    # Branch rules identical across noise levels (CRN invariance), and node inventories are
-    # 100% invariant to fieldwork transcription slips (RC5: diffusion/sporadic relics accounted for,
-    # fieldwork slips never leak).
-    assert sim_s.branch_rules == sim_l.branch_rules == sim_f.branch_rules
+    # Branch rules (modulo realized Track-C affected_form_count under diffusion skips, Iter-6 A1.2)
+    # are identical across noise levels (CRN invariance), and node inventories are 100% invariant
+    # to fieldwork transcription slips (RC5: diffusion/sporadic relics accounted for, fieldwork slips never leak).
+    def _strip_aff(br_file):
+        return [r.model_copy(update={"affected_form_count": 0}) for r in br_file.rules]
+
+    assert _strip_aff(sim_s.branch_rules) == _strip_aff(sim_l.branch_rules) == _strip_aff(sim_f.branch_rules)
     assert {
         nid: inv.all_active_segments for nid, inv in sim_s.node_inventories.items()
     } == {

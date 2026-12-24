@@ -165,7 +165,9 @@ def _repair_seam_violations_preserving_morphs(
         if not v_idx:
             break
 
-        if kind == "onset_cluster":
+        if kind == "initial_geminate":
+            ins_pos = v_idx[0]
+        elif kind == "onset_cluster":
             ins_pos = (v_idx[0] + 1) if len(v_idx) >= 2 else v_idx[0]
         elif kind == "coda_cluster":
             ins_pos = (v_idx[-1] + 1) if grammar.max_coda == 0 else (v_idx[-1] if len(v_idx) >= 2 else v_idx[-1] + 1)

@@ -619,7 +619,9 @@ class ProtoLexiconTruthFile(SynthPhyloModel):
     node_tone_domains: dict[NonEmptyStr, ToneDomain] = Field(default_factory=dict)
     node_stress_systems: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
     leaf_stress_transcribed: dict[NonEmptyStr, bool] = Field(default_factory=dict)
-    node_syllable_grammars: dict[NonEmptyStr, dict[NonEmptyStr, int]] = Field(default_factory=dict)
+    node_syllable_grammars: dict[NonEmptyStr, dict[NonEmptyStr, bool | int]] = Field(
+        default_factory=dict
+    )
     node_marginal_inventories: dict[NonEmptyStr, tuple[NonEmptyStr, ...]] = Field(default_factory=dict)
     blind_leaf_id_map: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
     blind_cognateset_map: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)

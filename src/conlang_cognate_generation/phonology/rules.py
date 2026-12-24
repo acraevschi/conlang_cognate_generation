@@ -2539,7 +2539,12 @@ def _classify_transition_family(src: str, dst: str) -> RuleFamily:
         # Palatalization: gains palatal/postalveolar/high-front secondary articulation.
         # Guard dorsal fronting so non-palatal shifts like ŋ > n, w > v/b, and kʷ > p are
         # classified as assimilation / fortition rather than palatalization (#286 RCA.6).
-        if (
+        # Iter-6 B1.2: Never classify retroflexion (coronal='+', anterior='-', distributed='-';
+        # e.g. s > ʂ, l > ɭ, t > ʈ, n > ɳ) as PALATALIZATION!
+        dst_is_retroflex = (
+            fv_d["coronal"] == "+" and fv_d["anterior"] == "-" and fv_d["distributed"] == "-"
+        )
+        if not dst_is_retroflex and (
             (fv_s["back"] != "-" and fv_d["back"] == "-" and fv_d["high"] == "+")
             or (fv_s["anterior"] == "+" and fv_d["anterior"] == "-")
             or (
@@ -4054,10 +4059,19 @@ def _is_anti_assimilatory_before_front_vowel(
         "ts", "tsʰ", "dz", "ʃ", "ʒ", "ɕ", "ʑ", "s", "z", "j",
     ):
         return True
-    # 4. Ban backing (k>q, t>ʈ, s>ʂ, front/coronal -> back velar/uvular).
+    # 4. Ban backing (k>q, t>ʈ, s>ʂ, front/coronal -> back velar/uvular) and retroflexion
+    #    before a FOLLOWING front vowel (`_ [-back]`; preceding RUKI `s > ʂ / i _` is unaffected).
     if fv_s["back"] != "+" and fv_d["back"] == "+" and "ʲ" not in dst:
         return True
     if fv_s["dorsal"] == "+" and fv_s["high"] == "+" and fv_d["dorsal"] == "+" and fv_d["high"] == "-":
+        return True
+    src_is_retroflex = (
+        fv_s["coronal"] == "+" and fv_s["anterior"] == "-" and fv_s["distributed"] == "-"
+    )
+    dst_is_retroflex = (
+        fv_d["coronal"] == "+" and fv_d["anterior"] == "-" and fv_d["distributed"] == "-"
+    )
+    if not src_is_retroflex and dst_is_retroflex:
         return True
     # 5. Ban obstruent fortition ([+continuant] > [-continuant]) before front vowel.
     if (
@@ -4476,6 +4490,21 @@ def is_articulatory_step_plausible(
         and fv_d["round"] == "+"
         and is_unstressed
         and not is_round_or_labial_trigger
+    ):
+        return False
+
+    # 11b. Iter-6 B1.3: Ban [+back] vowel fronting to marked front rounded [-back, +round]
+    #      (y, ø, œ, ʏ) when conditioned SOLELY on @unstressed (e.g. ɔ > y / @unstressed),
+    #      keeping unconditioned u > y, @stressed u > y, and umlaut/harmony fronting 100% open.
+    if (
+        op_val is RuleOperation.SUBSTITUTE
+        and fv_s["syllabic"] == "+"
+        and fv_d["syllabic"] == "+"
+        and fv_s["back"] == "+"
+        and fv_d["back"] == "-"
+        and fv_d["round"] == "+"
+        and is_unstressed
+        and not (lp or rp or lps or rps)
     ):
         return False
 
@@ -5077,7 +5106,11 @@ def _rule_plausibility_and_context_multiplier(
     if right_back_or_low:
         is_pal_or_front = rule.rule_family is RuleFamily.PALATALIZATION or any(
             (
-                (_fast_fv(s)["syllabic"] == "-" and (
+                (_fast_fv(s)["syllabic"] == "-" and not (
+                    _fast_fv(d)["coronal"] == "+"
+                    and _fast_fv(d)["anterior"] == "-"
+                    and _fast_fv(d)["distributed"] == "-"
+                ) and (
                     (_fast_fv(s)["back"] != "-" and _fast_fv(d)["back"] == "-" and _fast_fv(d)["high"] == "+")
                     or (_fast_fv(s)["anterior"] == "+" and _fast_fv(d)["anterior"] == "-")
                     or (
@@ -5206,7 +5239,64 @@ def _rule_plausibility_and_context_multiplier(
     ):
         mult *= 0.08
 
+    # Iter-6 B1.2: Soft 0.02x penalty against pairing pure laryngeal neutralization
+    # (de-aspiration / de-glottalization with no place/manner/voice change, e.g. tʰ > t)
+    # with `_ [-back]` (outside intervocalic V_V).
+    adj_r_pl = rps[0] if rps else rp
+    if (
+        pairs
+        and not is_iv_r
+        and _pred_is_front_vowel(adj_r_pl)
+        and all(_is_pure_laryngeal_neutralization_pair(s, d) for s, d in pairs)
+    ):
+        mult *= 0.02
+
+    # Iter-6 B2(i): Soft 0.25x weight (NO hard ban!) on unconditioned simultaneous 3-axis
+    # corner-to-corner vowel-quality inversions (height AND front<->back AND rounding all flip
+    # with no conditioning context, e.g. unconditioned u > e, o > i).
+    is_uncond_r = not lp and not rp and not lps and not rps and pos == "any"
+    if is_uncond_r and pairs and any(
+        _fast_fv(s)["syllabic"] == "+"
+        and _fast_fv(d)["syllabic"] == "+"
+        and _vowel_height_tier(s) != _vowel_height_tier(d)
+        and _fast_fv(s)["back"] in ("+", "-")
+        and _fast_fv(d)["back"] in ("+", "-")
+        and _fast_fv(s)["back"] != _fast_fv(d)["back"]
+        and _fast_fv(s)["round"] != _fast_fv(d)["round"]
+        for s, d in pairs
+    ):
+        mult *= 0.25
+
     return mult
+
+
+def _is_pure_laryngeal_neutralization_pair(src: str, dst: str) -> bool:
+    """Return True iff ``src > dst`` is pure de-aspiration or de-glottalization with no place/manner/voice change."""
+    fv_s = _fast_fv(src)
+    fv_d = _fast_fv(dst)
+    if fv_s["syllabic"] != "-" or fv_d["syllabic"] != "-":
+        return False
+    is_deasp = fv_s["spread_glottis"] == "+" and fv_d["spread_glottis"] == "-"
+    is_deglot = fv_s["constricted_glottis"] == "+" and fv_d["constricted_glottis"] == "-"
+    if not (is_deasp or is_deglot):
+        return False
+    if _major_place_signature(src) != _major_place_signature(dst):
+        return False
+    for feat in (
+        "consonantal",
+        "sonorant",
+        "continuant",
+        "delayed_release",
+        "nasal",
+        "lateral",
+        "voice",
+        "anterior",
+        "distributed",
+        "round",
+    ):
+        if fv_s[feat] != fv_d[feat]:
+            return False
+    return True
 
 
 def _tighten_target_symbols(
@@ -5839,8 +5929,48 @@ def _evaluate_candidate_homeostasis_and_info(
         and rule.split_outputs is not None
         and all(_fast_fv(sym)["syllabic"] == "-" for sym in rule.split_outputs)
     )
+    check_initial_geminate = (
+        not grammar.allow_initial_geminates
+        and (
+            rule.operation in (RuleOperation.DELETE, RuleOperation.METATHESIS, RuleOperation.COALESCE)
+            or (
+                rule.operation is RuleOperation.SUBSTITUTE
+                and (
+                    rule.feature_delta.get("long") == "+"
+                    or any(
+                        _fast_fv(v)["syllabic"] == "-" and _fast_fv(v)["long"] == "+"
+                        for v in rule.explicit_mapping.values()
+                    )
+                )
+            )
+            or (
+                rule.operation is RuleOperation.EPENTHESIS
+                and rule.insert_symbol is not None
+                and _fast_fv(rule.insert_symbol)["syllabic"] == "-"
+                and _fast_fv(rule.insert_symbol)["long"] == "+"
+            )
+        )
+    )
 
     def _check_form_structural_guards(form_in: WordForm, form_out: WordForm) -> str | None:
+        if check_initial_geminate and form_out.slots:
+            out_cuts = _compound_cuts(form_out, True)
+            out_starts = [0] + [c + 1 for c in sorted(out_cuts) if c + 1 < len(form_out.slots)]
+            has_out_ig = any(
+                _fast_fv(form_out.slots[i].symbol)["syllabic"] == "-"
+                and _fast_fv(form_out.slots[i].symbol)["long"] == "+"
+                for i in out_starts
+            )
+            if has_out_ig:
+                in_cuts = _compound_cuts(form_in, True)
+                in_starts = [0] + [c + 1 for c in sorted(in_cuts) if c + 1 < len(form_in.slots)]
+                has_in_ig = any(
+                    _fast_fv(form_in.slots[i].symbol)["syllabic"] == "-"
+                    and _fast_fv(form_in.slots[i].symbol)["long"] == "+"
+                    for i in in_starts
+                )
+                if not has_in_ig:
+                    return "initial_geminate_disallowed"
         if check_split_cluster_arity:
             check_g = SyllabificationGrammar(
                 max_onset=grammar.max_onset,
@@ -7261,6 +7391,8 @@ def _build_candidates_for_family(
                     and tmpl in ("_V", "V_", "V_V", "_[+front]", "_[+back]")
                 ):
                     tmpl = "_#" if force_cond else "unconditioned"
+                if _is_pure_laryngeal_neutralization_pair(src, dst) and tmpl == "_[+front]":
+                    tmpl = "_#" if force_cond else ("V_V" if float(rng.random()) < 0.35 else "unconditioned")
                 if _fast_fv(src)["syllabic"] == "+" and tmpl in ("_C", "C_", "#_"):
                     if allow_stress_tmpls and float(rng.random()) < 0.55:
                         tmpl = "stressed" if float(rng.random()) < 0.50 else "unstressed"
@@ -7412,6 +7544,11 @@ def _build_candidates_for_family(
                     for s_k, d_v in lift_map_raw.items()
                 ) and tmpl in ("_V", "V_", "V_V", "_[+front]", "_[+back]"):
                     tmpl = "_#" if force_cond else "unconditioned"
+                if (
+                    tmpl == "_[+front]"
+                    and all(_is_pure_laryngeal_neutralization_pair(s_k, d_v) for s_k, d_v in lift_map_raw.items())
+                ):
+                    tmpl = "_#" if force_cond else ("V_V" if float(rng.random()) < 0.35 else "unconditioned")
                 if src_is_v and tmpl in ("_C", "C_", "#_"):
                     if allow_stress_tmpls and float(rng.random()) < 0.55:
                         tmpl = "stressed" if float(rng.random()) < 0.50 else "unstressed"
@@ -8195,11 +8332,15 @@ def _is_valid_vowel_push_escape(
 
 
 def _is_valid_martinet_consonant_push_escape(src_a: str, dst_b: str, esc_c: str) -> bool:
-    """Hard 1-dimension cap + Grimm-safe feature non-reversal on consonant Martinet push escapes (`#277 Q2 / B2.4`).
+    """Hard 1-dimension cap + Grimm-safe feature non-reversal on consonant Martinet push escapes (`#277 Q2 / B2.4 / Iter-6 B1.1`).
 
-    - Counts changed major dimensions in ``{voice, continuant, spread_glottis, constricted_glottis, major_place}``,
-      treating canonical 1-step aspirate spirantization (``pʰ > f, kʰ > x``) and homophonation
-      fricative debuccalization (``f/x > h, ɣ > ɦ``) as 1 step. Requires ``<= 1`` changed dimension.
+    - Counts changed major dimensions in ``{voice, continuant, spread_glottis, constricted_glottis,
+      affrication, strident (non-affricating), major_place}``, treating canonical 1-step aspirate
+      spirantization (``pʰ > f, kʰ > x``), homorganic stop->fricative spirantization (``p > f/ɸ``),
+      homorganic affrication (``p > pf, t > ts``), and homophonation fricative debuccalization
+      (``f/x > h, ɣ > ɦ``) as 1 step. Requires ``<= 1`` changed dimension.
+    - Forbids cross-articulator ``LAB <-> COR`` and ``LAB <-> DOR`` jumps (e.g. ``p > ts, p > t, p > k``)
+      while keeping lingual ``COR <-> DOR`` 1-dim shifts (e.g. Hawaiian ``t > k`` after ``k > ʔ``) allowed.
     - Feature non-reversal: ``dst_b > esc_c`` MUST NOT reverse any specific major feature changed
       by ``src_a > dst_b`` (kills ``g>ɣ ... ɣ>kʰ``, ``b>p ... p>v``, ``g>ɣ ... ɣ>k`` while keeping
       Grimm's Law ``bʰ > b > p > f``!).
@@ -8212,6 +8353,16 @@ def _is_valid_martinet_consonant_push_escape(src_a: str, dst_b: str, esc_c: str)
 
     place_b = _major_place_signature(dst_b)
     place_c = _major_place_signature(esc_c)
+
+    # Iter-6 B1.1: Forbid LAB <-> COR and LAB <-> DOR cross-articulator jumps in unconditioned
+    # push escapes (kills p > ts, p > t, p > k, t > p, k > p while keeping lingual t > k allowed!).
+    _lab_sig = ("+", "-", "-", "-")
+    _lingual_sigs = (("-", "+", "-", "-"), ("-", "-", "+", "-"))
+    if (place_b == _lab_sig and place_c in _lingual_sigs) or (
+        place_c == _lab_sig and place_b in _lingual_sigs
+    ):
+        return False
+
     is_aspirate_spirantization = (
         fv_b["continuant"] == "-"
         and fv_b["spread_glottis"] == "+"
@@ -8234,6 +8385,16 @@ def _is_valid_martinet_consonant_push_escape(src_a: str, dst_b: str, esc_c: str)
         for feat in ("voice", "continuant", "spread_glottis", "constricted_glottis"):
             if fv_b[feat] != fv_c[feat]:
                 changed_dims += 1
+        is_stop_fric_change = fv_b["continuant"] != fv_c["continuant"]
+        is_affrication_change = (
+            fv_b["continuant"] == "-"
+            and fv_c["continuant"] == "-"
+            and fv_b["delayed_release"] != fv_c["delayed_release"]
+        )
+        if is_affrication_change:
+            changed_dims += 1
+        elif not is_stop_fric_change and fv_b["strident"] != fv_c["strident"]:
+            changed_dims += 1
         if place_b != place_c:
             changed_dims += 1
     if changed_dims > 1:
@@ -8868,39 +9029,10 @@ def sample_next_sound_rule(
             prior_dsl_last_idx.get((cand_r.operation, c_dsl_raw), -1),
         )
         if prev_idx >= 0:
-            intervening = executed_rules[prev_idx + 1 :]
-            if not intervening:
-                return 0.0, "duplicate_branch_rule_dsl"
-            # Check if any intervening rule could plausibly have created new input sites.
-            cand_tgt_syms = set(cand_r.target_symbols) | set(cand_r.explicit_mapping.keys())
-            created_new_sites = False
-            for r_mid in intervening:
-                if r_mid.operation in (
-                    RuleOperation.DELETE,
-                    RuleOperation.EPENTHESIS,
-                    RuleOperation.SPLIT,
-                    RuleOperation.COALESCE,
-                    RuleOperation.METATHESIS,
-                ):
-                    created_new_sites = True
-                    break
-                if r_mid.operation is RuleOperation.SUBSTITUTE:
-                    mid_outs = set(r_mid.explicit_mapping.values())
-                    if not cand_tgt_syms or bool(mid_outs & cand_tgt_syms):
-                        created_new_sites = True
-                        break
-                    if (
-                        cand_r.left_context_predicate
-                        and any(_fast_matches(o, cand_r.left_context_predicate) for o in mid_outs)
-                    ) or (
-                        cand_r.right_context_predicate
-                        and any(_fast_matches(o, cand_r.right_context_predicate) for o in mid_outs)
-                    ):
-                        created_new_sites = True
-                        break
-            if not created_new_sites:
-                return 0.0, "duplicate_branch_rule_dsl"
-            return 0.30, None
+            # Iter-6 B2(iii): Exact duplicate dsl_projection on the same branch gets soft 0.25x
+            # weight when > 0 forms are affected (so recurrent lenition after loans/coinages
+            # stays possible), and 0.0x rejection in _screen_pool if 0 forms are affected.
+            return 0.25, None
         return 1.0, None
 
     def _screen_pool(
@@ -8988,9 +9120,15 @@ def sample_next_sound_rule(
                     )
                     if ok_re:
                         eff_w_re = max(1e-6, cand_w * dup_m_re * info_w_re)
-                        v_any.append((rescoped, eff_w_re))
                         if aff_re > 0:
                             v_active.append((rescoped, eff_w_re))
+                            v_any.append((rescoped, eff_w_re))
+                        elif not forms:
+                            v_any.append((rescoped, eff_w_re))
+                        elif rejection_histogram is not None:
+                            rejection_histogram["zero_affected_forms"] = (
+                                rejection_histogram.get("zero_affected_forms", 0) + 1
+                            )
                         continue
             # Iter-5 RCB: Try trivial DSL environment narrowing on DELETE candidates before rejecting!
             if not ok and cand_rule.operation is RuleOperation.DELETE:
@@ -9048,14 +9186,26 @@ def sample_next_sound_rule(
                         )
                         if ok_nr:
                             eff_w_nr = max(1e-6, cand_w * dup_m_nr * info_w_nr)
-                            v_any.append((narrowed, eff_w_nr))
                             if aff_nr > 0:
                                 v_active.append((narrowed, eff_w_nr))
+                                v_any.append((narrowed, eff_w_nr))
+                            elif not forms:
+                                v_any.append((narrowed, eff_w_nr))
+                            elif rejection_histogram is not None:
+                                rejection_histogram["zero_affected_forms"] = (
+                                    rejection_histogram.get("zero_affected_forms", 0) + 1
+                                )
                             continue
             if not ok:
                 if rejection_histogram is not None:
                     for rk, rv in probe_hist.items():
                         rejection_histogram[rk] = rejection_histogram.get(rk, 0) + rv
+                continue
+            if forms and affected <= 0:
+                if rejection_histogram is not None:
+                    rejection_histogram["zero_affected_forms"] = (
+                        rejection_histogram.get("zero_affected_forms", 0) + 1
+                    )
                 continue
             eff_w = max(1e-6, cand_w * info_w)
             v_any.append((cand_rule, eff_w))

@@ -1070,7 +1070,32 @@ def _mutate_form_sporadically(
         sorted({canonicalize_bipa_token(s) for s in inventory if is_known_bipa_segment(s)})
     ) if inventory is not None else ()
 
+    def _adds_marked_dissim_feature(src_sym: str, dst_sym: str) -> bool:
+        """Forbid ADDING +long, +round/ʷ, +spread_glottis, +constricted_glottis, or palatalization in dissimilation."""
+        fv_s = get_feature_vector(src_sym)
+        fv_d = get_feature_vector(dst_sym)
+        if fv_s["long"] != "+" and fv_d["long"] == "+":
+            return True
+        if (fv_s["round"] != "+" and fv_d["round"] == "+") or ("ʷ" in dst_sym and "ʷ" not in src_sym):
+            return True
+        if fv_s["spread_glottis"] != "+" and fv_d["spread_glottis"] == "+":
+            return True
+        if fv_s["constricted_glottis"] != "+" and fv_d["constricted_glottis"] == "+":
+            return True
+        if "ʲ" in dst_sym and "ʲ" not in src_sym:
+            return True
+        if fv_s["back"] != "-" and fv_d["back"] == "-" and fv_d["high"] == "+":
+            return True
+        return False
+
     def _is_candidate_licit(cand_slots: Sequence[SegSlot]) -> bool:
+        if (
+            cand_slots
+            and (grammar is None or not grammar.allow_initial_geminates)
+            and get_feature_vector(cand_slots[0].symbol)["syllabic"] == "-"
+            and get_feature_vector(cand_slots[0].symbol)["long"] == "+"
+        ):
+            return False
         for i in range(len(cand_slots) - 1):
             a = cand_slots[i].symbol
             b = cand_slots[i + 1].symbol
@@ -1099,10 +1124,16 @@ def _mutate_form_sporadically(
             alt_liquids = [
                 cand
                 for cand in (clean_inv if clean_inv else ("l", "r", "ɾ"))
-                if cand != sym and matches_feature_bundle(cand, _LIQUID_BUNDLE)
+                if cand != sym
+                and matches_feature_bundle(cand, _LIQUID_BUNDLE)
+                and not _adds_marked_dissim_feature(sym, cand)
             ]
             if not alt_liquids and not clean_inv:
-                alt_liquids = [cand for cand in ("l", "r", "ɾ") if cand != sym]
+                alt_liquids = [
+                    cand
+                    for cand in ("l", "r", "ɾ")
+                    if cand != sym and not _adds_marked_dissim_feature(sym, cand)
+                ]
             for alt_liq in alt_liquids:
                 cand_rep = canonicalize_bipa_token(alt_liq)
                 trial = list(slots)
@@ -1112,6 +1143,9 @@ def _mutate_form_sporadically(
                     break
 
     # Candidate 2: Distant consonant dissimilation (repeated nasal / stop / sibilant in stem).
+    # Iter-6 A2.3: Forbid ADDING +long, +round/ʷ, +spread_glottis, +constricted_glottis, or
+    # palatalization onto a segment that lacked that feature; keep reductive dissimilation
+    # (Cː..Cː > C..Cː, Cʰ..Cʰ > C..Cʰ, kʷ..kʷ > k..kʷ) and major-place/manner shifts legal.
     dist_dissim_cands: list[tuple[int, str, str]] = []
     if clean_inv:
         for bundle in (_NASAL_BUNDLE, _SIBILANT_BUNDLE, _ORAL_STOP_BUNDLE):
@@ -1131,16 +1165,23 @@ def _mutate_form_sporadically(
                         if cand != sym
                         and matches_feature_bundle(cand, bundle)
                         and feature_distance(sym, cand) <= 0.28
+                        and not _adds_marked_dissim_feature(sym, cand)
                     ]
                     alts.sort(key=lambda c: (feature_distance(sym, c), c))
                     for alt in alts:
-                        trial = list(slots)
-                        trial[idxs[-1]] = slots[idxs[-1]].model_copy(update={"symbol": alt})
-                        if _is_candidate_licit(trial):
-                            dist_dissim_cands.append((idxs[-1], sym, alt))
+                        matched_pos = False
+                        for pos_cand in (idxs[-1], idxs[0]):
+                            trial = list(slots)
+                            trial[pos_cand] = slots[pos_cand].model_copy(update={"symbol": alt})
+                            if _is_candidate_licit(trial):
+                                dist_dissim_cands.append((pos_cand, sym, alt))
+                                matched_pos = True
+                                break
+                        if matched_pos:
                             break
 
     # Candidate 3: Distant consonant assimilation (non-adjacent same-manner consonants harmonize).
+    # Forbid spontaneous `long: - -> +` gemination unless assimilating to an already +long trigger.
     dist_assim_cands: list[tuple[int, str, str]] = []
     for bundle in (_NASAL_BUNDLE, _SIBILANT_BUNDLE, _ORAL_STOP_BUNDLE):
         c_positions = [
@@ -1158,8 +1199,17 @@ def _mutate_form_sporadically(
                     continue
                 if feature_distance(sym_a, sym_b) <= 0.28:
                     # Regressive assimilation: assimilate first to second (or second to first).
-                    for target_idx, src_sym, dst_sym in ((i_a, sym_a, sym_b), (i_b, sym_b, sym_a)):
+                    for target_idx, src_sym, dst_sym, trig_sym in (
+                        (i_a, sym_a, sym_b, sym_b),
+                        (i_b, sym_b, sym_a, sym_a),
+                    ):
                         if clean_inv and dst_sym not in clean_inv:
+                            continue
+                        if (
+                            get_feature_vector(src_sym)["long"] != "+"
+                            and get_feature_vector(dst_sym)["long"] == "+"
+                            and get_feature_vector(trig_sym)["long"] != "+"
+                        ):
                             continue
                         trial = list(slots)
                         trial[target_idx] = slots[target_idx].model_copy(update={"symbol": dst_sym})
