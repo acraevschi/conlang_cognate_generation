@@ -1753,7 +1753,16 @@ def test_v02_s1_s2_s3_s4_s5_s6_m2_prosody_and_tone_invariants() -> None:
     out_ld_a, _ = apply_intraword_tone_constraints(w_s3, inv_ld, p_cfg)
     out_ld_b, _ = apply_intraword_tone_constraints(out_ld_a, inv_ld, p_cfg)
     assert out_ld_a == out_ld_b
-    assert [t.surface_chao for t in out_ld_a.tones] == ["³⁵", "⁵⁵"]
+    # Closed-inventory invariant (Iter-3 RC2): every tone strictly belongs to declared smooth categories
+    # in inv_ld.tone_realization_map (never out-of-inventory "⁵⁵" or checked-only "D").
+    smooth_vals_ld = {v for k, v in inv_ld.tone_realization_map.items() if k not in inv_ld.checked_tone_categories}
+    assert all(
+        t.tone_category in inv_ld.tone_realization_map
+        and t.surface_chao == inv_ld.tone_realization_map[t.tone_category]
+        and t.surface_chao in smooth_vals_ld
+        for t in out_ld_a.tones
+    )
+    assert "⁵⁵" not in [t.surface_chao for t in out_ld_a.tones]
 
     # Combinatorial idempotence across all ToneDomain x AffixTonePolicy x SandhiRegime
     for domain in (
@@ -2257,6 +2266,7 @@ def test_v03_adapt_rule_for_recipient_branch_marginal_coverage_and_phoible_cap()
         operation=RuleOperation.SUBSTITUTE,
         target_predicate=dict(STANDARD_NATURAL_CLASSES["FRICATIVE"]),
         feature_delta={"voice": "+"},
+        syllable_position="intervocalic",
     )
     adapted_cls = adapt_rule_for_recipient_branch(
         class_fric_rule,

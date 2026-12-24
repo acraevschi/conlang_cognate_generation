@@ -402,7 +402,9 @@ def test_prosody_two_digit_chao_everywhere_coda_guard_and_complex_tone_split() -
     )
     out_ld, _ = apply_intraword_tone_constraints(w_ld, inv_complex, p_cfg)
     assert all(len(t.surface_chao or "") >= 2 for t in out_ld.tones)
-    assert [t.surface_chao for t in out_ld.tones if t.docked_nucleus_slot_id in ("s3", "s5")] == ["³⁵", "⁵⁵"]
+    # Closed-inventory invariant (Iter-3 RC2): LEFT_DOMINANT sandhi snaps trailing target strictly to a
+    # declared smooth category in inv_complex.tone_realization_map ("A": "³³"), never out-of-inventory "⁵⁵".
+    assert [t.surface_chao for t in out_ld.tones if t.docked_nucleus_slot_id in ("s3", "s5")] == ["³⁵", "³³"]
 
     aff_res = resolve_affix_tone(w_ld, MorphRole.SUFFIX, inv_complex, p_cfg)
     assert aff_res is not None and len(aff_res[1]) >= 2

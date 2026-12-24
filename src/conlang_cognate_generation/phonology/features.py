@@ -1099,6 +1099,10 @@ def is_disallowed_exotic_synthesis(src_symbol: str, dst_symbol: str) -> bool:
         return True
     if fv_d["airstream"] == "+" and fv_s["airstream"] != "+":
         return True
+    # 1b. Never convert implosives (+airstream, +voice) into ejectives (+airstream, -voice)
+    #     or vice versa (implosive devoicing/loss must yield plain pulmonic stops b/p, d/t, g/k).
+    if fv_s["airstream"] == "+" and fv_d["airstream"] == "+" and fv_s["voice"] != fv_d["voice"]:
+        return True
     if (
         fv_d["syllabic"] == "-"
         and fv_d["consonantal"] == "+"
@@ -1106,7 +1110,7 @@ def is_disallowed_exotic_synthesis(src_symbol: str, dst_symbol: str) -> bool:
         and fv_s["constricted_glottis"] != "+"
     ):
         return True
-    # 2. Explicit exotic synthesis denylist + aspirated/prenasalized fricatives.
+    # 2. Explicit exotic synthesis denylist + aspirated/prenasalized fricatives & prenasalized aspirates.
     if dst_can in EXOTIC_SYNTHESIS_BANNED_TARGETS:
         return True
     if (
@@ -1119,6 +1123,15 @@ def is_disallowed_exotic_synthesis(src_symbol: str, dst_symbol: str) -> bool:
             return True
         if fv_d["nasal"] == "+" and fv_s["nasal"] != "+":
             return True
+    if (
+        fv_d["syllabic"] == "-"
+        and fv_d["consonantal"] == "+"
+        and fv_d["sonorant"] == "-"
+        and fv_d["nasal"] == "+"
+        and fv_d["spread_glottis"] == "+"
+        and not (fv_s["nasal"] == "+" and fv_s["spread_glottis"] == "+")
+    ):
+        return True
     return False
 
 

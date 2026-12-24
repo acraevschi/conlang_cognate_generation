@@ -38,6 +38,7 @@ from conlang_cognate_generation.phonology.features import (
     format_chao_tone,
     get_feature_vector,
     is_chao_tone_token,
+    is_disallowed_exotic_synthesis,
     normalize_tone_targets,
     parse_chao_tone,
     realize_tone_autosegment,
@@ -301,8 +302,13 @@ def compute_lexical_tone_preconditions(
 
             if syl.onset_slot_ids:
                 onset_slot_ids_all.add(syl.onset_slot_ids[0])
-                ons_fv = get_feature_vector(slot_by_id[syl.onset_slot_ids[0]].symbol)
-                if ons_fv["sonorant"] == "-" and ons_fv["voice"] == "+":
+                ons_sym = slot_by_id[syl.onset_slot_ids[0]].symbol
+                ons_fv = get_feature_vector(ons_sym)
+                if (
+                    ons_fv["sonorant"] == "-"
+                    and ons_fv["voice"] == "+"
+                    and not _is_implosive_segment(ons_sym)
+                ):
                     vcd_ons_syls += 1
                     form_has_vcd = True
 
@@ -330,8 +336,8 @@ def compute_lexical_tone_preconditions(
                     continue
                 if s.slot_id in onset_slot_ids_all:
                     fv = get_feature_vector(sym)
-                    if fv["sonorant"] == "-" and fv["voice"] == "+":
-                        dev = apply_feature_delta(sym, {"voice": "-"}, allow_nearest_fallback=True)
+                    if fv["sonorant"] == "-" and fv["voice"] == "+" and not _is_implosive_segment(sym):
+                        dev = devoice_obstruent_for_registrogenesis(sym, aspirate_devoiced=False)
                         neut.append(dev if dev is not None else sym)
                         continue
                 neut.append(sym)
@@ -593,28 +599,411 @@ def local_max_targets_for_syllable(
 # ---------------------------------------------------------------------------
 
 
+def _is_checked_tone_category_name(cat: str | None) -> bool:
+    """Return True iff ``cat`` denotes a checked/entering tone category (``D``, ``D1``, ``D2``, ...)."""
+    if not cat:
+        return False
+    return cat == "D" or (cat.startswith("D") and len(cat) >= 2 and cat[1:].isdigit())
+
+
+def _mean_chao_pitch(chao: str) -> float:
+    lvls = parse_chao_tone(chao)
+    return sum(lvls) / float(len(lvls))
+
+
+def _is_implosive_segment(symbol: str) -> bool:
+    """Return True iff ``symbol`` is a voiced glottalic implosive (``ɓ, ɗ, ᶑ, ʄ, ɠ, ʛ``, etc.)."""
+    fv = get_feature_vector(symbol)
+    return (
+        fv["syllabic"] == "-"
+        and fv["airstream"] == "+"
+        and fv["voice"] == "+"
+        and fv["constricted_glottis"] == "+"
+    )
+
+
+def devoice_obstruent_for_registrogenesis(
+    symbol: str,
+    *,
+    aspirate_devoiced: bool = False,
+) -> str | None:
+    """Compute the exact onset-devoiced output for ``REGISTROGENESIS_ONSET``.
+
+    - Implosives (``ɓ, ɗ, ᶑ, ʄ, ɠ, ʛ``) pattern with Series 1 (high register) and
+      return ``None`` (never devoiced to ejectives ``pʼ, tʼ, ...``).
+    - Prenasalized voiced obstruents (``ᵐb, ⁿd, ᵑg``) NEVER aspirate (never ``ⁿd > ⁿtʰ``).
+    - Stops & affricates aspirate when ``aspirate_devoiced=True``; fricatives (including
+      retroflex ``ʐ > ʂ`` and velar ``ɣ > x``) devoice without aspiration.
+    """
+    canon = canonicalize_bipa_token(symbol)
+    fv = get_feature_vector(canon)
+    if fv["syllabic"] != "-" or fv["sonorant"] != "-" or fv["voice"] != "+":
+        return None
+    if _is_implosive_segment(canon):
+        return None
+
+    dev: str | None = None
+    if fv["nasal"] == "+":
+        # Prenasalized obstruent: devoice cleanly without synthesizing ⁿtʰ / ᵐpʰ / ᵑkʰ.
+        dev = apply_feature_delta(canon, {"voice": "-"}, allow_nearest_fallback=False)
+        if dev is None:
+            dev = apply_feature_delta(canon, {"voice": "-", "nasal": "-"}, allow_nearest_fallback=False)
+    elif aspirate_devoiced and fv["continuant"] == "-":
+        dev = apply_feature_delta(
+            canon, {"voice": "-", "spread_glottis": "+"}, allow_nearest_fallback=False
+        )
+        if dev is None:
+            dev = apply_feature_delta(canon, {"voice": "-"}, allow_nearest_fallback=False)
+    else:
+        dev = apply_feature_delta(canon, {"voice": "-"}, allow_nearest_fallback=False)
+
+    if dev is None:
+        dev = apply_feature_delta(canon, {"voice": "-"}, allow_nearest_fallback=True)
+    if dev is None or dev == canon:
+        return None
+    if is_disallowed_exotic_synthesis(canon, dev):
+        return None
+    fv_d = get_feature_vector(dev)
+    if fv_d["airstream"] == "+" and fv_d["voice"] == "-":
+        return None
+    return dev
+
+
+def build_registrogenesis_onset_mapping(
+    consonants: Iterable[str],
+    *,
+    aspirate_devoiced: bool = False,
+) -> dict[str, str]:
+    """Return the deterministic sorted onset-devoicing map across active voiced obstruents."""
+    mapping: dict[str, str] = {}
+    for raw in sorted({canonicalize_bipa_token(c) for c in consonants}):
+        if not raw or is_chao_tone_token(raw):
+            continue
+        try:
+            dev = devoice_obstruent_for_registrogenesis(raw, aspirate_devoiced=aspirate_devoiced)
+        except (KeyError, ValueError):
+            continue
+        if dev is not None and dev != raw:
+            mapping[raw] = dev
+    return mapping
+
+
+_SYMBOLIC_TONE_CHAO_FALLBACK: Final[dict[str, str]] = {
+    "H": "⁵⁵",
+    "M": "³³",
+    "L": "¹¹",
+    "HL": "⁵¹",
+    "LH": "¹⁵",
+    "H1": "⁵⁵",
+    "H2": "³⁵",
+    "L1": "³¹",
+    "L2": "²¹",
+    "A": "³³",
+    "B": "³⁵",
+    "C": "³¹",
+    "D": "⁴⁴",
+    "D1": "⁴⁴",
+    "D2": "²²",
+}
+
+
+def snap_tone_to_active_inventory(
+    contour_or_cat: str | None,
+    *,
+    is_checked_syllable: bool = False,
+    tone_realization_map: Mapping[str, str],
+    tone_domain: ToneDomain | None = None,
+    checked_tone_categories: Sequence[str] | None = None,
+    preferred_category: str | None = None,
+) -> tuple[str, str] | None:
+    """Resolve any tone category or Chao contour strictly onto ``tone_realization_map``.
+
+    Guarantees:
+    - Returned ``(tone_category, surface_chao)`` ALWAYS satisfies
+      ``tone_realization_map[tone_category] == surface_chao`` (or ``None`` when
+      unaccented in a privative ``H/Ø`` system or when ``tone_realization_map`` is empty).
+    - In checked-tone systems (``D``/``D1``/``D2`` alongside smooth ``A/B/C`` categories),
+      checked syllables strictly select from checked ``D*`` categories and smooth syllables
+      strictly select from non-``D*`` smooth categories.
+    """
+    if not tone_realization_map:
+        return None
+    valid_map: dict[str, str] = {
+        cat: chao
+        for cat, chao in tone_realization_map.items()
+        if cat and not cat.upper().startswith("REDOCKED") and is_chao_tone_token(chao)
+    }
+    if not valid_map:
+        return None
+
+    # Privative H/Ø systems (e.g. {"H": "⁵⁵"}): low/unaccented syllables carry NO ToneSlot.
+    is_privative_h = (
+        tone_domain in (ToneDomain.SYLLABLE_PRIVATIVE, ToneDomain.WORD_CULMINATIVE)
+        and set(valid_map) == {"H"}
+    )
+    if is_privative_h:
+        h_chao = valid_map["H"]
+        if contour_or_cat is None:
+            return None
+        if contour_or_cat == "H" or contour_or_cat == h_chao:
+            return ("H", h_chao)
+        if is_chao_tone_token(contour_or_cat):
+            return ("H", h_chao) if _mean_chao_pitch(contour_or_cat) >= 3.5 else None
+        if contour_or_cat in ("H1", "H2"):
+            return ("H", h_chao)
+        return None
+
+    if checked_tone_categories is not None:
+        checked_set = {c for c in checked_tone_categories if c in valid_map}
+    else:
+        checked_set = {c for c in valid_map if _is_checked_tone_category_name(c)}
+
+    smooth_keys = [c for c in valid_map if c not in checked_set]
+    checked_keys = [c for c in valid_map if c in checked_set]
+    has_partition = bool(checked_keys) and bool(smooth_keys)
+
+    if has_partition:
+        eligible_keys = checked_keys if is_checked_syllable else smooth_keys
+    else:
+        eligible_keys = list(valid_map)
+    eligible_set = set(eligible_keys)
+
+    # Exact eligible category match.
+    if contour_or_cat is not None and contour_or_cat in eligible_set:
+        return (contour_or_cat, valid_map[contour_or_cat])
+
+    # Extract register suffix hint ('1' high vs '2' low) from category labels like 'D1', 'A2'.
+    reg_hint: str | None = None
+    if (
+        contour_or_cat is not None
+        and not is_chao_tone_token(contour_or_cat)
+        and len(contour_or_cat) >= 2
+        and contour_or_cat[-1] in ("1", "2")
+    ):
+        reg_hint = contour_or_cat[-1]
+
+    # When redistributing an explicit checked category onto a smooth syllable with an explicit
+    # preferred opening target (e.g. checked_opening_map['D'] == 'A'), honor it directly.
+    if (
+        contour_or_cat is not None
+        and contour_or_cat in checked_set
+        and not is_checked_syllable
+        and preferred_category is not None
+        and preferred_category in eligible_set
+    ):
+        return (preferred_category, valid_map[preferred_category])
+
+    # Determine target Chao contour for perceptual nearest-category matching.
+    if contour_or_cat is None:
+        if preferred_category is not None and preferred_category in eligible_set:
+            return (preferred_category, valid_map[preferred_category])
+        if is_checked_syllable and checked_keys:
+            for pref_c in ("D", "D1", "D2"):
+                if pref_c in eligible_set:
+                    return (pref_c, valid_map[pref_c])
+            c0 = sorted(eligible_keys)[0]
+            return (c0, valid_map[c0])
+        for pref_s in ("A", "A1", "A2", "R1"):
+            if pref_s in eligible_set:
+                return (pref_s, valid_map[pref_s])
+        target_chao = "³³"
+    elif contour_or_cat in valid_map:
+        target_chao = valid_map[contour_or_cat]
+    elif is_chao_tone_token(contour_or_cat):
+        exact_matches = [c for c in eligible_keys if valid_map[c] == contour_or_cat]
+        if exact_matches:
+            if preferred_category is not None and preferred_category in exact_matches:
+                return (preferred_category, valid_map[preferred_category])
+            if reg_hint is not None:
+                reg_exact = [c for c in exact_matches if len(c) >= 2 and c[-1] == reg_hint]
+                if reg_exact:
+                    c0 = sorted(reg_exact)[0]
+                    return (c0, valid_map[c0])
+            c0 = sorted(exact_matches)[0]
+            return (c0, valid_map[c0])
+        target_chao = contour_or_cat
+    else:
+        target_chao = _SYMBOLIC_TONE_CHAO_FALLBACK.get(contour_or_cat, "³³")
+
+    tgt_lvls = _chao_levels_2digit(target_chao) or (3, 3)
+    scored: list[tuple[float, float, str]] = []
+    for cat in eligible_keys:
+        cand_chao = valid_map[cat]
+        cand_lvls = _chao_levels_2digit(cand_chao) or (3, 3)
+        dist_main = chao_tone_distance(target_chao, cand_chao)
+        dist_ep = _chao_pitch_endpoint_distance(tgt_lvls, cand_lvls)
+        reg_pen = 0.0
+        if reg_hint is not None and any(len(c) >= 2 and c[-1] == reg_hint for c in eligible_keys):
+            if not (len(cat) >= 2 and cat[-1] == reg_hint):
+                reg_pen = 0.25
+        pref_adj = -0.05 if (preferred_category is not None and cat == preferred_category) else 0.0
+        scored.append((dist_main + reg_pen + pref_adj, dist_ep, cat))
+    scored.sort(key=lambda item: (item[0], item[1], item[2]))
+    best_cat = scored[0][2]
+    return (best_cat, valid_map[best_cat])
+
+
+def reconcile_checked_tones_on_form(
+    form: WordForm,
+    *,
+    tone_realization_map: Mapping[str, str],
+    checked_tone_categories: Sequence[str] | None = None,
+    checked_opening_map: Mapping[str, str] | None = None,
+    tone_domain: ToneDomain | None = None,
+    max_targets: int = 3,
+) -> WordForm:
+    """Enforce closed-inventory & checked-vs-smooth tone parity across all syllables of ``form``.
+
+    Handles:
+    - Entering-tone redistribution when coda loss/substitution opens a checked syllable
+      (``D*`` -> nearest smooth ``A*/B*/C*`` in ``tone_realization_map``).
+    - Checked-tone reassignment when apocope/syncope closes a smooth syllable with an
+      oral/glottal stop coda (smooth -> nearest ``D*`` in ``tone_realization_map``).
+    - Stripping undeclared low slots in ``SYLLABLE_PRIVATIVE`` ``{"H": "⁵⁵"}`` systems.
+    """
+    if not form.tones or not tone_realization_map or not form.syllables:
+        return form
+    valid_map = {
+        k: v
+        for k, v in tone_realization_map.items()
+        if k and not k.upper().startswith("REDOCKED") and is_chao_tone_token(v)
+    }
+    if not valid_map:
+        return form
+
+    if checked_tone_categories is not None:
+        checked_set = {c for c in checked_tone_categories if c in valid_map}
+    else:
+        checked_set = {c for c in valid_map if _is_checked_tone_category_name(c)}
+    smooth_keys = [c for c in valid_map if c not in checked_set]
+    has_partition = bool(checked_set) and bool(smooth_keys)
+
+    slot_by_id = {s.slot_id: s for s in form.slots}
+    checked_by_nuc: dict[str, bool] = {}
+    for syl in form.syllables:
+        if syl.nucleus_slot_ids:
+            checked_by_nuc[syl.nucleus_slot_ids[0]] = is_checked_syllable(syl, slot_by_id)
+
+    open_map = checked_opening_map or {}
+    new_tones: list[ToneAuto] = []
+    changed = False
+
+    for tone in form.tones:
+        nuc_id = tone.docked_nucleus_slot_id
+        if nuc_id is None or nuc_id not in checked_by_nuc:
+            new_tones.append(tone)
+            continue
+        syl_checked = checked_by_nuc[nuc_id]
+        cat_ok = (
+            tone.tone_category is not None
+            and tone.tone_category in valid_map
+            and tone.surface_chao == valid_map[tone.tone_category]
+        )
+        part_ok = (not has_partition) or (
+            tone.tone_category is not None and ((tone.tone_category in checked_set) == syl_checked)
+        )
+        if cat_ok and part_ok:
+            new_tones.append(tone)
+            continue
+
+        pref = (
+            open_map.get(tone.tone_category)
+            if (tone.tone_category in checked_set and not syl_checked)
+            else None
+        )
+        query = (
+            tone.tone_category
+            if (tone.tone_category is not None and tone.tone_category in valid_map)
+            else (tone.surface_chao or tone.tone_category)
+        )
+        snapped = snap_tone_to_active_inventory(
+            query,
+            is_checked_syllable=syl_checked,
+            tone_realization_map=valid_map,
+            tone_domain=tone_domain,
+            checked_tone_categories=checked_tone_categories,
+            preferred_category=pref,
+        )
+        if snapped is None:
+            changed = True
+            continue
+        new_cat, new_chao = snapped
+        new_targets = chao_to_targets(new_chao, max_targets=max_targets)
+        if (
+            tone.tone_category != new_cat
+            or tone.surface_chao != new_chao
+            or tone.targets != new_targets
+        ):
+            changed = True
+            new_tones.append(
+                tone.model_copy(
+                    update={
+                        "tone_category": new_cat,
+                        "surface_chao": new_chao,
+                        "targets": new_targets,
+                    }
+                )
+            )
+        else:
+            new_tones.append(tone)
+
+    if not changed:
+        return form
+    tone_id_by_nuc = {
+        t.docked_nucleus_slot_id: t.tone_id
+        for t in new_tones
+        if t.docked_nucleus_slot_id is not None
+    }
+    updated_syls = tuple(
+        syl.model_copy(
+            update={
+                "tone_id": (
+                    tone_id_by_nuc.get(syl.nucleus_slot_ids[0])
+                    if syl.nucleus_slot_ids
+                    else None
+                )
+            }
+        )
+        for syl in form.syllables
+    )
+    return form.model_copy(update={"tones": tuple(new_tones), "syllables": updated_syls})
+
+
 def _lowest_level_category_and_chao(
     inventory: PhonemeInventory,
     max_targets: int,
+    *,
+    is_checked: bool = False,
 ) -> tuple[str, str]:
-    """Pick the lowest-pitch smooth level category in ``inventory`` (canonical 2-digit when ``max_targets >= 2``)."""
-    checked_set = set(inventory.checked_tone_categories)
-    candidates: list[tuple[int, float, int, str, str]] = []
-    for cat, chao in inventory.tone_realization_map.items():
+    """Pick the lowest-pitch eligible declared category strictly from ``inventory.tone_realization_map``."""
+    tmap = inventory.tone_realization_map
+    checked_set = set(inventory.checked_tone_categories) | {
+        c for c in tmap if _is_checked_tone_category_name(c)
+    }
+    smooth_keys = [c for c in tmap if c not in checked_set and is_chao_tone_token(tmap[c])]
+    checked_keys = [c for c in tmap if c in checked_set and is_chao_tone_token(tmap[c])]
+    has_part = bool(smooth_keys) and bool(checked_keys)
+    pool_keys = checked_keys if (has_part and is_checked) else (smooth_keys if has_part else list(tmap))
+
+    candidates: list[tuple[float, int, str, str]] = []
+    for cat in pool_keys:
+        chao = tmap.get(cat, "")
         if not is_chao_tone_token(chao) or len(chao) > max_targets:
             continue
         lvls = parse_chao_tone(chao)
-        is_checked = 1 if cat in checked_set else 0
         is_nonlevel = 0 if len(set(lvls)) == 1 else 1
         mean_pitch = sum(lvls) / len(lvls)
-        candidates.append((is_checked, mean_pitch + 0.5 * is_nonlevel, len(lvls), cat, chao))
+        candidates.append((mean_pitch + 0.5 * is_nonlevel, len(lvls), cat, chao))
+    if not candidates:
+        for cat in pool_keys:
+            chao = tmap.get(cat, "")
+            if is_chao_tone_token(chao):
+                lvls = parse_chao_tone(chao)
+                candidates.append((sum(lvls) / len(lvls), len(lvls), cat, chao))
     if candidates:
         candidates.sort()
-        _, _, _, cat, chao = candidates[0]
-        lvls = parse_chao_tone(chao)
-        if len(set(lvls)) == 1 or (len(lvls) == 2 and max(lvls) <= 2):
-            return cat, _ensure_canonical_chao(chao, max_targets=max_targets)
-        return cat, _canonical_level_chao(min(lvls), max_targets=max_targets)
+        _, _, cat, chao = candidates[0]
+        return cat, chao
     return "L", _canonical_level_chao("L", max_targets=max_targets)
 
 
@@ -642,11 +1031,13 @@ def resolve_affix_tone(
     prosody_cfg: ProsodyToneConfig,
     *,
     grammar: SyllabificationGrammar | None = None,
+    is_checked: bool = False,
 ) -> tuple[str, str] | None:
     """Deterministically resolve ``(tone_category, surface_chao)`` for an affix attached to ``stem_form``.
 
     Returns ``None`` for atonal lineages, ``ToneDomain.WORD_CULMINATIVE``, and
-    ``AffixTonePolicy.TONELESS``. Never invokes RNG.
+    ``AffixTonePolicy.TONELESS``. Strictly returns entries from ``inventory.tone_realization_map``
+    when declared (never fabricating raw out-of-inventory Chao literals). Never invokes RNG.
     """
     if (
         not inventory.is_tonal
@@ -691,21 +1082,28 @@ def resolve_affix_tone(
 
     max_t = int(prosody_cfg.max_targets_per_tbu)
     if policy is AffixTonePolicy.DEFAULT_LOW:
-        return _lowest_level_category_and_chao(inventory, max_t)
+        if inventory.tone_realization_map:
+            if _is_privative_simple_system(inventory):
+                return None
+            return _lowest_level_category_and_chao(inventory, max_t, is_checked=is_checked)
+        return _lowest_level_category_and_chao(inventory, max_t, is_checked=is_checked)
 
     adj_tone = toned_seq[0] if affix_role is MorphRole.PREFIX else toned_seq[-1]
     edge_target: ToneLevel = adj_tone.targets[0] if affix_role is MorphRole.PREFIX else adj_tone.targets[-1]
-
-    if policy is AffixTonePolicy.STEM_SPREAD:
-        chao = _canonical_level_chao(edge_target, max_targets=max_t)
-        cat = _match_level_category(inventory, edge_target)
-        return cat, chao
-
-    # AffixTonePolicy.POLAR: H after L/M, L after H.
-    polar_target: ToneLevel = "L" if edge_target == "H" else "H"
-    chao = _canonical_level_chao(polar_target, max_targets=max_t)
-    cat = _match_level_category(inventory, polar_target)
-    return cat, chao
+    desired_target: ToneLevel = (
+        edge_target if policy is AffixTonePolicy.STEM_SPREAD else ("L" if edge_target == "H" else "H")
+    )
+    desired_chao = _canonical_level_chao(desired_target, max_targets=max_t)
+    if inventory.tone_realization_map:
+        return snap_tone_to_active_inventory(
+            desired_chao,
+            is_checked_syllable=is_checked,
+            tone_realization_map=inventory.tone_realization_map,
+            tone_domain=inventory.tone_domain,
+            checked_tone_categories=inventory.checked_tone_categories,
+        )
+    cat = _match_level_category(inventory, desired_target)
+    return cat, desired_chao
 
 
 def _right_dominant_dissimilate(
@@ -716,66 +1114,75 @@ def _right_dominant_dissimilate(
     *,
     is_checked: bool = False,
     min_chao_digits: int = 2,
-) -> str:
+    current_category: str | None = None,
+) -> tuple[str | None, str]:
     """Deterministically dissimilate the left contour of an identical non-level pair.
 
-    Guarantees the returned Chao contour respects ``max_targets`` (target count ``<= eff_cap``),
-    checked-syllable level/1-step licensing when ``is_checked=True``, and canonical 2-digit
-    level formatting whenever ``min_chao_digits >= 2``.
+    Strictly selects a distinct declared category from ``inventory.tone_realization_map``
+    (respecting checked vs smooth licensing) so tone sandhi NEVER fabricates raw out-of-inventory
+    Chao literals. If no distinct valid declared category exists, returns ``(current_category, chao)``
+    unchanged.
     """
-    level_fmt_cap = max(max_targets, min_chao_digits)
+    tmap = inventory.tone_realization_map
+    if not tmap:
+        return current_category, chao
+
+    checked_set = set(inventory.checked_tone_categories) | {
+        c for c in tmap if _is_checked_tone_category_name(c)
+    }
+    smooth_keys = [c for c in tmap if c not in checked_set and is_chao_tone_token(tmap[c])]
+    checked_keys = [c for c in tmap if c in checked_set and is_chao_tone_token(tmap[c])]
+    has_part = bool(smooth_keys) and bool(checked_keys)
+    pool_keys = checked_keys if (has_part and is_checked) else (smooth_keys if has_part else list(tmap))
+
+    # Compute the idealized phonetic dissimilation target contour to rank declared categories.
     if is_checked:
-        return _canonical_level_chao(levels[0], max_targets=level_fmt_cap)
-
-    # 1. Dipping / concave contour (e.g., 214 + 214 -> 35 + 214; 213 + 213 -> 35 + 213)
-    if len(levels) == 3 and levels[1] < levels[0] and levels[1] < levels[2]:
-        return _canonical_level_chao(5, max_targets=level_fmt_cap) if max_targets == 1 else "³⁵"
-
-    # 2. Falling contour (e.g., 53+53 -> 55+53; 31+31 -> 33+31; 21+21 -> 24+21)
-    if levels[0] > levels[-1]:
-        if max_targets == 1:
-            return _canonical_level_chao(levels[0], max_targets=level_fmt_cap)
+        ideal_chao = _canonical_level_chao(levels[0], max_targets=max(max_targets, min_chao_digits))
+    elif len(levels) == 3 and levels[1] < levels[0] and levels[1] < levels[2]:
+        ideal_chao = "³⁵" if max_targets >= 2 else "⁵"
+    elif levels[0] > levels[-1]:
         if levels[0] >= 5:
-            return "⁵⁵"
-        if levels[0] == 3:
-            return "³³"
-        if levels[0] <= 2:
-            return "²⁴"
-        return format_chao_tone((levels[0], levels[0]))
-
-    # 3. Rising contour (e.g., 35+35 -> 33+35; 13+13 -> 11+13)
-    if levels[0] < levels[-1]:
-        if max_targets == 1:
-            return _canonical_level_chao(levels[0], max_targets=level_fmt_cap)
+            ideal_chao = "⁵⁵" if max_targets >= 2 else "⁵"
+        elif levels[0] == 3:
+            ideal_chao = "³³" if max_targets >= 2 else "³"
+        elif levels[0] <= 2:
+            ideal_chao = "²⁴" if max_targets >= 2 else "³"
+        else:
+            ideal_chao = format_chao_tone((levels[0], levels[0])) if max_targets >= 2 else format_chao_tone((levels[0],))
+    elif levels[0] < levels[-1]:
         if levels[0] <= 1:
-            return "¹¹"
-        if chao == "³⁵":
-            return "³³"
-        return format_chao_tone((levels[0], levels[0]))
+            ideal_chao = "¹¹" if max_targets >= 2 else "¹"
+        elif chao == "³⁵":
+            ideal_chao = "³³" if max_targets >= 2 else "³"
+        else:
+            ideal_chao = format_chao_tone((levels[0], levels[0])) if max_targets >= 2 else format_chao_tone((levels[0],))
+    else:
+        ideal_chao = _canonical_level_chao(levels[0], max_targets=max(max_targets, min_chao_digits))
 
-    # 4. Fallback (convex peaking e.g. 242+242, 453+453): nearest distinct inventory contour
-    # with opposite slope or level realization.
     slope = levels[-1] - levels[0]
-    best: tuple[float, str] | None = None
-    for cand in sorted(set(inventory.tone_realization_map.values())):
-        if cand == chao or not is_chao_tone_token(cand) or len(cand) > max_targets:
+    scored: list[tuple[int, int, float, str, str]] = []
+    for cat in sorted(pool_keys):
+        cand = tmap.get(cat, "")
+        if not is_chao_tone_token(cand):
             continue
-        if min_chao_digits >= 2 and len(cand) < 2:
+        if cand == chao or (current_category is not None and cat == current_category):
             continue
         c_lvls = parse_chao_tone(cand)
-        if len(chao_to_targets(cand, max_targets=3)) > max_targets:
-            continue
+        fits_cap = 0 if (len(cand) <= max(max_targets, min_chao_digits) and len(chao_to_targets(cand, max_targets=3)) <= max_targets) else 1
         c_slope = c_lvls[-1] - c_lvls[0]
         is_level = len(set(c_lvls)) == 1
         opposite_slope = (slope > 0 and c_slope < 0) or (slope < 0 and c_slope > 0)
-        if not (is_level or opposite_slope):
-            continue
-        dist = chao_tone_distance(chao, cand)
-        if dist > 0.0 and (best is None or dist < best[0]):
-            best = (dist, cand)
-    if best is not None:
-        return best[1]
-    return _canonical_level_chao(levels[0], max_targets=level_fmt_cap)
+        shape_rank = 0 if (is_level or opposite_slope) else 1
+        dist_ideal = chao_tone_distance(ideal_chao, cand)
+        scored.append((fits_cap, shape_rank, dist_ideal, cat, cand))
+
+    if scored:
+        scored.sort()
+        _, _, _, best_cat, best_chao = scored[0]
+        return best_cat, best_chao
+
+    # No distinct valid declared category exists in tone_realization_map -> leave unchanged.
+    return current_category, chao
 
 
 def _is_privative_simple_system(inventory: PhonemeInventory) -> bool:
@@ -880,10 +1287,18 @@ def apply_intraword_tone_constraints(
     tone_by_nuc: dict[str, ToneAuto] = dict(orig_tone_by_nuc)
     unattached_ids: set[str] = {t.tone_id for t in unattached_tones}
 
-    checked_cats = set(inventory.checked_tone_categories)
+    tmap = inventory.tone_realization_map
+    checked_cats = set(inventory.checked_tone_categories) | {
+        c for c in tmap if _is_checked_tone_category_name(c)
+    }
     smooth_cats = [c for c in inventory.tone_categories if c not in checked_cats]
+    if not smooth_cats:
+        smooth_cats = [c for c in tmap if c not in checked_cats]
+    has_checked_partition = bool(checked_cats & set(tmap)) and bool(
+        [c for c in tmap if c not in checked_cats and is_chao_tone_token(tmap[c])]
+    )
     fallback_smooth_cat = smooth_cats[0] if smooth_cats else (
-        next(iter(inventory.tone_realization_map), "A")
+        next(iter(tmap), "A")
     )
 
     domains = _group_syllables_by_compound_domain(syllabified)
@@ -897,38 +1312,110 @@ def apply_intraword_tone_constraints(
         for _fp_iter in range(3):
             dom_before = tuple(tone_by_nuc.get(nid) for nid in dom_nucs)
 
-            # --- Pass 1: Checked-Syllable (D) Licensing & Ru-Sheng Opening ---
-            if prosody_cfg.enforce_checked_syllable_licensing:
-                for syl in dom_syls:
-                    nuc_id = syl.nucleus_slot_ids[0]
-                    tone = tone_by_nuc.get(nuc_id)
-                    if tone is None:
+            # --- Pass 1: Closed-Inventory, Privative Hygiene, Checked (D) Licensing & Ru-Sheng Opening ---
+            for syl in dom_syls:
+                nuc_id = syl.nucleus_slot_ids[0]
+                tone = tone_by_nuc.get(nuc_id)
+                if tone is None:
+                    continue
+                checked = is_checked_syllable(syl, slot_by_id)
+
+                if tmap:
+                    # 1a. Strict privative H/Ø hygiene: strip accidental None / '¹¹' tones.
+                    if _is_privative_simple_system(inventory) and set(tmap) == {"H"}:
+                        snapped_p = snap_tone_to_active_inventory(
+                            tone.tone_category if tone.tone_category in tmap else (tone.surface_chao or tone.tone_category),
+                            is_checked_syllable=checked,
+                            tone_realization_map=tmap,
+                            tone_domain=inventory.tone_domain,
+                            checked_tone_categories=inventory.checked_tone_categories,
+                        )
+                        if snapped_p is None:
+                            tone_by_nuc.pop(nuc_id, None)
+                            continue
+                        p_cat, p_chao = snapped_p
+                        p_tgts = chao_to_targets(p_chao, max_targets=max_t)
+                        if tone.tone_category != p_cat or tone.surface_chao != p_chao or tone.targets != p_tgts:
+                            tone = tone.model_copy(
+                                update={"tone_category": p_cat, "surface_chao": p_chao, "targets": p_tgts}
+                            )
+                            tone_by_nuc[nuc_id] = tone
                         continue
-                    checked = is_checked_syllable(syl, slot_by_id)
-                    # Ru-sheng opening: checked tone category on an opened (no longer checked) syllable.
-                    if tone.tone_category in checked_cats and not checked:
-                        new_cat = inventory.checked_opening_map.get(
-                            tone.tone_category, fallback_smooth_cat
+
+                    # 1b. Checked-vs-smooth partition & closed-inventory enforcement.
+                    cat_in_map = (
+                        tone.tone_category is not None
+                        and tone.tone_category in tmap
+                        and tone.surface_chao == tmap[tone.tone_category]
+                    )
+                    part_ok = (
+                        (not prosody_cfg.enforce_checked_syllable_licensing)
+                        or (not has_checked_partition)
+                        or (tone.tone_category is not None and ((tone.tone_category in checked_cats) == checked))
+                    )
+                    if not cat_in_map or not part_ok:
+                        pref_open = (
+                            inventory.checked_opening_map.get(tone.tone_category, fallback_smooth_cat)
+                            if (tone.tone_category in checked_cats and not checked)
+                            else None
                         )
-                        new_chao = _ensure_canonical_chao(
-                            inventory.tone_realization_map.get(
-                                new_cat,
-                                _canonical_level_chao("M", max_targets=max_t),
-                            ),
-                            max_targets=max_t,
+                        query_tok = (
+                            tone.tone_category
+                            if (tone.tone_category is not None and tone.tone_category in tmap)
+                            else (tone.surface_chao or tone.tone_category)
                         )
-                        new_targets = chao_to_targets(new_chao, max_targets=max_t)
+                        snapped_c = snap_tone_to_active_inventory(
+                            query_tok,
+                            is_checked_syllable=checked,
+                            tone_realization_map=tmap,
+                            tone_domain=inventory.tone_domain,
+                            checked_tone_categories=inventory.checked_tone_categories,
+                            preferred_category=pref_open,
+                        )
+                        if snapped_c is None:
+                            tone_by_nuc.pop(nuc_id, None)
+                            continue
+                        s_cat, s_chao = snapped_c
+                        s_tgts = chao_to_targets(s_chao, max_targets=max_t)
                         tone = tone.model_copy(
-                            update={
-                                "tone_category": new_cat,
-                                "surface_chao": new_chao,
-                                "targets": new_targets,
-                            }
+                            update={"tone_category": s_cat, "surface_chao": s_chao, "targets": s_tgts}
                         )
                         tone_by_nuc[nuc_id] = tone
 
-                    # Checked contour cap: obstruent-closed syllable restricted to short level or 1-step
-                    # (always canonical 2-digit Chao when max_t >= 2).
+                    # 1c. Checked contour cap: never fabricate raw Chao outside tmap; snap to declared
+                    #     short/level eligible tone only if one exists in tmap.
+                    if (
+                        prosody_cfg.enforce_checked_syllable_licensing
+                        and checked
+                        and tone.surface_chao is not None
+                    ):
+                        lvls = parse_chao_tone(tone.surface_chao)
+                        span = max(lvls) - min(lvls)
+                        if len(lvls) > 2 or span > 1:
+                            elig_chk = [
+                                c
+                                for c in (checked_cats & set(tmap) if has_checked_partition else set(tmap))
+                                if is_chao_tone_token(tmap[c])
+                                and len(parse_chao_tone(tmap[c])) <= 2
+                                and (max(parse_chao_tone(tmap[c])) - min(parse_chao_tone(tmap[c]))) <= 1
+                            ]
+                            if elig_chk:
+                                ideal_c = _canonical_level_chao(lvls[0], max_targets=max_t)
+                                best_c = min(
+                                    elig_chk,
+                                    key=lambda c: (chao_tone_distance(ideal_c, tmap[c]), c),
+                                )
+                                best_chao = tmap[best_c]
+                                tone = tone.model_copy(
+                                    update={
+                                        "tone_category": best_c,
+                                        "surface_chao": best_chao,
+                                        "targets": chao_to_targets(best_chao, max_targets=min(max_t, 1 if len(set(parse_chao_tone(best_chao))) == 1 else 2)),
+                                    }
+                                )
+                                tone_by_nuc[nuc_id] = tone
+                elif prosody_cfg.enforce_checked_syllable_licensing:
+                    # Legacy empty tone_realization_map path.
                     if checked and tone.surface_chao is not None:
                         lvls = parse_chao_tone(tone.surface_chao)
                         span = max(lvls) - min(lvls)
@@ -1012,8 +1499,14 @@ def apply_intraword_tone_constraints(
                 if adj_tone is None:
                     continue
 
+                aff_checked = is_checked_syllable(syl, slot_by_id)
                 if eff_affix_policy is AffixTonePolicy.DEFAULT_LOW:
-                    aff_cat, aff_chao = _lowest_level_category_and_chao(inventory, max_t)
+                    if tmap and _is_privative_simple_system(inventory) and set(tmap) == {"H"}:
+                        tone_by_nuc.pop(nuc_id, None)
+                        continue
+                    aff_cat, aff_chao = _lowest_level_category_and_chao(
+                        inventory, max_t, is_checked=aff_checked
+                    )
                     aff_targets = chao_to_targets(aff_chao, max_targets=max_t)
                 else:
                     edge_tgt: ToneLevel = (
@@ -1023,9 +1516,24 @@ def apply_intraword_tone_constraints(
                         tgt_lvl = edge_tgt
                     else:
                         tgt_lvl = "L" if edge_tgt == "H" else "H"
-                    aff_chao = _canonical_level_chao(tgt_lvl, max_targets=max_t)
-                    aff_cat = _match_level_category(inventory, tgt_lvl)
-                    aff_targets = (tgt_lvl,)
+                    desired_chao = _canonical_level_chao(tgt_lvl, max_targets=max_t)
+                    if tmap:
+                        snapped_aff = snap_tone_to_active_inventory(
+                            desired_chao,
+                            is_checked_syllable=aff_checked,
+                            tone_realization_map=tmap,
+                            tone_domain=inventory.tone_domain,
+                            checked_tone_categories=inventory.checked_tone_categories,
+                        )
+                        if snapped_aff is None:
+                            tone_by_nuc.pop(nuc_id, None)
+                            continue
+                        aff_cat, aff_chao = snapped_aff
+                        aff_targets = chao_to_targets(aff_chao, max_targets=max_t)
+                    else:
+                        aff_chao = desired_chao
+                        aff_cat = _match_level_category(inventory, tgt_lvl)
+                        aff_targets = (tgt_lvl,)
 
                 existing_aff = tone_by_nuc.get(nuc_id)
                 if existing_aff is not None:
@@ -1047,7 +1555,7 @@ def apply_intraword_tone_constraints(
                         tone_category=aff_cat,
                     )
 
-            # --- Pass 3: Positional Contour-Crowding Simplification (BEFORE OCP/Sandhi for idempotence) ---
+            # --- Pass 3: Positional Contour-Crowding Simplification (Closed-Inventory Safe) ---
             if prosody_cfg.enforce_contour_crowding_simplification:
                 for syl_pos, syl in enumerate(dom_syls):
                     nuc_id = syl.nucleus_slot_ids[0]
@@ -1057,38 +1565,80 @@ def apply_intraword_tone_constraints(
                     local_cap = local_max_targets_for_syllable(syl, domain_len, syl_pos, slot_by_id)
                     eff_cap = min(max_t, local_cap)
                     lvls = parse_chao_tone(tone.surface_chao)
+                    syl_checked = is_checked_syllable(syl, slot_by_id)
 
-                    if len(lvls) == 3 and eff_cap <= 2:
-                        new_lvls: tuple[int, ...] = lvls[:2]
-                        if eff_cap == 1 and abs(new_lvls[0] - new_lvls[-1]) >= 2:
-                            new_lvls = (
-                                (new_lvls[0],) if max_t == 1 else (new_lvls[0], new_lvls[0])
+                    if tmap:
+                        needs_crowd_fix = (
+                            (len(lvls) == 3 and eff_cap <= 2)
+                            or (len(lvls) >= 2 and eff_cap == 1 and abs(lvls[0] - lvls[-1]) >= 2)
+                        )
+                        if needs_crowd_fix:
+                            elig_pool = (
+                                [c for c in checked_cats if c in tmap and is_chao_tone_token(tmap[c])]
+                                if (has_checked_partition and syl_checked)
+                                else (
+                                    [c for c in tmap if c not in checked_cats and is_chao_tone_token(tmap[c])]
+                                    if has_checked_partition
+                                    else [c for c in tmap if is_chao_tone_token(tmap[c])]
+                                )
                             )
-                        new_chao = format_chao_tone(new_lvls)
-                        tone_by_nuc[nuc_id] = tone.model_copy(
-                            update={
-                                "surface_chao": new_chao,
-                                "targets": chao_to_targets(new_chao, max_targets=eff_cap),
-                            }
-                        )
-                    elif len(lvls) >= 2 and eff_cap == 1 and abs(lvls[0] - lvls[-1]) >= 2:
-                        new_chao = _canonical_level_chao(lvls[0], max_targets=max_t)
-                        tone_by_nuc[nuc_id] = tone.model_copy(
-                            update={
-                                "surface_chao": new_chao,
-                                "targets": chao_to_targets(new_chao, max_targets=1),
-                            }
-                        )
-                    elif max_t >= 2 and len(lvls) == 1:
-                        new_chao = format_chao_tone((lvls[0], lvls[0]))
-                        tone_by_nuc[nuc_id] = tone.model_copy(
-                            update={
-                                "surface_chao": new_chao,
-                                "targets": chao_to_targets(new_chao, max_targets=eff_cap),
-                            }
-                        )
+                            ideal_lvls: tuple[int, ...] = (
+                                lvls[:2]
+                                if (len(lvls) == 3 and eff_cap == 2)
+                                else ((lvls[0],) if max_t == 1 else (lvls[0], lvls[0]))
+                            )
+                            ideal_chao = format_chao_tone(ideal_lvls)
+                            simpler_cands: list[tuple[float, str, str]] = []
+                            for cand_cat in sorted(elig_pool):
+                                cand_chao = tmap[cand_cat]
+                                c_lvls = parse_chao_tone(cand_chao)
+                                if eff_cap == 2 and len(c_lvls) > 2:
+                                    continue
+                                if eff_cap == 1 and (len(c_lvls) > 2 or (max(c_lvls) - min(c_lvls)) > 1):
+                                    continue
+                                simpler_cands.append((chao_tone_distance(ideal_chao, cand_chao), cand_cat, cand_chao))
+                            if simpler_cands:
+                                simpler_cands.sort()
+                                _, new_cat, new_chao = simpler_cands[0]
+                                tone_by_nuc[nuc_id] = tone.model_copy(
+                                    update={
+                                        "tone_category": new_cat,
+                                        "surface_chao": new_chao,
+                                        "targets": chao_to_targets(new_chao, max_targets=eff_cap),
+                                    }
+                                )
+                    else:
+                        if len(lvls) == 3 and eff_cap <= 2:
+                            new_lvls: tuple[int, ...] = lvls[:2]
+                            if eff_cap == 1 and abs(new_lvls[0] - new_lvls[-1]) >= 2:
+                                new_lvls = (
+                                    (new_lvls[0],) if max_t == 1 else (new_lvls[0], new_lvls[0])
+                                )
+                            new_chao = format_chao_tone(new_lvls)
+                            tone_by_nuc[nuc_id] = tone.model_copy(
+                                update={
+                                    "surface_chao": new_chao,
+                                    "targets": chao_to_targets(new_chao, max_targets=eff_cap),
+                                }
+                            )
+                        elif len(lvls) >= 2 and eff_cap == 1 and abs(lvls[0] - lvls[-1]) >= 2:
+                            new_chao = _canonical_level_chao(lvls[0], max_targets=max_t)
+                            tone_by_nuc[nuc_id] = tone.model_copy(
+                                update={
+                                    "surface_chao": new_chao,
+                                    "targets": chao_to_targets(new_chao, max_targets=1),
+                                }
+                            )
+                        elif max_t >= 2 and len(lvls) == 1:
+                            new_chao = format_chao_tone((lvls[0], lvls[0]))
+                            tone_by_nuc[nuc_id] = tone.model_copy(
+                                update={
+                                    "surface_chao": new_chao,
+                                    "targets": chao_to_targets(new_chao, max_targets=eff_cap),
+                                }
+                            )
 
-            # --- Pass 4: OCP, Meeussen's Rule & Dissimilatory Tone Sandhi ---
+            # --- Pass 4: OCP, Meeussen's Rule & Dissimilatory Tone Sandhi (Closed-Inventory) ---
             if prosody_cfg.enforce_ocp_and_sandhi:
                 # 4a. WORD_CULMINATIVE <= 1 H peak guard.
                 if inventory.tone_domain is ToneDomain.WORD_CULMINATIVE:
@@ -1113,7 +1663,6 @@ def apply_intraword_tone_constraints(
                 sandhi = inventory.sandhi_regime
                 if sandhi is SandhiRegime.MEEUSSEN_LEFT:
                     privative = _is_privative_simple_system(inventory)
-                    low_cat, low_chao = _lowest_level_category_and_chao(inventory, max_t)
                     for i in range(domain_len - 1):
                         n_l = dom_syls[i].nucleus_slot_ids[0]
                         n_r = dom_syls[i + 1].nucleus_slot_ids[0]
@@ -1128,17 +1677,20 @@ def apply_intraword_tone_constraints(
                             if privative:
                                 tone_by_nuc.pop(n_r, None)
                             else:
+                                r_chk = is_checked_syllable(dom_syls[i + 1], slot_by_id)
+                                low_cat, low_chao = _lowest_level_category_and_chao(
+                                    inventory, max_t, is_checked=r_chk
+                                )
                                 tone_by_nuc[n_r] = t_r.model_copy(
                                     update={
                                         "tone_category": low_cat,
                                         "surface_chao": low_chao,
-                                        "targets": ("L",),
+                                        "targets": chao_to_targets(low_chao, max_targets=max_t),
                                     }
                                 )
 
                 elif sandhi is SandhiRegime.MEEUSSEN_RIGHT:
                     privative = _is_privative_simple_system(inventory)
-                    low_cat, low_chao = _lowest_level_category_and_chao(inventory, max_t)
                     for i in range(domain_len - 2, -1, -1):
                         n_l = dom_syls[i].nucleus_slot_ids[0]
                         n_r = dom_syls[i + 1].nucleus_slot_ids[0]
@@ -1153,11 +1705,15 @@ def apply_intraword_tone_constraints(
                             if privative:
                                 tone_by_nuc.pop(n_l, None)
                             else:
+                                l_chk = is_checked_syllable(dom_syls[i], slot_by_id)
+                                low_cat, low_chao = _lowest_level_category_and_chao(
+                                    inventory, max_t, is_checked=l_chk
+                                )
                                 tone_by_nuc[n_l] = t_l.model_copy(
                                     update={
                                         "tone_category": low_cat,
                                         "surface_chao": low_chao,
-                                        "targets": ("L",),
+                                        "targets": chao_to_targets(low_chao, max_targets=max_t),
                                     }
                                 )
 
@@ -1190,20 +1746,23 @@ def apply_intraword_tone_constraints(
                                     prosody_cfg.enforce_checked_syllable_licensing
                                     and is_checked_syllable(dom_syls[i], slot_by_id)
                                 )
-                                new_chao = _right_dominant_dissimilate(
+                                new_cat, new_chao = _right_dominant_dissimilate(
                                     t_l.surface_chao,
                                     lvls,
                                     inventory,
                                     eff_cap_l,
                                     is_checked=checked_l,
                                     min_chao_digits=(1 if max_t == 1 else 2),
+                                    current_category=t_l.tone_category,
                                 )
-                                tone_by_nuc[n_l] = t_l.model_copy(
-                                    update={
-                                        "surface_chao": new_chao,
-                                        "targets": chao_to_targets(new_chao, max_targets=eff_cap_l),
-                                    }
-                                )
+                                if new_cat != t_l.tone_category or new_chao != t_l.surface_chao:
+                                    tone_by_nuc[n_l] = t_l.model_copy(
+                                        update={
+                                            "tone_category": new_cat,
+                                            "surface_chao": new_chao,
+                                            "targets": chao_to_targets(new_chao, max_targets=max_t),
+                                        }
+                                    )
 
                 elif sandhi is SandhiRegime.LEFT_DOMINANT and domain_len >= 2:
                     # Anchor on the first toned root/stem syllable in the domain (skipping
@@ -1230,27 +1789,70 @@ def apply_intraword_tone_constraints(
                         t_head = tone_by_nuc[dom_syls[head_idx].nucleus_slot_ids[0]]
                         assert t_head.surface_chao is not None
                         lvls_head = parse_chao_tone(t_head.surface_chao)
-                        # Preserve head syllable's citation contour; extend terminal digit as a
-                        # canonical 2-digit level onto dom_syls[head_idx + 1] (when max_t >= 2),
-                        # neutralize dom_syls[head_idx + 2:] to low level ('¹¹' when max_t >= 2).
+                        # Preserve head syllable's citation contour; extend terminal pitch onto
+                        # dom_syls[head_idx + 1] strictly via declared categories in tmap (preferring
+                        # declared level categories matching checked-vs-smooth), and neutralize
+                        # dom_syls[head_idx + 2:] to the lowest declared category in tmap.
                         n_next = dom_syls[head_idx + 1].nucleus_slot_ids[0]
                         if n_next in tone_by_nuc:
-                            ext_chao = _canonical_level_chao(lvls_head[-1], max_targets=max_t)
+                            ideal_ext = _canonical_level_chao(lvls_head[-1], max_targets=max_t)
                             t_next = tone_by_nuc[n_next]
-                            tone_by_nuc[n_next] = t_next.model_copy(
-                                update={
-                                    "surface_chao": ext_chao,
-                                    "targets": chao_to_targets(ext_chao, max_targets=1),
-                                }
-                            )
-                        low_neutral_chao = _canonical_level_chao("L", max_targets=max_t)
+                            next_chk = is_checked_syllable(dom_syls[head_idx + 1], slot_by_id)
+                            if tmap:
+                                elig_next = (
+                                    [c for c in checked_cats if c in tmap and is_chao_tone_token(tmap[c])]
+                                    if (has_checked_partition and next_chk)
+                                    else (
+                                        [c for c in tmap if c not in checked_cats and is_chao_tone_token(tmap[c])]
+                                        if has_checked_partition
+                                        else [c for c in tmap if is_chao_tone_token(tmap[c])]
+                                    )
+                                )
+                                level_next = [
+                                    c for c in elig_next if len(set(parse_chao_tone(tmap[c]))) == 1
+                                ]
+                                search_pool = level_next if level_next else elig_next
+                                if search_pool:
+                                    best_next = min(
+                                        search_pool,
+                                        key=lambda c: (chao_tone_distance(ideal_ext, tmap[c]), c),
+                                    )
+                                    ext_chao = tmap[best_next]
+                                    tone_by_nuc[n_next] = t_next.model_copy(
+                                        update={
+                                            "tone_category": best_next,
+                                            "surface_chao": ext_chao,
+                                            "targets": chao_to_targets(ext_chao, max_targets=max_t),
+                                        }
+                                    )
+                            else:
+                                tone_by_nuc[n_next] = t_next.model_copy(
+                                    update={
+                                        "surface_chao": ideal_ext,
+                                        "targets": chao_to_targets(ideal_ext, max_targets=1),
+                                    }
+                                )
                         for i in range(head_idx + 2, domain_len):
                             n_i = dom_syls[i].nucleus_slot_ids[0]
                             if n_i in tone_by_nuc:
                                 t_i = tone_by_nuc[n_i]
-                                tone_by_nuc[n_i] = t_i.model_copy(
-                                    update={"surface_chao": low_neutral_chao, "targets": ("L",)}
-                                )
+                                i_chk = is_checked_syllable(dom_syls[i], slot_by_id)
+                                if tmap:
+                                    low_cat, low_chao = _lowest_level_category_and_chao(
+                                        inventory, max_t, is_checked=i_chk
+                                    )
+                                    tone_by_nuc[n_i] = t_i.model_copy(
+                                        update={
+                                            "tone_category": low_cat,
+                                            "surface_chao": low_chao,
+                                            "targets": chao_to_targets(low_chao, max_targets=max_t),
+                                        }
+                                    )
+                                else:
+                                    low_neutral_chao = _canonical_level_chao("L", max_targets=max_t)
+                                    tone_by_nuc[n_i] = t_i.model_copy(
+                                        update={"surface_chao": low_neutral_chao, "targets": ("L",)}
+                                    )
 
             dom_after = tuple(tone_by_nuc.get(nid) for nid in dom_nucs)
             if dom_after == dom_before:
@@ -1459,17 +2061,32 @@ def enforce_tone_domain_invariants(
                 )
                 mel_targets = chao_to_targets(mel_chao, max_targets=max_t)
                 if len(major_root_syls) >= 2 and len(mel_targets) == 2:
-                    # Split HL -> H.L or LH -> L.H across first two major root syllables.
+                    # Split HL -> H.L or LH -> L.H across first two major root syllables,
+                    # strictly snapping each piece onto declared entries in tone_map.
                     for idx_m, tgt_m in enumerate(mel_targets):
-                        nuc_m = major_root_syls[idx_m][1].nucleus_slot_ids[0]
-                        chao_m = _canonical_level_chao(tgt_m, max_targets=max_t)
+                        syl_m = major_root_syls[idx_m][1]
+                        nuc_m = syl_m.nucleus_slot_ids[0]
+                        if tone_map:
+                            snapped_m = snap_tone_to_active_inventory(
+                                tgt_m,
+                                is_checked_syllable=is_checked_syllable(syl_m, slot_by_id),
+                                tone_realization_map=tone_map,
+                                tone_domain=inventory.tone_domain,
+                                checked_tone_categories=inventory.checked_tone_categories,
+                            )
+                            if snapped_m is None:
+                                continue
+                            cat_m, chao_m = snapped_m
+                        else:
+                            cat_m = mel_cat
+                            chao_m = _canonical_level_chao(tgt_m, max_targets=max_t)
                         tid = _allocate_tone_id(nuc_m, used_tone_ids)
                         tone_by_nuc[nuc_m] = ToneAuto(
                             tone_id=tid,
-                            targets=(tgt_m,),
+                            targets=chao_to_targets(chao_m, max_targets=max_t),
                             docked_nucleus_slot_id=nuc_m,
                             surface_chao=chao_m,
-                            tone_category=mel_cat,
+                            tone_category=cat_m,
                         )
                 else:
                     head_syl = next(
@@ -1729,8 +2346,23 @@ def build_stage2_tone_map(
                 else:
                     v2 = _sample_chao_for_role("low", priors, rng, max_targets=max_t, exclude=used)
                 used.add(v2)
+            # Enforce Gedney Series-1 >= Series-2 pitch polarity on every split pair.
+            if _mean_chao_pitch(v1) < _mean_chao_pitch(v2):
+                v1, v2 = v2, v1
             tone_map[c1] = v1
             tone_map[c2] = v2
+
+    # Enforce cross-pair H/L monotonicity when upgrading privative/simple H+L -> H1/H2/L1/L2:
+    # H1 >= H2, L1 >= L2, H1 >= L1, and H2 >= L2 (prevents L1=⁵⁵ > H1=³⁵ inversions!).
+    if {"H1", "H2", "L1", "L2"} <= set(tone_map):
+        ranked = sorted(
+            (tone_map["H1"], tone_map["H2"], tone_map["L1"], tone_map["L2"]),
+            key=lambda c: (-_mean_chao_pitch(c), -parse_chao_tone(c)[0], c),
+        )
+        tone_map["H1"] = ranked[0]
+        tone_map["H2"] = ranked[1]
+        tone_map["L1"] = ranked[2]
+        tone_map["L2"] = ranked[3]
 
     return tone_map
 
@@ -2462,7 +3094,12 @@ def apply_onset_registrogenesis_to_form(
 
             if onset_slot is not None:
                 fv = get_feature_vector(onset_slot.symbol)
-                if fv["sonorant"] == "-" and fv["voice"] == "+":
+                if _is_implosive_segment(onset_slot.symbol):
+                    # Gedney law: glottalized/implosive (*ʔ, *ɓ, *ɗ) pattern with Series 1
+                    # (high register) and NEVER devoice to ejectives pʼ, tʼ + low register!
+                    is_voiced_obstruent = False
+                    is_low_register = False
+                elif fv["sonorant"] == "-" and fv["voice"] == "+":
                     is_voiced_obstruent = True
                     is_low_register = True
                 elif fv["sonorant"] == "+" and fv["voice"] == "+":
@@ -2472,16 +3109,9 @@ def apply_onset_registrogenesis_to_form(
 
             # Helper to devoice voiced obstruent onset (runs even on minor/affix syllables!).
             def _compute_devoiced(slot: SegSlot) -> str | None:
-                delta: dict[str, Literal["+", "-", "0"]] = {"voice": "-"}
-                fv_on = get_feature_vector(slot.symbol)
-                # Aspirate only stops & affricates (continuant == "-"); never synthesize
-                # aspirated non-sibilant fricatives (e.g. ɣ -> xʰ).
-                if aspirate_devoiced and fv_on["continuant"] == "-":
-                    delta["spread_glottis"] = "+"
-                dev = apply_feature_delta(slot.symbol, delta, allow_nearest_fallback=False)
-                if dev is None:
-                    dev = apply_feature_delta(slot.symbol, {"voice": "-"}, allow_nearest_fallback=True)
-                return dev
+                return devoice_obstruent_for_registrogenesis(
+                    slot.symbol, aspirate_devoiced=aspirate_devoiced
+                )
 
             if is_minor or is_affix:
                 if is_voiced_obstruent and onset_slot is not None:
@@ -2540,6 +3170,7 @@ def apply_onset_registrogenesis_to_form(
             else:
                 # Secondary split (S1 -> S2 or S2 -> S2): split base category X into X1 / X2,
                 # or preserve unsplit category when performing a subset split (5-7 -> <= 8 tones).
+                syl_checked = is_checked_syllable(syl, slot_by_id)
                 if existing is not None and existing.tone_category:
                     raw_cat = existing.tone_category
                     if raw_cat.upper().startswith("REDOCKED"):
@@ -2551,11 +3182,22 @@ def apply_onset_registrogenesis_to_form(
                         )
                     else:
                         base_cat = raw_cat
-                elif "L1" in tone_map or "L2" in tone_map:
-                    # Unmarked syllable in a privative H/Ø system upgrading to 4-way H1/H2/L1/L2.
+                elif (
+                    "L1" in tone_map
+                    or "L2" in tone_map
+                    or (
+                        inventory is not None
+                        and (
+                            inventory.tone_domain is ToneDomain.SYLLABLE_PRIVATIVE
+                            or inventory.tone_regime is ToneRegime.SIMPLE
+                        )
+                    )
+                ):
+                    # Unmarked / tone_category=None syllable in a privative H/Ø or simple system
+                    # explicitly defaults to base 'L' before splitting into L1/L2 (never undeclared M/'³³').
                     base_cat = "L"
                 else:
-                    base_cat = "A"
+                    base_cat = "D" if (syl_checked and ("D1" in tone_map or "D2" in tone_map)) else "A"
                 clean_base = (
                     base_cat[:-1]
                     if (len(base_cat) >= 2 and base_cat[-1] in ("1", "2"))
@@ -2563,34 +3205,33 @@ def apply_onset_registrogenesis_to_form(
                 )
                 reg_suffix = "2" if is_low_register else "1"
                 cand_split_cat = f"{clean_base}{reg_suffix}"
-                if (
-                    cand_split_cat not in tone_map
-                    and existing is not None
+                if cand_split_cat in tone_map:
+                    new_cat = cand_split_cat
+                    chao = _ensure_canonical_chao(tone_map[new_cat], max_targets=eff_max_t)
+                elif (
+                    existing is not None
                     and existing.tone_category in tone_map
                     and not existing.tone_category.upper().startswith("REDOCKED")
                 ):
                     new_cat = existing.tone_category
                     chao = _ensure_canonical_chao(tone_map[new_cat], max_targets=eff_max_t)
-                elif cand_split_cat not in tone_map and tone_map and not any(
-                    k.startswith(clean_base) for k in tone_map
-                ):
-                    # Defensive guard: never synthesize phantom categories (e.g. REDOCKED1) outside tone_map.
-                    new_cat = resolve_redocked_tone_category(
-                        existing.surface_chao if existing is not None else None,
-                        None,
-                        tone_map,
-                        fallback_category="A1" if not is_low_register else "A2",
+                elif tone_map:
+                    # Strictly snap onto declared tone_map (respecting checked vs smooth and register).
+                    snapped_reg = snap_tone_to_active_inventory(
+                        cand_split_cat if cand_split_cat in DEFAULT_STAGE2_CHAO else (existing.surface_chao if existing is not None else ("²¹" if is_low_register else "⁵⁵")),
+                        is_checked_syllable=syl_checked,
+                        tone_realization_map=tone_map,
+                        tone_domain=eff_domain,
                     )
-                    chao = _ensure_canonical_chao(
-                        tone_map.get(new_cat, "²¹" if is_low_register else "⁵⁵"),
-                        max_targets=eff_max_t,
-                    )
+                    if snapped_reg is not None:
+                        new_cat, chao = snapped_reg
+                    else:
+                        new_cat = next(iter(tone_map))
+                        chao = tone_map[new_cat]
                 else:
                     new_cat = cand_split_cat
-                    chao = tone_map.get(new_cat)
-                    if chao is None:
-                        fallback = DEFAULT_STAGE2_CHAO.get(new_cat, "²¹" if is_low_register else "⁵⁵")
-                        chao = fallback[0] if eff_max_t == 1 else fallback
+                    fallback = DEFAULT_STAGE2_CHAO.get(new_cat, "²¹" if is_low_register else "⁵⁵")
+                    chao = fallback[0] if eff_max_t == 1 else fallback
                     chao = _ensure_canonical_chao(chao, max_targets=eff_max_t)
                 targets = _targets_for_category(new_cat, tone_map, max_targets=eff_max_t)
 
@@ -2962,6 +3603,7 @@ def apply_onset_registrogenesis(
         if c not in present_segs
         and get_feature_vector(c)["sonorant"] == "-"
         and get_feature_vector(c)["voice"] == "+"
+        and not _is_implosive_segment(c)
     ]
 
     new_inv = preview_inv.with_updated_segments(add=added_segs, remove=removed_segs)
@@ -3677,12 +4319,21 @@ def resolve_floating_tones_on_deletion(
 
     floating.sort(key=lambda item: item[0])
     max_t = int(prosody_cfg.max_targets_per_tbu)
-    tmap = tone_map or {}
+    tmap: Mapping[str, str] = (
+        inventory.tone_realization_map
+        if (inventory is not None and inventory.tone_realization_map)
+        else (tone_map or {})
+    )
+    eff_domain: ToneDomain | None = inventory.tone_domain if inventory is not None else None
+    eff_checked_cats: Sequence[str] | None = (
+        inventory.checked_tone_categories if inventory is not None else None
+    )
 
-    # Compute local positional target caps for surviving nuclei (preserving true MorphRoles when given).
+    # Compute local positional target caps AND post-deletion checked-syllable status for surviving nuclei.
     local_cap_by_host: dict[str, int] = {}
+    host_is_checked: dict[str, bool] = {}
     temp_form_for_constraints: WordForm | None = None
-    if surviving_slots and inventory is not None:
+    if surviving_slots:
         kept_old_indices = [orig_pos[s.slot_id] for s in surviving_slots if s.slot_id in orig_pos]
         surv_bounds = adjust_boundaries_for_kept_indices(
             boundaries_before, kept_old_indices, kept_slots=surviving_slots
@@ -3709,24 +4360,27 @@ def resolve_floating_tones_on_deletion(
             grammar=grammar,
             stress_system=prosody_cfg.stress_system,
         )
-        if prosody_cfg.enforce_contour_crowding_simplification:
-            surv_slot_by_id = {s.slot_id: s for s in temp_form_for_constraints.slots}
-            for dom_syls in _group_syllables_by_compound_domain(temp_form_for_constraints):
-                dlen = len(dom_syls)
-                for spos, syl in enumerate(dom_syls):
-                    local_cap_by_host[syl.nucleus_slot_ids[0]] = local_max_targets_for_syllable(
-                        syl, dlen, spos, surv_slot_by_id
-                    )
-    elif prosody_cfg.enforce_contour_crowding_simplification and surviving_slots:
-        # Legacy inventory=None path: cap non-final short nuclei to 2 targets while allowing
-        # domain-final or long nuclei up to 3 targets.
-        surv_by_id = {s.slot_id: s for s in surviving_slots}
-        for _dom, dom_hosts in surviving_vowels_by_domain.items():
-            dlen = len(dom_hosts)
-            for h_idx, (_pos, sid) in enumerate(dom_hosts):
-                is_final = h_idx == dlen - 1
-                is_long = get_feature_vector(surv_by_id[sid].symbol)["long"] == "+"
-                local_cap_by_host[sid] = 3 if (is_final or is_long) else 2
+        surv_slot_by_id = {s.slot_id: s for s in temp_form_for_constraints.slots}
+        for dom_syls in _group_syllables_by_compound_domain(temp_form_for_constraints):
+            dlen = len(dom_syls)
+            for spos, syl in enumerate(dom_syls):
+                if syl.nucleus_slot_ids:
+                    nid = syl.nucleus_slot_ids[0]
+                    host_is_checked[nid] = is_checked_syllable(syl, surv_slot_by_id)
+                    if prosody_cfg.enforce_contour_crowding_simplification:
+                        local_cap_by_host[nid] = local_max_targets_for_syllable(
+                            syl, dlen, spos, surv_slot_by_id
+                        )
+    if inventory is None and prosody_cfg.enforce_contour_crowding_simplification and surviving_slots:
+        # Preserve legacy inventory=None non-final vs final cap when no tone_map is supplied.
+        if not tmap:
+            surv_by_id = {s.slot_id: s for s in surviving_slots}
+            for _dom, dom_hosts in surviving_vowels_by_domain.items():
+                dlen = len(dom_hosts)
+                for h_idx, (_pos, sid) in enumerate(dom_hosts):
+                    is_final = h_idx == dlen - 1
+                    is_long = get_feature_vector(surv_by_id[sid].symbol)["long"] == "+"
+                    local_cap_by_host[sid] = 3 if (is_final or is_long) else 2
 
     def realize_targets(targets: tuple[ToneLevel, ...], cap: int) -> str:
         seq_key = "".join(targets)
@@ -3790,14 +4444,11 @@ def resolve_floating_tones_on_deletion(
             combined.extend(fl.targets)
 
         host_cap = min(max_t, local_cap_by_host.get(host_slot_id, max_t))
+        host_checked = host_is_checked.get(host_slot_id, False)
         norm_targets = normalize_tone_targets(tuple(combined), max_targets=host_cap)
         new_chao = realize_targets(norm_targets, host_cap)
 
         if existing_host_tone is not None:
-            contour_changed = (
-                norm_targets != existing_host_tone.targets
-                or new_chao != existing_host_tone.surface_chao
-            )
             host_cat = (
                 existing_host_tone.tone_category
                 if (
@@ -3806,39 +4457,53 @@ def resolve_floating_tones_on_deletion(
                 )
                 else None
             )
-            if contour_changed or host_cat is None or (tmap and host_cat not in tmap):
-                new_cat = resolve_redocked_tone_category(
+            if tmap:
+                snapped = snap_tone_to_active_inventory(
                     new_chao,
-                    existing_host_tone.surface_chao,
-                    tmap,
-                    fallback_category=host_cat,
+                    is_checked_syllable=host_checked,
+                    tone_realization_map=tmap,
+                    tone_domain=eff_domain,
+                    checked_tone_categories=eff_checked_cats,
+                    preferred_category=host_cat,
                 )
+                if snapped is None:
+                    kept_by_host.pop(host_slot_id, None)
+                    target_tone_id = existing_host_tone.tone_id
+                else:
+                    new_cat, new_chao = snapped
+                    norm_targets = chao_to_targets(new_chao, max_targets=max_t)
+                    kept_by_host[host_slot_id] = existing_host_tone.model_copy(
+                        update={
+                            "targets": norm_targets,
+                            "surface_chao": new_chao,
+                            "tone_category": new_cat,
+                        }
+                    )
+                    target_tone_id = existing_host_tone.tone_id
             else:
-                new_cat = host_cat
-            if tmap and new_cat in tmap and is_chao_tone_token(tmap[new_cat]):
-                snapped_chao = _ensure_canonical_chao(tmap[new_cat], max_targets=max_t)
-                if host_cap > 1 or len(set(parse_chao_tone(snapped_chao))) == 1:
-                    new_chao = snapped_chao
-                    norm_targets = chao_to_targets(new_chao, max_targets=host_cap)
-            kept_by_host[host_slot_id] = existing_host_tone.model_copy(
-                update={
-                    "targets": norm_targets,
-                    "surface_chao": new_chao,
-                    "tone_category": new_cat,
-                }
-            )
-            target_tone_id = existing_host_tone.tone_id
+                contour_changed = (
+                    norm_targets != existing_host_tone.targets
+                    or new_chao != existing_host_tone.surface_chao
+                )
+                if contour_changed or host_cat is None:
+                    new_cat = resolve_redocked_tone_category(
+                        new_chao,
+                        existing_host_tone.surface_chao,
+                        tmap,
+                        fallback_category=host_cat,
+                    )
+                else:
+                    new_cat = host_cat
+                kept_by_host[host_slot_id] = existing_host_tone.model_copy(
+                    update={
+                        "targets": norm_targets,
+                        "surface_chao": new_chao,
+                        "tone_category": new_cat,
+                    }
+                )
+                target_tone_id = existing_host_tone.tone_id
         else:
             primary_fl = assigned_floats[0][1]
-            can_reuse_primary = (
-                len(assigned_floats) == 1
-                and primary_fl.surface_chao is not None
-                and len(primary_fl.surface_chao) <= max_t
-                and (
-                    host_cap > 1
-                    or len(set(parse_chao_tone(primary_fl.surface_chao))) == 1
-                )
-            )
             prim_cat = (
                 primary_fl.tone_category
                 if (
@@ -3847,31 +4512,64 @@ def resolve_floating_tones_on_deletion(
                 )
                 else None
             )
-            if can_reuse_primary and primary_fl.surface_chao is not None and (not tmap or prim_cat in tmap):
-                chao_out = _ensure_canonical_chao(primary_fl.surface_chao, max_targets=max_t)
-                cat_out = prim_cat or resolve_redocked_tone_category(chao_out, None, tmap)
-            else:
-                chao_out = new_chao
-                cat_out = resolve_redocked_tone_category(
-                    new_chao,
-                    primary_fl.surface_chao,
-                    tmap,
-                    fallback_category=prim_cat,
+            if tmap:
+                query_fl = (
+                    primary_fl.surface_chao
+                    if (len(assigned_floats) == 1 and primary_fl.surface_chao is not None)
+                    else new_chao
                 )
-                if tmap and cat_out in tmap and is_chao_tone_token(tmap[cat_out]):
-                    snapped_chao = _ensure_canonical_chao(tmap[cat_out], max_targets=max_t)
-                    if host_cap > 1 or len(set(parse_chao_tone(snapped_chao))) == 1:
-                        chao_out = snapped_chao
-                        norm_targets = chao_to_targets(chao_out, max_targets=host_cap)
-            kept_by_host[host_slot_id] = primary_fl.model_copy(
-                update={
-                    "docked_nucleus_slot_id": host_slot_id,
-                    "targets": norm_targets,
-                    "surface_chao": chao_out,
-                    "tone_category": cat_out,
-                }
-            )
-            target_tone_id = primary_fl.tone_id
+                snapped = snap_tone_to_active_inventory(
+                    query_fl,
+                    is_checked_syllable=host_checked,
+                    tone_realization_map=tmap,
+                    tone_domain=eff_domain,
+                    checked_tone_categories=eff_checked_cats,
+                    preferred_category=prim_cat,
+                )
+                if snapped is None:
+                    target_tone_id = primary_fl.tone_id
+                else:
+                    cat_out, chao_out = snapped
+                    norm_targets = chao_to_targets(chao_out, max_targets=max_t)
+                    kept_by_host[host_slot_id] = primary_fl.model_copy(
+                        update={
+                            "docked_nucleus_slot_id": host_slot_id,
+                            "targets": norm_targets,
+                            "surface_chao": chao_out,
+                            "tone_category": cat_out,
+                        }
+                    )
+                    target_tone_id = primary_fl.tone_id
+            else:
+                can_reuse_primary = (
+                    len(assigned_floats) == 1
+                    and primary_fl.surface_chao is not None
+                    and len(primary_fl.surface_chao) <= max_t
+                    and (
+                        host_cap > 1
+                        or len(set(parse_chao_tone(primary_fl.surface_chao))) == 1
+                    )
+                )
+                if can_reuse_primary and primary_fl.surface_chao is not None:
+                    chao_out = _ensure_canonical_chao(primary_fl.surface_chao, max_targets=max_t)
+                    cat_out = prim_cat or resolve_redocked_tone_category(chao_out, None, tmap)
+                else:
+                    chao_out = new_chao
+                    cat_out = resolve_redocked_tone_category(
+                        new_chao,
+                        primary_fl.surface_chao,
+                        tmap,
+                        fallback_category=prim_cat,
+                    )
+                kept_by_host[host_slot_id] = primary_fl.model_copy(
+                    update={
+                        "docked_nucleus_slot_id": host_slot_id,
+                        "targets": norm_targets,
+                        "surface_chao": chao_out,
+                        "tone_category": cat_out,
+                    }
+                )
+                target_tone_id = primary_fl.tone_id
 
         for _, fl_tone in assigned_floats:
             edges.append(
@@ -4017,21 +4715,25 @@ __all__ = [
     "apply_tone_merger",
     "apply_tonoexodus",
     "apply_tonoexodus_to_form",
+    "build_registrogenesis_onset_mapping",
     "build_stage1_tone_map",
     "build_stage2_tone_map",
     "chao_to_targets",
     "classify_syllable_role",
     "compute_lexical_tone_preconditions",
     "compute_prosody_ctmc_hazards",
+    "devoice_obstruent_for_registrogenesis",
     "enforce_tone_domain_invariants",
     "evaluate_syllable_grammar_drift",
     "initialize_system_wide_tones",
     "is_checked_syllable",
     "is_reduced_minor_presyllable",
     "local_max_targets_for_syllable",
+    "reconcile_checked_tones_on_form",
     "resolve_affix_tone",
     "resolve_floating_tones_on_deletion",
     "resolve_redocked_tone_category",
     "sample_standalone_stress_shift",
     "select_coda_tonogenesis_target_regime",
+    "snap_tone_to_active_inventory",
 ]

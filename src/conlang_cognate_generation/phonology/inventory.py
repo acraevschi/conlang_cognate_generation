@@ -715,6 +715,61 @@ def _is_ejective_segment(sym: str) -> bool:
     return fv["constricted_glottis"] == "+" and fv["airstream"] == "+" and fv["voice"] == "-"
 
 
+def _is_geminate_stop(sym: str) -> bool:
+    fv = get_feature_vector(sym)
+    return (
+        fv["syllabic"] == "-"
+        and fv["long"] == "+"
+        and fv["sonorant"] == "-"
+        and fv["continuant"] == "-"
+        and fv["delayed_release"] == "-"
+    )
+
+
+def _is_geminate_glide_or_lateral(sym: str) -> bool:
+    fv = get_feature_vector(sym)
+    return (
+        fv["syllabic"] == "-"
+        and fv["long"] == "+"
+        and (
+            fv["lateral"] == "+"
+            or (fv["consonantal"] == "-" and fv["sonorant"] == "+")
+        )
+    )
+
+
+def _classify_rare_secondary_series(sym: str) -> str | None:
+    """Return a rare non-core secondary series tag for ``sym``, or ``None`` for core/common segments."""
+    fv = get_feature_vector(sym)
+    if fv["syllabic"] != "-":
+        return None
+    if fv["airstream"] == "-":
+        return "click"
+    if fv["airstream"] == "+" and fv["voice"] == "+":
+        return "implosive"
+    if fv["airstream"] == "+" and fv["voice"] == "-":
+        return "ejective"
+    if fv["coronal"] == "+" and fv["anterior"] == "-" and fv["distributed"] == "-":
+        return "retroflex"
+    if fv["creaky"] == "+":
+        return "creaky"
+    if fv["breathy"] == "+" and fv["consonantal"] == "+":
+        return "breathy"
+    if fv["pharyngeal"] == "+":
+        return "pharyngeal"
+    if fv["sonorant"] == "-" and fv["nasal"] == "+":
+        return "prenasalized"
+    if fv["sonorant"] == "+" and fv["voice"] == "-":
+        return "voiceless_sonorant"
+    if "ˠ" in sym:
+        return "velarized"
+    if "ʲ" in sym:
+        return "palatalized"
+    if fv["labial"] == "+" and fv["dorsal"] == "+" and fv["round"] == "-":
+        return "labiovelar"
+    return None
+
+
 def _short_counterpart(sym: str) -> str | None:
     fv = get_feature_vector(sym)
     if fv["long"] != "+":
@@ -737,9 +792,26 @@ def _enforce_paired_length_segments(
     *,
     is_vowel: bool,
     exclude_ejectives: bool = False,
+    active_rare_series: str | None = None,
+    max_rare_count: int = 4,
 ) -> None:
-    """Guarantee long vowels / geminate consonants occur only in coherent pairs (>= 2) with short counterparts."""
+    """Guarantee long vowels / geminate consonants occur only in coherent pairs (>= 2) with short counterparts.
+
+    For consonants:
+    - Avoids geminate glides/laterals (``jː, wː, lː, ...``) unless at least one geminate stop exists.
+    - Respects the coherent ``N00`` rare secondary-series cap (``<= 1`` rare series, ``<= max_rare_count`` total).
+    """
     expected_syl = "+" if is_vowel else "-"
+
+    def _current_rare_info() -> tuple[set[str], int]:
+        series_set: set[str] = set()
+        cnt = 0
+        for s in selected:
+            tag = _classify_rare_secondary_series(s)
+            if tag is not None:
+                series_set.add(tag)
+                cnt += 1
+        return series_set, cnt
 
     def _is_allowed_short_filler(sym: str) -> bool:
         fv = BIPA_INVENTORY[sym]
@@ -747,7 +819,28 @@ def _enforce_paired_length_segments(
             return False
         if exclude_ejectives and _is_ejective_segment(sym):
             return False
+        if not is_vowel:
+            tag = _classify_rare_secondary_series(sym)
+            if tag is not None:
+                cur_series, cur_cnt = _current_rare_info()
+                if cur_cnt >= max_rare_count:
+                    return False
+                allowed_tag = active_rare_series or (next(iter(cur_series)) if cur_series else None)
+                if allowed_tag is not None and tag != allowed_tag:
+                    return False
+                if allowed_tag is None:
+                    # Do not introduce a new rare exotic series via length-repair filler.
+                    return False
         return True
+
+    # 0. For consonants: drop geminate glides/laterals unless geminate stops exist.
+    if not is_vowel and not any(_is_geminate_stop(s) for s in selected):
+        for sym in list(selected):
+            if _is_geminate_glide_or_lateral(sym):
+                selected.discard(sym)
+                short_c = _short_counterpart(sym)
+                if short_c is not None and short_c not in selected and _is_allowed_short_filler(short_c):
+                    selected.add(short_c)
 
     # 1. Remove any long segment whose short counterpart is missing from `selected`.
     for sym in list(selected):
@@ -763,6 +856,7 @@ def _enforce_paired_length_segments(
     if len(long_segs) == 1:
         orphan = long_segs[0]
         orphan_fv = get_feature_vector(orphan)
+        has_gem_stop_now = (not is_vowel) and _is_geminate_stop(orphan)
         # Prefer pairing with a coherent counterpart from existing short segments if inventory has room.
         partner: str | None = None
         min_pair_size = 6 if is_vowel else 14
@@ -774,21 +868,29 @@ def _enforce_paired_length_segments(
                 and _long_counterpart(s) is not None
                 and _long_counterpart(s) not in selected
                 and not (exclude_ejectives and _is_ejective_segment(s))
+                and (
+                    is_vowel
+                    or has_gem_stop_now
+                    or not _is_geminate_glide_or_lateral(_long_counterpart(s) or "")
+                )
             ]
             # Sort candidates: prefer canonical vowel bases or same manner/voicing for consonants.
             if is_vowel:
                 v_order = {"a": 0, "i": 1, "u": 2, "e": 3, "o": 4}
                 short_bases.sort(key=lambda s: (v_order.get(s, 10), -weights.get(s + "ː", 0.0), s))
             else:
-                def _c_pair_key(s: str) -> tuple[int, int, float, str]:
+                def _c_pair_key(s: str) -> tuple[int, int, int, float, str]:
                     fv = get_feature_vector(s)
+                    is_stop_pref = 0 if (
+                        fv["sonorant"] == "-" and fv["continuant"] == "-" and fv["delayed_release"] == "-"
+                    ) else 1
                     same_manner = 0 if (
                         fv["sonorant"] == orphan_fv["sonorant"]
                         and fv["continuant"] == orphan_fv["continuant"]
                         and fv["nasal"] == orphan_fv["nasal"]
                     ) else 1
                     same_voice = 0 if fv["voice"] == orphan_fv["voice"] else 1
-                    return (same_manner, same_voice, -weights.get(s + "ː", 0.0), s)
+                    return (same_manner, is_stop_pref, same_voice, -weights.get(s + "ː", 0.0), s)
                 short_bases.sort(key=_c_pair_key)
             if short_bases:
                 partner = _long_counterpart(short_bases[0])
@@ -943,6 +1045,12 @@ def sample_proto_inventory(
     has_voiced_stops = bool(rng.random() < voiced_rate)
     if has_voiced_stops:
         selected_c.update(("b", "d", "g"))
+        if target_c >= 9:
+            protected_c.add("d")
+
+    # Track at most 1 coherent rare non-core secondary series at N00 (<= 4 marked segments total).
+    active_rare_series: str | None = None
+    max_rare_n00: Final[int] = 4
 
     # Velar nasal ŋ (implied by voiced stops / nasal series)
     if rng.random() < c_weights.get("ŋ", 0.57):
@@ -955,8 +1063,14 @@ def sample_proto_inventory(
 
     # Ejectives (pʼ, tʼ, kʼ) — implicational on voiceless stops (excluded in TONAL_SINOSPHERE)
     ej_rate = _series_rate(priors, "ejective", 0.15)
-    if not is_sinosphere and target_c >= 18 and rng.random() < ej_rate:
+    if (
+        not is_sinosphere
+        and active_rare_series is None
+        and target_c >= 18
+        and rng.random() < ej_rate
+    ):
         selected_c.update(("pʼ", "tʼ", "kʼ"))
+        active_rare_series = "ejective"
 
     # Uvulars (q, χ; plus ɢ if voiced stops)
     uv_rate = _series_rate(priors, "uvular", 0.22)
@@ -1000,37 +1114,76 @@ def sample_proto_inventory(
         if has_voiced_stops and rng.random() < 0.45:
             selected_c.add("gʷ")
 
-    # Retroflexes (ʈ, ɳ, ʂ)
+    # Retroflexes (ʈ, ɳ, ʂ) — mutually exclusive with other rare non-core secondary series at N00.
     ret_rate = _series_rate(priors, "retroflex", 0.21)
-    if target_c >= 20 and rng.random() < ret_rate:
+    if active_rare_series is None and target_c >= 20 and rng.random() < ret_rate:
         selected_c.update(("ʈ", "ɳ", "ʂ"))
+        active_rare_series = "retroflex"
 
-    # Fill or trim consonants to exact `target_c`.
+    # Fill or trim consonants to exact `target_c` without "kitchen-sink" mixed rare series.
     if len(selected_c) < target_c:
-        needed = target_c - len(selected_c)
-        pool = [
-            (sym, w)
-            for sym, w in sorted(c_weights.items())
-            if sym not in selected_c
-            and not (is_sinosphere and _is_ejective_segment(sym))
-            # Avoid drawing a lone geminate when only 1 slot remains or short counterpart missing.
-            and (
-                get_feature_vector(sym)["long"] != "+"
-                or (needed >= 2 and (_short_counterpart(sym) in selected_c))
-            )
-        ]
-        selected_c.update(_weighted_sample_without_replacement(pool, needed, rng))
+        rare_count = sum(1 for s in selected_c if _classify_rare_secondary_series(s) is not None)
+        while len(selected_c) < target_c:
+            needed = target_c - len(selected_c)
+            has_gem_stop = any(_is_geminate_stop(s) for s in selected_c)
+            pool: list[tuple[str, float]] = []
+            for sym, w in sorted(c_weights.items()):
+                if sym in selected_c or w <= 0.0:
+                    continue
+                if is_sinosphere and _is_ejective_segment(sym):
+                    continue
+                fv_cand = get_feature_vector(sym)
+                if fv_cand["long"] == "+":
+                    if _is_geminate_glide_or_lateral(sym) and not has_gem_stop:
+                        continue
+                    if needed < 2 or (_short_counterpart(sym) not in selected_c):
+                        continue
+                tag = _classify_rare_secondary_series(sym)
+                if tag is not None:
+                    if rare_count >= max_rare_n00:
+                        continue
+                    if active_rare_series is not None and tag != active_rare_series:
+                        continue
+                pool.append((sym, w))
+            if not pool:
+                break
+            pick = _weighted_sample_without_replacement(pool, 1, rng)
+            if not pick:
+                break
+            chosen = pick[0]
+            selected_c.add(chosen)
+            tag_chosen = _classify_rare_secondary_series(chosen)
+            if tag_chosen is not None:
+                if active_rare_series is None:
+                    active_rare_series = tag_chosen
+                rare_count += 1
         if len(selected_c) < target_c:
-            extra_pool = [
+            extra_core = [
                 sym
                 for sym in ALL_BIPA_SEGMENTS
                 if sym not in selected_c
                 and BIPA_INVENTORY[sym]["syllabic"] == "-"
                 and BIPA_INVENTORY[sym]["long"] != "+"
                 and not (is_sinosphere and _is_ejective_segment(sym))
+                and _classify_rare_secondary_series(sym) is None
             ]
-            rng.shuffle(extra_pool)
-            selected_c.update(extra_pool[: target_c - len(selected_c)])
+            rng.shuffle(extra_core)
+            selected_c.update(extra_core[: target_c - len(selected_c)])
+        if len(selected_c) < target_c:
+            extra_any = [
+                sym
+                for sym in ALL_BIPA_SEGMENTS
+                if sym not in selected_c
+                and BIPA_INVENTORY[sym]["syllabic"] == "-"
+                and BIPA_INVENTORY[sym]["long"] != "+"
+                and not (is_sinosphere and _is_ejective_segment(sym))
+                and (
+                    _classify_rare_secondary_series(sym) is None
+                    or _classify_rare_secondary_series(sym) == active_rare_series
+                )
+            ]
+            rng.shuffle(extra_any)
+            selected_c.update(extra_any[: target_c - len(selected_c)])
     elif len(selected_c) > target_c:
         removable = [s for s in selected_c if s not in protected_c]
         removable.sort(key=lambda s: (c_weights.get(s, 0.01), s))
@@ -1050,7 +1203,41 @@ def sample_proto_inventory(
         target_c,
         is_vowel=False,
         exclude_ejectives=is_sinosphere,
+        active_rare_series=active_rare_series,
+        max_rare_count=max_rare_n00,
     )
+
+    # Final N00 coherence anchors: core {p, t, k, m, n} (when target_c >= 5) and /d/ whenever /b, g/ exist.
+    required_anchors: list[str] = []
+    if target_c >= 5:
+        required_anchors.extend(("p", "t", "k", "m", "n"))
+    if "b" in selected_c and "g" in selected_c:
+        required_anchors.append("d")
+    anchor_guard = set(protected_c) | set(required_anchors) | {"b", "g"}
+    for req_c in required_anchors:
+        if req_c in selected_c:
+            continue
+        selected_c.add(req_c)
+        if len(selected_c) > target_c:
+            droppable = sorted(
+                (
+                    s
+                    for s in selected_c
+                    if s not in anchor_guard
+                    and get_feature_vector(s)["long"] == "-"
+                    and _long_counterpart(s) not in selected_c
+                ),
+                key=lambda s: (c_weights.get(s, 0.01), s),
+            )
+            if droppable:
+                selected_c.discard(droppable[0])
+            else:
+                rem = sorted(
+                    (s for s in selected_c if s not in set(required_anchors)),
+                    key=lambda s: (c_weights.get(s, 0.01), s),
+                )
+                if rem:
+                    selected_c.discard(rem[0])
 
     # --- 2. Vowels: Core universal triangle + mid vowels + implicational series ---
     protected_v: set[str] = set(_CORE_UNIVERSAL_VOWELS)
