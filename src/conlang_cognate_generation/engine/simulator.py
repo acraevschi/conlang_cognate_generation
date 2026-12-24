@@ -184,6 +184,8 @@ from conlang_cognate_generation.schemas.sidecars import (
     RuleExtensionRecord,
     RuleExtensionsTruthFile,
     SimulationEventTruth,
+    TypologyTailEventRecord,
+    TypologyTailEventsTruthFile,
 )
 from conlang_cognate_generation.schemas.word_state import (
     BoundarySlot,
@@ -326,14 +328,152 @@ def _call_phono_floor_validator(
     pre_segments: set[str] | None = None,
     *,
     rule: ExecutableSoundRule | None = None,
+    post_counts: Mapping[str, int] | None = None,
+    pre_counts: Mapping[str, int] | None = None,
+    strict_tail: bool = False,
 ) -> tuple[bool, str]:
     """Delegate to ``phonology.rules.validate_post_rule_inventory_floors`` when available."""
     import conlang_cognate_generation.phonology.rules as _rules_mod
 
     fn = getattr(_rules_mod, "validate_post_rule_inventory_floors", None)
     if fn is not None:
-        return tuple(fn(post_segments, pre_segments, rule=rule))  # type: ignore[return-value]
+        sig_params = inspect.signature(fn).parameters
+        kwargs: dict[str, Any] = {"rule": rule}
+        if "post_counts" in sig_params and post_counts is not None:
+            kwargs["post_counts"] = post_counts
+        if "pre_counts" in sig_params and pre_counts is not None:
+            kwargs["pre_counts"] = pre_counts
+        if "strict_tail" in sig_params:
+            kwargs["strict_tail"] = strict_tail
+        return tuple(fn(post_segments, pre_segments, **kwargs))  # type: ignore[return-value]
     return True, ""
+
+
+def _call_score_typology_tail(
+    post_segments: set[str],
+    pre_segments: set[str],
+    *,
+    post_counts: Mapping[str, int] | None = None,
+    pre_counts: Mapping[str, int] | None = None,
+) -> tuple[float, tuple[str, ...]]:
+    """Delegate to ``phonology.rules.score_typology_tail`` when available."""
+    import conlang_cognate_generation.phonology.rules as _rules_mod
+
+    fn = getattr(_rules_mod, "score_typology_tail", None)
+    if fn is None:
+        return 1.0, ()
+    sig_params = inspect.signature(fn).parameters
+    kwargs: dict[str, Any] = {}
+    if "post_counts" in sig_params and post_counts is not None:
+        kwargs["post_counts"] = post_counts
+    if "pre_counts" in sig_params and pre_counts is not None:
+        kwargs["pre_counts"] = pre_counts
+    res = fn(post_segments, pre_segments, **kwargs)
+    return float(res[0]), tuple(str(t) for t in res[1])
+
+
+def _collect_core_and_cell_segment_counts(
+    core_lexicon: Mapping[str, LexemeEntry],
+    *,
+    exclude_fieldwork: bool = True,
+) -> Counter[str]:
+    """Count distinct core lexemes attesting each segment across citation forms and live cells."""
+    counts: Counter[str] = Counter()
+    for entry in core_lexicon.values():
+        entry_syms: set[str] = set()
+        for form in entry.citation_forms:
+            if exclude_fieldwork and _is_fieldwork_or_legacy_noise(form):
+                continue
+            for slot in form.slots:
+                sym = (
+                    slot.symbol
+                    if slot.symbol in BIPA_INVENTORY
+                    else canonicalize_bipa_token(slot.symbol)
+                )
+                entry_syms.add(sym)
+        if entry.paradigm is not None:
+            for cell in entry.paradigm.cells:
+                if exclude_fieldwork and _is_fieldwork_or_legacy_noise(cell.form):
+                    continue
+                for slot in cell.form.slots:
+                    sym = (
+                        slot.symbol
+                        if slot.symbol in BIPA_INVENTORY
+                        else canonicalize_bipa_token(slot.symbol)
+                    )
+                    entry_syms.add(sym)
+        for sym in entry_syms:
+            counts[sym] += 1
+    return counts
+
+
+def _rule_family_shannon_entropy(rules: Sequence[ExecutableSoundRule]) -> float:
+    """Return Shannon entropy (bits) of ``RuleFamily`` counts across ``rules``."""
+    if not rules:
+        return 0.0
+    counts = Counter(r.rule_family.value for r in rules)
+    total = float(len(rules))
+    ent = 0.0
+    for c in counts.values():
+        p = c / total
+        if p > 0.0:
+            ent -= p * math.log2(p)
+    return round(ent, 6)
+
+
+def _compute_unrecovered_root_phonemes(
+    root_core: Mapping[str, LexemeEntry],
+    leaf_core_by_id: Mapping[str, Mapping[str, LexemeEntry]],
+) -> tuple[str, ...]:
+    """Family-level recoverability check (#277 Q3.2): report N00 phonemes (>=3 core tokens)
+    that are universally deleted across all cognate leaf forms or lack any surviving distinct
+    reflex pattern across the leaves (diagnostic report only, never a regeneration trigger).
+    """
+    n00_token_counts: Counter[str] = Counter()
+    n00_slots_by_seg: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+    for cid, entry in root_core.items():
+        f0 = entry.citation_forms[0]
+        for sl in f0.slots:
+            sym = canonicalize_bipa_token(sl.symbol)
+            n00_token_counts[sym] += 1
+            n00_slots_by_seg[sym].append((cid, f0.etymon_id, sl.slot_id))
+
+    candidate_segs = sorted(seg for seg, cnt in n00_token_counts.items() if cnt >= 3)
+    if not candidate_segs or not leaf_core_by_id:
+        return ()
+
+    # Build per-leaf surviving modal reflex profiles across cognate forms by etymon/slot position.
+    leaf_ids = sorted(leaf_core_by_id)
+    surviving_profile: dict[str, tuple[str, ...]] = {}
+    for seg in candidate_segs:
+        per_leaf_reflexes: list[str] = []
+        any_surviving_token = False
+        for lid in leaf_ids:
+            l_lex = leaf_core_by_id[lid]
+            reflex_counts: Counter[str] = Counter()
+            for cid, root_ety, _sid in n00_slots_by_seg[seg]:
+                l_ent = l_lex.get(cid)
+                if l_ent is None:
+                    continue
+                lf = l_ent.citation_forms[0]
+                if lf.etymon_id != root_ety or lf.is_loan:
+                    continue
+                for lsl in lf.slots:
+                    if lsl.origin_etymon_id == root_ety or lsl.origin_etymon_id is None:
+                        reflex_counts[canonicalize_bipa_token(lsl.symbol)] += 1
+            if reflex_counts:
+                # Prefer retaining self if attested, else most frequent reflex in cognate forms.
+                if seg in reflex_counts:
+                    per_leaf_reflexes.append(seg)
+                else:
+                    per_leaf_reflexes.append(reflex_counts.most_common(1)[0][0])
+                any_surviving_token = True
+            else:
+                per_leaf_reflexes.append("Ø")
+        surviving_profile[seg] = tuple(per_leaf_reflexes) if any_surviving_token else ()
+
+    unrecovered = [seg for seg in candidate_segs if not surviving_profile[seg]]
+    return tuple(sorted(unrecovered))
 
 
 def _call_phono_cycle_detector(
@@ -469,11 +609,15 @@ def _build_exported_node_inventory(
             to_core = cnt >= int(k_thresh)
         elif is_loan_only:
             to_core = cnt >= max(2, int(k_thresh))
+        elif not had_phonological_mutation and parent_exported_core is not None:
+            # 0-mutation branch: preserve parent core/marginal partition so pure lexical
+            # replacement (e.g. pool_shift) neither drops parent core phonemes nor spuriously
+            # promotes a parent marginal phoneme into core.
+            to_core = sym in parent_core_set
         elif cnt >= 2:
             to_core = True
         else:
-            # cnt == 1 native segment: marginal unless unchanged 0-mutation branch preserving parent core.
-            to_core = (not had_phonological_mutation) and (sym in parent_core_set)
+            to_core = False
 
         if to_core:
             (core_vows if is_v else core_cons).add(sym)
@@ -810,6 +954,7 @@ class SimulationBundleData:
     node_paradigms_by_node: dict[str, dict[str, InflectionalParadigm]]
     node_inventories: dict[str, PhonemeInventory]
     rule_extensions: RuleExtensionsTruthFile | None = None
+    typology_tail_events: TypologyTailEventsTruthFile | None = None
 
 
 @dataclass(frozen=True)
@@ -901,6 +1046,8 @@ class _TrackABranchRecord:
     end_stress_system: str = "none"
     end_grammar: SyllabificationGrammar = field(default_factory=SyllabificationGrammar)
     rule_extensions: tuple[RuleExtensionRecord, ...] = ()
+    tail_events: tuple[TypologyTailEventRecord, ...] = ()
+    rejection_reasons: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -1243,9 +1390,12 @@ def _lexicon_has_voiced_obstruent_onset(
                         if fv["syllabic"] == "-" and fv["sonorant"] == "-" and fv["voice"] == "+":
                             return True
         elif f.slots:
-            fv0 = _fast_fv(f.slots[0].symbol)
-            if fv0["syllabic"] == "-" and fv0["sonorant"] == "-" and fv0["voice"] == "+":
-                return True
+            for sl in f.slots:
+                fv0 = _fast_fv(sl.symbol)
+                if fv0["syllabic"] == "+":
+                    break
+                if fv0["sonorant"] == "-" and fv0["voice"] == "+":
+                    return True
     _ = grammar
     return False
 
@@ -1253,6 +1403,9 @@ def _lexicon_has_voiced_obstruent_onset(
 def _nativize_lexicon_oov_segments(
     lexicon: Mapping[str, LexemeEntry],
     inventory: PhonemeInventory,
+    *,
+    allowed_codas: Collection[str] | None = None,
+    grammar: SyllabificationGrammar | None = None,
 ) -> dict[str, LexemeEntry]:
     """Replace any out-of-inventory segment in ``lexicon`` with its nearest live same-syllabicity phoneme."""
     from conlang_cognate_generation.phonology.features import feature_distance
@@ -1261,19 +1414,35 @@ def _nativize_lexicon_oov_segments(
     inv_cons = tuple(sorted(inventory.consonants))
     inv_vows = tuple(sorted(inventory.vowels))
     inv_all = tuple(sorted(inv_set))
+    coda_pool = (
+        tuple(c for c in inv_cons if c in allowed_codas)
+        if allowed_codas is not None
+        else ()
+    )
 
-    def _nearest(sym: str) -> str:
+    def _nearest(sym: str, *, is_coda: bool = False) -> str:
         c = canonicalize_bipa_token(sym)
         if c in inv_set:
             return c
         is_v = _fast_fv(c)["syllabic"] == "+"
-        pool = inv_vows if (is_v and inv_vows) else (inv_cons if (not is_v and inv_cons) else inv_all)
+        if (not is_v) and is_coda and coda_pool:
+            pool = coda_pool
+        else:
+            pool = inv_vows if (is_v and inv_vows) else (inv_cons if (not is_v and inv_cons) else inv_all)
         return min(pool, key=lambda cand: (feature_distance(c, cand), cand))
 
     def _fix_form(form: WordForm) -> WordForm:
         if all(canonicalize_bipa_token(s.symbol) in inv_set for s in form.slots):
             return form
-        new_slots = tuple(s.model_copy(update={"symbol": _nearest(s.symbol)}) for s in form.slots)
+        coda_sids: set[str] = set()
+        if coda_pool:
+            syl_f = form if form.syllables else syllabify_word(form, grammar=grammar)
+            for syl in syl_f.syllables:
+                coda_sids.update(syl.coda_slot_ids)
+        new_slots = tuple(
+            s.model_copy(update={"symbol": _nearest(s.symbol, is_coda=(s.slot_id in coda_sids))})
+            for s in form.slots
+        )
         return form.model_copy(update={"slots": new_slots})
 
     out: dict[str, LexemeEntry] = {}
@@ -3119,6 +3288,7 @@ class _TrackABranchState:
     exec_rules: list[ExecutableSoundRule] = field(default_factory=list)
     rule_truths: list[ChronologicalRuleTruth] = field(default_factory=list)
     rule_extensions: list[RuleExtensionRecord] = field(default_factory=list)
+    tail_events: list[TypologyTailEventRecord] = field(default_factory=list)
     all_edges: list[DerivationEdge] = field(default_factory=list)
     all_events: list[SimulationEventTruth] = field(default_factory=list)
     adopted_areal_rule_ids: set[str] = field(default_factory=set)
@@ -3128,6 +3298,7 @@ class _TrackABranchState:
     morph_event_count: int = 0
     last_event_time_ky: float = 0.0
     had_phonological_mutation: bool = False
+    had_prosody_shift_since_lengthening: bool = False
     slot_recent_history: dict[str, list[tuple[float, str]]] = field(default_factory=dict)
     active_citation_cell_by_pos: dict[PartOfSpeech, str] = field(default_factory=dict)
     used_compound_pairs: set[tuple[str, str]] = field(default_factory=set)
@@ -3391,6 +3562,7 @@ def _run_track_a_vertical_spine(
         check_floors: bool = True,
         check_cycle: bool = True,
         check_observable: bool = True,
+        strict_tail: bool = False,
     ) -> tuple[bool, str]:
         """Validate candidate rule (main, _push/drag escape, areal copy, linkage copy) on live state."""
         is_tono = rule.operation in (
@@ -3413,16 +3585,22 @@ def _run_track_a_vertical_spine(
             record_edges=check_cycle,
         )
         if check_observable and not dry_aff_fids:
-            st.rejection_reasons["unobservable_zero_core_cell_slots"] += 1
+            st.rejection_reasons["hard:unobservable_zero_core_cell_slots"] += 1
             return False, "unobservable_zero_core_cell_slots"
         if check_floors and dry_aff_fids:
-            pre_core_segs = _collect_core_and_cell_segments(st.core_lexicon)
-            post_core_segs = _collect_core_and_cell_segments(dry_core)
+            pre_core_counts = _collect_core_and_cell_segment_counts(st.core_lexicon)
+            post_core_counts = _collect_core_and_cell_segment_counts(dry_core)
             ok_floor, floor_reason = _call_phono_floor_validator(
-                post_core_segs, pre_segments=pre_core_segs, rule=rule
+                set(post_core_counts),
+                pre_segments=set(pre_core_counts),
+                rule=rule,
+                post_counts=post_core_counts,
+                pre_counts=pre_core_counts,
+                strict_tail=strict_tail,
             )
             if not ok_floor:
-                st.rejection_reasons[f"floor:{floor_reason or 'failed'}"] += 1
+                tier_prefix = "soft_tail" if strict_tail else "hard"
+                st.rejection_reasons[f"{tier_prefix}:floor:{floor_reason or 'failed'}"] += 1
                 return False, f"floor:{floor_reason}"
         if check_cycle and dry_aff_fids and st.slot_recent_history:
             pruned_hist = _prune_slot_recent_history(st.slot_recent_history, t_ev)
@@ -3431,7 +3609,7 @@ def _run_track_a_vertical_spine(
                     st.core_lexicon, dry_core, dry_edges
                 )
                 if transitions and _call_phono_cycle_detector(transitions, pruned_hist):
-                    st.rejection_reasons["slot_trajectory_cycle"] += 1
+                    st.rejection_reasons["hard:slot_trajectory_cycle"] += 1
                     return False, "slot_trajectory_cycle"
         return True, ""
 
@@ -3516,6 +3694,32 @@ def _run_track_a_vertical_spine(
             _update_slot_recent_history(
                 st.slot_recent_history, old_core_snapshot, new_core, c_edges, t_ev
             )
+            pre_c_cnts = _collect_core_and_cell_segment_counts(old_core_snapshot)
+            post_c_cnts = _collect_core_and_cell_segment_counts(new_core)
+            t_mult, t_tags = _call_score_typology_tail(
+                set(post_c_cnts),
+                set(pre_c_cnts),
+                post_counts=post_c_cnts,
+                pre_counts=pre_c_cnts,
+            )
+            if t_tags:
+                desc_leaves = phylogeny.descendant_leaves(st.edge.child_id)
+                chain_rids = tuple(r.rule_id for r in st.exec_rules) + (rule.rule_id,)
+                pre_core_n = sum(1 for c in pre_c_cnts.values() if c >= 2)
+                post_core_n = sum(1 for c in post_c_cnts.values() if c >= 2)
+                for tag_name in t_tags:
+                    st.tail_events.append(
+                        TypologyTailEventRecord(
+                            node_id=st.edge.child_id,
+                            branch_id=bid,
+                            leaf_ids=desc_leaves,
+                            tag=tag_name,
+                            rule_ids=chain_rids,
+                            pre_count=pre_core_n,
+                            post_count=post_core_n,
+                            mult=round(min(1.0, max(0.0, t_mult)), 6),
+                        )
+                    )
 
         rule_mutated = bool(aff_fids) or bool(pool_aff_fids)
         if rule_mutated:
@@ -3656,6 +3860,12 @@ def _run_track_a_vertical_spine(
             )
         )
         st.exec_rules.append(rule)
+        if (
+            rule.operation is RuleOperation.SUBSTITUTE
+            and rule.syllable_position == "stressed"
+            and rule.feature_delta.get("long") == "+"
+        ):
+            st.had_prosody_shift_since_lengthening = False
         st.rule_truths.append(r_truth)
         st.rule_extensions.append(
             RuleExtensionRecord(
@@ -3805,9 +4015,11 @@ def _run_track_a_vertical_spine(
                 )
                 if float(st.rng_areal_linkage.random()) >= p_lnk:
                     continue
+                sib_forms = tuple(
+                    entry.citation_forms[0] for entry in sib_st.core_lexicon.values()
+                )
                 sib_words = tuple(
-                    tuple(s.symbol for s in entry.citation_forms[0].slots)
-                    for entry in sib_st.core_lexicon.values()
+                    tuple(s.symbol for s in f.slots) for f in sib_forms
                 )
                 sib_rid = f"R_{_cldf_frag(sib_bid)}_{sib_st.rule_counter:04d}_lnk"
                 sib_cfg = (
@@ -3815,12 +4027,16 @@ def _run_track_a_vertical_spine(
                     if sib_st.prosody_cfg == config.prosody_tone
                     else config.model_copy(update={"prosody_tone": sib_st.prosody_cfg})
                 )
+                adapt_kwargs_sib: dict[str, Any] = {}
+                if "recipient_forms" in inspect.signature(adapt_rule_for_recipient_branch).parameters:
+                    adapt_kwargs_sib["recipient_forms"] = sib_forms
                 adapted = adapt_rule_for_recipient_branch(
                     rule,
                     sib_st.inventory,
                     sib_cfg,
                     new_rule_id=sib_rid,
                     lexical_words=sib_words,
+                    **adapt_kwargs_sib,
                 )
                 if adapted is None:
                     continue
@@ -3843,6 +4059,7 @@ def _run_track_a_vertical_spine(
                     adapted,
                     t_lnk,
                     active_tone_map=sib_st.inventory.copy_tone_map(),
+                    strict_tail=True,
                 )
                 if not ok_guard:
                     continue
@@ -4098,7 +4315,9 @@ def _run_track_a_vertical_spine(
                         continue
                     w_d = float(d_weights.get(donor_bid, 0.0))
                     if w_d > 0.0:
-                        areal_cands.append((donor_bid, donor_rule, w_d))
+                        # Iter-4 B5.2: Sharpen donor selection by w_spatial**3 while preserving
+                        # geography.contact_weight, _MIN_AREAL_CONTACT_WEIGHT, and p_areal volume.
+                        areal_cands.append((donor_bid, donor_rule, w_spatial ** 3))
                 if areal_cands:
                     c_factor = geography.normalized_contact_factor(bid, t_ev)
                     max_w_spatial = max(
@@ -4129,12 +4348,16 @@ def _run_track_a_vertical_spine(
                                 pick_i = int(st.rng_areal_linkage.choice(len(remaining_cands), p=w_arr))
                                 donor_bid, donor_rule, _ = remaining_cands.pop(pick_i)
                                 adapted_id = f"R_{safe_bid}_{st.rule_counter:04d}_areal"
+                                adapt_kwargs_areal: dict[str, Any] = {}
+                                if "recipient_forms" in inspect.signature(adapt_rule_for_recipient_branch).parameters:
+                                    adapt_kwargs_areal["recipient_forms"] = core_forms_sample
                                 adapted = adapt_rule_for_recipient_branch(
                                     donor_rule,
                                     st.inventory,
                                     branch_cfg,
                                     new_rule_id=adapted_id,
                                     lexical_words=core_words,
+                                    **adapt_kwargs_areal,
                                 )
                                 if adapted is None:
                                     continue
@@ -4155,6 +4378,7 @@ def _run_track_a_vertical_spine(
                                     adapted,
                                     t_ev,
                                     active_tone_map=st.inventory.copy_tone_map(),
+                                    strict_tail=True,
                                 )
                                 if not ok_guard:
                                     continue
@@ -4176,7 +4400,7 @@ def _run_track_a_vertical_spine(
             if areal_strength >= 0.50 and len(active) >= 2:
                 d_weights_g = geography.donor_contact_weights(bid, t_ev)
                 nb_grams = [
-                    (other_st.grammar, float(d_weights_g.get(other_bid, 0.0)))
+                    (other_st.grammar, float(geography.contact_weight(other_bid, bid, t_ev)) ** 3)
                     for other_bid, other_st in active.items()
                     if other_bid != bid
                     and other_st.edge.parent_id != st.edge.parent_id
@@ -4264,6 +4488,10 @@ def _run_track_a_vertical_spine(
             sample_extra_kwargs: dict[str, Any] = {}
             if "slot_recent_history" in sample_params:
                 sample_extra_kwargs["slot_recent_history"] = pruned_slot_hist
+            if "had_prosody_shift_since_lengthening" in sample_params:
+                sample_extra_kwargs["had_prosody_shift_since_lengthening"] = (
+                    st.had_prosody_shift_since_lengthening
+                )
             if "max_attempts" in sample_params:
                 sample_extra_kwargs["max_attempts"] = 60
 
@@ -4310,6 +4538,7 @@ def _run_track_a_vertical_spine(
                         cand_slice[0],
                         t_ev,
                         active_tone_map=st.inventory.copy_tone_map(),
+                        strict_tail=True,
                     )
                     if ok_esc:
                         # Defer trigger-rule validation to post-escape state (r_idx_sub > 0).
@@ -4449,6 +4678,7 @@ def _run_track_a_vertical_spine(
             if new_s is not None and new_s != old_s:
                 t_ev = _next_monotonic_time(st, t_ev)
                 st.prosody_cfg = st.prosody_cfg.model_copy(update={"stress_system": new_s})
+                st.had_prosody_shift_since_lengthening = True
                 st.core_lexicon, ps_aff_cids, ps_aff_fids = _resyllabify_lexicon(
                     st.core_lexicon, st.grammar, new_s
                 )
@@ -5372,6 +5602,8 @@ def _run_track_a_vertical_spine(
                 end_stress_system=st.prosody_cfg.stress_system,
                 end_grammar=st.grammar,
                 rule_extensions=tuple(st.rule_extensions),
+                tail_events=tuple(st.tail_events),
+                rejection_reasons=dict(st.rejection_reasons),
             )
             if not st.edge.is_terminal:
                 _spawn_children(child_id)
@@ -5403,10 +5635,12 @@ def _replay_chronological(
     family_rule_rate_per_ky: float | None = None,
     branch_b100: Mapping[str, float] | None = None,
     clean_node_inv: Mapping[str, PhonemeInventory] | None = None,
+    clean_node_promoted_core: Mapping[str, set[str]] | None = None,
     record_truth: bool = True,
     rule_extensions_out: list[RuleExtensionRecord] | None = None,
     pre_fieldwork_node_core_out: dict[str, dict[str, LexemeEntry]] | None = None,
     realized_node_grammar_out: dict[str, SyllabificationGrammar] | None = None,
+    node_promoted_core_out: dict[str, set[str]] | None = None,
 ) -> tuple[
     dict[str, dict[str, LexemeEntry]],
     dict[str, PhonemeInventory],
@@ -6492,9 +6726,12 @@ def _replay_chronological(
             pre_end_segs = st.inventory.segment_set
             if clean_node_inv is not None and child_id in clean_node_inv:
                 st.inventory = clean_node_inv[child_id]
-                st.promoted_core_segments = set(
-                    st.inventory.segment_set - rec.end_inventory.segment_set
-                )
+                if clean_node_promoted_core is not None and child_id in clean_node_promoted_core:
+                    st.promoted_core_segments = set(clean_node_promoted_core[child_id])
+                else:
+                    st.promoted_core_segments = set(
+                        st.inventory.segment_set - rec.end_inventory.segment_set
+                    )
             else:
                 if (not enable_borrowing) or config.borrowing.nativize_segments:
                     base_end_inv = rec.end_inventory
@@ -6529,6 +6766,7 @@ def _replay_chronological(
                                 base_end_inv = base_end_inv.with_updated_segments(
                                     add=extra_clean_loan
                                 )
+                                st.promoted_core_segments.update(extra_clean_loan)
                 else:
                     base_seed_inv = (
                         rec.end_inventory if st.had_phonological_mutation else st.inventory
@@ -6579,7 +6817,14 @@ def _replay_chronological(
                         st.promoted_core_segments.update(promoted)
                 st.inventory = base_end_inv
 
-            if enable_noise and config.noise.level is not NoiseLevel.STERILE:
+            if (
+                enable_noise
+                and config.noise.level is not NoiseLevel.STERILE
+                and (
+                    config.noise.lexical_diffusion_exception_rate > 0.0
+                    or config.noise.sporadic_irregularity_rate > 0.0
+                )
+            ):
                 # Retain living phonemes surviving via lexical diffusion (non-fieldwork forms):
                 # >= 2 forms -> core inventory; 1 relic form -> marginal_segments.
                 active_segs_now = st.inventory.active_segment_set
@@ -6654,6 +6899,8 @@ def _replay_chronological(
                             if config.preset is PresetName.TONAL_SINOSPHERE
                             else None
                         ),
+                        tone_domain=st.inventory.tone_domain,
+                        tone_realization_map=st.inventory.tone_realization_map or None,
                     )
                     if ln_res.affected_concept_ids:
                         st.core_lexicon = dict(ln_res.lexemes)
@@ -6698,6 +6945,8 @@ def _replay_chronological(
             if realized_node_grammar_out is not None:
                 realized_node_grammar_out[child_id] = st.grammar
             node_promoted_core[child_id] = set(st.promoted_core_segments)
+            if node_promoted_core_out is not None:
+                node_promoted_core_out[child_id] = set(st.promoted_core_segments)
             node_borrowed_concepts[child_id] = set(st.borrowed_concepts)
             node_loan_history[child_id] = {
                 c: set(etys) for c, etys in st.lineage_loan_history.items()
@@ -6902,12 +7151,101 @@ def simulate_family(
             checked_tone_categories=init_lex.checked_tone_categories,
         )
 
+    # Iter-4 B3.2: Organic N00 pruning across (core_lexicon U latent_pool) BEFORE paradigms:
+    # - Drop segments with 0 occurrences in core_lexicon U latent_pool.
+    # - Drop non-anchor secondary segments with 0 occurrences in core_lexicon and <= 2 in latent_pool,
+    #   nativizing those <= 2 latent_pool tokens at t = 0 so pool_shift can never re-import them.
+    # - Retain segments attested in core_lexicon OR >= 3 times in latent_pool.
+    sino_codas_t0 = (
+        SINOSPHERE_ALLOWED_CODAS if config.preset is PresetName.TONAL_SINOSPHERE else None
+    )
+
+    def _prune_t0_inventory_and_pool(
+        inv_in: PhonemeInventory,
+        core_lex: Mapping[str, LexemeEntry],
+        pool_lex: Mapping[str, LexemeEntry],
+    ) -> tuple[PhonemeInventory, dict[str, LexemeEntry], Counter[str]]:
+        c_cnt: Counter[str] = Counter()
+        for ent_c in core_lex.values():
+            for cf_c in ent_c.citation_forms:
+                for sl_c in cf_c.slots:
+                    c_cnt[canonicalize_bipa_token(sl_c.symbol)] += 1
+            if ent_c.paradigm is not None:
+                for pc_c in ent_c.paradigm.cells:
+                    if pc_c.cell_id != ent_c.paradigm.citation_cell_id:
+                        for sl_c in pc_c.form.slots:
+                            c_cnt[canonicalize_bipa_token(sl_c.symbol)] += 1
+        p_cnt: Counter[str] = Counter()
+        for ent_p in pool_lex.values():
+            for cf_p in ent_p.citation_forms:
+                for sl_p in cf_p.slots:
+                    p_cnt[canonicalize_bipa_token(sl_p.symbol)] += 1
+        keep_c = tuple(
+            sorted(
+                {
+                    s
+                    for s in set(inv_in.consonants) | {k for k in c_cnt if _fast_fv(k)["syllabic"] == "-"}
+                    if c_cnt[s] > 0 or p_cnt[s] >= 3
+                }
+            )
+        ) or inv_in.consonants
+        keep_v = tuple(
+            sorted(
+                {
+                    s
+                    for s in set(inv_in.vowels) | {k for k in c_cnt if _fast_fv(k)["syllabic"] == "+"}
+                    if c_cnt[s] > 0 or p_cnt[s] >= 3
+                }
+            )
+        ) or inv_in.vowels
+        pruned_inv = PhonemeInventory(
+            consonants=keep_c,
+            vowels=keep_v,
+            is_tonal=inv_in.is_tonal,
+            tone_categories=inv_in.tone_categories,
+            tone_realization_map=dict(inv_in.tone_realization_map),
+            tone_regime=inv_in.tone_regime,
+            tone_domain=inv_in.tone_domain,
+            affix_tone_policy=inv_in.affix_tone_policy,
+            sandhi_regime=inv_in.sandhi_regime,
+            checked_tone_categories=inv_in.checked_tone_categories,
+            checked_opening_map=dict(inv_in.checked_opening_map),
+        )
+        dropped_from_pool = {
+            s for s, cnt in p_cnt.items() if cnt > 0 and s not in pruned_inv.segment_set
+        }
+        pruned_pool = (
+            _nativize_lexicon_oov_segments(
+                pool_lex,
+                pruned_inv,
+                allowed_codas=sino_codas_t0,
+                grammar=root_grammar,
+            )
+            if dropped_from_pool
+            else dict(pool_lex)
+        )
+        return pruned_inv, pruned_pool, c_cnt
+
+    root_inventory, init_pool_pruned, init_core_counts = _prune_t0_inventory_and_pool(
+        root_inventory, init_lex.core_lexicon, init_lex.latent_pool
+    )
+    if init_pool_pruned is not init_lex.latent_pool:
+        init_lex = init_lex.model_copy(update={"latent_pool": init_pool_pruned})
+
+    par_cons_t0 = (
+        tuple(c for c in root_inventory.consonants if init_core_counts[c] > 0)
+        or root_inventory.consonants
+    )
+    par_vows_t0 = (
+        tuple(v for v in root_inventory.vowels if init_core_counts[v] > 0)
+        or root_inventory.vowels
+    )
     rng_par = seeds.generator("morphology", subkey="root_paradigms")
     root_core, root_pool, root_templates = initialize_paradigms(
         init_lex,
         config.morphology,
-        root_inventory.consonants,
-        root_inventory.vowels,
+        par_cons_t0,
+        par_vows_t0,
         rng_par,
         priors=resolved_priors,
         inventory=root_inventory,
@@ -6929,11 +7267,9 @@ def simulate_family(
             for pid, ent in root_pool.items()
         }
     root_core = _ensure_unique_form_ids_for_variety(root_core, variety_id=phylogeny.root_id)
-    pre_root_segs = root_inventory.segment_set
-    # Refresh N00 inventory strictly from core_lexicon so zero phantom phonemes exist at N00.
-    root_inventory = _refresh_inventory_from_lexicon(root_inventory, root_core, latent_pool=None)
-    if pre_root_segs - root_inventory.segment_set:
-        root_pool = _nativize_lexicon_oov_segments(root_pool, root_inventory)
+    root_inventory, root_pool, _ = _prune_t0_inventory_and_pool(
+        root_inventory, root_core, root_pool
+    )
     root_templates = adapt_paradigm_templates_to_inventory(
         root_templates,
         root_inventory,
@@ -7081,6 +7417,7 @@ def simulate_family(
     else:
         # Both borrowing and noise enabled: run Track B (noise-free), Track C (realized),
         # and loan-free counterfactual (for Level II loan ablation).
+        nf_node_promoted_core: dict[str, set[str]] = {}
         nf_node_core, nf_node_inv, _, _, _ = _replay_chronological(
             config=config,
             priors=resolved_priors,
@@ -7099,6 +7436,7 @@ def simulate_family(
             enable_borrowing=True,
             enable_noise=False,
             record_truth=False,
+            node_promoted_core_out=nf_node_promoted_core,
         )
         clean_export_node_core = nf_node_core
         clean_export_node_inv = nf_node_inv
@@ -7127,6 +7465,7 @@ def simulate_family(
             family_rule_rate_per_ky=family_rule_rate_per_ky,
             branch_b100=branch_b100,
             clean_node_inv=nf_node_inv,
+            clean_node_promoted_core=nf_node_promoted_core,
             enable_borrowing=True,
             enable_noise=True,
             record_truth=True,
@@ -7307,6 +7646,58 @@ def simulate_family(
         dataset_id=config.family_id,
         rule_extensions=sorted_exts,
     )
+
+    # Iter-4 #277 Q3: Assemble truth/typology_tail_events.json (tail events, leaf tags,
+    # family-level N00 phoneme recoverability report, and per-branch rule/entropy diagnostics).
+    all_tail_events: list[TypologyTailEventRecord] = []
+    branch_diags: dict[str, dict[str, Any]] = {}
+    for edge in phylogeny.preorder_edges():
+        rec_t = branch_records[edge.branch_id]
+        all_tail_events.extend(rec_t.tail_events)
+        hard_rej = sum(v for k, v in rec_t.rejection_reasons.items() if not k.startswith("soft_tail:"))
+        soft_rej = sum(v for k, v in rec_t.rejection_reasons.items() if k.startswith("soft_tail:"))
+        branch_diags[edge.branch_id] = {
+            "num_rules": len(rec_t.executable_rules),
+            "rule_family_entropy": _rule_family_shannon_entropy(rec_t.executable_rules),
+            "hard_rejections": int(hard_rej),
+            "soft_rejections": int(soft_rej),
+            "rejection_histogram": dict(sorted(rec_t.rejection_reasons.items())),
+        }
+
+    root_core_counts_diag = _collect_core_and_cell_segment_counts(
+        pre_fieldwork_node_core.get(phylogeny.root_id, clean_export_node_core[phylogeny.root_id])
+    )
+    leaf_tail_tags_map: dict[str, tuple[str, ...]] = {}
+    leaf_core_for_recov: dict[str, Mapping[str, LexemeEntry]] = {}
+    for lid in sorted(phylogeny.leaf_ids):
+        l_core = pre_fieldwork_node_core.get(lid, clean_export_node_core[lid])
+        leaf_core_for_recov[lid] = l_core
+        l_counts = _collect_core_and_cell_segment_counts(l_core)
+        _, direct_leaf_tags = _call_score_typology_tail(
+            set(l_counts),
+            set(root_core_counts_diag),
+            post_counts=l_counts,
+            pre_counts=root_core_counts_diag,
+        )
+        event_leaf_tags = [
+            ev_t.tag for ev_t in all_tail_events if lid in ev_t.leaf_ids
+        ]
+        merged_tags = tuple(dict.fromkeys((*direct_leaf_tags, *event_leaf_tags)))
+        if merged_tags:
+            leaf_tail_tags_map[lid] = merged_tags
+
+    unrecovered_n00 = _compute_unrecovered_root_phonemes(
+        pre_fieldwork_node_core.get(phylogeny.root_id, clean_export_node_core[phylogeny.root_id]),
+        leaf_core_for_recov,
+    )
+    typology_tail_events_file = TypologyTailEventsTruthFile(
+        family_id=config.family_id,
+        dataset_id=config.family_id,
+        events=tuple(all_tail_events),
+        leaf_tail_tags=leaf_tail_tags_map,
+        unrecovered_root_phonemes=unrecovered_n00,
+        branch_diagnostics=branch_diags,
+    )
     events_file = EventsTruthFile(
         family_id=config.family_id,
         events=sorted_events,
@@ -7364,6 +7755,7 @@ def simulate_family(
         node_paradigms_by_node=node_paradigms_by_node,
         node_inventories=realized_node_inv,
         rule_extensions=rule_extensions_file,
+        typology_tail_events=typology_tail_events_file,
     )
 
 
@@ -7449,6 +7841,7 @@ def write_bundle_to_dir(
             derivation_traces=bundle.derivation_traces,
             paradigms=bundle.paradigms,
             rule_extensions=bundle.rule_extensions,
+            typology_tail_events=bundle.typology_tail_events,
             oracle=bundle.oracle,
             full_phoneme_classes=bundle.phoneme_classes,
             include_config_snapshot=include_config_snapshot,
@@ -7550,6 +7943,7 @@ def write_bundle_to_dir(
         derivation_traces=bundle.derivation_traces,
         paradigms=bundle.paradigms,
         rule_extensions=bundle.rule_extensions,
+        typology_tail_events=bundle.typology_tail_events,
         oracle=bundle.oracle,
         phoneme_classes=bundle.phoneme_classes,
         has_workbench_payload=(workbench_result is not None),

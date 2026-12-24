@@ -56,6 +56,7 @@ from conlang_cognate_generation.schemas.sidecars import (
     PhonemeClassFile,
     ProtoLexiconTruthFile,
     RuleExtensionsTruthFile,
+    TypologyTailEventsTruthFile,
 )
 
 _SLICE_RE: Final[re.Pattern[str]] = re.compile(r"^(\d+)(?::(\d+))?$")
@@ -829,6 +830,21 @@ def validate_bundle(
                     except Exception as exc:
                         errors.append(f"Invalid truth/rule_extensions.json: {exc}")
 
+                tail_path = truth_dir / "typology_tail_events.json"
+                if tail_path.is_file():
+                    checked_files.append("truth/typology_tail_events.json")
+                    try:
+                        tail_obj = TypologyTailEventsTruthFile.model_validate_json(
+                            tail_path.read_text(encoding="utf-8")
+                        )
+                        if family_id is not None and tail_obj.family_id != family_id:
+                            errors.append(
+                                f"truth/typology_tail_events.json family_id ({tail_obj.family_id!r}) != "
+                                f"manifest family_id ({family_id!r})"
+                            )
+                    except Exception as exc:
+                        errors.append(f"Invalid truth/typology_tail_events.json: {exc}")
+
                 full_pc_path = truth_dir / "full_phoneme_classes.json"
                 if full_pc_path.is_file():
                     checked_files.append("truth/full_phoneme_classes.json")
@@ -1566,6 +1582,21 @@ def validate_bundle(
                         )
                 except Exception as exc:
                     errors.append(f"Invalid {rel_rext}: {exc}")
+            tail_path = truth_dir / "typology_tail_events.json"
+            if tail_path.is_file():
+                rel_tail = f"{truth_rel}/typology_tail_events.json"
+                checked_files.append(rel_tail)
+                try:
+                    tail_parsed = TypologyTailEventsTruthFile.model_validate_json(
+                        tail_path.read_text(encoding="utf-8")
+                    )
+                    if family_id is not None and tail_parsed.family_id != family_id:
+                        errors.append(
+                            f"{rel_tail} family_id ({tail_parsed.family_id!r}) != "
+                            f"manifest.family_id ({family_id!r})"
+                        )
+                except Exception as exc:
+                    errors.append(f"Invalid {rel_tail}: {exc}")
         elif require_truth:
             errors.append(f"Required truth directory {truth_rel!r} is missing")
 

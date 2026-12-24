@@ -34,6 +34,7 @@ from conlang_cognate_generation.schemas.sidecars import (
     ProtoFormTruth,
     ProtoLexiconTruthFile,
     RuleExtensionsTruthFile,
+    TypologyTailEventsTruthFile,
     ViewValidityRecord,
     export_json_schemas,
 )
@@ -46,6 +47,7 @@ TRUTH_FILENAMES: tuple[str, ...] = (
     "derivation_traces.json",
     "paradigms.json",
     "rule_extensions.json",
+    "typology_tail_events.json",
 )
 
 
@@ -145,6 +147,7 @@ def write_sidecar_bundle(
     derivation_traces: DerivationTracesTruthFile,
     paradigms: ParadigmTableTruth,
     rule_extensions: RuleExtensionsTruthFile | None = None,
+    typology_tail_events: TypologyTailEventsTruthFile | None = None,
     oracle: IdentifiabilityOracleFile | None = None,
     phoneme_classes: PhonemeClassFile | None = None,
     has_workbench_payload: bool = False,
@@ -223,6 +226,20 @@ def write_sidecar_bundle(
 
     truth_dir = root_path / "truth"
     truth_dir.mkdir(parents=True, exist_ok=True)
+    resolved_tail_events = (
+        typology_tail_events
+        if typology_tail_events is not None
+        else TypologyTailEventsTruthFile(
+            family_id=config.family_id,
+            dataset_id=config.family_id,
+            events=(),
+        )
+    )
+    if resolved_tail_events.family_id != config.family_id:
+        raise ValueError(
+            f"typology_tail_events.family_id ({resolved_tail_events.family_id!r}) != "
+            f"config.family_id ({config.family_id!r})"
+        )
     truth_models: dict[str, SynthPhyloModel] = {
         "proto_lexicons.json": proto_lexicons_to_write,
         "branch_rules.json": branch_rules,
@@ -230,6 +247,7 @@ def write_sidecar_bundle(
         "derivation_traces.json": derivation_traces,
         "paradigms.json": paradigms,
         "rule_extensions.json": resolved_rule_extensions,
+        "typology_tail_events.json": resolved_tail_events,
     }
     truth_files: dict[str, Path] = {}
     for filename, model in truth_models.items():
@@ -342,6 +360,7 @@ def write_blind_truth_sidecars(
     derivation_traces: DerivationTracesTruthFile,
     paradigms: ParadigmTableTruth,
     rule_extensions: RuleExtensionsTruthFile | None = None,
+    typology_tail_events: TypologyTailEventsTruthFile | None = None,
     oracle: IdentifiabilityOracleFile | None = None,
     full_phoneme_classes: PhonemeClassFile | None = None,
     include_config_snapshot: bool = False,
@@ -417,6 +436,21 @@ def write_blind_truth_sidecars(
             f"config.family_id ({config.family_id!r})"
         )
 
+    resolved_tail_events_b = (
+        typology_tail_events
+        if typology_tail_events is not None
+        else TypologyTailEventsTruthFile(
+            family_id=config.family_id,
+            dataset_id=config.family_id,
+            events=(),
+        )
+    )
+    if resolved_tail_events_b.family_id != config.family_id:
+        raise ValueError(
+            f"typology_tail_events.family_id ({resolved_tail_events_b.family_id!r}) != "
+            f"config.family_id ({config.family_id!r})"
+        )
+
     truth_models: dict[str, SynthPhyloModel] = {
         "proto_lexicons.json": proto_lexicons_to_write,
         "branch_rules.json": branch_rules,
@@ -424,6 +458,7 @@ def write_blind_truth_sidecars(
         "derivation_traces.json": derivation_traces,
         "paradigms.json": paradigms,
         "rule_extensions.json": resolved_rule_extensions,
+        "typology_tail_events.json": resolved_tail_events_b,
     }
     truth_files: dict[str, Path] = {}
     for filename, model in truth_models.items():

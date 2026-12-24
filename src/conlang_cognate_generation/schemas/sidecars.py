@@ -6,7 +6,7 @@ from enum import StrEnum
 import json
 from pathlib import Path
 import re
-from typing import Final, Literal
+from typing import Any, Final, Literal
 import unicodedata
 
 from pydantic import Field, field_validator, model_validator
@@ -696,6 +696,40 @@ class RuleExtensionsTruthFile(SynthPhyloModel):
         return self
 
 
+class TypologyTailEventRecord(SynthPhyloModel):
+    """One documented typological tail-tag transition (e.g. Celtic p-loss, Tahitian k>ʔ)."""
+
+    node_id: NonEmptyStr
+    branch_id: NonEmptyStr
+    leaf_ids: tuple[NonEmptyStr, ...] = ()
+    tag: NonEmptyStr
+    rule_ids: tuple[NonEmptyStr, ...] = ()
+    pre_count: NonNegInt = 0
+    post_count: NonNegInt = 0
+    mult: float = Field(default=1.0, ge=0.0, le=1.0)
+
+
+class TypologyTailEventsTruthFile(SynthPhyloModel):
+    """Serialized `truth/typology_tail_events.json` (Iter-4 anti-vanilla-ization telemetry)."""
+
+    schema_version: Literal["synthphylo-truth-v1", "synthphylo-truth-v1.1"] = TRUTH_SCHEMA_VERSION
+    family_id: NonEmptyStr
+    dataset_id: NonEmptyStr
+    events: tuple[TypologyTailEventRecord, ...] = ()
+    leaf_tail_tags: dict[NonEmptyStr, tuple[NonEmptyStr, ...]] = Field(default_factory=dict)
+    unrecovered_root_phonemes: tuple[NonEmptyStr, ...] = ()
+    branch_diagnostics: dict[NonEmptyStr, dict[str, Any]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _check_dataset_matches_family(self) -> TypologyTailEventsTruthFile:
+        if self.dataset_id != self.family_id:
+            raise ValueError(
+                f"TypologyTailEventsTruthFile dataset_id ({self.dataset_id!r}) must equal "
+                f"family_id ({self.family_id!r})"
+            )
+        return self
+
+
 # ---------------------------------------------------------------------------
 # 4. identifiability-oracle-v1 (`identifiability_oracle.json`)
 # ---------------------------------------------------------------------------
@@ -898,6 +932,7 @@ EXPORTABLE_SCHEMA_MODELS: Final[dict[str, type[SynthPhyloModel]]] = {
     "derivation_traces_truth": DerivationTracesTruthFile,
     "paradigm_table_truth": ParadigmTableTruth,
     "rule_extensions_truth": RuleExtensionsTruthFile,
+    "typology_tail_events_truth": TypologyTailEventsTruthFile,
     "identifiability_oracle": IdentifiabilityOracleFile,
     "phoneme_classes": PhonemeClassFile,
 }
@@ -946,6 +981,8 @@ __all__ = [
     "RuleExtensionRecord",
     "RuleExtensionsTruthFile",
     "SimulationEventTruth",
+    "TypologyTailEventRecord",
+    "TypologyTailEventsTruthFile",
     "ViewSliceSummary",
     "ViewValidityRecord",
     "export_json_schemas",

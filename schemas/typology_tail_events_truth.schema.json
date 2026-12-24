@@ -1,0 +1,140 @@
+{
+  "$defs": {
+    "TypologyTailEventRecord": {
+      "additionalProperties": false,
+      "description": "One documented typological tail-tag transition (e.g. Celtic p-loss, Tahitian k>ʔ).",
+      "properties": {
+        "branch_id": {
+          "minLength": 1,
+          "title": "Branch Id",
+          "type": "string"
+        },
+        "leaf_ids": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Leaf Ids",
+          "type": "array"
+        },
+        "mult": {
+          "default": 1.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Mult",
+          "type": "number"
+        },
+        "node_id": {
+          "minLength": 1,
+          "title": "Node Id",
+          "type": "string"
+        },
+        "post_count": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Post Count",
+          "type": "integer"
+        },
+        "pre_count": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Pre Count",
+          "type": "integer"
+        },
+        "rule_ids": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Rule Ids",
+          "type": "array"
+        },
+        "tag": {
+          "minLength": 1,
+          "title": "Tag",
+          "type": "string"
+        }
+      },
+      "required": [
+        "node_id",
+        "branch_id",
+        "tag"
+      ],
+      "title": "TypologyTailEventRecord",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Serialized `truth/typology_tail_events.json` (Iter-4 anti-vanilla-ization telemetry).",
+  "properties": {
+    "branch_diagnostics": {
+      "additionalProperties": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "propertyNames": {
+        "minLength": 1
+      },
+      "title": "Branch Diagnostics",
+      "type": "object"
+    },
+    "dataset_id": {
+      "minLength": 1,
+      "title": "Dataset Id",
+      "type": "string"
+    },
+    "events": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/TypologyTailEventRecord"
+      },
+      "title": "Events",
+      "type": "array"
+    },
+    "family_id": {
+      "minLength": 1,
+      "title": "Family Id",
+      "type": "string"
+    },
+    "leaf_tail_tags": {
+      "additionalProperties": {
+        "items": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "propertyNames": {
+        "minLength": 1
+      },
+      "title": "Leaf Tail Tags",
+      "type": "object"
+    },
+    "schema_version": {
+      "default": "synthphylo-truth-v1.1",
+      "enum": [
+        "synthphylo-truth-v1",
+        "synthphylo-truth-v1.1"
+      ],
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "unrecovered_root_phonemes": {
+      "default": [],
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Unrecovered Root Phonemes",
+      "type": "array"
+    }
+  },
+  "required": [
+    "family_id",
+    "dataset_id"
+  ],
+  "title": "TypologyTailEventsTruthFile",
+  "type": "object"
+}
