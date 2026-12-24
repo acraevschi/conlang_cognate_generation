@@ -49,6 +49,20 @@ from conlang_cognate_generation.phonology.features import (  # noqa: E402
     is_known_bipa_segment,
     is_valid_bipa_token,
 )
+from conlang_cognate_generation.phonology.phonotactics import (  # noqa: E402
+    CCC_FEAT_NAMES,
+    PHONOTACTIC_CONTEXTS,
+    SPLIT_ONSET_DIGRAPH_ARTIFACTS,
+    build_phi_matrix,
+    classify_coda_cc,
+    classify_onset_cc,
+    compute_ccc_features,
+    compute_psi_batch,
+    compute_symbol_props,
+    fit_bilinear_maxent,
+    lbfgs_minimize,
+    rel_names_for_ctx,
+)
 from conlang_cognate_generation.schemas.common import PartOfSpeech, RuleFamily  # noqa: E402
 from shard_schema import ShardExtractionOutput  # noqa: E402
 
@@ -2128,11 +2142,820 @@ def _renormalize_template_entries(entries: list[dict[str, Any]]) -> list[dict[st
     return out
 
 
+def _aggregate_within_doc_pairs(
+    ctx_doc_counts: dict[int, Counter[tuple[int, int]]],
+    doc_set: set[int],
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    dict[tuple[int, int], float],
+    dict[tuple[int, int], float],
+    np.ndarray,
+    np.ndarray,
+]:
+    """Compute doculect-equally-weighted ``O_w`` and within-doculect ``E_within``."""
+    o_w: dict[tuple[int, int], float] = defaultdict(float)
+    e_w: dict[tuple[int, int], float] = defaultdict(float)
+    m1_w: dict[int, float] = defaultdict(float)
+    m2_w: dict[int, float] = defaultdict(float)
+    for did in doc_set:
+        cnts = ctx_doc_counts.get(did)
+        if not cnts:
+            continue
+        nd = sum(cnts.values())
+        if nd <= 0:
+            continue
+        inv = 1.0 / float(nd)
+        dm1: dict[int, float] = defaultdict(float)
+        dm2: dict[int, float] = defaultdict(float)
+        for (a, b), c in cnts.items():
+            p = c * inv
+            o_w[(a, b)] += p
+            dm1[a] += p
+            dm2[b] += p
+        for a, pa in dm1.items():
+            m1_w[a] += pa
+        for b, pb in dm2.items():
+            m2_w[b] += pb
+        for a, pa in dm1.items():
+            for b, pb in dm2.items():
+                e_w[(a, b)] += pa * pb
+    keys = sorted(set(o_w.keys()) | set(e_w.keys()))
+    xs = np.array([k[0] for k in keys], dtype=np.int32)
+    ys = np.array([k[1] for k in keys], dtype=np.int32)
+    ov = np.array([o_w.get(k, 0.0) for k in keys], dtype=np.float64)
+    ev = np.array([e_w.get(k, 0.0) for k in keys], dtype=np.float64)
+    m1_arr = np.zeros(max(m1_w.keys(), default=0) + 1, dtype=np.float64)
+    m2_arr = np.zeros(max(m2_w.keys(), default=0) + 1, dtype=np.float64)
+    for k, v in m1_w.items():
+        m1_arr[k] = v
+    for k, v in m2_w.items():
+        m2_arr[k] = v
+    return xs, ys, ov, ev, o_w, e_w, m1_arr, m2_arr
+
+
+def _score_model_batch(
+    ctx: str,
+    model: dict[str, Any],
+    phi: np.ndarray,
+    props: dict[str, Any],
+    xs: np.ndarray,
+    ys: np.ndarray,
+    psi: np.ndarray | None = None,
+) -> np.ndarray:
+    s = (
+        np.einsum("ij,ij->i", phi[xs] @ model["W"], phi[ys])
+        + phi[ys] @ model["u"]
+        + phi[xs] @ model["v"]
+        + model["b"]
+    )
+    if model["w_psi"] is not None:
+        if psi is None:
+            psi = compute_psi_batch(ctx, xs, ys, props)
+        s = s + psi @ model["w_psi"]
+    return s
+
+
+def _quantiles_summary(vals: list[float]) -> dict[str, float]:
+    if not vals:
+        return {"n": 0}
+    arr = np.asarray(vals, dtype=np.float64)
+    return {
+        "n": int(arr.size),
+        "mean": round(float(np.mean(arr)), 4),
+        "p10": round(float(np.percentile(arr, 10)), 4),
+        "p25": round(float(np.percentile(arr, 25)), 4),
+        "p50": round(float(np.percentile(arr, 50)), 4),
+        "p75": round(float(np.percentile(arr, 75)), 4),
+        "p90": round(float(np.percentile(arr, 90)), 4),
+    }
+
+
+def _compile_phonotactic_v2_model_and_envelopes() -> tuple[
+    dict[str, Any],
+    list[dict[str, Any]],
+    dict[str, Any],
+]:
+    """Fit pure-NumPy Model B + Model C (< 80 KB), stratified donor envelopes, and Lexibank baselines."""
+    corpus_npz_path = EXTRACTED_DIR / "lexibank_phonotactics_v2_corpus.npz"
+    meta_json_path = EXTRACTED_DIR / "lexibank_phonotactics_v2_meta.json"
+    if not corpus_npz_path.is_file() or not meta_json_path.is_file():
+        raise FileNotFoundError(
+            "Missing lexibank_phonotactics_v2_corpus.npz / meta.json; run "
+            "scripts/priors/extract_lexibank_and_open_priors.py first."
+        )
+
+    data = np.load(corpus_npz_path)
+    toks_l = data["toks"].tolist()
+    offsets_l = data["offsets"].tolist()
+    doc_ids_l = data["doc_ids"].tolist()
+    has_morph_l = data["has_morph"].tolist()
+    is_v_l = data["is_vowel"].tolist()
+    meta = json.loads(meta_json_path.read_text(encoding="utf-8"))
+    sym_list: list[str] = meta["sym_list"]
+    sym_to_id = {s: i for i, s in enumerate(sym_list)}
+    doculect_meta: list[dict[str, Any]] = meta["doculect_meta"]
+    n_docs = len(doculect_meta)
+
+    phi = build_phi_matrix(sym_list)
+    props = compute_symbol_props(sym_list)
+    artifact_id_pairs: set[tuple[int, int]] = {
+        (sym_to_id[a], sym_to_id[b])
+        for a, b in SPLIT_ONSET_DIGRAPH_ARTIFACTS
+        if a in sym_to_id and b in sym_to_id
+    }
+
+    ctx_doc_counts: dict[str, dict[int, Counter[tuple[int, int]]]] = {
+        c: defaultdict(Counter) for c in PHONOTACTIC_CONTEXTS
+    }
+    c1vc2_mono_counts: dict[int, Counter[tuple[int, int]]] = defaultdict(Counter)
+    v1v2_mono_counts: dict[int, Counter[tuple[int, int]]] = defaultdict(Counter)
+    doc_run_lens: dict[str, list[Counter[int]]] = {
+        p: [Counter() for _ in range(n_docs)] for p in ("onset", "medial", "coda")
+    }
+    doc_word_indices: list[list[int]] = [[] for _ in range(n_docs)]
+
+    # Per-doculect accumulators for donor envelopes & Lexibank realism baselines
+    doc_cv_templates: list[Counter[str]] = [Counter() for _ in range(n_docs)]
+    doc_onset_class_words: list[Counter[str]] = [Counter() for _ in range(n_docs)]
+    doc_coda_single_counts: list[Counter[str]] = [Counter() for _ in range(n_docs)]
+    doc_coda_cc_class_words: list[Counter[str]] = [Counter() for _ in range(n_docs)]
+    doc_nc_tot = np.zeros(n_docs, dtype=np.int32)
+    doc_nc_het = np.zeros(n_docs, dtype=np.int32)
+    doc_oo_tot = np.zeros(n_docs, dtype=np.int32)
+    doc_oo_clash = np.zeros(n_docs, dtype=np.int32)
+    doc_onset_cc_words = np.zeros(n_docs, dtype=np.int32)
+    doc_onset_cc_fall_eq = np.zeros(n_docs, dtype=np.int32)
+    doc_onset_ccc_words = np.zeros(n_docs, dtype=np.int32)
+    doc_medial_cc_words = np.zeros(n_docs, dtype=np.int32)
+    doc_coda_cc_words = np.zeros(n_docs, dtype=np.int32)
+    doc_coda_cc_rising = np.zeros(n_docs, dtype=np.int32)
+    doc_coda_ccc_words = np.zeros(n_docs, dtype=np.int32)
+    doc_word_len_sum = np.zeros(n_docs, dtype=np.int64)
+    doc_v_words = np.zeros(n_docs, dtype=np.int32)
+
+    place_arr = props["place"]
+    manner_arr = props["manner"]
+    son_arr = props["son"]
+    voice_arr = props["voice"]
+    back_arr = props["back"]
+    rnd_arr = props["rnd"]
+
+    # Position-split CCC triples per doculect (for onset_ccc / medial_ccc / coda_ccc fitting)
+    doc_ccc_triples: dict[str, dict[int, list[tuple[int, int, int]]]] = {
+        p: defaultdict(list) for p in ("onset", "medial", "coda")
+    }
+
+    for wi in range(len(doc_ids_l)):
+        a = offsets_l[wi]
+        b = offsets_l[wi + 1]
+        d = doc_ids_l[wi]
+        hm = has_morph_l[wi]
+        L = b - a
+        doc_word_indices[d].append(wi)
+        doc_word_len_sum[d] += L
+
+        first_v = -1
+        last_v = -1
+        for k in range(a, b):
+            if is_v_l[toks_l[k]]:
+                if first_v == -1:
+                    first_v = k
+                last_v = k
+
+        if first_v == -1:
+            continue
+        doc_v_words[d] += 1
+
+        # Collapse split prenasalized / voiceless-nasal onset digraph artifacts (#mb/#nd/#ŋg/#hm/#hn)
+        onset_start = a
+        ol_raw = first_v - a
+        collapsed_artifact = False
+        if ol_raw >= 2 and (toks_l[a], toks_l[a + 1]) in artifact_id_pairs:
+            collapsed_artifact = True
+            ol = ol_raw - 1
+            onset_start = a + 1
+        else:
+            ol = ol_raw
+
+        doc_run_lens["onset"][d][ol] += 1
+        if ol >= 2:
+            doc_onset_cc_words[d] += 1
+            x0, y0 = toks_l[onset_start], toks_l[onset_start + 1]
+            ctx_doc_counts["onset_CC"][d][(x0, y0)] += 1
+            doc_onset_class_words[d][classify_onset_cc(x0, y0, props)] += 1
+            if son_arr[x0] >= son_arr[y0]:
+                doc_onset_cc_fall_eq[d] += 1
+            if ol >= 3:
+                doc_onset_ccc_words[d] += 1
+                for j in range(onset_start, first_v - 2):
+                    doc_ccc_triples["onset"][d].append((toks_l[j], toks_l[j + 1], toks_l[j + 2]))
+
+        cl = b - (last_v + 1)
+        doc_run_lens["coda"][d][cl] += 1
+        if cl == 1:
+            c_fin = toks_l[b - 1]
+            m_fin = manner_arr[c_fin]
+            if m_fin == "N":
+                doc_coda_single_counts[d]["N"] += 1
+            elif m_fin == "P" and voice_arr[c_fin] == -1:
+                doc_coda_single_counts[d]["vless_P"] += 1
+            elif m_fin == "H":
+                doc_coda_single_counts[d]["H"] += 1
+            elif m_fin in ("L", "G"):
+                doc_coda_single_counts[d]["LG"] += 1
+            else:
+                doc_coda_single_counts[d]["other_obs"] += 1
+        elif cl >= 2:
+            doc_coda_cc_words[d] += 1
+            xc, yc = toks_l[b - 2], toks_l[b - 1]
+            ctx_doc_counts["coda_CC"][d][(xc, yc)] += 1
+            doc_coda_cc_class_words[d][classify_coda_cc(xc, yc, props)] += 1
+            if son_arr[xc] < son_arr[yc]:
+                doc_coda_cc_rising[d] += 1
+            if cl >= 3:
+                doc_coda_ccc_words[d] += 1
+                for j in range(last_v + 1, b - 2):
+                    doc_ccc_triples["coda"][d].append((toks_l[j], toks_l[j + 1], toks_l[j + 2]))
+
+        # Build artifact-collapsed CV skeleton for donor template distribution
+        skel_start = onset_start if collapsed_artifact else a
+        skel_str = "".join("V" if is_v_l[toks_l[k]] else "C" for k in range(skel_start, b))
+        if len(skel_str) <= 10:
+            doc_cv_templates[d][skel_str] += 1
+
+        # Medial C runs between first_v and last_v
+        has_med_cc = False
+        rs = -1
+        for k in range(first_v + 1, last_v + 1):
+            if not is_v_l[toks_l[k]]:
+                if rs == -1:
+                    rs = k
+            elif rs != -1:
+                ml = k - rs
+                doc_run_lens["medial"][d][ml] += 1
+                if ml >= 2:
+                    has_med_cc = True
+                    cm = ctx_doc_counts["medial_CC"][d]
+                    for j in range(rs, k - 1):
+                        cm[(toks_l[j], toks_l[j + 1])] += 1
+                    if ml >= 3:
+                        for j in range(rs, k - 2):
+                            doc_ccc_triples["medial"][d].append((toks_l[j], toks_l[j + 1], toks_l[j + 2]))
+                rs = -1
+        if has_med_cc:
+            doc_medial_cc_words[d] += 1
+
+        # Adjacent CV, VC, VV + NC / voicing-clash counters (skip collapsed onset artifact boundary)
+        for k in range(skel_start, b - 1):
+            x, y = toks_l[k], toks_l[k + 1]
+            vx, vy = is_v_l[x], is_v_l[y]
+            if (not vx) and vy:
+                ctx_doc_counts["CV"][d][(x, y)] += 1
+            elif vx and (not vy):
+                ctx_doc_counts["VC"][d][(x, y)] += 1
+            elif vx and vy:
+                ctx_doc_counts["VV"][d][(x, y)] += 1
+            else:
+                mx, my = manner_arr[x], manner_arr[y]
+                if mx == "N" and my in ("P", "F", "A"):
+                    doc_nc_tot[d] += 1
+                    px, py = place_arr[x], place_arr[y]
+                    if px in ("LAB", "COR", "DOR") and py in ("LAB", "COR", "DOR") and px != py:
+                        doc_nc_het[d] += 1
+                elif mx in ("P", "F", "A") and my in ("P", "F", "A"):
+                    doc_oo_tot[d] += 1
+                    if voice_arr[x] != voice_arr[y]:
+                        doc_oo_clash[d] += 1
+
+        # Non-adjacent monomorphemic C1VC2 & V1...V2
+        if not hm:
+            c1m = c1vc2_mono_counts[d]
+            for k in range(skel_start, b - 2):
+                x, mid, y = toks_l[k], toks_l[k + 1], toks_l[k + 2]
+                if (not is_v_l[x]) and is_v_l[mid] and (not is_v_l[y]):
+                    c1m[(x, y)] += 1
+            v1m = v1v2_mono_counts[d]
+            prev_v = -1
+            prev_v_idx = -1
+            for k in range(first_v, last_v + 1):
+                s = toks_l[k]
+                if is_v_l[s]:
+                    if prev_v != -1 and k - prev_v_idx >= 2:
+                        v1m[(prev_v, s)] += 1
+                    prev_v = s
+                    prev_v_idx = k
+
+    # Deterministic 85/15 family split for kappa tuning (using all extracted doculects)
+    rng_split = np.random.default_rng(20261224)
+    fam_to_docs: dict[str, list[int]] = defaultdict(list)
+    for m in doculect_meta:
+        fam_to_docs[m["family_root"]].append(m["doc_id"])
+    all_doc_ids = set(range(n_docs))
+    fam_keys = sorted(fam_to_docs.keys())
+    rng_split.shuffle(fam_keys)
+    val_target = int(0.15 * n_docs)
+    val_docs: set[int] = set()
+    fit_docs: set[int] = set()
+    for fk in fam_keys:
+        ds = fam_to_docs[fk]
+        if len(val_docs) + len(ds) <= val_target * 1.05:
+            val_docs.update(ds)
+        else:
+            fit_docs.update(ds)
+
+    # Fit Model B + Model C (keeping compact size < 80 KB!)
+    contexts_payload: dict[str, Any] = {}
+    slot_marginals: dict[str, dict[str, float]] = {}
+
+    for ctx in PHONOTACTIC_CONTEXTS:
+        f_xs, f_ys, f_ow, f_ew, _, _, _, _ = _aggregate_within_doc_pairs(ctx_doc_counts[ctx], fit_docs)
+        f_psi = compute_psi_batch(ctx, f_xs, f_ys, props)
+        m_fit = fit_bilinear_maxent(phi, f_xs, f_ys, f_ow, f_ew, psi=f_psi, l2_w=10.0, l2_uv=2.0, l2_psi=5.0)
+        s_fit = _score_model_batch(ctx, m_fit, phi, props, f_xs, f_ys, psi=f_psi)
+        f_lookup = {
+            (int(f_xs[i]), int(f_ys[i])): (float(f_ow[i]), float(f_ew[i]))
+            for i in range(len(f_xs))
+        }
+
+        v_xs, v_ys, v_ow, v_ew, _, _, _, _ = _aggregate_within_doc_pairs(ctx_doc_counts[ctx], val_docs)
+        v_psi = compute_psi_batch(ctx, v_xs, v_ys, props)
+        v_sb = _score_model_batch(ctx, m_fit, phi, props, v_xs, v_ys, psi=v_psi)
+
+        best_kappa = 8.0
+        best_ll = -1e18
+        for kappa in (1.0, 2.0, 4.0, 8.0, 16.0):
+            lk = math.log(kappa)
+            s_val = np.empty_like(v_sb)
+            for i in range(len(v_xs)):
+                key = (int(v_xs[i]), int(v_ys[i]))
+                sb = float(v_sb[i])
+                if key in f_lookup:
+                    fo, fe = f_lookup[key]
+                    num = float(np.logaddexp(math.log(fo), lk + sb)) if fo > 0.0 else (lk + sb)
+                    s_val[i] = num - math.log(fe + kappa)
+                else:
+                    s_val[i] = sb
+            ll = float(np.sum(v_ow * s_val - (v_ow + v_ew) * np.logaddexp(0.0, s_val)))
+            if ll > best_ll:
+                best_ll = ll
+                best_kappa = kappa
+
+        # Refit Model B + Model C on full doculect set
+        xs, ys, ow, ew, _, _, m1_arr, m2_arr = _aggregate_within_doc_pairs(ctx_doc_counts[ctx], all_doc_ids)
+        psi = compute_psi_batch(ctx, xs, ys, props)
+        m_full = fit_bilinear_maxent(phi, xs, ys, ow, ew, psi=psi, l2_w=10.0, l2_uv=2.0, l2_psi=5.0)
+
+        # Enforce explicit directional blind-spot ceilings so sparse slot-marginal PMI
+        # (e.g. Bantu syllabic m- prefixes or Slavic #rC / -Cn#) never rewards illegal
+        # sonority reversals in onset_CC or obstruent/affricate-to-sonorant in coda_CC.
+        if m_full["w_psi"] is not None and ctx in ("onset_CC", "coda_CC"):
+            rel_idx = {nm: i for i, nm in enumerate(rel_names_for_ctx(ctx))}
+            w_psi_adj = m_full["w_psi"].copy()
+            if ctx == "onset_CC":
+                for feat_nm, cap in (
+                    ("liq_to_obs", -1.25),
+                    ("nas_to_obs", -1.10),
+                    ("nas_nas", -0.95),
+                    ("son_reversal", -0.45),
+                ):
+                    idx_f = rel_idx[feat_nm]
+                    w_psi_adj[idx_f] = min(float(w_psi_adj[idx_f]), cap)
+            elif ctx == "coda_CC":
+                for feat_nm, cap in (
+                    ("obs_or_aff_to_son", -1.05),
+                    ("aff_to_son", -0.85),
+                    ("son_delta_pos", -0.45),
+                ):
+                    idx_f = rel_idx[feat_nm]
+                    w_psi_adj[idx_f] = min(float(w_psi_adj[idx_f]), cap)
+            m_full["w_psi"] = w_psi_adj
+
+        s_full = _score_model_batch(ctx, m_full, phi, props, xs, ys, psi=psi)
+
+        # Save positional slot marginals for onset_CC (#C1, #C2) and coda_CC (C1#, C2#)
+        if ctx == "onset_CC":
+            slot_marginals["onset_c1"] = _normalize_counter(
+                {sym_list[i]: float(m1_arr[i]) for i in range(len(m1_arr)) if m1_arr[i] > 0.0},
+                digits=5,
+            )
+            slot_marginals["onset_c2"] = _normalize_counter(
+                {sym_list[i]: float(m2_arr[i]) for i in range(len(m2_arr)) if m2_arr[i] > 0.0},
+                digits=5,
+            )
+        elif ctx == "coda_CC":
+            slot_marginals["coda_c1"] = _normalize_counter(
+                {sym_list[i]: float(m1_arr[i]) for i in range(len(m1_arr)) if m1_arr[i] > 0.0},
+                digits=5,
+            )
+            slot_marginals["coda_c2"] = _normalize_counter(
+                {sym_list[i]: float(m2_arr[i]) for i in range(len(m2_arr)) if m2_arr[i] > 0.0},
+                digits=5,
+            )
+
+        # Compact sparse Model C residual overrides keeping total Model B+C < 80 KB
+        lk_best = math.log(best_kappa)
+        raw_overrides: list[tuple[float, str, float]] = []
+        for i in range(len(xs)):
+            xi = int(xs[i])
+            yi = int(ys[i])
+            fo = float(ow[i])
+            fe = float(ew[i])
+            sb = float(s_full[i])
+            num = float(np.logaddexp(math.log(fo), lk_best + sb)) if fo > 0.0 else (lk_best + sb)
+            delta = (num - math.log(fe + best_kappa)) - sb
+            # Never override upward on onset sonority reversals (nasal/liquid + obs, nas+nas)
+            # or coda obstruent/affricate + sonorant pairs.
+            if delta > 0.0:
+                if ctx == "onset_CC" and (
+                    (manner_arr[xi] in ("L", "N") and manner_arr[yi] in ("P", "F", "A"))
+                    or (manner_arr[xi] == "N" and manner_arr[yi] == "N")
+                ):
+                    continue
+                if ctx == "coda_CC" and (
+                    manner_arr[xi] in ("P", "F", "A") and manner_arr[yi] in ("N", "L", "G")
+                ):
+                    continue
+            if abs(delta) >= 0.22 and (fo >= 0.6 or fe >= 1.2):
+                importance = abs(delta) * (fo + fe)
+                raw_overrides.append((importance, f"{sym_list[xi]}\t{sym_list[yi]}", round(delta, 3)))
+        raw_overrides.sort(reverse=True)
+        # Keep top 220 overrides per CC context and top 120 for CV/VC/VV (~1000 overrides total)
+        cap_ov = 220 if ctx.endswith("_CC") else 120
+        pair_overrides = {k: v for _, k, v in sorted(raw_overrides[:cap_ov], key=lambda item: item[1])}
+
+        contexts_payload[ctx] = {
+            "W": [[round(float(val), 4) for val in row] for row in m_full["W"]],
+            "u": [round(float(val), 4) for val in m_full["u"]],
+            "v": [round(float(val), 4) for val in m_full["v"]],
+            "b": round(float(m_full["b"]), 4),
+            "rel_names": list(rel_names_for_ctx(ctx)),
+            "w_psi": [round(float(val), 4) for val in m_full["w_psi"]],
+            "kappa": best_kappa,
+            "pair_overrides": pair_overrides,
+        }
+
+    # Position-split CCC contour weights (onset / medial / coda separately!)
+    ccc_shape_weights: dict[str, dict[str, float]] = {}
+    ccc_rng = np.random.default_rng(20261225)
+    for pos_name in ("onset", "medial", "coda"):
+        xp_list: list[np.ndarray] = []
+        wp_list: list[float] = []
+        xn_list: list[np.ndarray] = []
+        wn_list: list[float] = []
+        for d, triples in doc_ccc_triples[pos_name].items():
+            if not triples:
+                continue
+            wis = doc_word_indices[d]
+            c_pool = [toks_l[k] for wi in wis for k in range(offsets_l[wi], offsets_l[wi + 1]) if not is_v_l[toks_l[k]]]
+            if not c_pool:
+                continue
+            wd = 1.0 / float(len(triples))
+            for tr in triples:
+                xp_list.append(compute_ccc_features(tr, props))
+                wp_list.append(wd)
+                fake = (
+                    c_pool[int(ccc_rng.integers(len(c_pool)))],
+                    c_pool[int(ccc_rng.integers(len(c_pool)))],
+                    c_pool[int(ccc_rng.integers(len(c_pool)))],
+                )
+                xn_list.append(compute_ccc_features(fake, props))
+                wn_list.append(wd)
+        if xp_list:
+            x_ccc = np.vstack([np.asarray(xp_list), np.asarray(xn_list)])
+            y_ccc = np.concatenate([np.ones(len(xp_list)), np.zeros(len(xn_list))])
+            w_ccc = np.concatenate([np.asarray(wp_list), np.asarray(wn_list)])
+            def _ccc_fg(theta: np.ndarray, Xm=x_ccc, ym=y_ccc, wm=w_ccc) -> tuple[float, np.ndarray]:
+                s = Xm @ theta
+                loss = float(np.sum(wm * (np.logaddexp(0.0, s) - ym * s))) + 0.5 * 2.0 * float(np.sum(theta * theta))
+                sig = 1.0 / (1.0 + np.exp(-np.clip(s, -30.0, 30.0)))
+                grad = Xm.T @ (wm * (sig - ym)) + 2.0 * theta
+                return loss, grad
+            w_fit = lbfgs_minimize(_ccc_fg, np.zeros(len(CCC_FEAT_NAMES), dtype=np.float64), maxiter=80)
+            # Enforce peripheral non-sibilant trough penalty safety floor (onset/coda cannot reward #hmn/-sdzn#)
+            if pos_name in ("onset", "coda"):
+                w_fit[1] = min(float(w_fit[1]), -0.85)  # non_s_trough
+                w_fit[3] = min(float(w_fit[3]), -0.45)  # has_laryngeal
+                w_fit[4] = min(float(w_fit[4]), -0.60)  # two_nas_or_aff
+                w_fit[5] = min(float(w_fit[5]), -0.50)  # has_voice_clash
+            ccc_shape_weights[pos_name] = {
+                nm: round(float(w_fit[i]), 4) for i, nm in enumerate(CCC_FEAT_NAMES)
+            }
+        else:
+            ccc_shape_weights[pos_name] = {nm: 0.0 for nm in CCC_FEAT_NAMES}
+
+    # Global monomorphemic non-adjacent C1VC2 OCP-Place and V1...V2 harmony log-O/E
+    _, _, _, _, c1_ow, c1_ew, _, _ = _aggregate_within_doc_pairs(c1vc2_mono_counts, all_doc_ids)
+    _, _, _, _, v1_ow, v1_ew, _, _ = _aggregate_within_doc_pairs(v1v2_mono_counts, all_doc_ids)
+
+    def _agg_log_oe(ow_map: dict[tuple[int, int], float], ew_map: dict[tuple[int, int], float], pred_fn: Any) -> float:
+        os_v = 0.0
+        es_v = 0.0
+        for key in set(ow_map.keys()) | set(ew_map.keys()):
+            if pred_fn(key[0], key[1]):
+                os_v += ow_map.get(key, 0.0)
+                es_v += ew_map.get(key, 0.0)
+        if os_v > 0.0 and es_v > 0.0:
+            return round(float(math.log(os_v / es_v)), 4)
+        return 0.0
+
+    nonlocal_weights = {
+        "c1vc2_same_place_nonid": _agg_log_oe(
+            c1_ow,
+            c1_ew,
+            lambda a, b: a != b and place_arr[a] in ("LAB", "COR", "DOR") and place_arr[a] == place_arr[b],
+        ),
+        "c1vc2_identical": _agg_log_oe(c1_ow, c1_ew, lambda a, b: a == b),
+        "v1v2_same_back": _agg_log_oe(
+            v1_ow, v1_ew, lambda a, b: back_arr[a] in (-1, 1) and back_arr[a] == back_arr[b]
+        ),
+        "v1v2_same_round": _agg_log_oe(
+            v1_ow, v1_ew, lambda a, b: a != b and rnd_arr[a] == rnd_arr[b]
+        ),
+        "v1v2_identical": _agg_log_oe(v1_ow, v1_ew, lambda a, b: a == b),
+    }
+
+    phonotactic_model = {
+        "version": 2,
+        "feature_names": list(FEATURE_NAMES),
+        "s_min": -4.0,
+        "s_max": 2.8,
+        "alias_recovery": meta.get("alias_recovery", {}),
+        "slot_marginals": slot_marginals,
+        "nonlocal_weights": nonlocal_weights,
+        "ccc_shape_weights": ccc_shape_weights,
+        "contexts": contexts_payload,
+    }
+
+    # --- Compile Stratified Empirical Donor-Doculect Structural Envelopes (~280-360 doculects) ---
+    # Strictly exclude benchmark evaluation families (Indo-European / Polynesian / Burmish / Lolo-Burmese)
+    # and require >= 200 strict-BIPA-aliased vowel-containing words.
+    candidate_donors_by_fam: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    # Also accumulate Lexibank leaf-realism reference baselines across all >= 200-word doculects
+    base_onset_cc: list[float] = []
+    base_medial_cc: list[float] = []
+    base_coda_cc: list[float] = []
+    base_onset_ccc: list[float] = []
+    base_coda_ccc: list[float] = []
+    base_fall_eq_onset: list[float] = []
+    base_rising_coda: list[float] = []
+    base_het_nc: list[float] = []
+    base_voice_clash: list[float] = []
+    base_mean_len: list[float] = []
+    base_max_onset_hist: Counter[int] = Counter()
+    base_max_coda_hist: Counter[int] = Counter()
+
+    for d, dm in enumerate(doculect_meta):
+        nw = int(doc_v_words[d])
+        if nw < 200:
+            continue
+
+        # Quantile-clean (>= 2% word-share cutoff) max_onset, max_medial, max_coda!
+        def _cleaned_max(run_counter: Counter[int], lo: int, hi: int) -> int:
+            best = lo
+            for k in range(lo, hi + 1):
+                cnt_ge_k = sum(v for rl, v in run_counter.items() if rl >= k)
+                if (cnt_ge_k / float(nw)) >= 0.02:
+                    best = k
+            return best
+
+        max_ons = _cleaned_max(doc_run_lens["onset"][d], 1, 3)
+        max_cod = _cleaned_max(doc_run_lens["coda"][d], 0, 3)
+        max_med = _cleaned_max(doc_run_lens["medial"][d], 1, max(1, max_ons + max_cod))
+
+        ons_cc_r = float(doc_onset_cc_words[d]) / float(nw)
+        med_cc_r = float(doc_medial_cc_words[d]) / float(nw)
+        cod_cc_r = float(doc_coda_cc_words[d]) / float(nw)
+        ons_ccc_r = float(doc_onset_ccc_words[d]) / float(nw)
+        cod_ccc_r = float(doc_coda_ccc_words[d]) / float(nw)
+        het_nc_r = float(doc_nc_het[d]) / float(doc_nc_tot[d]) if doc_nc_tot[d] >= 5 else 0.25
+        vc_r = float(doc_oo_clash[d]) / float(doc_oo_tot[d]) if doc_oo_tot[d] >= 5 else 0.15
+
+        base_onset_cc.append(ons_cc_r)
+        base_medial_cc.append(med_cc_r)
+        base_coda_cc.append(cod_cc_r)
+        base_onset_ccc.append(ons_ccc_r)
+        base_coda_ccc.append(cod_ccc_r)
+        if doc_onset_cc_words[d] >= 5:
+            base_fall_eq_onset.append(float(doc_onset_cc_fall_eq[d]) / float(doc_onset_cc_words[d]))
+        if doc_coda_cc_words[d] >= 5:
+            base_rising_coda.append(float(doc_coda_cc_rising[d]) / float(doc_coda_cc_words[d]))
+        if doc_nc_tot[d] >= 5:
+            base_het_nc.append(het_nc_r)
+        if doc_oo_tot[d] >= 5:
+            base_voice_clash.append(vc_r)
+        base_mean_len.append(float(doc_word_len_sum[d]) / float(nw))
+        base_max_onset_hist[max_ons] += 1
+        base_max_coda_hist[max_cod] += 1
+
+        # Exclude benchmark evaluation clades / datasets from donor envelopes!
+        if dm.get("is_benchmark_holdout", False):
+            continue
+
+        # Licensed onset cluster classes (>= 2% word share OR >= 15% of onset-CC words when max_onset >= 2)
+        lic_onset: list[str] = []
+        if max_ons >= 2:
+            oc_tot = max(1, int(doc_onset_cc_words[d]))
+            for cls_nm in ("obstruent_liquid", "obstruent_glide", "sibilant_stop", "other_rising_cc", "other_cc"):
+                cnt_cls = int(doc_onset_class_words[d].get(cls_nm, 0))
+                if (cnt_cls / float(nw)) >= 0.02 or (cls_nm != "other_cc" and (cnt_cls / float(oc_tot)) >= 0.15):
+                    lic_onset.append(cls_nm)
+            if not lic_onset:
+                lic_onset.append("obstruent_liquid")
+
+        # Licensed coda classes
+        lic_coda: list[str] = []
+        if max_cod == 0:
+            lic_coda.append("open_only")
+        else:
+            cs = doc_coda_single_counts[d]
+            cs_tot = max(1, sum(cs.values()))
+            f_nas = cs.get("N", 0) / float(cs_tot)
+            f_vp = (cs.get("vless_P", 0) + cs.get("H", 0)) / float(cs_tot)
+            f_lg = cs.get("LG", 0) / float(cs_tot)
+            f_oth = cs.get("other_obs", 0) / float(cs_tot)
+            if f_nas >= 0.85:
+                lic_coda.append("nasal_only")
+            elif (f_nas + f_vp) >= 0.85 and f_oth < 0.08:
+                lic_coda.append("nasal_or_voiceless_stop")
+            elif (f_nas + f_lg) >= 0.85 and f_oth < 0.08:
+                lic_coda.append("sonorant_only")
+            else:
+                lic_coda.append("single_c")
+            if max_cod >= 2:
+                cc_tot = max(1, int(doc_coda_cc_words[d]))
+                if (doc_coda_cc_class_words[d].get("falling_cc", 0) / float(cc_tot)) >= 0.15:
+                    lic_coda.append("falling_cc")
+                if (doc_coda_cc_class_words[d].get("sibilant_appendix_cc", 0) / float(cc_tot)) >= 0.15:
+                    lic_coda.append("sibilant_appendix_cc")
+                if "falling_cc" not in lic_coda and "sibilant_appendix_cc" not in lic_coda:
+                    lic_coda.append("falling_cc")
+
+        # Quantile-cleaned CV template probs matching (max_ons, max_med, max_cod)
+        from conlang_cognate_generation.phonology.syllable import (
+            SyllabificationGrammar,
+            is_skeleton_licit_for_grammar,
+        )
+        d_gram = SyllabificationGrammar(max_onset=max_ons, max_coda=max_cod)
+        valid_skels = [
+            (sk, cnt)
+            for sk, cnt in doc_cv_templates[d].most_common(40)
+            if "V" in sk
+            and 2 <= len(sk) <= 8
+            and (cnt / float(nw)) >= 0.01
+            and is_skeleton_licit_for_grammar(sk, d_gram)
+        ][:16]
+        if not valid_skels:
+            valid_skels = [
+                (sk, cnt)
+                for sk, cnt in doc_cv_templates[d].most_common(12)
+                if "V" in sk and 2 <= len(sk) <= 8 and is_skeleton_licit_for_grammar(sk, d_gram)
+            ]
+        if not valid_skels:
+            continue
+        sk_tot = float(sum(c for _, c in valid_skels))
+        cv_probs = {sk: round(c / sk_tot, 4) for sk, c in valid_skels}
+        # Re-normalize drift
+        sk_first = valid_skels[0][0]
+        cv_probs[sk_first] = round(cv_probs[sk_first] + (1.0 - sum(cv_probs.values())), 4)
+
+        # Empirical per-doculect OCP-Place & Vowel Harmony weights (EB-shrunk toward global mean)
+        c1_d = c1vc2_mono_counts.get(d)
+        ocp_w = 0.65
+        if c1_d and sum(c1_d.values()) >= 20:
+            tot_c1 = float(sum(c1_d.values()))
+            m1_c = defaultdict(float)
+            m2_c = defaultdict(float)
+            obs_sp = 0.0
+            for (x, y), c in c1_d.items():
+                m1_c[x] += c / tot_c1
+                m2_c[y] += c / tot_c1
+                if x != y and place_arr[x] in ("LAB", "COR", "DOR") and place_arr[x] == place_arr[y]:
+                    obs_sp += c / tot_c1
+            exp_sp = sum(
+                pa * pb
+                for x, pa in m1_c.items()
+                for y, pb in m2_c.items()
+                if x != y and place_arr[x] in ("LAB", "COR", "DOR") and place_arr[x] == place_arr[y]
+            )
+            if exp_sp > 0.01:
+                emp_ratio = (obs_sp * tot_c1 + 8.0 * 0.72 * exp_sp) / (exp_sp * tot_c1 + 8.0 * exp_sp)
+                ocp_w = float(np.clip(-math.log(max(emp_ratio, 0.25)) / 0.35, 0.15, 1.5))
+
+        v1_d = v1v2_mono_counts.get(d)
+        vh_w = 0.50
+        if v1_d and sum(v1_d.values()) >= 20:
+            tot_v1 = float(sum(v1_d.values()))
+            m1_v = defaultdict(float)
+            m2_v = defaultdict(float)
+            obs_sb = 0.0
+            for (x, y), c in v1_d.items():
+                m1_v[x] += c / tot_v1
+                m2_v[y] += c / tot_v1
+                if back_arr[x] in (-1, 1) and back_arr[x] == back_arr[y]:
+                    obs_sb += c / tot_v1
+            exp_sb = sum(
+                pa * pb
+                for x, pa in m1_v.items()
+                for y, pb in m2_v.items()
+                if back_arr[x] in (-1, 1) and back_arr[x] == back_arr[y]
+            )
+            if exp_sb > 0.01:
+                emp_vr = (obs_sb * tot_v1 + 8.0 * 1.15 * exp_sb) / (exp_sb * tot_v1 + 8.0 * exp_sb)
+                vh_w = float(np.clip(math.log(max(emp_vr, 0.85)) / 0.25, 0.10, 1.5))
+
+        donor_rec = {
+            "donor_id": f"{dm['dataset']}:{dm['lang_id']}",
+            "family_root": dm["family_root"],
+            "n_words": nw,
+            "max_onset": max_ons,
+            "max_medial": max_med,
+            "max_coda": max_cod,
+            "cv_template_probs": cv_probs,
+            "licensed_onset_classes": lic_onset,
+            "licensed_coda_classes": lic_coda,
+            "ocp_place_weight": round(ocp_w, 3),
+            "vowel_harmony_weight": round(vh_w, 3),
+            "heterorganic_nc_rate": round(het_nc_r, 4),
+            "voicing_clash_rate": round(vc_r, 4),
+            "onset_cc_rate": round(ons_cc_r, 4),
+            "coda_cc_rate": round(cod_cc_r, 4),
+        }
+        candidate_donors_by_fam[dm["family_root"]].append(donor_rec)
+
+    # Stratify ~300 donor envelopes across Glottolog root families (balanced across typologies)
+    # Sort each family's doculects deterministically by (structural variety, -n_words, donor_id)
+    selected_donors: list[dict[str, Any]] = []
+    fams_sorted = sorted(candidate_donors_by_fam.keys())
+    fam_queues: dict[str, list[dict[str, Any]]] = {}
+    for fk in fams_sorted:
+        recs = sorted(
+            candidate_donors_by_fam[fk],
+            key=lambda r: (-int(r["n_words"]), r["donor_id"]),
+        )
+        # Prioritize distinct (max_onset, max_coda, coda_class) within each family first!
+        seen_sig: set[tuple[int, int, str]] = set()
+        diverse_first: list[dict[str, Any]] = []
+        rest: list[dict[str, Any]] = []
+        for r in recs:
+            sig = (r["max_onset"], r["max_coda"], r["licensed_coda_classes"][0])
+            if sig not in seen_sig:
+                seen_sig.add(sig)
+                diverse_first.append(r)
+            else:
+                rest.append(r)
+        fam_queues[fk] = diverse_first + rest
+
+    # Round-robin stratified selection across all non-benchmark Glottolog root families up to 320 envelopes
+    target_donors = 320
+    round_idx = 0
+    while len(selected_donors) < target_donors:
+        added_this_round = False
+        for fk in fams_sorted:
+            q = fam_queues[fk]
+            if round_idx < len(q):
+                selected_donors.append(q[round_idx])
+                added_this_round = True
+                if len(selected_donors) >= target_donors:
+                    break
+        if not added_this_round:
+            break
+        round_idx += 1
+
+    selected_donors.sort(key=lambda r: (r["family_root"], r["donor_id"]))
+
+    realism_baselines = {
+        "min_words_per_doculect": 200,
+        "doculect_count": len(base_onset_cc),
+        "excluded_benchmark_clades_from_donors": list(LEGACY_HELD_OUT_DIACHRONICA_CLADES),
+        "excluded_benchmark_datasets_from_donors": list(LEGACY_HELD_OUT_DATASETS),
+        "donor_envelope_count": len(selected_donors),
+        "donor_family_root_count": len({r["family_root"] for r in selected_donors}),
+        "onset_cc_rate": _quantiles_summary(base_onset_cc),
+        "medial_cc_rate": _quantiles_summary(base_medial_cc),
+        "coda_cc_rate": _quantiles_summary(base_coda_cc),
+        "onset_ccc_rate": _quantiles_summary(base_onset_ccc),
+        "coda_ccc_rate": _quantiles_summary(base_coda_ccc),
+        "falling_or_equal_onset_cc_rate": _quantiles_summary(base_fall_eq_onset),
+        "rising_coda_cc_rate": _quantiles_summary(base_rising_coda),
+        "heterorganic_nc_rate": _quantiles_summary(base_het_nc),
+        "obstruent_voicing_clash_rate": _quantiles_summary(base_voice_clash),
+        "mean_word_cv_length": _quantiles_summary(base_mean_len),
+        "max_onset_dist": _normalize_counter({str(k): float(v) for k, v in base_max_onset_hist.items()}, digits=4),
+        "max_coda_dist": _normalize_counter({str(k): float(v) for k, v in base_max_coda_hist.items()}, digits=4),
+    }
+
+    return phonotactic_model, selected_donors, realism_baselines
+
+
 def compile_phonotactic_priors(
     holdout_datasets: tuple[str, ...] = DEFAULT_HELD_OUT_DATASETS,
     holdout_spec: CladeHoldoutSpec = CladeHoldoutSpec(),
 ) -> dict[str, Any]:
-    """Compile phonotactic_priors.json from extracted Lexibank phonotactics."""
+    """Compile phonotactic_priors.json (v2) from extracted Lexibank phonotactics."""
     raw = json.loads((EXTRACTED_DIR / "lexibank_phonotactics.json").read_text(encoding="utf-8"))
     st = raw["stats"]
     pos = raw["positional_bipa_frequencies"]
@@ -2169,8 +2992,10 @@ def compile_phonotactic_priors(
         )
     )
 
+    phonotactic_model, donor_envelopes, realism_baselines = _compile_phonotactic_v2_model_and_envelopes()
+
     return {
-        "schema_version": "phonotactic-priors-v1",
+        "schema_version": "phonotactic-priors-v2",
         "source": lex_source,
         "dataset_count": st["datasets_with_segments"],
         "clean_segmented_forms": st["clean_segmented_forms"],
@@ -2209,6 +3034,9 @@ def compile_phonotactic_priors(
             "final": _map_positional_bipa(pos["top_final"]),
             "tones": _normalize_counter(dict(tone_counts)),
         },
+        "phonotactic_model": phonotactic_model,
+        "donor_envelopes": donor_envelopes,
+        "lexibank_realism_baselines": realism_baselines,
     }
 
 

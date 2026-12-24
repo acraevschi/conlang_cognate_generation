@@ -262,6 +262,9 @@ class PhonotacticPriors(SynthPhyloModel):
     morpheme_cv_templates: tuple[CvTemplateWeight, ...]
     syllable_slot_weights: dict[NonEmptyStr, UnitFloat]
     positional_bipa_weights: dict[NonEmptyStr, dict[NonEmptyStr, UnitFloat]]
+    phonotactic_model: dict[NonEmptyStr, Any] | None = None
+    donor_envelopes: tuple[dict[NonEmptyStr, Any], ...] = ()
+    lexibank_realism_baselines: dict[NonEmptyStr, Any] | None = None
 
 
 class ConceptPriorEntry(SynthPhyloModel):

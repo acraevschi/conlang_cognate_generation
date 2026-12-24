@@ -27,6 +27,7 @@ import csv
 from dataclasses import dataclass
 import json
 import re
+import sys
 import unicodedata
 import zipfile
 from collections import Counter, defaultdict
@@ -38,6 +39,15 @@ import networkx as nx
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+SRC_ROOT = REPO_ROOT / "src"
+if str(SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(SRC_ROOT))
+
+from conlang_cognate_generation.phonology.features import (  # noqa: E402
+    ALL_BIPA_SEGMENTS,
+    BIPA_INVENTORY,
+    canonicalize_bipa_token,
+)
 RAW_DIR = REPO_ROOT / ".cache" / "raw_sources"
 OUT_DIR = REPO_ROOT / ".cache" / "extracted_sources"
 LEXIBANK_ROOT = Path("/Users/acraev/Work/cognate-reconstruction/data/lexibank")
@@ -355,6 +365,60 @@ def classify_segment(tok: str, clts_types: dict[str, str]) -> str:
     return "C"
 
 
+def _glottolog_root_family(
+    gcode: str,
+    tree: dict[str, tuple[str, str]],
+    cache: dict[str, str],
+) -> str:
+    if not gcode or gcode not in tree:
+        return ""
+    if gcode in cache:
+        return cache[gcode]
+    cur = gcode
+    seen: set[str] = set()
+    last_name = tree[cur][1]
+    while cur and cur in tree and cur not in seen:
+        seen.add(cur)
+        parent, name = tree[cur]
+        last_name = name
+        if not parent or parent not in tree:
+            break
+        cur = parent
+    cache[gcode] = last_name
+    return last_name
+
+
+def _canonicalize_lexibank_bipa_aliased(tok: str) -> str | None:
+    """Map a Lexibank C/V token onto ``BIPA_INVENTORY`` with typological canonicalization aliases.
+
+    Aliases applied:
+    - Strip leading glued stress markers ``ˈ`` / ``ˌ`` (``ˈd -> d``, ``ˈa -> a``).
+    - Alias IPA ``ɡ`` (U+0261) -> ASCII ``g`` (U+0067).
+    - Alias dental nasal ``n̪`` -> ``n``.
+    - Normalize prenasalized place prefix mismatches (``ⁿb -> ᵐb``, ``ⁿg -> ᵑg``, ``ᵐd -> ⁿd``, etc.).
+    """
+    s = tok.lstrip("ˈˌ")
+    if not s:
+        return None
+    if "ɡ" in s:
+        s = s.replace("ɡ", "g")
+    if "n\u032a" in s:
+        s = s.replace("n\u032a", "n")
+    if len(s) >= 2 and s[0] in ("ⁿ", "ᵐ", "ᵑ"):
+        rest = s[1:]
+        if rest.startswith(("p", "b", "pf", "bv", "f", "v")):
+            s = "ᵐ" + rest
+        elif rest.startswith(("k", "g", "q", "ɢ", "x", "ɣ")):
+            s = "ᵑ" + rest
+        elif rest.startswith(("t", "d", "s", "z", "ʃ", "ʒ", "ts", "dz", "tʃ", "dʒ", "tɬ", "dɮ", "ʈ", "ɖ")):
+            s = "ⁿ" + rest
+    try:
+        canon = canonicalize_bipa_token(s)
+    except (TypeError, ValueError):
+        return None
+    return canon if canon in BIPA_INVENTORY else None
+
+
 # ---------------------------------------------------------------------------
 # (a) Lexibank Phonotactics & Cognate Structure
 # ---------------------------------------------------------------------------
@@ -400,6 +464,45 @@ def extract_lexibank_phonotactics(
         "clean_forms_with_morpheme_boundary": 0,
     }
 
+    # Strict-BIPA + aliased compact corpus for phonotactic-priors-v2 (Model B/C + donor envelopes)
+    sym_list = list(ALL_BIPA_SEGMENTS)
+    sym_to_id = {s: i for i, s in enumerate(sym_list)}
+    is_vowel_arr = np.array([BIPA_INVENTORY[s]["syllabic"] == "+" for s in sym_list], dtype=bool)
+    benchmark_holdout_spec = build_clade_holdout_spec(LEGACY_HOLDOUT_CLADES)
+    root_fam_cache: dict[str, str] = {}
+    strict_cache: dict[str, str | None] = {}
+    alias_cache: dict[str, str | None] = {}
+
+    def _map_strict_raw(tok: str) -> str | None:
+        hit = strict_cache.get(tok, "__MISS__")
+        if hit != "__MISS__":
+            return hit  # type: ignore[return-value]
+        try:
+            c = canonicalize_bipa_token(tok)
+        except Exception:
+            c = None
+        res = c if (c is not None and c in BIPA_INVENTORY) else None
+        strict_cache[tok] = res
+        return res
+
+    def _map_aliased(tok: str) -> str | None:
+        hit = alias_cache.get(tok, "__MISS__")
+        if hit != "__MISS__":
+            return hit  # type: ignore[return-value]
+        res = _canonicalize_lexibank_bipa_aliased(tok)
+        alias_cache[tok] = res
+        return res
+
+    v2_toks = bytearray()
+    v2_word_lens: list[int] = []
+    v2_word_doc_ids: list[int] = []
+    v2_word_has_morph: list[int] = []
+    v2_doc_meta: list[dict[str, Any]] = []
+    v2_doc_key_to_id: dict[tuple[str, str], int] = {}
+    v2_strict_unaliased_words = 0
+    v2_aliased_words = 0
+    v2_recovered_by_aliases = 0
+
     word_seg_lengths: Counter[int] = Counter()
     word_cv_lengths: Counter[int] = Counter()
     morpheme_counts: Counter[int] = Counter()
@@ -433,10 +536,31 @@ def extract_lexibank_phonotactics(
         lcsv_path = cldf_dir / "languages.csv"
         kept_lang_ids: set[str] = set()
         holdout_lang_ids: set[str] = set()
+        lang_meta_ds: dict[str, dict[str, Any]] = {}
         if lcsv_path.exists():
             kept_lang_ids, holdout_lang_ids = _classify_dataset_languages(
                 lcsv_path, glottolog_tree, holdout_spec
             )
+            _, bench_holdout_lids = _classify_dataset_languages(
+                lcsv_path, glottolog_tree, benchmark_holdout_spec
+            )
+            with lcsv_path.open(encoding="utf-8", newline="") as lf:
+                for lrow in csv.DictReader(lf):
+                    lid_m = (lrow.get("ID") or "").strip()
+                    if not lid_m:
+                        continue
+                    gc_m = (lrow.get("Glottocode") or "").strip()
+                    fam_m = (lrow.get("Family") or "").strip()
+                    rfam_m = _glottolog_root_family(gc_m, glottolog_tree, root_fam_cache) if gc_m else ""
+                    if not rfam_m:
+                        rfam_m = fam_m if fam_m else f"__DS__:{ds_name}"
+                    is_bench = (ds_name in LEGACY_HOLDOUT_DATASETS) or (lid_m in bench_holdout_lids)
+                    lang_meta_ds[lid_m] = {
+                        "glottocode": gc_m,
+                        "name": (lrow.get("Name") or lid_m).strip(),
+                        "family_root": rfam_m,
+                        "is_benchmark_holdout": is_bench,
+                    }
             stats["holdout_languages_excluded"] += len(holdout_lang_ids)
             stats["kept_languages_total"] += len(kept_lang_ids)
             if holdout_lang_ids and not kept_lang_ids:
@@ -585,6 +709,58 @@ def extract_lexibank_phonotactics(
                         seg_freq_final[cv_tokens[-1][0]] += 1
                         for t, _ in cv_tokens[1:-1]:
                             seg_freq_medial[t] += 1
+
+                    # Record strict-BIPA + aliased token sequence for phonotactic-priors-v2
+                    v2_ids: list[int] = []
+                    all_aliased_ok = True
+                    all_strict_ok = True
+                    for t, _ in cv_tokens:
+                        ms = _map_strict_raw(t)
+                        if ms is not None:
+                            v2_ids.append(sym_to_id[ms])
+                        else:
+                            all_strict_ok = False
+                            ma = _map_aliased(t)
+                            if ma is not None:
+                                v2_ids.append(sym_to_id[ma])
+                            else:
+                                all_aliased_ok = False
+                                break
+                    if all_aliased_ok and v2_ids:
+                        v2_aliased_words += 1
+                        if all_strict_ok:
+                            v2_strict_unaliased_words += 1
+                        else:
+                            v2_recovered_by_aliases += 1
+                        dkey = (ds_name, lid)
+                        did = v2_doc_key_to_id.get(dkey)
+                        if did is None:
+                            did = len(v2_doc_meta)
+                            v2_doc_key_to_id[dkey] = did
+                            linfo = lang_meta_ds.get(
+                                lid,
+                                {
+                                    "glottocode": "",
+                                    "name": lid,
+                                    "family_root": f"__DS__:{ds_name}",
+                                    "is_benchmark_holdout": ds_name in LEGACY_HOLDOUT_DATASETS,
+                                },
+                            )
+                            v2_doc_meta.append(
+                                {
+                                    "doc_id": did,
+                                    "dataset": ds_name,
+                                    "lang_id": lid,
+                                    "glottocode": linfo["glottocode"],
+                                    "name": linfo["name"],
+                                    "family_root": linfo["family_root"],
+                                    "is_benchmark_holdout": bool(linfo["is_benchmark_holdout"]),
+                                }
+                            )
+                        v2_toks.extend(np.asarray(v2_ids, dtype=np.uint16).tobytes())
+                        v2_word_lens.append(len(v2_ids))
+                        v2_word_doc_ids.append(did)
+                        v2_word_has_morph.append(1 if has_bound else 0)
 
                 for t, c in zip(raw_tokens, classes):
                     if c == "T":
@@ -736,10 +912,43 @@ def extract_lexibank_phonotactics(
     (OUT_DIR / "lexibank_phonotactics.json").write_text(
         json.dumps(out, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
+    # Persist compact strict-BIPA + aliased corpus for phonotactic-priors-v2 compilation
+    toks_arr = np.frombuffer(bytes(v2_toks), dtype=np.uint16).copy()
+    lens_arr = np.asarray(v2_word_lens, dtype=np.uint16)
+    offsets_arr = np.zeros(len(lens_arr) + 1, dtype=np.int64)
+    np.cumsum(lens_arr, out=offsets_arr[1:])
+    doc_ids_arr = np.asarray(v2_word_doc_ids, dtype=np.int32)
+    morph_arr = np.asarray(v2_word_has_morph, dtype=np.uint8)
+    doc_wc = np.bincount(doc_ids_arr, minlength=len(v2_doc_meta)) if len(v2_doc_meta) > 0 else np.zeros(0, dtype=np.int64)
+    for idx_d, dmeta in enumerate(v2_doc_meta):
+        dmeta["n_words"] = int(doc_wc[idx_d])
+    np.savez(
+        OUT_DIR / "lexibank_phonotactics_v2_corpus.npz",
+        toks=toks_arr,
+        offsets=offsets_arr,
+        lens=lens_arr,
+        doc_ids=doc_ids_arr,
+        has_morph=morph_arr,
+        is_vowel=is_vowel_arr,
+    )
+    v2_meta_payload = {
+        "sym_list": sym_list,
+        "alias_recovery": {
+            "strict_unaliased_words": int(v2_strict_unaliased_words),
+            "aliased_total_words": int(v2_aliased_words),
+            "additional_words_recovered_by_aliases": int(v2_recovered_by_aliases),
+        },
+        "doculect_meta": v2_doc_meta,
+    }
+    (OUT_DIR / "lexibank_phonotactics_v2_meta.json").write_text(
+        json.dumps(v2_meta_payload, separators=(",", ":"), ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
     print(
         f"    -> lexibank_phonotactics.json ({total_clean:,} clean forms across "
         f"{stats['datasets_with_segments']} datasets; {stats['filtered_holdout_clade_forms']:,} holdout-clade forms excluded; "
-        f"{len(lexibank_turnover):,} concepts with Lexibank cognacy turnover)"
+        f"{len(lexibank_turnover):,} concepts with Lexibank cognacy turnover; "
+        f"v2 aliased BIPA corpus: {v2_aliased_words:,} words, +{v2_recovered_by_aliases:,} recovered via aliases)"
     )
     return out, lexibank_turnover
 
@@ -1485,6 +1694,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional named holdout preset (e.g. 'benchmark-v1' reproduces the legacy 5-clade/5-dataset holdout).",
     )
+    parser.add_argument(
+        "--phonotactics-only",
+        action="store_true",
+        help="Re-extract only Lexibank phonotactics + v2 BIPA corpus (leaving WOLD/CLICS3/BDPROTO/PHOIBLE/tono_db caches intact).",
+    )
     return parser
 
 
@@ -1512,6 +1726,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         holdout_datasets=holdout_datasets,
         holdout_spec=holdout_spec,
     )
+    if args.phonotactics_only:
+        print("PHONOTACTICS EXTRACTION COMPLETE.")
+        return
     extract_concept_and_colex_priors(
         glottolog_tree,
         lexibank_turnover,

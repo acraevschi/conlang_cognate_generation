@@ -17,18 +17,18 @@
     ],
     "tonogenesis": "tono_db full cross-linguistic (n=258 events; 0 holdout excluded)"
   },
-  "total_bundle_bytes": 746217,
-  "bundle_sha256": "8d2c11c3b81acd23d410f9dda3de5ad884c6110f53f7e6f6621aec9375f0bb5f",
+  "total_bundle_bytes": 991198,
+  "bundle_sha256": "3f5e54bdba2e2367374cd44619b0fa133af903b76e53f36167474f8b6d68a5e7",
   "prior_table_sha256": {
-    "diachronica_priors.json": "5a1b2e81189b616dd9c5793de57186ae2e70dbe372d83fbebfc9f280c7aab136",
+    "diachronica_priors.json": "0392e2d051b0cdaf1190f9cfe506a87214239835d5d8504f4a0f0962744af92f",
     "inventory_priors.json": "62ec2e8fbc090fd0de00725166303f8f582a17f368e4702e70e9cf82c586bd50",
-    "phonotactic_priors.json": "8be5eae37a65b9e8a60073fe29c391ac580d525381304aca2d240e3edb8aff65",
+    "phonotactic_priors.json": "15a50b5e80d5ebf7d2341a6a52728bf5ed501ad3b6188a49fc627b61e0cc0e07",
     "concept_priors.json": "02a497867fe545fc7e8e27b4ba8109d67581f8e4a38f439cc25830dee0ec3eb9",
     "tonogenesis_priors.json": "2dd3a55e0b44c7903143430a4dcbaa67a8651f14bd6907c0428cd0623ebb480b"
   },
   "files": {
     "diachronica_priors.json": {
-      "sha256": "5a1b2e81189b616dd9c5793de57186ae2e70dbe372d83fbebfc9f280c7aab136",
+      "sha256": "0392e2d051b0cdaf1190f9cfe506a87214239835d5d8504f4a0f0962744af92f",
       "bytes": 346786
     },
     "inventory_priors.json": {
@@ -36,8 +36,8 @@
       "bytes": 22137
     },
     "phonotactic_priors.json": {
-      "sha256": "8be5eae37a65b9e8a60073fe29c391ac580d525381304aca2d240e3edb8aff65",
-      "bytes": 20277
+      "sha256": "15a50b5e80d5ebf7d2341a6a52728bf5ed501ad3b6188a49fc627b61e0cc0e07",
+      "bytes": 265258
     },
     "concept_priors.json": {
       "sha256": "02a497867fe545fc7e8e27b4ba8109d67581f8e4a38f439cc25830dee0ec3eb9",
