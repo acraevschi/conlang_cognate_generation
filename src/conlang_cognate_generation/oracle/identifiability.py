@@ -54,6 +54,7 @@ from conlang_cognate_generation.phonology.features import (
     token_distance,
 )
 from conlang_cognate_generation.phonology.inventory import PhonemeInventory
+from conlang_cognate_generation.phonology.phonotactics import LARYNGEAL_SYMBOLS
 from conlang_cognate_generation.phonology.prosody import (
     DEFAULT_STAGE2_CHAO,
     apply_coda_tonogenesis_to_form,
@@ -219,6 +220,7 @@ def _clone_form(
         is_loan=form.is_loan,
         loan_event_id=form.loan_event_id,
         has_noise=form.has_noise,
+        noise_channels=form.noise_channels,
         lexical_stress_slot_id=form.lexical_stress_slot_id,
         lexical_stress_syllable_index=form.lexical_stress_syllable_index,
     )
@@ -547,8 +549,9 @@ def _compile_rule(
 
     # Pre-resolve SUBSTITUTE targets over the active family segment union (not all 700 BIPA segments!)
     # so apply_rule_to_form avoids scanning ALL_BIPA_SEGMENTS in nearest_bipa_segment during replay.
+    # Never expand or overwrite rule.explicit_mapping when it is already non-empty (strict authority).
     effective_rule = rule
-    if op is RuleOperation.SUBSTITUTE and rule.feature_delta:
+    if op is RuleOperation.SUBSTITUTE and rule.feature_delta and not rule.explicit_mapping:
         if family_segments is not None:
             pool: Iterable[str] = (
                 (target_set & family_segments) if target_set is not None else family_segments
@@ -703,6 +706,8 @@ def _fast_apply_substitute(
                 continue
         new_sym = exp_map.get(sym)
         if new_sym is None:
+            if exp_map:
+                continue
             if resolve_fn is None:
                 from conlang_cognate_generation.phonology.rules import _resolve_substitute_symbol
                 resolve_fn = _resolve_substitute_symbol
@@ -739,6 +744,20 @@ def _fast_apply_substitute(
         if l_pred and (left_sym is None or not _fast_fv(left_sym).matches(l_pred)):
             continue
         if r_pred and (right_sym is None or not _fast_fv(right_sym).matches(r_pred)):
+            continue
+        if (
+            rule.enforce_hard_pronounceability
+            and new_sym in LARYNGEAL_SYMBOLS
+            and sym not in LARYNGEAL_SYMBOLS
+            and (
+                (
+                    idx > 0
+                    and (new_slots[idx - 1].symbol if new_slots is not None else slots[idx - 1].symbol)
+                    in LARYNGEAL_SYMBOLS
+                )
+                or (idx + 1 < n and slots[idx + 1].symbol in LARYNGEAL_SYMBOLS)
+            )
+        ):
             continue
 
         old_fv = _fast_fv(sym)

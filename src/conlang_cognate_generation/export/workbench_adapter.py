@@ -623,13 +623,16 @@ def build_workbench_payload_dict(
         active_blind_maps.raw_to_blind_cognateset if active_blind_maps is not None else None
     )
 
+    node_stress_systems_wb = (
+        proto_lexicons.node_stress_systems if proto_lexicons is not None else {}
+    )
     resolved_stress_map = (
         dict(leaf_stress_transcribed)
         if leaf_stress_transcribed is not None
         else resolve_leaf_stress_transcription_map(
             config,
             phylogeny.leaf_ids,
-            proto_lexicons.node_stress_systems if proto_lexicons is not None else None,
+            node_stress_systems_wb or None,
         )
     )
 
@@ -643,6 +646,9 @@ def build_workbench_payload_dict(
             for tok in apply_stress_mark_to_form_tokens(
                 form,
                 transcribe_stress=bool(resolved_stress_map.get(form.variety_id, False)),
+                stress_system=node_stress_systems_wb.get(
+                    form.variety_id, config.prosody_tone.stress_system
+                ),
             )
         )
         slices = form.compute_morpheme_slices()

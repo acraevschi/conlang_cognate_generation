@@ -196,12 +196,12 @@ def validate_cldf_segment_token(token: str) -> str:
         raise ValueError(f"Segment token {nfc!r} must not contain whitespace")
     if is_boundary_token(nfc):
         return nfc
-    if nfc.startswith("ˈ") and len(nfc) > 1:
+    if nfc and nfc[0] in ("ˈ", "ˌ") and len(nfc) > 1:
         bare = nfc[1:]
         validate_bipa_token(bare, allow_chao_tone=False)
         if get_feature_vector(bare)["syllabic"] != "+":
             raise ValueError(
-                f"Primary stress marker 'ˈ' may only prefix a syllabic vowel token, got {nfc!r}"
+                f"Stress marker {nfc[0]!r} may only prefix a syllabic vowel token, got {nfc!r}"
             )
         return nfc
     validate_bipa_token(nfc, allow_chao_tone=True)
@@ -238,11 +238,14 @@ def apply_stress_mark_to_form_tokens(
     form: WordForm,
     *,
     transcribe_stress: bool,
+    stress_system: str | None = None,
 ) -> tuple[str, ...]:
-    """Prepend Unicode ``ˈ`` (U+02C8) onto primary vowel nuclei of stressed syllables when enabled.
+    """Prepend Unicode ``ˈ`` (primary) / ``ˌ`` (secondary) onto stressed vowel nuclei when enabled.
 
-    Preserves exact 1-to-1 token length and boundary positions so ``Segment_Slice`` spans
-    stay 100% identical to bare segmental tokenization.
+    Across ``+``-delimited compound domains, assigns primary ``ˈ`` ONLY to the head domain
+    (rightmost under ``stress_system == "final"``, leftmost otherwise) and secondary ``ˌ``
+    to non-head stressed compound domains. Preserves exact 1-to-1 token length and boundary
+    positions so ``Segment_Slice`` spans stay 100% identical to bare segmental tokenization.
     """
     raw_tokens = form.serialize_tokens()
     if not transcribe_stress or not form.syllables:
@@ -255,9 +258,36 @@ def apply_stress_mark_to_form_tokens(
     if not stressed_nucleus_sids:
         return raw_tokens
 
-    marked: list[str] = []
+    # Map each slot to its '+'-delimited compound prosodic domain index.
+    slot_domain: dict[str, int] = {}
+    stressed_in_order: list[tuple[int, str]] = []
+    cur_domain = 0
     slot_cursor = 0
     n_slots = len(form.slots)
+    for tok in raw_tokens:
+        if tok == "+":
+            cur_domain += 1
+            continue
+        if is_boundary_token(tok) or is_chao_tone_token(tok):
+            continue
+        if slot_cursor < n_slots:
+            slot = form.slots[slot_cursor]
+            slot_cursor += 1
+            slot_domain[slot.slot_id] = cur_domain
+            if (
+                slot.slot_id in stressed_nucleus_sids
+                and get_feature_vector(tok.lstrip("ˈˌ"))["syllabic"] == "+"
+            ):
+                stressed_in_order.append((cur_domain, slot.slot_id))
+
+    if not stressed_in_order:
+        return raw_tokens
+
+    is_final_head = stress_system == "final"
+    primary_sid = stressed_in_order[-1][1] if is_final_head else stressed_in_order[0][1]
+
+    marked: list[str] = []
+    slot_cursor = 0
     for tok in raw_tokens:
         if is_boundary_token(tok) or is_chao_tone_token(tok):
             marked.append(tok)
@@ -267,10 +297,11 @@ def apply_stress_mark_to_form_tokens(
             slot_cursor += 1
             if (
                 slot.slot_id in stressed_nucleus_sids
-                and not tok.startswith("ˈ")
+                and not tok.startswith(("ˈ", "ˌ"))
                 and get_feature_vector(tok.lstrip("ˈˌ"))["syllabic"] == "+"
             ):
-                marked.append(unicodedata.normalize("NFC", f"ˈ{tok}"))
+                mark = "ˈ" if slot.slot_id == primary_sid else "ˌ"
+                marked.append(unicodedata.normalize("NFC", f"{mark}{tok}"))
                 continue
         marked.append(tok)
     return tuple(marked)
@@ -481,9 +512,14 @@ def _validate_and_extract_slices(
     form: WordForm,
     *,
     transcribe_stress: bool = False,
+    stress_system: str | None = None,
 ) -> tuple[tuple[str, ...], tuple[tuple[str, int, int, tuple[str, ...]], ...]]:
     """Serialize tokens and enforce strict disjoint complete morpheme-slice invariants."""
-    raw_tokens = apply_stress_mark_to_form_tokens(form, transcribe_stress=transcribe_stress)
+    raw_tokens = apply_stress_mark_to_form_tokens(
+        form,
+        transcribe_stress=transcribe_stress,
+        stress_system=stress_system,
+    )
     tokens = tuple(validate_cldf_segment_token(tok) for tok in raw_tokens)
     raw_slices = form.compute_morpheme_slices()
     if not raw_slices:
@@ -760,13 +796,16 @@ def write_cldf_wordlist(
             ),
         )
 
+    node_stress_systems = (
+        proto_lexicons.node_stress_systems if proto_lexicons is not None else {}
+    )
     resolved_stress_map = (
         dict(leaf_stress_transcribed)
         if leaf_stress_transcribed is not None
         else resolve_leaf_stress_transcription_map(
             config,
             phylogeny.leaf_ids,
-            proto_lexicons.node_stress_systems if proto_lexicons is not None else None,
+            node_stress_systems or None,
         )
     )
 
@@ -778,6 +817,9 @@ def write_cldf_wordlist(
         tokens, slices = _validate_and_extract_slices(
             form,
             transcribe_stress=bool(resolved_stress_map.get(form.variety_id, False)),
+            stress_system=node_stress_systems.get(
+                form.variety_id, config.prosody_tone.stress_system
+            ),
         )
         surface = format_surface_form(tokens)
         morph_by_id = {m.morph_id: m for m in form.morphs}
@@ -857,11 +899,16 @@ def write_cldf_wordlist(
         seen_par_ids: set[str] = set()
         for paradigm in sorted_paradigms:
             par_transcribe = bool(resolved_stress_map.get(paradigm.variety_id, False))
+            par_stress_sys = node_stress_systems.get(
+                paradigm.variety_id, config.prosody_tone.stress_system
+            )
             for cell_idx, cell in enumerate(paradigm.cells, start=1):
                 cell_tokens = tuple(
                     validate_cldf_segment_token(tok)
                     for tok in apply_stress_mark_to_form_tokens(
-                        cell.form, transcribe_stress=par_transcribe
+                        cell.form,
+                        transcribe_stress=par_transcribe,
+                        stress_system=par_stress_sys,
                     )
                 )
                 cell_surface = format_surface_form(cell_tokens)
@@ -1218,6 +1265,9 @@ def write_blind_solver_cldf(
             concept_ids_set.add(paradigm.concept_id)
             sorted_paradigms.append(paradigm)
 
+    # truth/cldf_truth/cognates.csv and paradigms_etymons.csv must ALWAYS contain 100% clean
+    # ground-truth cognacy without fieldwork cognate-lumping overrides.
+    _ = cognate_overrides
     active_maps = (
         blind_maps
         if blind_maps is not None and blind_maps.raw_to_blind_leaf
@@ -1229,7 +1279,7 @@ def write_blind_solver_cldf(
             loan_cognacy_mode=config.borrowing.loan_cognacy_mode,
             leaf_paradigms=sorted_paradigms,
             proto_lexicons=proto_lexicons,
-            cognate_overrides=cognate_overrides,
+            cognate_overrides=None,
         )
     )
 
@@ -1290,13 +1340,16 @@ def write_blind_solver_cldf(
         ),
     )
 
+    node_stress_systems_b = (
+        proto_lexicons.node_stress_systems if proto_lexicons is not None else {}
+    )
     resolved_stress_map = (
         dict(leaf_stress_transcribed)
         if leaf_stress_transcribed is not None
         else resolve_leaf_stress_transcription_map(
             config,
             phylogeny.leaf_ids,
-            proto_lexicons.node_stress_systems if proto_lexicons is not None else None,
+            node_stress_systems_b or None,
         )
     )
 
@@ -1309,6 +1362,9 @@ def write_blind_solver_cldf(
         tokens, slices = _validate_and_extract_slices(
             form,
             transcribe_stress=bool(resolved_stress_map.get(form.variety_id, False)),
+            stress_system=node_stress_systems_b.get(
+                form.variety_id, config.prosody_tone.stress_system
+            ),
         )
         surface = format_surface_form(tokens)
         morph_by_id = {m.morph_id: m for m in form.morphs}
@@ -1344,7 +1400,7 @@ def write_blind_solver_cldf(
                 form,
                 morph,
                 loan_cognacy_mode=config.borrowing.loan_cognacy_mode,
-                cognate_overrides=cognate_overrides,
+                cognate_overrides=None,
             )
             exported_cogset_id = active_maps.raw_to_blind_cognateset[raw_cognateset_id]
             cog_id = f"COG_{blind_fid}_{slice_idx:02d}"
@@ -1380,6 +1436,9 @@ def write_blind_solver_cldf(
         for paradigm in blind_sorted_paradigms:
             blind_lid = active_maps.raw_to_blind_leaf[paradigm.variety_id]
             par_transcribe = bool(resolved_stress_map.get(paradigm.variety_id, False))
+            par_stress_sys_b = node_stress_systems_b.get(
+                paradigm.variety_id, config.prosody_tone.stress_system
+            )
             ordered_cells = sorted(
                 paradigm.cells,
                 key=lambda c: active_maps.raw_to_blind_cell[c.cell_id],
@@ -1388,7 +1447,9 @@ def write_blind_solver_cldf(
                 cell_tokens = tuple(
                     validate_cldf_segment_token(tok)
                     for tok in apply_stress_mark_to_form_tokens(
-                        cell.form, transcribe_stress=par_transcribe
+                        cell.form,
+                        transcribe_stress=par_transcribe,
+                        stress_system=par_stress_sys_b,
                     )
                 )
                 cell_surface = format_surface_form(cell_tokens)
@@ -1408,7 +1469,7 @@ def write_blind_solver_cldf(
                     paradigm,
                     cell,
                     loan_cognacy_mode=config.borrowing.loan_cognacy_mode,
-                    cognate_overrides=cognate_overrides,
+                    cognate_overrides=None,
                 )
                 exported_par_etymon = active_maps.raw_to_blind_cognateset[raw_par_etymon]
 

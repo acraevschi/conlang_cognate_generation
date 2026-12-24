@@ -27,6 +27,7 @@ from conlang_cognate_generation.lexicon.initializer import (
 from conlang_cognate_generation.morphology.paradigms import (
     ParadigmEvolutionResult,
     resolve_policy_affix_tone,
+    resolve_seam_hiatus,
 )
 from conlang_cognate_generation.phonology.features import (
     get_feature_vector,
@@ -386,6 +387,31 @@ def _attach_affix_to_word_form(
                 prefer_morph_id=affix_mid,
             )
 
+    new_tones = form.tones + tuple(extra_tones)
+    new_stress_sid = form.lexical_stress_slot_id
+    affix_seams = {
+        idx
+        for idx in range(len(new_slots) - 1)
+        if (new_slots[idx].morph_id == affix_mid) != (new_slots[idx + 1].morph_id == affix_mid)
+    }
+    if affix_seams:
+        (
+            new_slots,
+            new_boundaries,
+            new_morphs,
+            new_tones,
+            new_stress_sid,
+            _,
+        ) = resolve_seam_hiatus(
+            new_slots,
+            new_boundaries,
+            new_morphs,
+            new_tones,
+            new_stress_sid,
+            available_vowels=available_vowels,
+            seam_indices=affix_seams,
+        )
+
     new_form = WordForm(
         form_id=validate_safe_identifier(new_form_id, field_name="form_id"),
         variety_id=form.variety_id,
@@ -394,13 +420,14 @@ def _attach_affix_to_word_form(
         slots=new_slots,
         boundaries=new_boundaries,
         morphs=new_morphs,
-        tones=form.tones + tuple(extra_tones),
+        tones=new_tones,
         syllables=(),
         etymon_id=form.etymon_id,
         is_loan=form.is_loan,
         loan_event_id=form.loan_event_id,
         has_noise=form.has_noise,
-        lexical_stress_slot_id=form.lexical_stress_slot_id,
+        noise_channels=form.noise_channels,
+        lexical_stress_slot_id=new_stress_sid,
         lexical_stress_syllable_index=form.lexical_stress_syllable_index,
     )
     if syllabify_fn is not None:
@@ -990,6 +1017,7 @@ def _reduplicate_word_form(
         is_loan=form.is_loan,
         loan_event_id=form.loan_event_id,
         has_noise=form.has_noise,
+        noise_channels=form.noise_channels,
         lexical_stress_slot_id=form.lexical_stress_slot_id,
         lexical_stress_syllable_index=form.lexical_stress_syllable_index,
     )
@@ -1176,7 +1204,7 @@ def apply_reduplication(
 # ---------------------------------------------------------------------------
 
 
-def fuse_word_form_boundaries(
+def _fuse_word_form_boundaries_with_notes(
     form: WordForm,
     *,
     boundary_symbol: Literal["+", "-", "any"] = "any",
@@ -1184,15 +1212,10 @@ def fuse_word_form_boundaries(
     available_vowels: Sequence[str] | None = None,
     syllabify_fn: SyllabifyFn | None = None,
     grammar: SyllabificationGrammar | None = None,
-) -> tuple[WordForm, tuple[BoundarySlot, ...]]:
-    """Remove matching ``BoundarySlot``s from ``form`` while keeping ``SegSlot.morph_id`` intact.
-
-    When removing a ``+`` compound boundary exposes a phonotactic violation under ``grammar``,
-    repairs the newly exposed seam via minimal epenthesis while keeping every ``morph_id``
-    contiguous and disjoint.
-    """
+) -> tuple[WordForm, tuple[BoundarySlot, ...], tuple[str, ...]]:
+    """Remove matching ``BoundarySlot``s, mark newly fused non-root morphs ``lexicalized=True``, and repair seams."""
     if not form.boundaries:
-        return form, ()
+        return form, (), ()
 
     kept: list[BoundarySlot] = []
     removed: list[BoundarySlot] = []
@@ -1203,7 +1226,7 @@ def fuse_word_form_boundaries(
             kept.append(b)
 
     if not removed:
-        return form, ()
+        return form, (), ()
 
     aligned_kept = tuple(
         b.model_copy(
@@ -1214,6 +1237,26 @@ def fuse_word_form_boundaries(
         )
         for b in kept
         if 0 <= b.after_slot_index < len(form.slots) - 1
+    )
+
+    fused_boundary_mids: set[str] = set()
+    for b in removed:
+        if 0 <= b.after_slot_index < len(form.slots) - 1:
+            fused_boundary_mids.add(form.slots[b.after_slot_index].morph_id)
+            fused_boundary_mids.add(form.slots[b.after_slot_index + 1].morph_id)
+        else:
+            fused_boundary_mids.add(b.left_morph_id)
+            fused_boundary_mids.add(b.right_morph_id)
+
+    # Mark every non-root morph whose separating boundary was fused as lexicalized=True
+    # while keeping Morph.role 100% intact for downstream morpheme-boundary evaluators.
+    updated_morphs: tuple[Morph, ...] = tuple(
+        (
+            m.model_copy(update={"lexicalized": True})
+            if (m.morph_id in fused_boundary_mids and m.role is not MorphRole.ROOT)
+            else m
+        )
+        for m in form.morphs
     )
 
     fused_slots = form.slots
@@ -1231,6 +1274,34 @@ def fuse_word_form_boundaries(
             form_id_fragment=sanitize_id_fragment(new_form_id),
         )
 
+    remaining_b_pos = {b.after_slot_index for b in fused_boundaries}
+    fused_seams = {
+        idx
+        for idx in range(len(fused_slots) - 1)
+        if fused_slots[idx].morph_id != fused_slots[idx + 1].morph_id
+        and idx not in remaining_b_pos
+    }
+    fused_tones = form.tones
+    fused_stress_sid = form.lexical_stress_slot_id
+    hiatus_notes: tuple[str, ...] = ()
+    if fused_seams:
+        (
+            fused_slots,
+            fused_boundaries,
+            updated_morphs,
+            fused_tones,
+            fused_stress_sid,
+            hiatus_notes,
+        ) = resolve_seam_hiatus(
+            fused_slots,
+            fused_boundaries,
+            updated_morphs,
+            fused_tones,
+            fused_stress_sid,
+            available_vowels=available_vowels,
+            seam_indices=fused_seams,
+        )
+
     fused = WordForm(
         form_id=validate_safe_identifier(new_form_id, field_name="form_id"),
         variety_id=form.variety_id,
@@ -1238,14 +1309,15 @@ def fuse_word_form_boundaries(
         cell_id=form.cell_id,
         slots=fused_slots,
         boundaries=fused_boundaries,
-        morphs=form.morphs,
-        tones=form.tones,
+        morphs=updated_morphs,
+        tones=fused_tones,
         syllables=(),
         etymon_id=form.etymon_id,
         is_loan=form.is_loan,
         loan_event_id=form.loan_event_id,
         has_noise=form.has_noise,
-        lexical_stress_slot_id=form.lexical_stress_slot_id,
+        noise_channels=form.noise_channels,
+        lexical_stress_slot_id=fused_stress_sid,
         lexical_stress_syllable_index=form.lexical_stress_syllable_index,
     )
     if syllabify_fn is not None:
@@ -1256,7 +1328,33 @@ def fuse_word_form_boundaries(
             if grammar is not None
             else syllabify_word(fused)
         )
-    return fused, tuple(removed)
+    return fused, tuple(removed), hiatus_notes
+
+
+def fuse_word_form_boundaries(
+    form: WordForm,
+    *,
+    boundary_symbol: Literal["+", "-", "any"] = "any",
+    new_form_id: str,
+    available_vowels: Sequence[str] | None = None,
+    syllabify_fn: SyllabifyFn | None = None,
+    grammar: SyllabificationGrammar | None = None,
+) -> tuple[WordForm, tuple[BoundarySlot, ...]]:
+    """Remove matching ``BoundarySlot``s from ``form`` while keeping ``SegSlot.morph_id`` intact.
+
+    Marks newly fused non-root morphs ``lexicalized=True`` (keeping ``Morph.role`` intact),
+    resolves identical ``V_i + V_i`` or ``VVV+`` seam hiatus deterministically, and repairs
+    newly exposed ``+`` compound cluster violations under ``grammar``.
+    """
+    fused, removed, _ = _fuse_word_form_boundaries_with_notes(
+        form,
+        boundary_symbol=boundary_symbol,
+        new_form_id=new_form_id,
+        available_vowels=available_vowels,
+        syllabify_fn=syllabify_fn,
+        grammar=grammar,
+    )
+    return fused, removed
 
 
 def apply_boundary_fusion(
@@ -1339,7 +1437,7 @@ def apply_boundary_fusion(
             fused_any = False
             for cell in entry.paradigm.cells:
                 new_fid = f"F_{sanitize_id_fragment(cell.form.variety_id)}_{sanitize_id_fragment(cid)}_{sanitize_id_fragment(cell.cell_id)}_fus{step_order}"
-                fused_form, removed = fuse_word_form_boundaries(
+                fused_form, removed, h_notes = _fuse_word_form_boundaries_with_notes(
                     cell.form,
                     boundary_symbol=boundary_symbol,
                     new_form_id=new_fid,
@@ -1353,6 +1451,7 @@ def apply_boundary_fusion(
                         removed_symbols.add(b.symbol)
                     new_cells.append(cell.model_copy(update={"form": fused_form}))
                     affected_forms.append(fused_form.form_id)
+                    h_suffix = f";{';'.join(h_notes)}" if h_notes else ""
                     edges.append(
                         DerivationEdge(
                             edge_id=f"E_{safe_branch}_{step_order}_FUSION_{edge_counter}",
@@ -1363,7 +1462,7 @@ def apply_boundary_fusion(
                             target_form_id=fused_form.form_id,
                             source_slot_ids=tuple(s.slot_id for s in cell.form.slots),
                             target_slot_ids=tuple(s.slot_id for s in fused_form.slots),
-                            note=f"fused_boundaries:{','.join(b.symbol for b in removed)}",
+                            note=f"fused_boundaries:{','.join(b.symbol for b in removed)}{h_suffix}",
                         )
                     )
                     edge_counter += 1
@@ -1382,7 +1481,7 @@ def apply_boundary_fusion(
         else:
             old_form = entry.citation_forms[0]
             new_fid = f"F_{sanitize_id_fragment(old_form.variety_id)}_{sanitize_id_fragment(cid)}_fus{step_order}"
-            fused_form, removed = fuse_word_form_boundaries(
+            fused_form, removed, h_notes = _fuse_word_form_boundaries_with_notes(
                 old_form,
                 boundary_symbol=boundary_symbol,
                 new_form_id=new_fid,
@@ -1398,6 +1497,7 @@ def apply_boundary_fusion(
                 )
                 affected_concepts.append(cid)
                 affected_forms.append(fused_form.form_id)
+                h_suffix = f";{';'.join(h_notes)}" if h_notes else ""
                 edges.append(
                     DerivationEdge(
                         edge_id=f"E_{safe_branch}_{step_order}_FUSION_{edge_counter}",
@@ -1408,7 +1508,7 @@ def apply_boundary_fusion(
                         target_form_id=fused_form.form_id,
                         source_slot_ids=tuple(s.slot_id for s in old_form.slots),
                         target_slot_ids=tuple(s.slot_id for s in fused_form.slots),
-                        note=f"fused_boundaries:{','.join(b.symbol for b in removed)}",
+                        note=f"fused_boundaries:{','.join(b.symbol for b in removed)}{h_suffix}",
                     )
                 )
                 edge_counter += 1

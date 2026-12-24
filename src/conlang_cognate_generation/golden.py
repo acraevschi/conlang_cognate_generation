@@ -40,7 +40,7 @@ Constructs a fast (<1 s), human-inspectable, 100% deterministic miniature family
      counterfeeding order after palatalization, `CONCEPT_017` `*qala > kala` ->
      `PAN_CLADE_MERGER` -> `TargetValidity.UNDERDETERMINED` with `tie_alternatives`
      and split `:underdetermined` `HistoricalFormBinding` in `workbench/`).
-  9. `light_default` leaf transcription micro-noise (`EdgeTag.NOISE`, `s -> ts`) on
+  9. `light_default` leaf transcription micro-noise (`EdgeTag.NOISE`, `s -> h`) on
      one leaf word (`L04`, `CONCEPT_018`).
 """
 

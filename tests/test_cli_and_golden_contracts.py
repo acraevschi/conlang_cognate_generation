@@ -343,9 +343,9 @@ def test_golden_fixture_determinism_speed_and_all_nine_edge_cases(tmp_path: Path
         f["concept_id"] == "SYNTH_GOLDEN_001:CONCEPT_017" for f in underdet_bindings[0]["forms"]
     )
 
-    # --- Edge Case 9: light_default leaf transcription micro-noise (EdgeTag.NOISE, s -> ts on L04 CONCEPT_018) ---
+    # --- Edge Case 9: light_default leaf transcription micro-noise (EdgeTag.NOISE, s -> h on L04 CONCEPT_018) ---
     assert forms_by_node["L04"]["CONCEPT_018"][0].has_noise is True
-    assert forms_by_node["L04"]["CONCEPT_018"][0].serialize_tokens() == ("ts", "u", "m", "a")
+    assert forms_by_node["L04"]["CONCEPT_018"][0].serialize_tokens() == ("h", "u", "m", "a")
     assert any(e.tag is EdgeTag.NOISE for e in edges)
     assert any(e.event_kind == "noise" for e in events)
 
