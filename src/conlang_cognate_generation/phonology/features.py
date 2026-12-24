@@ -1047,25 +1047,118 @@ def nearest_bipa_segment(
     return best_sym
 
 
+EXOTIC_SYNTHESIS_BANNED_TARGETS: Final[frozenset[str]] = frozenset(
+    {
+        "ʙ",
+        "ʀ",
+        "ʟ",
+        "sʰ",
+        "zʰ",
+        "ʃʰ",
+        "ʒʰ",
+        "ɕʰ",
+        "ʑʰ",
+        "ʂʰ",
+        "ʐʰ",
+        "ɬʰ",
+        "ɮʰ",
+        "ⁿs",
+        "ⁿz",
+        "ᵐf",
+        "ᵐv",
+        "ⁿʃ",
+        "ⁿʒ",
+        "ᵑx",
+        "ᵑɣ",
+    }
+)
+
+
+def is_disallowed_exotic_synthesis(src_symbol: str, dst_symbol: str) -> bool:
+    """Return True iff synthesizing ``dst_symbol`` from ``src_symbol`` via generic delta/lift is barred.
+
+    Does NOT ban inherited inventory segments (only de novo synthesis via feature deltas or
+    natural-class lifting):
+    - Never synthesize clicks (``airstream == '-'``), implosives, or ejectives
+      (``airstream == '+'``) from pulmonic (``airstream == '0'``) inputs.
+    - Never synthesize exotic trills/velar laterals (``ʙ, ʀ, ʟ``), aspirated fricatives
+      (``sʰ, zʰ, ...``), or prenasalized fricatives (``ⁿs, ⁿz, ᵐf, ᵑx, ...``).
+    """
+    src_can = src_symbol if (type(src_symbol) is str and src_symbol in BIPA_INVENTORY) else canonicalize_bipa_token(src_symbol)
+    dst_can = dst_symbol if (type(dst_symbol) is str and dst_symbol in BIPA_INVENTORY) else canonicalize_bipa_token(dst_symbol)
+    if src_can == dst_can:
+        return False
+    if dst_can in EXOTIC_SYNTHESIS_BANNED_TARGETS:
+        return True
+    fv_s = BIPA_INVENTORY.get(src_can)
+    fv_d = BIPA_INVENTORY.get(dst_can)
+    if fv_s is None or fv_d is None:
+        return False
+    # 1. Non-pulmonic airstream guard (clicks / implosives / ejectives) unless source already carries it.
+    if fv_d["airstream"] == "-" and fv_s["airstream"] != "-":
+        return True
+    if fv_d["airstream"] == "+" and fv_s["airstream"] != "+":
+        return True
+    if (
+        fv_d["syllabic"] == "-"
+        and fv_d["consonantal"] == "+"
+        and fv_d["constricted_glottis"] == "+"
+        and fv_s["constricted_glottis"] != "+"
+    ):
+        return True
+    # 2. Explicit exotic synthesis denylist + aspirated/prenasalized fricatives.
+    if dst_can in EXOTIC_SYNTHESIS_BANNED_TARGETS:
+        return True
+    if (
+        fv_d["syllabic"] == "-"
+        and fv_d["consonantal"] == "+"
+        and fv_d["sonorant"] == "-"
+        and fv_d["continuant"] == "+"
+    ):
+        if fv_d["spread_glottis"] == "+" and fv_s["spread_glottis"] != "+":
+            return True
+        if fv_d["nasal"] == "+" and fv_s["nasal"] != "+":
+            return True
+    return False
+
+
 def apply_feature_delta(
     symbol: str,
     delta: Mapping[str, FeatureValue],
     *,
     allow_nearest_fallback: bool = False,
     target_inventory: Iterable[str] | None = None,
+    allow_exotic_synthesis: bool = False,
 ) -> str | None:
-    """Apply a feature-change bundle to ``symbol`` and return the resulting canonical BIPA symbol."""
+    """Apply a feature-change bundle to ``symbol`` and return the resulting canonical BIPA symbol.
+
+    Guards against synthesizing non-pulmonics (clicks, implosives, ejectives) from pulmonic
+    inputs and exotic outliers (``{ʙ, ʀ, ʟ, sʰ, zʰ, ⁿs, ⁿz, ᵐf, ᵑx}``, aspirated/prenasalized
+    fricatives) unless ``allow_exotic_synthesis=True``.
+    """
     fv = get_feature_vector(symbol)
     updated = fv.with_updates(delta)
     exact = lookup_by_features(updated)
     if exact is not None:
+        if not allow_exotic_synthesis and is_disallowed_exotic_synthesis(symbol, exact):
+            return None
         if target_inventory is None:
             return exact
         inv_set = {canonicalize_bipa_token(s) for s in target_inventory}
         if exact in inv_set:
             return exact
     if allow_nearest_fallback:
-        return nearest_bipa_segment(updated, candidates=target_inventory)
+        if allow_exotic_synthesis:
+            return nearest_bipa_segment(updated, candidates=target_inventory)
+        base_pool = ALL_BIPA_SEGMENTS if target_inventory is None else tuple(
+            sorted({canonicalize_bipa_token(c) for c in target_inventory})
+        )
+        safe_pool = tuple(
+            c for c in base_pool if not is_disallowed_exotic_synthesis(symbol, c)
+        )
+        if not safe_pool:
+            return None
+        return nearest_bipa_segment(updated, candidates=safe_pool)
     return None
 
 
@@ -1157,6 +1250,7 @@ __all__ = [
     "CHAO_DIGITS",
     "CHAO_DIGIT_SET",
     "DSL_RESERVED_CHARS",
+    "EXOTIC_SYNTHESIS_BANNED_TARGETS",
     "FEATURE_INDEX",
     "FEATURE_NAMES",
     "FEATURE_WEIGHTS",
@@ -1178,6 +1272,7 @@ __all__ = [
     "get_feature_vector",
     "is_boundary_token",
     "is_chao_tone_token",
+    "is_disallowed_exotic_synthesis",
     "is_known_bipa_segment",
     "is_valid_bipa_token",
     "lookup_by_features",

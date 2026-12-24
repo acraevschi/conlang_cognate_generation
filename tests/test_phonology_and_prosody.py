@@ -1316,7 +1316,8 @@ def test_s8_coalesce_tone_merging_and_vc_consonant_redock() -> None:
     assert len(out_vv.tones) == 1
     assert out_vv.tones[0].targets == ("H", "L")
     assert out_vv.tones[0].surface_chao == "⁵¹"
-    assert out_vv.tones[0].tone_category == "REDOCKED"
+    assert out_vv.tones[0].tone_category is not None
+    assert out_vv.tones[0].tone_category != "REDOCKED"
 
     # 2. V+C -> C coalescence (`u(H) + w > w` in `p a(L) t u(H) w`) floats H onto `a` instead of docking onto `w`!
     w_vc = syllabify_word(
@@ -1377,7 +1378,8 @@ def test_s9_redock_multi_vowel_rightward_order_and_persistence_across_init() -> 
     assert redocked[0].docked_nucleus_slot_id == "s5"
     assert redocked[0].targets == ("H", "M", "L")
     assert redocked[0].surface_chao == "⁵³¹"
-    assert redocked[0].tone_category == "REDOCKED"
+    assert redocked[0].tone_category is not None
+    assert redocked[0].tone_category != "REDOCKED"
 
     # 2. Subsequent initialize_system_wide_tones (e.g. after EPENTHESIS) must NEVER erase redocked contours!
     tone_map = {"A1": "⁵⁵", "A2": "¹¹", "B1": "³³"}

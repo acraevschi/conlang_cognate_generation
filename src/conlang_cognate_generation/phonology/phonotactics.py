@@ -829,14 +829,32 @@ class DonorEnvelope:
         )
 
     def to_grammar(self) -> SyllabificationGrammar:
-        allow_glide = ("obstruent_glide" in self.licensed_onset_classes) or self.max_onset >= 2
-        allow_liq = "obstruent_liquid" in self.licensed_onset_classes
+        mgo = "medial_glide_only" in self.licensed_onset_classes
+        allow_glide = (
+            ("obstruent_glide" in self.licensed_onset_classes)
+            or mgo
+            or self.max_onset >= 2
+        )
+        allow_liq = ("obstruent_liquid" in self.licensed_onset_classes) and not mgo
         return SyllabificationGrammar(
             max_onset=max(1, min(3, self.max_onset)),
             max_coda=max(0, min(3, self.max_coda)),
             allow_medial_glide=allow_glide,
             allow_medial_liquid=allow_liq,
+            medial_glide_only=mgo,
+            licensed_onset_classes=self.licensed_onset_classes,
         )
+
+
+def _donor_c_init_share(cv_template_probs: Mapping[str, float]) -> float:
+    """Return total probability mass on C-initial CV skeletons in ``cv_template_probs``."""
+    tot = sum(max(0.0, float(p)) for p in cv_template_probs.values())
+    if tot <= 0.0:
+        return 1.0
+    c_mass = sum(
+        max(0.0, float(p)) for sk, p in cv_template_probs.items() if sk.startswith("C")
+    )
+    return c_mass / tot
 
 
 def select_donor_envelope(
@@ -860,6 +878,11 @@ def select_donor_envelope(
         return None
 
     all_envs = [DonorEnvelope.from_raw(item) for item in raw_envelopes]
+    # Exclude citation-prefix-contaminated outlier donor envelopes whose C-initial share < 0.50
+    # (e.g. Abkhaz a- 0.0%, Moskona 29%, Oneida 33%, Maasai 34%, Taushiro 34%).
+    clean_envs = [e for e in all_envs if _donor_c_init_share(e.cv_template_probs) >= 0.50]
+    if not clean_envs:
+        clean_envs = all_envs
     preset = config.preset
     req_ons = config.phonology.initial_max_onset
     req_cod = config.phonology.initial_max_coda
@@ -884,11 +907,11 @@ def select_donor_envelope(
         # PresetName.OPEN
         return True
 
-    pool = [e for e in all_envs if _matches_preset(e)]
+    pool = [e for e in clean_envs if _matches_preset(e)]
     if not pool and preset is PresetName.TONAL_SINOSPHERE:
         pool = [
             e
-            for e in all_envs
+            for e in clean_envs
             if e.max_onset <= 2
             and e.max_coda == 1
             and any(
@@ -897,7 +920,7 @@ def select_donor_envelope(
             )
         ]
     if not pool:
-        pool = all_envs
+        pool = clean_envs
 
     # If explicit (initial_max_onset, initial_max_coda) were set (e.g. from open config or user override),
     # prefer matching envelopes while keeping a non-empty stratified pool.
@@ -1258,6 +1281,9 @@ class PhonotacticSampler:
                         if sr in LARYNGEAL_SYMBOLS and sc in LARYNGEAL_SYMBOLS:
                             hard_zero_mask[i_r, j_c] = True
                             continue
+                        if ctx == "onset_CC" and sr in LARYNGEAL_SYMBOLS and get_feature_vector(sc)["consonantal"] == "+":
+                            hard_zero_mask[i_r, j_c] = True
+                            continue
                         if self.donor is not None:
                             if ctx == "onset_CC" and self._medial_glide_only and has_glides:
                                 # Strict CGV medial glide licensing (pj, kw, lj, ...; no pr/pl/st/pt).
@@ -1371,6 +1397,59 @@ class PhonotacticSampler:
         scale_nc = (max_cless_share / nc_share) * (tot_c / max(1e-12, (1.0 - max_cless_share) * tot))
         return has_c + [(sk, p * scale_nc) for sk, p in no_c]
 
+    @staticmethod
+    def _clip_c_init_mass(
+        eligible: list[tuple[str, float]],
+        *,
+        min_c_init: float = 0.60,
+        max_c_init: float = 0.95,
+        max_cless_share: float = 0.02,
+    ) -> list[tuple[str, float]]:
+        """Smoothly reweight C-initial vs V-initial skeleton mass into ``[min_c_init, max_c_init]``.
+
+        Applies only when both C-initial and V-initial licit skeletons exist, and never inflates
+        consonantless (0-C, e.g. ``VV``) templates above ``max_cless_share``.
+        """
+        if not eligible:
+            return []
+        c_items = [(sk, max(1e-8, float(p))) for sk, p in eligible if sk.startswith("C")]
+        v_items = [(sk, max(1e-8, float(p))) for sk, p in eligible if sk.startswith("V")]
+        if not c_items or not v_items:
+            return eligible
+        tot_c = sum(p for _, p in c_items)
+        tot_v = sum(p for _, p in v_items)
+        tot = tot_c + tot_v
+        if tot <= 0.0:
+            return eligible
+        cur_c = tot_c / tot
+        if min_c_init <= cur_c <= max_c_init:
+            return eligible
+        if cur_c < min_c_init:
+            target_c = min_c_init
+            target_v = 1.0 - target_c
+            scale_c = (target_c * tot) / max(1e-12, tot_c)
+            scale_v = (target_v * tot) / max(1e-12, tot_v)
+            return [(sk, p * scale_c) for sk, p in c_items] + [(sk, p * scale_v) for sk, p in v_items]
+        # cur_c > max_c_init: lift V-initial mass to (1 - max_c_init) using C-containing V-initial templates
+        # so consonantless (0-C) skeletons stay strictly capped <= max_cless_share.
+        v_with_c = [(sk, p) for sk, p in v_items if "C" in sk]
+        v_no_c = [(sk, p) for sk, p in v_items if "C" not in sk]
+        if not v_with_c:
+            return eligible
+        target_c = max_c_init
+        target_v_total = 1.0 - target_c
+        cless_target = min(sum(p for _, p in v_no_c) / tot, max_cless_share, target_v_total * 0.4)
+        v_with_c_target = max(1e-8, target_v_total - cless_target)
+        scale_c = (target_c * tot) / max(1e-12, tot_c)
+        tot_vwc = sum(p for _, p in v_with_c)
+        scale_vwc = (v_with_c_target * tot) / max(1e-12, tot_vwc)
+        out = [(sk, p * scale_c) for sk, p in c_items] + [(sk, p * scale_vwc) for sk, p in v_with_c]
+        if v_no_c:
+            tot_vnc = sum(p for _, p in v_no_c)
+            scale_vnc = (cless_target * tot) / max(1e-12, tot_vnc)
+            out.extend((sk, p * scale_vnc) for sk, p in v_no_c)
+        return out
+
     def sample_skeleton(
         self,
         rng: np.random.Generator,
@@ -1430,6 +1509,7 @@ class PhonotacticSampler:
                         base_sum = sum(max(1e-8, p) for _, p in eligible)
                         scale = max(1e-6, 1.0 - sum(p for _, p in extra_cc)) / max(1e-8, base_sum)
                         eligible = [(sk, max(1e-8, p) * scale) for sk, p in eligible] + extra_cc
+                eligible = self._clip_c_init_mass(eligible, min_c_init=0.60, max_c_init=0.95)
                 probs = np.array([max(1e-8, p) for _, p in eligible], dtype=np.float64)
                 probs /= float(np.sum(probs))
                 return eligible[int(rng.choice(len(eligible), p=probs))][0]
@@ -1445,6 +1525,7 @@ class PhonotacticSampler:
                 and _sino_onset_ok(t.skeleton)
             ]
             eligible_t = self._cap_consonantless_mass(eligible_t, max_cless_share=0.02)
+            eligible_t = self._clip_c_init_mass(eligible_t, min_c_init=0.60, max_c_init=0.95)
             if eligible_t:
                 probs = np.array([p for _, p in eligible_t], dtype=np.float64)
                 probs /= float(np.sum(probs))

@@ -51,6 +51,8 @@ class SyllabificationGrammar:
     affix_boundary_transparent: bool = True
     sonority_sequencing: bool = True
     allow_syllabic_sonorant_nucleus: bool = True
+    medial_glide_only: bool = False
+    licensed_onset_classes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.max_onset < 0:
@@ -75,6 +77,8 @@ class SyllabificationGrammar:
             affix_boundary_transparent=self.affix_boundary_transparent,
             sonority_sequencing=self.sonority_sequencing,
             allow_syllabic_sonorant_nucleus=self.allow_syllabic_sonorant_nucleus,
+            medial_glide_only=self.medial_glide_only,
+            licensed_onset_classes=self.licensed_onset_classes,
         )
 
     def medial_symbols(self) -> frozenset[str]:
@@ -162,6 +166,25 @@ def _is_licit_onset_cluster(
     k = len(cluster)
     if k == 0:
         return True
+    # Strict medial_glide_only regime (e.g. Sinosphere CGV: pj, kw, lj; never pr/pl/km/pm/ks/st).
+    strict_glide_only = grammar.medial_glide_only or (
+        "medial_glide_only" in grammar.licensed_onset_classes
+    )
+    if strict_glide_only:
+        if k == 2 and grammar.allow_medial_glide:
+            s0 = cluster[0].symbol
+            s1 = cluster[1].symbol
+            r0 = sonority_rank(s0)
+            r1 = sonority_rank(s1)
+            if (
+                r0 <= 5
+                and r1 == 6
+                and s0 not in ("h", "ʔ", "ɦ")
+                and grammar.is_medial_segment(s1)
+            ):
+                return True
+        return False
+
     # Allow 2-slot C + medial glide (CGV: pj, kw, lj) when allow_medial_glide is enabled,
     # even when max_onset == 1 (e.g. Sinosphere O + M syllable templates).
     if k == 2 and grammar.max_onset == 1 and grammar.allow_medial_glide:
@@ -174,19 +197,38 @@ def _is_licit_onset_cluster(
     if k == 1:
         return True
 
-    # Two or more segments: optionally allow trailing medial glide/liquid, or rising sonority.
+    # Two or more segments: enforce licensed onset clusters & SSP.
     ranks = [sonority_rank(slot.symbol) for slot in cluster]
     if not grammar.sonority_sequencing:
         return True
 
-    # Strictly rising sonority (e.g. stop/fricative + liquid/glide, or obstruent + nasal/glide).
+    # Strictly rising sonority:
+    # - For k == 2: license obstruent/sonorant + glide (ranks[1] == 6) OR obstruent + liquid
+    #   (ranks[0] <= 3, ranks[1] == 5). Stop + nasal (.km-, .pm-) and stop + fricative (.ks-)
+    #   remain heterosyllabic (C1.C2) unless explicitly licensed by grammar.licensed_onset_classes.
     if all(ranks[i] < ranks[i + 1] for i in range(k - 1)):
-        # Require at least a 2-step rise OR final medial segment when k == 2.
         if k == 2:
-            if grammar.is_medial_segment(cluster[-1].symbol) and ranks[0] <= 5:
+            c1_sym = cluster[0].symbol
+            c2_sym = cluster[1].symbol
+            if ranks[1] == 6 and ranks[0] <= 5 and grammar.is_medial_segment(c2_sym):
                 return True
-            return (ranks[1] - ranks[0]) >= 2
-        return grammar.is_medial_segment(cluster[-1].symbol)
+            if ranks[1] == 5 and ranks[0] <= 3 and c1_sym not in ("h", "ʔ", "ɦ"):
+                return True
+            if (
+                ranks[1] == 4
+                and ranks[0] <= 3
+                and c1_sym not in ("h", "ʔ", "ɦ")
+                and "obstruent_nasal" in grammar.licensed_onset_classes
+            ):
+                return True
+            return False
+        # k >= 3: require final medial glide/liquid and non-laryngeal obstruent-headed rise.
+        return (
+            ranks[0] <= 3
+            and cluster[0].symbol not in ("h", "ʔ", "ɦ")
+            and ranks[-1] >= 5
+            and grammar.is_medial_segment(cluster[-1].symbol)
+        )
 
     # Word-initial sibilant + stop appendix (e.g. #st, #sp, #sk); intervocalic VsCV splits V.sCV -> Vs.CV.
     if allow_s_appendix:

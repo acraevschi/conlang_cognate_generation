@@ -949,7 +949,12 @@ def apply_intraword_tone_constraints(
                             )
 
             # --- Pass 2: Minor Presyllable & Affix Tone Resolution ---
-            if prosody_cfg.keep_reduced_presyllables_toneless:
+            # In OMNISYLLABIC_CONTOUR systems (e.g. Sinosphere), every root/stem syllable
+            # retains its lexical tone (never strip tones from epenthesized/reduced Cə syllables).
+            if (
+                prosody_cfg.keep_reduced_presyllables_toneless
+                and inventory.tone_domain is not ToneDomain.OMNISYLLABIC_CONTOUR
+            ):
                 for syl_pos, syl in enumerate(dom_syls):
                     if is_reduced_minor_presyllable(syl, domain_len, syl_pos, slot_by_id, prosody_cfg):
                         tone_by_nuc.pop(syl.nucleus_slot_ids[0], None)
@@ -2536,7 +2541,16 @@ def apply_onset_registrogenesis_to_form(
                 # Secondary split (S1 -> S2 or S2 -> S2): split base category X into X1 / X2,
                 # or preserve unsplit category when performing a subset split (5-7 -> <= 8 tones).
                 if existing is not None and existing.tone_category:
-                    base_cat = existing.tone_category
+                    raw_cat = existing.tone_category
+                    if raw_cat.upper().startswith("REDOCKED"):
+                        base_cat = resolve_redocked_tone_category(
+                            existing.surface_chao,
+                            None,
+                            tone_map,
+                            fallback_category="A",
+                        )
+                    else:
+                        base_cat = raw_cat
                 elif "L1" in tone_map or "L2" in tone_map:
                     # Unmarked syllable in a privative H/Ø system upgrading to 4-way H1/H2/L1/L2.
                     base_cat = "L"
@@ -2553,9 +2567,24 @@ def apply_onset_registrogenesis_to_form(
                     cand_split_cat not in tone_map
                     and existing is not None
                     and existing.tone_category in tone_map
+                    and not existing.tone_category.upper().startswith("REDOCKED")
                 ):
                     new_cat = existing.tone_category
                     chao = _ensure_canonical_chao(tone_map[new_cat], max_targets=eff_max_t)
+                elif cand_split_cat not in tone_map and tone_map and not any(
+                    k.startswith(clean_base) for k in tone_map
+                ):
+                    # Defensive guard: never synthesize phantom categories (e.g. REDOCKED1) outside tone_map.
+                    new_cat = resolve_redocked_tone_category(
+                        existing.surface_chao if existing is not None else None,
+                        None,
+                        tone_map,
+                        fallback_category="A1" if not is_low_register else "A2",
+                    )
+                    chao = _ensure_canonical_chao(
+                        tone_map.get(new_cat, "²¹" if is_low_register else "⁵⁵"),
+                        max_targets=eff_max_t,
+                    )
                 else:
                     new_cat = cand_split_cat
                     chao = tone_map.get(new_cat)
@@ -3492,6 +3521,89 @@ def apply_tone_contour_drift(
 # ---------------------------------------------------------------------------
 
 
+def _chao_levels_2digit(contour: str | None) -> tuple[int, ...] | None:
+    """Parse a Chao contour into a >= 2-digit pitch tuple (duplicating 1-digit level tones)."""
+    if not contour or not is_chao_tone_token(contour):
+        return None
+    lvls = parse_chao_tone(contour)
+    if not lvls:
+        return None
+    if len(lvls) == 1:
+        return (lvls[0], lvls[0])
+    return lvls
+
+
+def _chao_pitch_endpoint_distance(lvls_a: tuple[int, ...], lvls_b: tuple[int, ...]) -> float:
+    """2-digit Chao pitch mean + start/end endpoint distance between two tone contours."""
+    mean_a = sum(lvls_a) / float(len(lvls_a))
+    mean_b = sum(lvls_b) / float(len(lvls_b))
+    return abs(mean_a - mean_b) + 0.5 * (
+        abs(lvls_a[0] - lvls_b[0]) + abs(lvls_a[-1] - lvls_b[-1])
+    )
+
+
+def resolve_redocked_tone_category(
+    source_contour: str | None,
+    host_contour: str | None,
+    tone_realization_map: Mapping[str, str] | None,
+    *,
+    fallback_category: str | None = None,
+) -> str:
+    """Map any redocked tone immediately to the nearest active category in ``tone_realization_map``.
+
+    Uses 2-digit Chao pitch mean + endpoint distance from ``source_contour`` (or ``host_contour``
+    when ``source_contour`` is absent, using ``host_contour`` as a subtle tie-breaker when both
+    are present). NEVER returns the literal pseudo-category ``"REDOCKED"``.
+    """
+    tmap = tone_realization_map or {}
+    valid_items = [
+        (cat, chao)
+        for cat, chao in tmap.items()
+        if cat and not cat.upper().startswith("REDOCKED")
+    ]
+    if not valid_items and tmap:
+        valid_items = [(cat, chao) for cat, chao in tmap.items() if cat]
+
+    if valid_items:
+        src_lvls = _chao_levels_2digit(source_contour)
+        host_lvls = _chao_levels_2digit(host_contour)
+        primary_lvls = src_lvls if src_lvls is not None else host_lvls
+        if primary_lvls is not None:
+            scored: list[tuple[float, float, str]] = []
+            for cat, chao in valid_items:
+                cand_lvls = _chao_levels_2digit(chao)
+                if cand_lvls is None:
+                    continue
+                d_primary = _chao_pitch_endpoint_distance(primary_lvls, cand_lvls)
+                d_tie = (
+                    _chao_pitch_endpoint_distance(host_lvls, cand_lvls)
+                    if (src_lvls is not None and host_lvls is not None)
+                    else 0.0
+                )
+                scored.append((d_primary, d_tie, cat))
+            if scored:
+                scored.sort(key=lambda item: (item[0], item[1], item[2]))
+                return scored[0][2]
+        # Deterministic active-map fallback if contours are non-Chao / missing.
+        for pref in ("A", "A1", "A2", "R1", "H", "M"):
+            if any(cat == pref for cat, _ in valid_items):
+                return pref
+        return sorted(cat for cat, _ in valid_items)[0]
+
+    if fallback_category and not fallback_category.upper().startswith("REDOCKED"):
+        return fallback_category
+    # Derive a clean non-REDOCKED default category when tone_realization_map is empty.
+    ref_lvls = _chao_levels_2digit(source_contour) or _chao_levels_2digit(host_contour)
+    if ref_lvls is not None:
+        if ref_lvls[0] > ref_lvls[-1]:
+            return "C"
+        if ref_lvls[0] < ref_lvls[-1]:
+            return "B"
+        mean_p = sum(ref_lvls) / float(len(ref_lvls))
+        return "H" if mean_p >= 4.0 else ("L" if mean_p <= 2.0 else "A")
+    return "A"
+
+
 def resolve_floating_tones_on_deletion(
     slots_before: Sequence[SegSlot],
     surviving_slots: Sequence[SegSlot],
@@ -3686,11 +3798,28 @@ def resolve_floating_tones_on_deletion(
                 norm_targets != existing_host_tone.targets
                 or new_chao != existing_host_tone.surface_chao
             )
-            new_cat = (
-                "REDOCKED"
-                if contour_changed
-                else (existing_host_tone.tone_category or "REDOCKED")
+            host_cat = (
+                existing_host_tone.tone_category
+                if (
+                    existing_host_tone.tone_category
+                    and not existing_host_tone.tone_category.upper().startswith("REDOCKED")
+                )
+                else None
             )
+            if contour_changed or host_cat is None or (tmap and host_cat not in tmap):
+                new_cat = resolve_redocked_tone_category(
+                    new_chao,
+                    existing_host_tone.surface_chao,
+                    tmap,
+                    fallback_category=host_cat,
+                )
+            else:
+                new_cat = host_cat
+            if tmap and new_cat in tmap and is_chao_tone_token(tmap[new_cat]):
+                snapped_chao = _ensure_canonical_chao(tmap[new_cat], max_targets=max_t)
+                if host_cap > 1 or len(set(parse_chao_tone(snapped_chao))) == 1:
+                    new_chao = snapped_chao
+                    norm_targets = chao_to_targets(new_chao, max_targets=host_cap)
             kept_by_host[host_slot_id] = existing_host_tone.model_copy(
                 update={
                     "targets": norm_targets,
@@ -3710,12 +3839,30 @@ def resolve_floating_tones_on_deletion(
                     or len(set(parse_chao_tone(primary_fl.surface_chao))) == 1
                 )
             )
-            if can_reuse_primary and primary_fl.surface_chao is not None:
+            prim_cat = (
+                primary_fl.tone_category
+                if (
+                    primary_fl.tone_category
+                    and not primary_fl.tone_category.upper().startswith("REDOCKED")
+                )
+                else None
+            )
+            if can_reuse_primary and primary_fl.surface_chao is not None and (not tmap or prim_cat in tmap):
                 chao_out = _ensure_canonical_chao(primary_fl.surface_chao, max_targets=max_t)
-                cat_out = primary_fl.tone_category
+                cat_out = prim_cat or resolve_redocked_tone_category(chao_out, None, tmap)
             else:
                 chao_out = new_chao
-                cat_out = "REDOCKED"
+                cat_out = resolve_redocked_tone_category(
+                    new_chao,
+                    primary_fl.surface_chao,
+                    tmap,
+                    fallback_category=prim_cat,
+                )
+                if tmap and cat_out in tmap and is_chao_tone_token(tmap[cat_out]):
+                    snapped_chao = _ensure_canonical_chao(tmap[cat_out], max_targets=max_t)
+                    if host_cap > 1 or len(set(parse_chao_tone(snapped_chao))) == 1:
+                        chao_out = snapped_chao
+                        norm_targets = chao_to_targets(chao_out, max_targets=host_cap)
             kept_by_host[host_slot_id] = primary_fl.model_copy(
                 update={
                     "docked_nucleus_slot_id": host_slot_id,
@@ -3884,6 +4031,7 @@ __all__ = [
     "local_max_targets_for_syllable",
     "resolve_affix_tone",
     "resolve_floating_tones_on_deletion",
+    "resolve_redocked_tone_category",
     "sample_standalone_stress_shift",
     "select_coda_tonogenesis_target_regime",
 ]
