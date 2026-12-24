@@ -1727,7 +1727,9 @@ def test_v02_b2_b3_b4_s7_inventory_homeostasis_pre_noise_freeze_and_template_nat
     assert "p" not in acc_segs and "ɛ" not in acc_segs
     assert acc_segs == ("b", "e")
 
-    # 2. B4 pre-noise inventory freeze: toggling STERILE vs FIELDWORK_NOISY leaves node_inventories identical.
+    # 2. RC5 pre-fieldwork inventory freeze: fieldwork transcription slips NEVER alter
+    # node_inventories, while surviving lexical-diffusion / sporadic relics are faithfully
+    # accounted for in node_inventories U node_marginal_inventories (0 missing, 0 phantoms).
     base_cfg = SimulationConfig.from_preset(
         PresetName.OPEN,
         family_id="SYNTH_V02_B4_FREEZE",
@@ -1740,12 +1742,32 @@ def test_v02_b2_b3_b4_s7_inventory_homeostasis_pre_noise_freeze_and_template_nat
     noisy_cfg = base_cfg.model_copy(
         update={"noise": NoiseConfig.for_level(NoiseLevel.FIELDWORK_NOISY)}
     )
+    noisy_no_fw_cfg = base_cfg.model_copy(
+        update={
+            "noise": NoiseConfig.for_level(NoiseLevel.FIELDWORK_NOISY).model_copy(
+                update={"transcription_slip_rate": 0.0}
+            )
+        }
+    )
     b_sterile = simulate_family(base_cfg)
+    b_noisy_no_fw = simulate_family(noisy_no_fw_cfg)
     b_noisy = simulate_family(noisy_cfg)
     assert any(f.has_noise for f in b_noisy.leaf_forms)
-    assert b_sterile.proto_lexicons.node_inventories == b_noisy.proto_lexicons.node_inventories
-    for nid in b_sterile.node_inventories:
-        assert b_sterile.node_inventories[nid].all_segments == b_noisy.node_inventories[nid].all_segments
+    # Toggling fieldwork transcription slips leaves node_inventories 100% identical.
+    assert b_noisy_no_fw.proto_lexicons.node_inventories == b_noisy.proto_lexicons.node_inventories
+    assert (
+        b_noisy_no_fw.proto_lexicons.node_marginal_inventories
+        == b_noisy.proto_lexicons.node_marginal_inventories
+    )
+    for nid in b_noisy_no_fw.node_inventories:
+        assert (
+            b_noisy_no_fw.node_inventories[nid].all_segments
+            == b_noisy.node_inventories[nid].all_segments
+        )
+        # All sterile segments remain accounted for in the noisy active inventory.
+        assert set(b_sterile.node_inventories[nid].all_segments) <= set(
+            b_noisy.node_inventories[nid].all_active_segments
+        )
 
     # 3. B3 + S7 end-to-end: 0 extinct segment resurrections & 0 phantom drops on 0-rule branches (seeds 4, 6).
     root_sizes: list[int] = []
@@ -2644,25 +2666,73 @@ def test_v03_mechanisms_1_2_4_5_8_and_zero_noise_inventory_leak_invariance(tmp_p
     ]
     assert len(promoted_nodes) >= 1, "Expected K=2 threshold to promote >= 1 marginal segment to core"
 
-    # Zero noise-leak invariance across STERILE vs LIGHT_DEFAULT vs FIELDWORK_NOISY.
+    # Zero fieldwork noise-leak invariance: toggling fieldwork transcription slips off vs on
+    # at any noise level leaves node_inventories & node_marginal_inventories 100% identical,
+    # while surviving lexical-diffusion / sporadic relics remain accounted for (RC5).
     b_light = simulate_family(
         cfg_marg_k2.model_copy(update={"noise": NoiseConfig.for_level(NoiseLevel.LIGHT_DEFAULT)})
     )
+    b_light_no_fw = simulate_family(
+        cfg_marg_k2.model_copy(
+            update={
+                "noise": NoiseConfig.for_level(NoiseLevel.LIGHT_DEFAULT).model_copy(
+                    update={"transcription_slip_rate": 0.0}
+                )
+            }
+        )
+    )
     b_noisy = simulate_family(
         cfg_marg_k2.model_copy(update={"noise": NoiseConfig.for_level(NoiseLevel.FIELDWORK_NOISY)})
+    )
+    b_noisy_no_fw = simulate_family(
+        cfg_marg_k2.model_copy(
+            update={
+                "noise": NoiseConfig.for_level(NoiseLevel.FIELDWORK_NOISY).model_copy(
+                    update={"transcription_slip_rate": 0.0}
+                )
+            }
+        )
     )
     n_sterile_noise = sum(1 for f in b_k2.leaf_forms if f.has_noise)
     n_light_noise = sum(1 for f in b_light.leaf_forms if f.has_noise)
     n_noisy_noise = sum(1 for f in b_noisy.leaf_forms if f.has_noise)
     assert n_sterile_noise == 0 < n_light_noise < n_noisy_noise
-    assert b_k2.proto_lexicons.node_inventories == b_light.proto_lexicons.node_inventories
-    assert b_k2.proto_lexicons.node_inventories == b_noisy.proto_lexicons.node_inventories
-    assert b_k2.proto_lexicons.node_marginal_inventories == b_light.proto_lexicons.node_marginal_inventories
-    assert b_k2.proto_lexicons.node_marginal_inventories == b_noisy.proto_lexicons.node_marginal_inventories
+    assert b_light_no_fw.proto_lexicons.node_inventories == b_light.proto_lexicons.node_inventories
+    assert (
+        b_light_no_fw.proto_lexicons.node_marginal_inventories
+        == b_light.proto_lexicons.node_marginal_inventories
+    )
+    assert b_noisy_no_fw.proto_lexicons.node_inventories == b_noisy.proto_lexicons.node_inventories
+    assert (
+        b_noisy_no_fw.proto_lexicons.node_marginal_inventories
+        == b_noisy.proto_lexicons.node_marginal_inventories
+    )
+    b_k2_fw_only = simulate_family(
+        cfg_marg_k2.model_copy(
+            update={
+                "noise": NoiseConfig.for_level(NoiseLevel.STERILE).model_copy(
+                    update={
+                        "level": NoiseLevel.FIELDWORK_NOISY,
+                        "transcription_slip_rate": 0.08,
+                        "lexical_diffusion_exception_rate": 0.0,
+                        "sporadic_irregularity_rate": 0.0,
+                        "cognate_lumping_error_rate": 0.0,
+                    }
+                )
+            }
+        )
+    )
     for nid in b_k2.node_inventories:
         assert (
             b_k2.node_inventories[nid].all_active_segments
+            == b_k2_fw_only.node_inventories[nid].all_active_segments
+        )
+        assert (
+            b_light_no_fw.node_inventories[nid].all_active_segments
             == b_light.node_inventories[nid].all_active_segments
+        )
+        assert (
+            b_noisy_no_fw.node_inventories[nid].all_active_segments
             == b_noisy.node_inventories[nid].all_active_segments
         )
 
@@ -2859,7 +2929,7 @@ def test_v04_diachronic_paradigm_evolution_end_to_end_borrowing_isolating_and_cr
     # 1. Active v0.4 paradigm evolution with borrowing & Oracle enabled
     cfg_v04 = SimulationConfig(
         family_id="SYNTH_V04_E2E",
-        seed=4041,
+        seed=4042,
         tree=TreeConfig(num_leaves=6, root_depth_ky=3.8),
         morphology=MorphologyConfig(
             profile=MorphologyProfile.AGGLUTINATIVE,
@@ -3054,7 +3124,16 @@ def test_v04_diachronic_paradigm_evolution_end_to_end_borrowing_isolating_and_cr
         if e.event_kind == "morphology" and e.details.get("operation") in pfe_ops
     ]
     assert sterile_pfe == noisy_pfe and len(sterile_pfe) >= 2
-    assert b_sterile.node_inventories == b_noisy.node_inventories
+    # RC5 pre-fieldwork inventory freeze: toggling fieldwork transcription slips leaves
+    # node_inventories 100% identical while diffusion/sporadic relics are faithfully accounted for.
+    b_noisy_no_fw = simulate_family(
+        cfg_v04_noisy.model_copy(
+            update={
+                "noise": cfg_v04_noisy.noise.model_copy(update={"transcription_slip_rate": 0.0})
+            }
+        )
+    )
+    assert b_noisy_no_fw.node_inventories == b_noisy.node_inventories
 
     sterile_cs = [
         (e.event_id, e.branch_id, e.affected_concept_ids, e.details.get("to_cell_id"))

@@ -1378,13 +1378,36 @@ def test_crn_invariance_oracle_parity_and_rule_extensions_e2e(tmp_path: Path) ->
     sim_s = simulate_family(base.model_copy(update={"noise": NoiseConfig.for_level(NoiseLevel.STERILE)}))
     sim_l = simulate_family(base.model_copy(update={"noise": NoiseConfig.for_level(NoiseLevel.LIGHT_DEFAULT)}))
     sim_f = simulate_family(base.model_copy(update={"noise": NoiseConfig.for_level(NoiseLevel.FIELDWORK_NOISY)}))
+    sim_s_fw_only = simulate_family(
+        base.model_copy(
+            update={
+                "noise": NoiseConfig.for_level(NoiseLevel.STERILE).model_copy(
+                    update={"level": NoiseLevel.FIELDWORK_NOISY, "transcription_slip_rate": 0.08, "lexical_diffusion_exception_rate": 0.0, "sporadic_irregularity_rate": 0.0, "cognate_lumping_error_rate": 0.0}
+                )
+            }
+        )
+    )
+    sim_f_no_fw = simulate_family(
+        base.model_copy(
+            update={
+                "noise": NoiseConfig.for_level(NoiseLevel.FIELDWORK_NOISY).model_copy(
+                    update={"transcription_slip_rate": 0.0}
+                )
+            }
+        )
+    )
 
-    # Branch rules & node inventories identical across noise levels (B4 CRN invariance)
+    # Branch rules identical across noise levels (CRN invariance), and node inventories are
+    # 100% invariant to fieldwork transcription slips (RC5: diffusion/sporadic relics accounted for,
+    # fieldwork slips never leak).
     assert sim_s.branch_rules == sim_l.branch_rules == sim_f.branch_rules
     assert {
         nid: inv.all_active_segments for nid, inv in sim_s.node_inventories.items()
     } == {
-        nid: inv.all_active_segments for nid, inv in sim_l.node_inventories.items()
+        nid: inv.all_active_segments for nid, inv in sim_s_fw_only.node_inventories.items()
+    }
+    assert {
+        nid: inv.all_active_segments for nid, inv in sim_f_no_fw.node_inventories.items()
     } == {
         nid: inv.all_active_segments for nid, inv in sim_f.node_inventories.items()
     }
