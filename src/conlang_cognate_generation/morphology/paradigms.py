@@ -49,6 +49,7 @@ from conlang_cognate_generation.schemas.common import (
     NonEmptyStr,
     PartOfSpeech,
     SynthPhyloModel,
+    ToneDomain,
     validate_safe_identifier,
 )
 from conlang_cognate_generation.schemas.config import MorphologyConfig
@@ -122,6 +123,165 @@ _METAPHONY_DELTAS: Final[dict[str, dict[str, FeatureValue]]] = {
     "raise": {"high": "+", "low": "-"},
     "round": {"round": "+"},
 }
+
+_ALL_INFLECTIONAL_CELL_IDS: Final[frozenset[str]] = frozenset(
+    set(NOUN_FEATURE_CATALOG)
+    | set(VERB_FEATURE_CATALOG)
+    | {spec[0] for spec in ADJECTIVE_CELL_SPECS}
+    | {spec[0] for spec in FUNCTION_CELL_SPECS}
+)
+
+_HIATUS_BUFFER_CONSONANTS: Final[tuple[str, ...]] = (
+    "n",
+    "j",
+    "w",
+    "m",
+    "l",
+    "r",
+    "ɾ",
+    "t",
+    "s",
+    "k",
+    "h",
+    "ʔ",
+)
+
+
+def _build_post_vowel_hiatus_allomorph(
+    segments: tuple[str, ...],
+    *,
+    role: MorphRole,
+    consonants: Sequence[str],
+    grammar: SyllabificationGrammar | None = None,
+) -> tuple[str, ...] | None:
+    """Construct a hiatus-breaking ``post_vowel_segments`` allomorph for V-edge affixes.
+
+    - For V-initial suffixes (``-ik``, ``-ak``, ``-ul``, ``-i``):
+      * Multi-segment V+C... suffixes truncate the initial vowel (``-ik -> -k``, ``-ul -> -l``)
+        whenever the resulting coda is licit under ``grammar``;
+      * Bare ``-V`` (or when truncation would violate ``max_coda == 0``) inserts a glide/nasal
+        hiatus buffer consonant from the inventory (``-i -> -ni`` / ``-ji`` / ``-wi``).
+    - For V-final prefixes attaching to V-initial stems (``ka-``, ``a-``):
+      * ``CV-`` truncates the final vowel (``ka- -> k-``); bare ``V-`` appends a buffer consonant.
+    Returns ``None`` when the affix is already C-edged at the stem seam.
+    """
+    if not segments:
+        return None
+    clean_c = tuple(
+        dict.fromkeys(
+            canonicalize_bipa_token(c)
+            for c in consonants
+            if get_feature_vector(canonicalize_bipa_token(c))["syllabic"] == "-"
+        )
+    )
+    clean_c_set = set(clean_c)
+
+    if role is MorphRole.SUFFIX:
+        if get_feature_vector(segments[0])["syllabic"] != "+":
+            return None
+        # Option 1: Initial-vowel truncation (-ik -> -k, -ul -> -l, -ika -> -ka) when licit.
+        if len(segments) >= 2 and get_feature_vector(segments[1])["syllabic"] == "-":
+            truncated = segments[1:]
+            ends_in_bare_c = (
+                len(truncated) == 1
+                and get_feature_vector(truncated[0])["syllabic"] == "-"
+            )
+            if not (ends_in_bare_c and grammar is not None and grammar.max_coda == 0):
+                return truncated
+        # Option 2: Glide/nasal hiatus buffer consonant (-i -> -ni / -ji / -wi).
+        if not clean_c:
+            return None
+        first_v = canonicalize_bipa_token(segments[0])
+        fv0 = get_feature_vector(first_v)
+        if fv0["high"] == "+" and fv0["back"] == "-":
+            pref_order = ("n", "m", "w", "l", "r", "ɾ", "j", "t", "s", "k", "h", "ʔ")
+        elif fv0["high"] == "+" and fv0["round"] == "+":
+            pref_order = ("n", "j", "m", "l", "r", "ɾ", "w", "t", "s", "k", "h", "ʔ")
+        else:
+            pref_order = _HIATUS_BUFFER_CONSONANTS
+        buf = next((c for c in pref_order if c in clean_c_set), clean_c[0])
+        return (buf,) + segments
+
+    if role is MorphRole.PREFIX:
+        if get_feature_vector(segments[-1])["syllabic"] != "+":
+            return None
+        if len(segments) >= 2 and get_feature_vector(segments[-2])["syllabic"] == "-":
+            return segments[:-1]
+        if not clean_c:
+            return None
+        buf = next((c for c in _HIATUS_BUFFER_CONSONANTS if c in clean_c_set), clean_c[0])
+        return segments + (buf,)
+
+    return None
+
+
+def _pick_default_epenthetic_tone_spec(
+    tone_realization_map: Mapping[str, str] | None,
+    *,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    checked_tone_categories: Sequence[str] = (),
+    existing_tones: Sequence[ToneAuto] = (),
+) -> tuple[tuple[ToneLevelVal, ...], str, str | None] | None:
+    """Pick a valid default active tone from ``tone_realization_map`` for epenthetic nuclei."""
+    if tone_realization_map:
+        checked_set = set(checked_tone_categories)
+        unchecked = [
+            (cat, chao)
+            for cat, chao in sorted(tone_realization_map.items())
+            if cat not in checked_set and is_chao_tone_token(chao)
+        ]
+        pool = unchecked or [
+            (cat, chao)
+            for cat, chao in sorted(tone_realization_map.items())
+            if is_chao_tone_token(chao)
+        ]
+        if pool:
+            def _score(item: tuple[str, str]) -> tuple[int, float, str]:
+                cat, chao = item
+                lvls = parse_chao_tone(chao)
+                spread = max(lvls) - min(lvls)
+                mean_dist = abs((sum(lvls) / float(len(lvls))) - 3.0)
+                return (spread, mean_dist, cat)
+
+            best_cat, best_chao = min(pool, key=_score)
+            tgts = (
+                tone_targets_map[best_cat]
+                if (tone_targets_map is not None and best_cat in tone_targets_map)
+                else chao_to_targets(best_chao)
+            )
+            return tgts, best_chao, best_cat
+    for t in existing_tones:
+        if t.surface_chao is not None:
+            return t.targets, t.surface_chao, t.tone_category
+    return None
+
+
+def _is_omnisyllabic_tonal_context(
+    form_tones: Sequence[ToneAuto],
+    form_slots: Sequence[SegSlot],
+    tone_realization_map: Mapping[str, str] | None,
+    tone_domain: ToneDomain | None = None,
+) -> bool:
+    """Return True if an inserted vowel nucleus must receive a docked tone."""
+    if not tone_realization_map and not form_tones:
+        return False
+    if tone_domain is ToneDomain.NONE:
+        return False
+    if tone_domain is ToneDomain.OMNISYLLABIC_CONTOUR:
+        return True
+    if tone_domain in (
+        ToneDomain.WORD_CULMINATIVE,
+        ToneDomain.WORD_MELODY,
+        ToneDomain.SYLLABLE_PRIVATIVE,
+    ):
+        return False
+    if not form_tones:
+        return False
+    vowel_sids = {
+        s.slot_id for s in form_slots if get_feature_vector(s.symbol)["syllabic"] == "+"
+    }
+    docked_sids = {t.docked_nucleus_slot_id for t in form_tones if t.docked_nucleus_slot_id}
+    return bool(vowel_sids) and vowel_sids <= docked_sids
 
 
 class NounFeatureState(SynthPhyloModel):
@@ -393,6 +553,9 @@ class ParadigmTemplateSet(SynthPhyloModel):
     noun_features: NounFeatureState | None = None
     verb_features: VerbFeatureState | None = None
     retired_cells: dict[PartOfSpeech, tuple[NonEmptyStr, ...]] = Field(default_factory=dict)
+    gained_cell_history: dict[PartOfSpeech, dict[NonEmptyStr, tuple[NonEmptyStr, float]]] = Field(
+        default_factory=dict
+    )
 
     @model_validator(mode="after")
     def _sync_class_templates(self) -> ParadigmTemplateSet:
@@ -840,6 +1003,9 @@ def build_paradigm_templates(
                         affix_tone_policy=eff_policy,
                         checked_tone_categories=eff_checked,
                     )
+                    pv_segs = _build_post_vowel_hiatus_allomorph(
+                        segs, role=role, consonants=clean_c, grammar=grammar
+                    )
                     cell_specs.append(
                         ParadigmAffixSpec(
                             cell_id=cell_id,
@@ -848,6 +1014,7 @@ def build_paradigm_templates(
                             role=role,
                             etymon_id=affix_etymon,
                             segments=segs,
+                            post_vowel_segments=pv_segs,
                             tone_targets=t_targets,
                             surface_chao=t_chao,
                             tone_category=t_cat,
@@ -929,6 +1096,9 @@ def build_paradigm_templates(
                         affix_tone_policy=eff_policy,
                         checked_tone_categories=eff_checked,
                     )
+                    pv_segs = _build_post_vowel_hiatus_allomorph(
+                        segs, role=role, consonants=clean_c, grammar=grammar
+                    )
                     cell_specs.append(
                         ParadigmAffixSpec(
                             cell_id=cell_id,
@@ -937,6 +1107,7 @@ def build_paradigm_templates(
                             role=role,
                             etymon_id=affix_etymon,
                             segments=segs,
+                            post_vowel_segments=pv_segs,
                             tone_targets=t_targets,
                             surface_chao=t_chao,
                             tone_category=t_cat,
@@ -1012,6 +1183,134 @@ def _nativize_affix_segment_to_inventory(
     return min(pool, key=lambda cand: (feature_distance(canon, cand), cand))
 
 
+def sync_paradigm_templates_to_modal_live_affixes(
+    templates: ParadigmTemplateSet,
+    lexemes: Mapping[str, LexemeEntry],
+    *,
+    agreement_threshold: float = 0.75,
+    min_observations: int = 3,
+) -> ParadigmTemplateSet:
+    """Sync productive class suffix/prefix templates to modal live affix shapes when ``>= 75%`` agree.
+
+    Inspects only clean (non-fieldwork, non-loan) live paradigm cells per ``(pos, class_id)``
+    so Track A/B/C stay CRN-invariant while templates reflect actual surviving surface affixes.
+    """
+    if not lexemes:
+        return templates
+
+    new_templates: dict[PartOfSpeech, ParadigmTemplate] = {}
+    new_class_templates: dict[PartOfSpeech, tuple[ParadigmTemplate, ...]] = {}
+    any_changed = False
+
+    for pos in templates.templates:
+        orig_classes = templates.classes_for_pos(pos)
+        updated_classes: list[ParadigmTemplate] = []
+        for tmpl in orig_classes:
+            cls_entries = [
+                ent
+                for ent in lexemes.values()
+                if ent.pos is pos
+                and ent.paradigm is not None
+                and ent.paradigm.class_id == tmpl.class_id
+            ]
+            if len(cls_entries) < min_observations:
+                updated_classes.append(tmpl)
+                continue
+
+            new_cells: list[ParadigmAffixSpec] = []
+            tmpl_changed = False
+            for spec in tmpl.cells:
+                if not spec.segments and not spec.post_vowel_segments:
+                    new_cells.append(spec)
+                    continue
+                c_obs: Counter[tuple[str, ...]] = Counter()
+                v_obs: Counter[tuple[str, ...]] = Counter()
+                all_obs: Counter[tuple[str, ...]] = Counter()
+                for ent in cls_entries:
+                    par = ent.paradigm
+                    assert par is not None
+                    cell = next((c for c in par.cells if c.cell_id == spec.cell_id), None)
+                    if cell is None:
+                        continue
+                    cf = cell.form
+                    if cf.is_loan or "fieldwork" in cf.noise_channels or cf.has_noise:
+                        continue
+                    aff_mids = {
+                        m.morph_id
+                        for m in cf.morphs
+                        if m.role is spec.role
+                        and (m.etymon_id == spec.etymon_id or m.gloss == spec.cell_id)
+                    }
+                    aff_syms = tuple(s.symbol for s in cf.slots if s.morph_id in aff_mids)
+                    stem_slots = [s for s in cf.slots if s.morph_id not in aff_mids]
+                    if not stem_slots:
+                        continue
+                    edge_slot = stem_slots[0] if spec.role is MorphRole.PREFIX else stem_slots[-1]
+                    all_obs[aff_syms] += 1
+                    if get_feature_vector(edge_slot.symbol)["syllabic"] == "+":
+                        v_obs[aff_syms] += 1
+                    else:
+                        c_obs[aff_syms] += 1
+
+                new_c = spec.segments
+                new_pv = spec.post_vowel_segments
+                c_total = sum(c_obs.values())
+                v_total = sum(v_obs.values())
+                all_total = sum(all_obs.values())
+
+                if c_total >= min_observations:
+                    modal_c, cnt_c = c_obs.most_common(1)[0]
+                    if (cnt_c / float(c_total)) >= agreement_threshold:
+                        new_c = modal_c
+                elif all_total >= min_observations and spec.post_vowel_segments is None:
+                    modal_a, cnt_a = all_obs.most_common(1)[0]
+                    if (cnt_a / float(all_total)) >= agreement_threshold:
+                        new_c = modal_a
+
+                if v_total >= min_observations:
+                    modal_v, cnt_v = v_obs.most_common(1)[0]
+                    if (cnt_v / float(v_total)) >= agreement_threshold:
+                        new_pv = modal_v if modal_v != new_c else None
+                elif new_pv == new_c:
+                    new_pv = None
+
+                if new_c != spec.segments or new_pv != spec.post_vowel_segments:
+                    tmpl_changed = True
+                    new_cells.append(
+                        spec.model_copy(
+                            update={
+                                "segments": new_c,
+                                "post_vowel_segments": new_pv,
+                            }
+                        )
+                    )
+                else:
+                    new_cells.append(spec)
+            if tmpl_changed:
+                any_changed = True
+                updated_classes.append(tmpl.model_copy(update={"cells": tuple(new_cells)}))
+            else:
+                updated_classes.append(tmpl)
+
+        new_class_templates[pos] = tuple(updated_classes)
+        new_templates[pos] = updated_classes[0]
+
+    if not any_changed:
+        return templates
+    return ParadigmTemplateSet(
+        profile=templates.profile,
+        templates=new_templates,
+        class_templates=new_class_templates,
+        affix_tone_policy=templates.affix_tone_policy,
+        noun_features=templates.noun_features,
+        verb_features=templates.verb_features,
+        retired_cells=dict(templates.retired_cells),
+        gained_cell_history={
+            p: dict(h) for p, h in templates.gained_cell_history.items()
+        },
+    )
+
+
 def evolve_paradigm_templates_by_rule(
     templates: ParadigmTemplateSet,
     rule: Any,
@@ -1020,14 +1319,16 @@ def evolve_paradigm_templates_by_rule(
     grammar: SyllabificationGrammar | None = None,
     prosody_cfg: Any | None = None,
     tone_map: Mapping[str, str] | None = None,
+    stress_system: str | None = None,
+    live_lexemes: Mapping[str, LexemeEntry] | None = None,
 ) -> ParadigmTemplateSet:
     """Deterministically evolve every ``ParadigmAffixSpec`` through an executed sound rule.
 
-    Applies ``apply_rule_to_form`` to canonical 2-syllable dummy C-edge and V-edge stems
-    joined to each non-empty affix morph (pure deterministic function of the Track-A rule
-    log, consuming zero RNG draws and staying 100% CRN-invariant across Tracks A/B/C).
-    When C-stem and V-stem realizations diverge (e.g. post-vocalic lenition), stores the
-    V-stem realization in ``post_vowel_segments``.
+    Applies ``apply_rule_to_form`` to disyllabic prosodically-stressed dummy C-stems and
+    V-stems (e.g. ``ˈp a t a k - <affix>`` / ``ˈp a t a - <affix>`` respecting the node's
+    active ``stress_system``) so ``@unstressed``, ``V C _ #`` apocope, and ``V _`` lenition
+    fire on suffix templates identically to real multi-syllable stems. Optionally syncs
+    productive class templates to modal surviving live affix shapes (``>= 75%`` agreement).
     """
     from conlang_cognate_generation.phonology.rules import apply_rule_to_form
 
@@ -1059,13 +1360,25 @@ def evolve_paradigm_templates_by_rule(
     inv_cons_set = set(inv_cons)
     inv_vows_set = set(inv_vows)
 
-    c_dum = next(
-        (c for c in ("t", "n", "p", "m", "k", "s", "l") if c in inv_cons_set),
-        inv_cons[0] if inv_cons else "t",
-    )
+    c_prefs = [c for c in ("p", "t", "k", "n", "m", "s", "l") if c in inv_cons_set]
+    if not c_prefs:
+        c_prefs = list(inv_cons) or ["p", "t", "k"]
+    c1_dum = c_prefs[0]
+    c2_dum = c_prefs[1] if len(c_prefs) >= 2 else c_prefs[0]
+    c3_dum = c_prefs[2] if len(c_prefs) >= 3 else c_prefs[0]
     v_dum = next(
-        (v for v in ("a", "ə", "o", "e", "u", "i") if v in inv_vows_set),
+        (v for v in ("a", "o", "e", "u", "i", "ə") if v in inv_vows_set),
         inv_vows[0] if inv_vows else "a",
+    )
+
+    eff_stress_sys = (
+        stress_system
+        if stress_system is not None
+        else (
+            str(getattr(prosody_cfg, "stress_system", "initial"))
+            if prosody_cfg is not None
+            else "initial"
+        )
     )
 
     eff_tone_map: dict[str, str] | None = (
@@ -1096,18 +1409,26 @@ def evolve_paradigm_templates_by_rule(
         if not affix_segs:
             return (), None, None, None
 
+        # Avoid accidental gemination at the dummy stem-affix seam.
+        edge_affix_sym = affix_segs[-1] if role is MorphRole.PREFIX else affix_segs[0]
+        c_edge = c3_dum
+        if c_edge == edge_affix_sym and len(c_prefs) >= 2:
+            c_edge = next((c for c in c_prefs if c != edge_affix_sym), c_edge)
+
         if role is MorphRole.PREFIX:
             stem_syms = (
-                (v_dum, c_dum, v_dum, c_dum)
+                (v_dum, c2_dum, v_dum, c_edge)
                 if v_edge_stem
-                else (c_dum, v_dum, c_dum, v_dum)
+                else (c_edge, v_dum, c2_dum, v_dum)
             )
+            stem_stress_local_idx = 0 if v_edge_stem else 1
         else:
             stem_syms = (
-                (c_dum, v_dum, c_dum, v_dum)
+                (c1_dum, v_dum, c2_dum, v_dum)
                 if v_edge_stem
-                else (c_dum, v_dum, c_dum, v_dum, c_dum)
+                else (c1_dum, v_dum, c2_dum, v_dum, c_edge)
             )
+            stem_stress_local_idx = 1
 
         stem_morph = Morph(
             morph_id="M_DUM_STEM",
@@ -1201,6 +1522,13 @@ def evolve_paradigm_templates_by_rule(
             tones=tuple(tones),
             syllables=(),
             etymon_id="ETY_DUM_STEM",
+            lexical_stress_slot_id=stem_slots[stem_stress_local_idx].slot_id,
+            lexical_stress_syllable_index=0,
+        )
+        dum_form = syllabify_word(
+            dum_form,
+            grammar=grammar,
+            stress_system=eff_stress_sys,
         )
         out_form, _, _ = apply_rule_to_form(
             dum_form,
@@ -1300,17 +1628,25 @@ def evolve_paradigm_templates_by_rule(
         new_class_templates[pos] = evolved_classes
         new_templates[pos] = evolved_classes[0]
 
-    if not any_tmpl_changed:
-        return templates
-    return ParadigmTemplateSet(
-        profile=templates.profile,
-        templates=new_templates,
-        class_templates=new_class_templates,
-        affix_tone_policy=templates.affix_tone_policy,
-        noun_features=templates.noun_features,
-        verb_features=templates.verb_features,
-        retired_cells=dict(templates.retired_cells),
+    evolved = (
+        ParadigmTemplateSet(
+            profile=templates.profile,
+            templates=new_templates,
+            class_templates=new_class_templates,
+            affix_tone_policy=templates.affix_tone_policy,
+            noun_features=templates.noun_features,
+            verb_features=templates.verb_features,
+            retired_cells=dict(templates.retired_cells),
+            gained_cell_history={
+                p: dict(h) for p, h in templates.gained_cell_history.items()
+            },
+        )
+        if any_tmpl_changed
+        else templates
     )
+    if live_lexemes is not None:
+        evolved = sync_paradigm_templates_to_modal_live_affixes(evolved, live_lexemes)
+    return evolved
 
 
 def adapt_paradigm_templates_to_inventory(
@@ -1429,6 +1765,9 @@ def adapt_paradigm_templates_to_inventory(
         noun_features=templates.noun_features,
         verb_features=templates.verb_features,
         retired_cells=dict(templates.retired_cells),
+        gained_cell_history={
+            p: dict(h) for p, h in templates.gained_cell_history.items()
+        },
     )
 
 
@@ -1829,7 +2168,14 @@ def _inflect_single_cell_spec(
     all_tones: list[ToneAuto] = list(cloned_tones)
 
     active_affix_segments: tuple[str, ...] = cell_spec.segments
-    if cell_spec.post_vowel_segments is not None and cloned_stem_slots:
+    if active_affix_segments and any(
+        m.role is cell_spec.role
+        and (m.etymon_id == cell_spec.etymon_id or m.gloss == cell_spec.cell_id)
+        for m in cloned_morphs
+    ):
+        # Never double-stack the identical inflectional affix onto a stem already carrying it.
+        active_affix_segments = ()
+    if active_affix_segments and cell_spec.post_vowel_segments is not None and cloned_stem_slots:
         edge_slot = (
             cloned_stem_slots[0]
             if cell_spec.role is MorphRole.PREFIX
@@ -2016,6 +2362,28 @@ def _inflect_single_cell_spec(
                     is_borrowed=False,
                 )
                 all_slots.insert(ins_idx, link_slot)
+                if _is_omnisyllabic_tonal_context(all_tones, cloned_stem_slots, eff_tone_map):
+                    ep_t_spec = _pick_default_epenthetic_tone_spec(
+                        eff_tone_map,
+                        tone_targets_map=tone_targets_map,
+                        checked_tone_categories=eff_checked,
+                        existing_tones=all_tones,
+                    )
+                    if ep_t_spec is not None:
+                        ep_tgts, ep_chao, ep_cat = ep_t_spec
+                        existing_tids = {t.tone_id for t in all_tones}
+                        ep_tid = f"T_{cell_form_id}_link_{pass_idx}"
+                        while ep_tid in existing_tids:
+                            ep_tid = f"{ep_tid}_x"
+                        all_tones.append(
+                            ToneAuto(
+                                tone_id=ep_tid,
+                                targets=ep_tgts,
+                                docked_nucleus_slot_id=sid,
+                                surface_chao=ep_chao,
+                                tone_category=ep_cat,
+                            )
+                        )
                 all_boundaries = [
                     b.model_copy(
                         update={
@@ -2460,6 +2828,11 @@ def _replace_morph_slots_by_analogy(
     *,
     new_form_id: str,
     model_form: WordForm | None = None,
+    grammar: SyllabificationGrammar | None = None,
+    available_vowels: Sequence[str] | None = None,
+    tone_realization_map: Mapping[str, str] | None = None,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    checked_tone_categories: Sequence[str] = (),
     syllabify_fn: SyllabifyFn | None = None,
 ) -> tuple[WordForm, tuple[str, ...], tuple[str, ...]] | None:
     """Replace ``target_morph_id``'s slots in ``target_form`` with cloned ``model_slots``."""
@@ -2611,6 +2984,146 @@ def _replace_morph_slots_by_analogy(
             )
         )
     )
+    # 3-pass phonotactic seam/linking-vowel repair after analogical stem replacement
+    # so leveling NEVER leaves illegal stem+affix codas/clusters like -kl#, -km#, -hl#.
+    if grammar is not None and find_phonotactic_violations(rebuilt_slots, rebuilt_boundaries, grammar):
+        ep_v = "a"
+        v_candidates: list[str] = []
+        if available_vowels:
+            for v in available_vowels:
+                cv = validate_bipa_token(v, allow_chao_tone=False)
+                if get_feature_vector(cv)["syllabic"] == "+" and cv not in v_candidates:
+                    v_candidates.append(cv)
+        if not v_candidates:
+            for s in rebuilt_slots:
+                if get_feature_vector(s.symbol)["syllabic"] == "+" and s.symbol not in v_candidates:
+                    v_candidates.append(s.symbol)
+        v_cand_set = set(v_candidates)
+        for pref in ("ə", "i", "u", "e", "a"):
+            if pref in v_cand_set:
+                ep_v = pref
+                break
+        else:
+            if v_candidates:
+                ep_v = v_candidates[0]
+        is_omni_tonal = _is_omnisyllabic_tonal_context(
+            rebuilt_tones, rebuilt_slots, tone_realization_map
+        )
+        ep_t_spec = (
+            _pick_default_epenthetic_tone_spec(
+                tone_realization_map,
+                tone_targets_map=tone_targets_map,
+                checked_tone_categories=checked_tone_categories,
+                existing_tones=rebuilt_tones,
+            )
+            if is_omni_tonal
+            else None
+        )
+        existing_sids_r = {s.slot_id for s in rebuilt_slots}
+        existing_tids_r = {t.tone_id for t in rebuilt_tones}
+        for pass_idx in range(3):
+            viols = find_phonotactic_violations(rebuilt_slots, rebuilt_boundaries, grammar)
+            if not viols:
+                break
+            v_entry = viols[0]
+            kind = str(v_entry["kind"])
+            v_idxs = [int(i) for i in v_entry["slot_indices"]]
+            if not v_idxs:
+                break
+            non_target_idxs = [
+                i for i in v_idxs if 0 <= i < len(rebuilt_slots) and rebuilt_slots[i].morph_id != target_morph_id
+            ]
+            target_idxs = [
+                i for i in v_idxs if 0 <= i < len(rebuilt_slots) and rebuilt_slots[i].morph_id == target_morph_id
+            ]
+            if non_target_idxs and target_idxs:
+                # Violation spans the stem-affix seam: insert linking vowel inside the affix morph at the seam.
+                if non_target_idxs[0] > target_idxs[-1]:
+                    ins_pos = non_target_idxs[0]
+                    anchor = rebuilt_slots[non_target_idxs[0]]
+                    attach_left = False
+                else:
+                    ins_pos = non_target_idxs[-1] + 1
+                    anchor = rebuilt_slots[non_target_idxs[-1]]
+                    attach_left = True
+            else:
+                if kind == "onset_cluster":
+                    ins_pos = (v_idxs[0] + 1) if len(v_idxs) >= 2 else v_idxs[0]
+                elif kind == "coda_cluster":
+                    ins_pos = (
+                        (v_idxs[-1] + 1)
+                        if grammar.max_coda == 0
+                        else (v_idxs[-1] if len(v_idxs) >= 2 else v_idxs[-1] + 1)
+                    )
+                else:
+                    split_off = max(1, min(len(v_idxs) - 1, grammar.max_coda if grammar.max_coda > 0 else 1))
+                    ins_pos = v_idxs[split_off] if len(v_idxs) >= 2 else (v_idxs[0] + 1)
+                ins_pos = max(0, min(len(rebuilt_slots), ins_pos))
+                if ins_pos > 0:
+                    anchor = rebuilt_slots[ins_pos - 1]
+                    attach_left = True
+                else:
+                    anchor = rebuilt_slots[ins_pos]
+                    attach_left = False
+
+            sid = f"S_{safe_fid}_lvllink_{pass_idx}"
+            while sid in existing_sids_r:
+                sid = f"{sid}_x"
+            existing_sids_r.add(sid)
+            rebuilt_slots.insert(
+                ins_pos,
+                SegSlot(
+                    slot_id=sid,
+                    symbol=ep_v,
+                    morph_id=anchor.morph_id,
+                    origin_etymon_id=anchor.origin_etymon_id,
+                    is_borrowed=anchor.is_borrowed,
+                ),
+            )
+            shifted_b: list[BoundarySlot] = []
+            for b in rebuilt_boundaries:
+                if b.after_slot_index > ins_pos - 1:
+                    new_after = b.after_slot_index + 1
+                elif b.after_slot_index == ins_pos - 1 and attach_left:
+                    new_after = b.after_slot_index + 1
+                else:
+                    new_after = b.after_slot_index
+                if 0 <= new_after < len(rebuilt_slots) - 1:
+                    shifted_b.append(
+                        b.model_copy(
+                            update={
+                                "after_slot_index": new_after,
+                                "left_morph_id": rebuilt_slots[new_after].morph_id,
+                                "right_morph_id": rebuilt_slots[new_after + 1].morph_id,
+                            }
+                        )
+                    )
+            rebuilt_boundaries = shifted_b
+            if ep_t_spec is not None:
+                ep_tgts, ep_chao, ep_cat = ep_t_spec
+                ep_tid = f"T_{safe_fid}_lvllink_{pass_idx}"
+                while ep_tid in existing_tids_r:
+                    ep_tid = f"{ep_tid}_x"
+                existing_tids_r.add(ep_tid)
+                rebuilt_tones.append(
+                    ToneAuto(
+                        tone_id=ep_tid,
+                        targets=ep_tgts,
+                        docked_nucleus_slot_id=sid,
+                        surface_chao=ep_chao,
+                        tone_category=ep_cat,
+                    )
+                )
+        slot_order = {s.slot_id: idx for idx, s in enumerate(rebuilt_slots)}
+        rebuilt_tones = sorted(
+            rebuilt_tones,
+            key=lambda t: (
+                slot_order.get(t.docked_nucleus_slot_id, len(rebuilt_slots))
+                if t.docked_nucleus_slot_id is not None
+                else len(rebuilt_slots) + 1
+            ),
+        )
+
     rebuilt = WordForm(
         form_id=validate_safe_identifier(new_form_id, field_name="form_id"),
         variety_id=target_form.variety_id,
@@ -2632,7 +3145,7 @@ def _replace_morph_slots_by_analogy(
     if syllabify_fn is not None:
         rebuilt = syllabify_fn(rebuilt)
     else:
-        rebuilt = syllabify_word(rebuilt)
+        rebuilt = syllabify_word(rebuilt, grammar=grammar)
     return rebuilt, old_slot_ids, new_slot_ids
 
 
@@ -2654,15 +3167,41 @@ def _extract_stem_form_from_paradigm(
     inflectional_etymons = (
         {cs.etymon_id for cs in old_template.cells} if old_template is not None else set()
     )
+    # Identify any inflectional morph unique to the citation cell (not shared across other paradigm cells).
+    other_cell_etymons: set[str] = set()
+    has_other_cells = False
+    for c in paradigm.cells:
+        if c.cell_id != cit_cell.cell_id:
+            has_other_cells = True
+            for m in c.form.morphs:
+                other_cell_etymons.add(m.etymon_id)
+
     strip_morph_ids = {
         m.morph_id
         for m in cit_form.morphs
         if m.role in (MorphRole.PREFIX, MorphRole.SUFFIX)
-        and not m.lexicalized
         and (
-            m.etymon_id in inflectional_etymons
-            or m.etymon_id.startswith("ETY_AFFIX_")
-            or m.gloss == cit_cell.cell_id
+            (
+                not m.lexicalized
+                and (
+                    m.etymon_id in inflectional_etymons
+                    or m.etymon_id.startswith("ETY_AFFIX_")
+                    or m.gloss == cit_cell.cell_id
+                    or (m.gloss is not None and m.gloss in _ALL_INFLECTIONAL_CELL_IDS)
+                )
+            )
+            or (
+                # Even if boundary fusion marked a single cell's inflectional affix lexicalized=True,
+                # strip it when extracting the shared paradigm stem if other cells of the same
+                # multi-cell paradigm do not share that inflectional morph (prevents -ne-ne-ne!).
+                has_other_cells
+                and (
+                    m.gloss == cit_cell.cell_id
+                    or m.etymon_id in inflectional_etymons
+                    or m.etymon_id.startswith("ETY_AFFIX_")
+                )
+                and m.etymon_id not in other_cell_etymons
+            )
         )
     }
     kept_morphs = [m for m in cit_form.morphs if m.morph_id not in strip_morph_ids]
@@ -2782,6 +3321,7 @@ def apply_analogical_leveling(
     tone_realization_map: Mapping[str, str] | None = None,
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
     checked_tone_categories: Sequence[str] = (),
+    grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
     concept_rng_factory: Callable[[str, str], np.random.Generator] | None = None,
     cell_count_analogy_exponent: float = 0.0,
@@ -2985,6 +3525,11 @@ def apply_analogical_leveling(
                             model_slots,
                             new_form_id=new_fid,
                             model_form=model_form,
+                            grammar=grammar,
+                            available_vowels=available_vowels,
+                            tone_realization_map=tone_realization_map,
+                            tone_targets_map=tone_targets_map,
+                            checked_tone_categories=checked_tone_categories,
                             syllabify_fn=syllabify_fn,
                         )
                         if replaced is None:
@@ -3117,6 +3662,11 @@ def apply_analogical_leveling(
                                         simplex_slots,
                                         new_form_id=cell_new_fid,
                                         model_form=simplex_form,
+                                        grammar=grammar,
+                                        available_vowels=available_vowels,
+                                        tone_realization_map=tone_realization_map,
+                                        tone_targets_map=tone_targets_map,
+                                        checked_tone_categories=checked_tone_categories,
                                         syllabify_fn=syllabify_fn,
                                     )
                                     if replaced is None:
@@ -3168,6 +3718,11 @@ def apply_analogical_leveling(
                                     simplex_slots,
                                     new_form_id=new_fid,
                                     model_form=simplex_form,
+                                    grammar=grammar,
+                                    available_vowels=available_vowels,
+                                    tone_realization_map=tone_realization_map,
+                                    tone_targets_map=tone_targets_map,
+                                    checked_tone_categories=checked_tone_categories,
                                     syllabify_fn=syllabify_fn,
                                 )
                                 if replaced is not None:
@@ -3281,6 +3836,7 @@ def apply_analogical_leveling(
                     tone_realization_map=tone_realization_map,
                     tone_targets_map=tone_targets_map,
                     checked_tone_categories=checked_tone_categories,
+                    grammar=grammar,
                     syllabify_fn=mig_syllabify,
                 )
 
@@ -4125,6 +4681,9 @@ def _mint_affix_spec_for_gain(
         affix_tone_policy=eff_policy,
         checked_tone_categories=eff_checked,
     )
+    pv_segs = _build_post_vowel_hiatus_allomorph(
+        segs, role=role, consonants=consonants, grammar=grammar
+    )
     spec = ParadigmAffixSpec(
         cell_id=cell_id,
         features=features,
@@ -4132,6 +4691,7 @@ def _mint_affix_spec_for_gain(
         role=role,
         etymon_id=affix_etymon,
         segments=segs,
+        post_vowel_segments=pv_segs,
         tone_targets=t_targets,
         surface_chao=t_chao,
         tone_category=t_cat,
@@ -4263,6 +4823,9 @@ def _apply_compact_class_split(
                     update={
                         "etymon_id": f"ETY_AFFIX_{pos.value.upper()}_{base_spec.cell_id}_{new_cls_id}_{safe_branch}_{step_order}",
                         "segments": new_segs,
+                        "post_vowel_segments": _build_post_vowel_hiatus_allomorph(
+                            new_segs, role=MorphRole.SUFFIX, consonants=consonants, grammar=grammar
+                        ),
                         "role": MorphRole.SUFFIX,
                         "tone_targets": t_targets,
                         "surface_chao": t_chao,
@@ -4316,6 +4879,7 @@ def _apply_compact_class_split(
             tone_realization_map=eff_tone_map,
             tone_targets_map=tone_targets_map,
             checked_tone_categories=eff_checked,
+            grammar=grammar,
             syllabify_fn=split_syllabify,
         )
         old_cells_by_id = {c.cell_id: c for c in par.cells}
@@ -4539,7 +5103,10 @@ def apply_paradigm_feature_evolution(
                 continue
             eligible_gains.append((axis, new_val, next_state, added, weight))
 
-        # Filter eligible loss transitions (must drop >= 1 cell while preserving >= 1 surviving cell).
+        # Filter eligible loss transitions (must drop >= 1 cell while preserving >= 1 surviving cell,
+        # and respect PFE_GAIN->PFE_LOSS cooldown: never drop a cell gained earlier on the SAME branch
+        # or within 1.5 ky!).
+        pos_gained_hist = current_templates.gained_cell_history.get(pos, {})
         eligible_losses: list[tuple[str, str, Any, tuple[str, ...], float]] = []
         if len(current_cell_ids) >= 2:
             for axis, new_val, next_state, h_weight in raw_losses:
@@ -4552,6 +5119,15 @@ def apply_paradigm_feature_evolution(
                     next_set = set(next_cells)
                     removed = tuple(c for c in current_cell_ids if c not in next_set)
                 if not removed or len(removed) >= len(current_cell_ids):
+                    continue
+                if any(
+                    rc in pos_gained_hist
+                    and (
+                        pos_gained_hist[rc][0] == branch_id
+                        or (float(time_from_root_ky) - float(pos_gained_hist[rc][1])) < 1.5
+                    )
+                    for rc in removed
+                ):
                     continue
                 eroded_overlap = sum(1 for c in removed if c in eroded_set)
                 eff_w = h_weight * (1.0 + 3.0 * eroded_overlap)
@@ -4717,9 +5293,16 @@ def apply_paradigm_feature_evolution(
             new_templates_map[pos] = updated_pos_classes[0]
             new_class_map = dict(current_templates.class_templates)
             new_class_map[pos] = tuple(updated_pos_classes)
+            new_gained_map = {
+                p: dict(h) for p, h in current_templates.gained_cell_history.items()
+            }
+            pos_gained_now = new_gained_map.setdefault(pos, {})
+            for gc in added_cells:
+                pos_gained_now[gc] = (branch_id, float(time_from_root_ky))
             tmpl_upd: dict[str, Any] = {
                 "templates": new_templates_map,
                 "class_templates": new_class_map,
+                "gained_cell_history": new_gained_map,
             }
             if pos is PartOfSpeech.NOUN:
                 tmpl_upd["noun_features"] = next_state
@@ -4793,12 +5376,18 @@ def apply_paradigm_feature_evolution(
                         eff_tone_map=eff_tone_map,
                         tone_targets_map=tone_targets_map,
                         eff_checked=eff_checked,
+                        grammar=grammar,
                         syllabify_fn=evol_syllabify,
                     )
                     kept_cells.append(new_cell)
                     existing_cids_in_par.add(new_cell.cell_id)
                     pos_affected_fids.append(new_cell.form.form_id)
                     appended_any = True
+                    pfe_gram_suffix = (
+                        f":gram_from={gram_from_etymon_id}"
+                        if (any_grammaticalized and gram_from_etymon_id)
+                        else ""
+                    )
                     all_edges.append(
                         DerivationEdge(
                             edge_id=f"E_{safe_branch}_{step_order}_PFE_{edge_counter}",
@@ -4809,7 +5398,7 @@ def apply_paradigm_feature_evolution(
                             target_form_id=new_cell.form.form_id,
                             source_slot_ids=tuple(s.slot_id for s in old_cit_form.slots),
                             target_slot_ids=tuple(s.slot_id for s in new_cell.form.slots),
-                            note=f"paradigm_feature_gain:{axis}:{new_val}:{cell_spec.cell_id}:{cell_spec.etymon_id}",
+                            note=f"paradigm_feature_gain:{axis}:{new_val}:{cell_spec.cell_id}:{cell_spec.etymon_id}{pfe_gram_suffix}",
                         )
                     )
                     edge_counter += 1
@@ -5093,6 +5682,7 @@ def synchronize_lexicon_paradigms_to_templates(
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
     checked_tone_categories: Sequence[str] = (),
     inventory: Any | None = None,
+    grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> dict[str, LexemeEntry]:
     """Align a secondary lexicon (e.g. ``latent_pool``) to updated ``templates`` without emitting edges.
@@ -5163,6 +5753,7 @@ def synchronize_lexicon_paradigms_to_templates(
                         eff_tone_map=eff_tone_map,
                         tone_targets_map=tone_targets_map,
                         eff_checked=eff_checked,
+                        grammar=grammar,
                         syllabify_fn=sync_syllabify,
                     )
                 )
@@ -5219,5 +5810,6 @@ __all__ = [
     "leveling_resistance_multiplier",
     "resolve_policy_affix_tone",
     "resolve_seam_hiatus",
+    "sync_paradigm_templates_to_modal_live_affixes",
     "synchronize_lexicon_paradigms_to_templates",
 ]

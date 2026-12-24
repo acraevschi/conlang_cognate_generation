@@ -356,6 +356,40 @@ def _effective_recipient_contact_factor(
     return max(c_factor, intra_factor)
 
 
+_MIN_CONTACT_WEIGHT_FOR_CONTACT: Final[float] = 0.08
+_SAME_ETYMON_MIN_NED: Final[float] = 0.40
+
+
+def _pairwise_prestige_factor(
+    donor_prestige: float,
+    recipient_prestige: float,
+    alpha_prestige: float,
+) -> float:
+    """Steep prestige directionality factor: ``exp(2.2 * (P_D - P_R))`` with ``0.15x`` upward damper."""
+    if alpha_prestige <= 0.0:
+        return 1.0
+    diff = min(2.5, max(-2.5, float(donor_prestige) - float(recipient_prestige)))
+    factor = math.exp(2.2 * diff)
+    if donor_prestige < recipient_prestige:
+        factor *= 0.15
+    return factor
+
+
+def _is_geographically_reachable_pair(
+    geography: SimulatedGeography,
+    donor_branch_id: str,
+    recipient_branch_id: str,
+    t_ky: float,
+    *,
+    min_contact_weight: float = _MIN_CONTACT_WEIGHT_FOR_CONTACT,
+) -> tuple[bool, float]:
+    """Require pairwise spatial contact weight >= 0.08 (and compatible island_group unless close maritime)."""
+    w_spatial = float(geography.contact_weight(donor_branch_id, recipient_branch_id, t_ky))
+    if w_spatial < min_contact_weight:
+        return False, w_spatial
+    return True, w_spatial
+
+
 def _prestige_recipient_hazard_multiplier(
     geography: SimulatedGeography,
     borrowing_config: BorrowingConfig,
@@ -363,24 +397,31 @@ def _prestige_recipient_hazard_multiplier(
     donor_branch_ids: Sequence[str],
     t_ky: float,
 ) -> float:
-    """Modulate recipient borrowing hazard by spatial-weighted ``P_donor - P_recipient``."""
+    """Modulate recipient borrowing hazard by spatial-weighted steep prestige flow."""
     alpha_p = float(borrowing_config.prestige_asymmetry_strength)
     if alpha_p <= 0.0 or not donor_branch_ids:
         return 1.0
     p_recip = _safe_prestige_at(geography, recipient_branch_id, t_ky)
     w_sum = 0.0
     weighted_diff = 0.0
+    max_diff = -float("inf")
     for dbid in donor_branch_ids:
         w_s = float(geography.contact_weight(dbid, recipient_branch_id, t_ky))
         if w_s <= 0.0:
             continue
         p_donor = _safe_prestige_at(geography, dbid, t_ky)
+        diff_d = p_donor - p_recip
         w_sum += w_s
-        weighted_diff += w_s * (p_donor - p_recip)
+        weighted_diff += w_s * diff_d
+        if diff_d > max_diff:
+            max_diff = diff_d
     if w_sum <= 1e-12:
         return 1.0
     mean_diff = min(2.5, max(-2.5, weighted_diff / w_sum))
-    return min(2.4, max(0.12, math.exp(0.70 * alpha_p * mean_diff)))
+    # Smooth steep prestige hazard scaling (paired with exp(2.2 * diff) + 0.15x upward damper
+    # in _pairwise_prestige_factor for donor selection) so pooled internal loans flow >= 75%
+    # higher -> lower prestige without creating a discontinuous cliff on mild prestige leads.
+    return min(2.8, max(0.15, math.exp(1.30 * alpha_p * mean_diff)))
 
 
 def _pick_epenthetic_vowel(recipient_vowels: Sequence[str]) -> str:
@@ -877,13 +918,21 @@ def compute_expected_borrowing_rates_per_ky(
         return {cid: 0.0 for cid in ordered_cids}
 
     c_factor = _effective_recipient_contact_factor(geography, branch_id, active_ids, t_ky)
-    raw_donor_weights = geography.donor_contact_weights(branch_id, t_ky)
-    valid_donor_ids = [
-        bid
-        for bid, w in raw_donor_weights.items()
-        if bid != branch_id and bid in active_ids and w > 0.0
-    ]
-    donor_weight_sum = sum(float(raw_donor_weights[bid]) for bid in valid_donor_ids)
+    alpha_p = float(borrowing_config.prestige_asymmetry_strength)
+    p_recip = _safe_prestige_at(geography, branch_id, t_ky)
+    valid_donor_ids: list[str] = []
+    donor_weight_sum = 0.0
+    for bid in sorted(active_ids):
+        if bid == branch_id:
+            continue
+        ok_geo, w_spatial = _is_geographically_reachable_pair(geography, bid, branch_id, t_ky)
+        if not ok_geo:
+            continue
+        p_donor = _safe_prestige_at(geography, bid, t_ky)
+        w_eff = w_spatial * _pairwise_prestige_factor(p_donor, p_recip, alpha_p)
+        if w_eff > 0.0:
+            valid_donor_ids.append(bid)
+            donor_weight_sum += w_eff
     prestige_mult = _prestige_recipient_hazard_multiplier(
         geography, borrowing_config, branch_id, valid_donor_ids, t_ky
     )
@@ -1476,6 +1525,8 @@ def simulate_time_slice_borrowing(
     concept_loan_counts_by_branch: Mapping[str, Mapping[str, int]] | None = None,
     jitter_seed: int | None = None,
     min_t_by_branch_concept: Mapping[tuple[str, str], float] | None = None,
+    same_etymon_loan_counter: list[int] | None = None,
+    max_same_etymon_loans_per_family: int = 1,
 ) -> BorrowingResult:
     """Simulate ``ContacTrees`` horizontal borrowing on ``recipient_branch_id`` across ``[t_start_ky, t_end_ky]``."""
     dt = float(t_end_ky) - float(t_start_ky)
@@ -1491,15 +1542,21 @@ def simulate_time_slice_borrowing(
         return BorrowingResult(recipient_lexicon=dict(recipient_lexicon))
 
     c_factor = _effective_recipient_contact_factor(geography, recipient_branch_id, active_ids, t_mid)
-    raw_donor_weights = geography.donor_contact_weights(recipient_branch_id, t_mid)
-    donor_weights = {
-        bid: float(w)
-        for bid, w in raw_donor_weights.items()
-        if bid != recipient_branch_id
-        and bid in active_ids
-        and bid in contemporaneous_lexicons
-        and w > 0.0
-    }
+    alpha_prestige = float(borrowing_config.prestige_asymmetry_strength)
+    recip_prestige = _safe_prestige_at(geography, recipient_branch_id, t_mid)
+    donor_weights: dict[str, float] = {}
+    for bid in sorted(active_ids):
+        if bid == recipient_branch_id or bid not in contemporaneous_lexicons:
+            continue
+        ok_geo, w_spatial = _is_geographically_reachable_pair(
+            geography, bid, recipient_branch_id, t_mid
+        )
+        if not ok_geo:
+            continue
+        p_donor = _safe_prestige_at(geography, bid, t_mid)
+        w_eff = w_spatial * _pairwise_prestige_factor(p_donor, recip_prestige, alpha_prestige)
+        if w_eff > 0.0:
+            donor_weights[bid] = w_eff
     donor_weight_sum = sum(donor_weights.values())
     donor_branches = sorted(donor_weights)
     donor_probs = (
@@ -1509,6 +1566,9 @@ def simulate_time_slice_borrowing(
     )
     prestige_hazard_mult = _prestige_recipient_hazard_multiplier(
         geography, borrowing_config, recipient_branch_id, donor_branches, t_mid
+    )
+    shared_same_etymon_counter = (
+        same_etymon_loan_counter if same_etymon_loan_counter is not None else [0]
     )
 
     branch_geo = geography.branch(recipient_branch_id)
@@ -1621,31 +1681,73 @@ def simulate_time_slice_borrowing(
             u_time = u_time_rng
 
         if use_internal:
-            donor_bid = donor_branches[int(rng.choice(len(donor_branches), p=donor_probs))]
-            donor_lex = contemporaneous_lexicons[donor_bid]
-            if cid not in donor_lex:
-                continue
-            donor_form = donor_lex[cid].citation_forms[0]
+            first_idx = int(rng.choice(len(donor_branches), p=donor_probs))
             recip_form = updated_lexicon[cid].citation_forms[0]
+            recip_seen_etys = loan_history_map.get(recipient_branch_id, {}).get(cid, set())
 
-            # Anti-self-cognate guard: skip borrowing a near-identical inherited cognate sister word
-            # (only active across distinct evolved varieties so synthetic identical-fixture hazard tests work).
-            if (
-                donor_form.variety_id != recip_form.variety_id
-                and donor_form.etymon_id == recip_form.etymon_id
-            ):
-                seg_ned = _segmental_ned(
-                    tuple(s.symbol for s in donor_form.slots),
-                    tuple(s.symbol for s in recip_form.slots),
-                )
-                if seg_ned < 0.15:
+            # Order candidate donors starting with the primary CRN draw; if that donor fails
+            # the self-cognate or anti-ping-pong guard, fall back to remaining eligible donors
+            # weighted by donor_probs (using isolated loan_rng so slice RNG stays CRN-invariant).
+            cand_indices: list[int] = [first_idx]
+            if len(donor_branches) > 1:
+                rem_idxs = [i for i in range(len(donor_branches)) if i != first_idx]
+                rem_w = np.array([donor_probs[i] for i in rem_idxs], dtype=np.float64)
+                rem_sum = float(rem_w.sum())
+                if rem_sum > 0.0:
+                    rem_w /= rem_sum
+                    perm = loan_rng.choice(len(rem_idxs), size=len(rem_idxs), replace=False, p=rem_w)
+                    cand_indices.extend(rem_idxs[int(p)] for p in perm)
+                else:
+                    cand_indices.extend(rem_idxs)
+
+            chosen_donor_bid: str | None = None
+            chosen_donor_form: WordForm | None = None
+            is_same_etymon_doublet = False
+            for d_idx in cand_indices:
+                cand_bid = donor_branches[d_idx]
+                cand_lex = contemporaneous_lexicons[cand_bid]
+                if cid not in cand_lex:
+                    continue
+                cand_form = cand_lex[cid].citation_forms[0]
+                cand_same_doublet = False
+
+                # Anti-self-cognate guard: reject same-etymon internal borrowing unless seg_ned >= 0.40
+                # AND cap same-etymon dialect/doublet loans at <= max_same_etymon_loans_per_family (default 1).
+                if (
+                    cand_form.variety_id != recip_form.variety_id
+                    and cand_form.etymon_id == recip_form.etymon_id
+                ):
+                    if shared_same_etymon_counter[0] >= max_same_etymon_loans_per_family:
+                        continue
+                    seg_ned = _segmental_ned(
+                        tuple(s.symbol for s in cand_form.slots),
+                        tuple(s.symbol for s in recip_form.slots),
+                    )
+                    if seg_ned < _SAME_ETYMON_MIN_NED:
+                        continue
+                    cand_same_doublet = True
+
+                # Anti-ping-pong guard: forbid boomerang re-borrowing of a root/stem etymon or
+                # loan source already held/lent by this lineage for `cid` (excluding shared affixes).
+                donor_id_tokens = {cand_form.etymon_id} | {
+                    m.etymon_id
+                    for m in cand_form.morphs
+                    if m.role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM)
+                }
+                if cand_form.loan_event_id is not None:
+                    donor_id_tokens.add(cand_form.loan_event_id)
+                if donor_id_tokens & recip_seen_etys:
                     continue
 
-            # Anti-ping-pong guard: forbid boomerang re-borrowing of an etymon already held/lent
-            # by this lineage for `cid`.
-            recip_seen_etys = loan_history_map.get(recipient_branch_id, {}).get(cid, set())
-            if donor_form.etymon_id in recip_seen_etys:
+                chosen_donor_bid = cand_bid
+                chosen_donor_form = cand_form
+                is_same_etymon_doublet = cand_same_doublet
+                break
+
+            if chosen_donor_bid is None or chosen_donor_form is None:
                 continue
+            donor_bid = chosen_donor_bid
+            donor_form = chosen_donor_form
 
             donor_geo = geography.branch(donor_bid)
             donor_node_id = donor_geo.child_id
@@ -1682,6 +1784,7 @@ def simulate_time_slice_borrowing(
             else:
                 t_loan = t_mid
         else:
+            is_same_etymon_doublet = False
             donor_bid = None
             donor_node_id = EXTERNAL_SUBSTRATE_NODE_ID
             donor_prestige = 0.0
@@ -1753,13 +1856,27 @@ def simulate_time_slice_borrowing(
             syllabify_fn=syllabify_fn,
         )
         updated_lexicon[cid] = new_entry
+        if is_same_etymon_doublet:
+            shared_same_etymon_counter[0] += 1
         borrowed_by_branch.setdefault(recipient_branch_id, set()).add(cid)
+        tracked_loan_ids = {
+            prev_recip_etymon,
+            donor_form.etymon_id,
+            new_entry.citation_forms[0].etymon_id,
+            meta.loan_event_id,
+        }
+        if donor_form.loan_event_id is not None:
+            tracked_loan_ids.add(donor_form.loan_event_id)
         loan_history_map.setdefault(recipient_branch_id, {}).setdefault(cid, set()).update(
-            {prev_recip_etymon, donor_form.etymon_id, new_entry.citation_forms[0].etymon_id}
+            tracked_loan_ids
         )
         if donor_bid is not None:
             loan_history_map.setdefault(donor_bid, {}).setdefault(cid, set()).update(
-                {donor_form.etymon_id, new_entry.citation_forms[0].etymon_id}
+                {
+                    donor_form.etymon_id,
+                    new_entry.citation_forms[0].etymon_id,
+                    meta.loan_event_id,
+                }
             )
         loan_counts_map.setdefault(recipient_branch_id, {})[cid] = (
             loan_counts_map.get(recipient_branch_id, {}).get(cid, 0) + 1
@@ -1772,19 +1889,38 @@ def simulate_time_slice_borrowing(
                 live_min_t_bc.get((donor_bid, cid), 0.0), float(t_loan)
             )
 
-        # Multi-hop Wanderwoerter relay cascade (up to 2 hops on borrowable internal loans).
+        # Multi-hop Wanderwoerter relay cascade (up to 2 hops on borrowable internal or external-substrate loans).
         if (
-            not is_ext
-            and donor_bid is not None
-            and b_concept >= 0.30
+            b_concept >= 0.20
             and float(borrowing_config.wanderwort_relay_prob) > 0.0
         ):
-            visited_branches: set[str] = {donor_bid, recipient_branch_id}
+            visited_branches: set[str] = (
+                {donor_bid, recipient_branch_id}
+                if donor_bid is not None
+                else {recipient_branch_id}
+            )
+            orig_donor_parent_id = (
+                geography.branch(donor_bid).parent_id if donor_bid is not None else None
+            )
             curr_donor_bid = recipient_branch_id
             curr_donor_node_id = recipient_variety_id
             curr_donor_entry = new_entry
             curr_t = float(t_loan)
             chain_id = f"WW_{sanitize_id_fragment(meta.loan_event_id)}"
+            chain_etymons: set[str] = {
+                donor_form.etymon_id,
+                meta.true_donor_etymon_id,
+                meta.exported_cognateset_id,
+                meta.loan_event_id,
+                chain_id,
+            }
+            if donor_form.loan_event_id is not None:
+                chain_etymons.add(donor_form.loan_event_id)
+            chain_etymons.update(
+                m.etymon_id
+                for m in donor_form.morphs
+                if m.role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM)
+            )
             hops_fired = 0
 
             for hop in (1, 2):
@@ -1796,6 +1932,7 @@ def simulate_time_slice_borrowing(
                     break
 
                 curr_geo = geography.branch(curr_donor_bid)
+                curr_p = _safe_prestige_at(geography, curr_donor_bid, curr_t)
                 relay_cands: list[tuple[str, float, float, float, Any]] = []
                 for next_recip in sorted(active_ids):
                     if next_recip in visited_branches:
@@ -1808,34 +1945,65 @@ def simulate_time_slice_borrowing(
                         continue
                     if cid not in contemporaneous_lexicons[next_recip]:
                         continue
+                    next_geo = geography.branch(next_recip)
+                    # Strict geographic contact gate (>= 0.08) for Wanderwort hops (blocks cross-ocean jumps!).
+                    ok_geo_next, w_spatial_next = _is_geographically_reachable_pair(
+                        geography, curr_donor_bid, next_recip, curr_t
+                    )
+                    if not ok_geo_next:
+                        continue
+
                     next_existing_form = relayed_lexicon_updates.get(next_recip, {}).get(
                         cid, contemporaneous_lexicons[next_recip][cid]
                     ).citation_forms[0]
                     curr_donor_form = curr_donor_entry.citation_forms[0]
+
+                    # Wanderwort anti-boomerang: block relaying back into any lineage/clade that
+                    # already holds or previously held this root/stem etymon_id / loan_source_id / chain_id.
+                    next_held_ids = {next_existing_form.etymon_id} | {
+                        m.etymon_id
+                        for m in next_existing_form.morphs
+                        if m.role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM)
+                    }
+                    if next_existing_form.loan_event_id is not None:
+                        next_held_ids.add(next_existing_form.loan_event_id)
+                    if next_held_ids & chain_etymons:
+                        continue
+                    next_hist = loan_history_map.get(next_recip, {}).get(cid, set())
+                    if next_hist & chain_etymons:
+                        continue
+                    if (
+                        orig_donor_parent_id is not None
+                        and next_geo.parent_id == orig_donor_parent_id
+                        and next_existing_form.etymon_id == donor_form.etymon_id
+                    ):
+                        continue
                     if (
                         curr_donor_form.variety_id != next_existing_form.variety_id
                         and curr_donor_form.etymon_id == next_existing_form.etymon_id
                     ):
                         if (
-                            _segmental_ned(
+                            shared_same_etymon_counter[0] >= max_same_etymon_loans_per_family
+                            or _segmental_ned(
                                 tuple(s.symbol for s in curr_donor_form.slots),
                                 tuple(s.symbol for s in next_existing_form.slots),
                             )
-                            < 0.15
+                            < _SAME_ETYMON_MIN_NED
                         ):
                             continue
-                    if curr_donor_form.etymon_id in loan_history_map.get(next_recip, {}).get(
-                        cid, set()
-                    ):
+
+                    next_p = _safe_prestige_at(geography, next_recip, curr_t)
+                    # Keep Wanderwort relays flowing along prestige gradients (avoid upward
+                    # low -> high prestige relay hops when prestige asymmetry is active).
+                    if alpha_prestige > 0.0 and next_p > curr_p:
                         continue
-                    w_next = float(
-                        geography.donor_contact_weights(next_recip, curr_t).get(curr_donor_bid, 0.0)
+                    w_next = w_spatial_next * _pairwise_prestige_factor(
+                        curr_p, next_p, alpha_prestige
                     )
                     if w_next <= 0.0:
                         continue
-                    next_geo = geography.branch(next_recip)
                     lo_next = max(
-                        curr_t + 1e-4,
+                        curr_t + 1e-6,
                         float(t_start_ky),
                         float(next_geo.t_start_ky),
                         float(vert_min_t[next_recip]) + 1e-6 if next_recip in vert_min_t else 0.0,
@@ -1852,7 +2020,7 @@ def simulate_time_slice_borrowing(
                     hi_next = min(
                         float(t_end_ky), float(next_geo.t_end_ky), float(curr_geo.t_end_ky)
                     )
-                    if lo_next > hi_next - 1e-5:
+                    if lo_next > hi_next - 1e-7:
                         continue
                     relay_cands.append((next_recip, w_next, lo_next, hi_next, next_geo))
 
@@ -1953,7 +2121,13 @@ def simulate_time_slice_borrowing(
                         next_entry_before.citation_forms[0].etymon_id,
                         curr_donor_entry.citation_forms[0].etymon_id,
                         relay_entry.citation_forms[0].etymon_id,
+                        relay_meta.loan_event_id,
+                        chain_id,
                     }
+                    | chain_etymons
+                )
+                chain_etymons.update(
+                    {relay_entry.citation_forms[0].etymon_id, relay_meta.loan_event_id}
                 )
                 loan_counts_map.setdefault(chosen_next, {})[cid] = (
                     loan_counts_map.get(chosen_next, {}).get(cid, 0) + 1

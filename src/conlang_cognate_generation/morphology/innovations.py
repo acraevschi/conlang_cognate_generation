@@ -26,6 +26,8 @@ from conlang_cognate_generation.lexicon.initializer import (
 )
 from conlang_cognate_generation.morphology.paradigms import (
     ParadigmEvolutionResult,
+    _is_omnisyllabic_tonal_context,
+    _pick_default_epenthetic_tone_spec,
     resolve_policy_affix_tone,
     resolve_seam_hiatus,
 )
@@ -45,6 +47,7 @@ from conlang_cognate_generation.priors.loader import BundledPriors
 from conlang_cognate_generation.schemas.common import (
     AffixTonePolicy,
     PartOfSpeech,
+    ToneDomain,
     validate_safe_identifier,
 )
 from conlang_cognate_generation.schemas.sidecars import SimulationEventTruth
@@ -223,6 +226,81 @@ def _repair_seam_violations_preserving_morphs(
     return tuple(cur_slots), tuple(cur_bounds)
 
 
+def _dock_default_tones_on_inserted_vowels(
+    slots: Sequence[SegSlot],
+    tones: Sequence[ToneAuto],
+    *,
+    pre_slot_ids: set[str],
+    form_id_fragment: str,
+    tone_realization_map: Mapping[str, str] | None = None,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    tone_domain: ToneDomain | None = None,
+    checked_tone_categories: Sequence[str] = (),
+    inventory: Any | None = None,
+) -> tuple[ToneAuto, ...]:
+    """Dock a valid default active tone onto any epenthetic/separator vowel in omnisyllabic tonal forms."""
+    eff_tone_map = tone_realization_map
+    if eff_tone_map is None and inventory is not None and getattr(inventory, "is_tonal", False):
+        eff_tone_map = getattr(inventory, "tone_realization_map", None) or None
+    eff_domain = tone_domain
+    if eff_domain is None and inventory is not None:
+        eff_domain = getattr(inventory, "tone_domain", None)
+    eff_checked = tuple(checked_tone_categories)
+    if not eff_checked and inventory is not None:
+        eff_checked = tuple(getattr(inventory, "checked_tone_categories", ()) or ())
+
+    pre_slots = [s for s in slots if s.slot_id in pre_slot_ids]
+    if not _is_omnisyllabic_tonal_context(tones, pre_slots, eff_tone_map, eff_domain):
+        return tuple(tones)
+
+    docked_sids = {t.docked_nucleus_slot_id for t in tones if t.docked_nucleus_slot_id}
+    new_v_slots = [
+        s
+        for s in slots
+        if s.slot_id not in pre_slot_ids
+        and s.slot_id not in docked_sids
+        and get_feature_vector(s.symbol)["syllabic"] == "+"
+    ]
+    if not new_v_slots:
+        return tuple(tones)
+
+    t_spec = _pick_default_epenthetic_tone_spec(
+        eff_tone_map,
+        tone_targets_map=tone_targets_map,
+        checked_tone_categories=eff_checked,
+        existing_tones=tones,
+    )
+    if t_spec is None:
+        return tuple(tones)
+
+    tgts, chao, cat = t_spec
+    out_tones = list(tones)
+    used_tids = {t.tone_id for t in out_tones}
+    for idx, v_slot in enumerate(new_v_slots):
+        tid = f"T_{form_id_fragment}_sep_{idx}"
+        while tid in used_tids:
+            tid = f"{tid}_x"
+        used_tids.add(tid)
+        out_tones.append(
+            ToneAuto(
+                tone_id=tid,
+                targets=tgts,
+                docked_nucleus_slot_id=v_slot.slot_id,
+                surface_chao=chao,
+                tone_category=cat,
+            )
+        )
+    slot_pos = {s.slot_id: idx for idx, s in enumerate(slots)}
+    out_tones.sort(
+        key=lambda t: (
+            slot_pos.get(t.docked_nucleus_slot_id, len(slots))
+            if t.docked_nucleus_slot_id is not None
+            else len(slots) + 1
+        )
+    )
+    return tuple(out_tones)
+
+
 def _attach_affix_to_word_form(
     form: WordForm,
     affix_segments: Sequence[str],
@@ -374,6 +452,7 @@ def _attach_affix_to_word_form(
             sorted(kept_bounds + [new_bound], key=lambda b: b.after_slot_index)
         )
 
+    pre_seam_slot_ids = {s.slot_id for s in new_slots}
     if grammar is not None:
         before_viols = find_phonotactic_violations(form.slots, form.boundaries, grammar)
         after_viols = find_phonotactic_violations(new_slots, new_boundaries, grammar)
@@ -388,6 +467,16 @@ def _attach_affix_to_word_form(
             )
 
     new_tones = form.tones + tuple(extra_tones)
+    if len(new_slots) > len(pre_seam_slot_ids):
+        new_tones = _dock_default_tones_on_inserted_vowels(
+            new_slots,
+            new_tones,
+            pre_slot_ids=pre_seam_slot_ids,
+            form_id_fragment=safe_fid,
+            tone_realization_map=tone_realization_map,
+            tone_targets_map=tone_targets_map,
+            checked_tone_categories=checked_tone_categories,
+        )
     new_stress_sid = form.lexical_stress_slot_id
     affix_seams = {
         idx
@@ -1212,6 +1301,11 @@ def _fuse_word_form_boundaries_with_notes(
     available_vowels: Sequence[str] | None = None,
     syllabify_fn: SyllabifyFn | None = None,
     grammar: SyllabificationGrammar | None = None,
+    tone_realization_map: Mapping[str, str] | None = None,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    tone_domain: ToneDomain | None = None,
+    checked_tone_categories: Sequence[str] = (),
+    inventory: Any | None = None,
 ) -> tuple[WordForm, tuple[BoundarySlot, ...], tuple[str, ...]]:
     """Remove matching ``BoundarySlot``s, mark newly fused non-root morphs ``lexicalized=True``, and repair seams."""
     if not form.boundaries:
@@ -1259,8 +1353,10 @@ def _fuse_word_form_boundaries_with_notes(
         for m in form.morphs
     )
 
+    safe_fid = sanitize_id_fragment(new_form_id)
     fused_slots = form.slots
     fused_boundaries = aligned_kept
+    pre_repair_slot_ids = {s.slot_id for s in fused_slots}
     if (
         grammar is not None
         and any(b.symbol == "+" for b in removed)
@@ -1271,8 +1367,20 @@ def _fuse_word_form_boundaries_with_notes(
             fused_boundaries,
             grammar,
             available_vowels=available_vowels,
-            form_id_fragment=sanitize_id_fragment(new_form_id),
+            form_id_fragment=safe_fid,
         )
+
+    fused_tones = _dock_default_tones_on_inserted_vowels(
+        fused_slots,
+        form.tones,
+        pre_slot_ids=pre_repair_slot_ids,
+        form_id_fragment=safe_fid,
+        tone_realization_map=tone_realization_map,
+        tone_targets_map=tone_targets_map,
+        tone_domain=tone_domain,
+        checked_tone_categories=checked_tone_categories,
+        inventory=inventory,
+    )
 
     remaining_b_pos = {b.after_slot_index for b in fused_boundaries}
     fused_seams = {
@@ -1281,7 +1389,6 @@ def _fuse_word_form_boundaries_with_notes(
         if fused_slots[idx].morph_id != fused_slots[idx + 1].morph_id
         and idx not in remaining_b_pos
     }
-    fused_tones = form.tones
     fused_stress_sid = form.lexical_stress_slot_id
     hiatus_notes: tuple[str, ...] = ()
     if fused_seams:
@@ -1322,7 +1429,7 @@ def _fuse_word_form_boundaries_with_notes(
     )
     if syllabify_fn is not None:
         fused = syllabify_fn(fused)
-    elif form.syllables:
+    elif grammar is not None or form.syllables:
         fused = (
             syllabify_word(fused, grammar=grammar)
             if grammar is not None
@@ -1339,12 +1446,18 @@ def fuse_word_form_boundaries(
     available_vowels: Sequence[str] | None = None,
     syllabify_fn: SyllabifyFn | None = None,
     grammar: SyllabificationGrammar | None = None,
+    tone_realization_map: Mapping[str, str] | None = None,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    tone_domain: ToneDomain | None = None,
+    checked_tone_categories: Sequence[str] = (),
+    inventory: Any | None = None,
 ) -> tuple[WordForm, tuple[BoundarySlot, ...]]:
     """Remove matching ``BoundarySlot``s from ``form`` while keeping ``SegSlot.morph_id`` intact.
 
     Marks newly fused non-root morphs ``lexicalized=True`` (keeping ``Morph.role`` intact),
-    resolves identical ``V_i + V_i`` or ``VVV+`` seam hiatus deterministically, and repairs
-    newly exposed ``+`` compound cluster violations under ``grammar``.
+    resolves identical ``V_i + V_i`` or ``VVV+`` seam hiatus deterministically, repairs
+    newly exposed ``+`` compound cluster violations under ``grammar`` with default tone
+    docking in omnisyllabic tonal systems, and resyllabifies under ``grammar``.
     """
     fused, removed, _ = _fuse_word_form_boundaries_with_notes(
         form,
@@ -1353,6 +1466,11 @@ def fuse_word_form_boundaries(
         available_vowels=available_vowels,
         syllabify_fn=syllabify_fn,
         grammar=grammar,
+        tone_realization_map=tone_realization_map,
+        tone_targets_map=tone_targets_map,
+        tone_domain=tone_domain,
+        checked_tone_categories=checked_tone_categories,
+        inventory=inventory,
     )
     return fused, removed
 
@@ -1375,6 +1493,11 @@ def apply_boundary_fusion(
     donor_lexemes: Mapping[str, LexemeEntry] | None = None,
     available_vowels: Sequence[str] | None = None,
     grammar: SyllabificationGrammar | None = None,
+    tone_realization_map: Mapping[str, str] | None = None,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    tone_domain: ToneDomain | None = None,
+    checked_tone_categories: Sequence[str] = (),
+    inventory: Any | None = None,
 ) -> ParadigmEvolutionResult:
     """Fuse ``+`` or ``-`` boundaries on fossilized forms while keeping ``SegSlot.morph_id`` intact.
 
@@ -1444,6 +1567,11 @@ def apply_boundary_fusion(
                     available_vowels=available_vowels,
                     syllabify_fn=syllabify_fn,
                     grammar=grammar,
+                    tone_realization_map=tone_realization_map,
+                    tone_targets_map=tone_targets_map,
+                    tone_domain=tone_domain,
+                    checked_tone_categories=checked_tone_categories,
+                    inventory=inventory,
                 )
                 if removed:
                     fused_any = True
@@ -1488,6 +1616,11 @@ def apply_boundary_fusion(
                 available_vowels=available_vowels,
                 syllabify_fn=syllabify_fn,
                 grammar=grammar,
+                tone_realization_map=tone_realization_map,
+                tone_targets_map=tone_targets_map,
+                tone_domain=tone_domain,
+                checked_tone_categories=checked_tone_categories,
+                inventory=inventory,
             )
             if removed:
                 for b in removed:

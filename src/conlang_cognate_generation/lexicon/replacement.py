@@ -21,7 +21,8 @@ Mechanisms:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections import Counter
+from collections.abc import Collection, Mapping, Sequence
 import hashlib
 import math
 from typing import Any, Literal
@@ -245,13 +246,42 @@ def _extract_stem_only_form(
     variety_id: str,
     concept_id: str,
     syllabify_fn: SyllabifyFn | None = None,
+    paradigm: InflectionalParadigm | None = None,
 ) -> WordForm:
-    """Strip active inflectional prefixes/suffixes, keeping root/compound/lexicalized morphs intact."""
+    """Strip active inflectional prefixes/suffixes, keeping root/compound/lexicalized morphs intact.
+
+    When ``paradigm`` is provided for a multi-cell lexeme, also strips any single-cell-only
+    inflectional affix morph (e.g. a fused ``prs_3sg``/``pst_3sg`` marker absent from the
+    other cells of that paradigm) so ``core_colex_shift`` derivation never stacks tense/case
+    markers (``-ne-ne-ne``), while still preserving genuine stem-level ``lexicalized=True`` morphs.
+    """
+    other_cell_etymons: set[str] = set()
+    has_other_cells = False
+    cit_cell_id = paradigm.citation_cell_id if paradigm is not None else form.cell_id
+    if paradigm is not None:
+        for cell in paradigm.cells:
+            if cell.cell_id != cit_cell_id:
+                has_other_cells = True
+                for m in cell.form.morphs:
+                    other_cell_etymons.add(m.etymon_id)
+
+    def _is_single_cell_inflection(m: Morph) -> bool:
+        if m.role not in (MorphRole.PREFIX, MorphRole.SUFFIX):
+            return False
+        if not has_other_cells:
+            return False
+        return (
+            (m.gloss == cit_cell_id or m.etymon_id.startswith("ETY_AFFIX_"))
+            and m.etymon_id not in other_cell_etymons
+        )
+
     stem_morphs = [
         m
         for m in form.morphs
-        if m.role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM, MorphRole.REDUPLICANT)
-        or m.lexicalized
+        if (
+            m.role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM, MorphRole.REDUPLICANT)
+            or (m.lexicalized and not _is_single_cell_inflection(m))
+        )
     ]
     if not stem_morphs:
         stem_morphs = [form.morphs[0]]
@@ -825,6 +855,53 @@ def _select_pool_candidate(
     return pool_ids[int(rng.choice(len(pool_ids), p=fw))], cluster_exhausted
 
 
+def _resolve_active_modal_citation_cell(
+    core_lexicon: Mapping[str, LexemeEntry],
+    pos: PartOfSpeech,
+    paradigm: InflectionalParadigm,
+    *,
+    active_citation_cell_by_pos: Mapping[PartOfSpeech, str] | None = None,
+) -> tuple[InflectionalParadigm, WordForm]:
+    """Adopt the branch's active modal ``citation_cell_id`` for ``pos`` if citation shift occurred."""
+    available_ids = {c.cell_id for c in paradigm.cells}
+    target_cit: str | None = None
+    if active_citation_cell_by_pos is not None:
+        cand = active_citation_cell_by_pos.get(pos)
+        if cand is not None and cand in available_ids:
+            target_cit = cand
+    if target_cit is None:
+        cit_counts: Counter[str] = Counter()
+        for ent in core_lexicon.values():
+            if ent.pos is pos and ent.paradigm is not None:
+                cit_counts[ent.paradigm.citation_cell_id] += 1
+        if cit_counts:
+            modal_cell, modal_cnt = cit_counts.most_common(1)[0]
+            default_cnt = cit_counts.get(paradigm.citation_cell_id, 0)
+            if (
+                modal_cell != paradigm.citation_cell_id
+                and modal_cell in available_ids
+                and modal_cnt > default_cnt
+            ):
+                target_cit = modal_cell
+
+    if target_cit is None or target_cit == paradigm.citation_cell_id:
+        cit_cell = next(c for c in paradigm.cells if c.cell_id == paradigm.citation_cell_id)
+        return paradigm, cit_cell.form
+
+    synced_cells = tuple(
+        c.model_copy(update={"is_citation": c.cell_id == target_cit})
+        for c in paradigm.cells
+    )
+    updated_par = paradigm.model_copy(
+        update={
+            "citation_cell_id": target_cit,
+            "cells": synced_cells,
+        }
+    )
+    cit_cell = next(c for c in updated_par.cells if c.cell_id == target_cit)
+    return updated_par, cit_cell.form
+
+
 def replace_single_concept(
     target_concept_id: str,
     core_lexicon: Mapping[str, LexemeEntry],
@@ -858,6 +935,8 @@ def replace_single_concept(
     t_lo_ky: float | None = None,
     t_hi_ky: float | None = None,
     jitter_seed: int | None = None,
+    active_citation_cell_by_pos: Mapping[PartOfSpeech, str] | None = None,
+    used_compound_pairs: Collection[tuple[str, str]] | None = None,
 ) -> LexicalReplacementResult:
     """Replace one core concept via pool shift, compounding, or fresh coinage."""
     if target_concept_id not in core_lexicon:
@@ -945,12 +1024,14 @@ def replace_single_concept(
             rng,
         )
         if src_cid is not None:
-            src_core_form = new_core[src_cid].citation_forms[0]
+            src_core_entry = new_core[src_cid]
+            src_core_form = src_core_entry.citation_forms[0]
             src_stem = _extract_stem_only_form(
                 src_core_form,
                 new_form_id=f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_cstem{step_order}",
                 variety_id=variety_id,
                 concept_id=target_concept_id,
+                paradigm=src_core_entry.paradigm,
             )
             use_colex = float(rng.random()) < 0.55
             submode = "colexification" if use_colex else "derivation"
@@ -1001,10 +1082,12 @@ def replace_single_concept(
                     grammar=grammar,
                     syllabify_fn=syllabify_fn,
                 )
-                cit_cell = next(
-                    c for c in new_paradigm.cells if c.cell_id == new_paradigm.citation_cell_id
+                new_paradigm, new_primary_form = _resolve_active_modal_citation_cell(
+                    new_core,
+                    old_entry.pos,
+                    new_paradigm,
+                    active_citation_cell_by_pos=active_citation_cell_by_pos,
                 )
-                new_primary_form = cit_cell.form
             else:
                 new_primary_form = adopted_stem
 
@@ -1077,56 +1160,82 @@ def replace_single_concept(
             # Extreme fallback: single-word lexicon cannot form a 2-stem compound.
             mechanism = "coinage"
         else:
-            idx_a = int(rng.integers(0, len(stem_candidates)))
-            left_cid, left_form = stem_candidates[idx_a]
-            left_stem_len = _stem_slot_count(left_form)
-            left_stem_count = len(
-                [m for m in left_form.morphs if m.role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM)]
+            used_pair_keys: set[tuple[str, str]] = (
+                {
+                    (min(str(a), str(b)), max(str(a), str(b)))
+                    for a, b in used_compound_pairs
+                }
+                if used_compound_pairs is not None
+                else set()
             )
-            # Prefer distinct-etymon partners keeping combined compound stem <= 9 slots.
-            bounded_other = [
-                pair
-                for i, pair in enumerate(stem_candidates)
-                if i != idx_a
-                and pair[1].etymon_id != left_form.etymon_id
-                and left_stem_len + _stem_slot_count(pair[1]) <= 9
-                and left_stem_count
-                + len([m for m in pair[1].morphs if m.role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM)])
-                <= 3
-            ]
-            if not bounded_other:
-                bounded_other = [
+
+            def _pair_is_unused(cid_x: str, cid_y: str) -> bool:
+                return (min(cid_x, cid_y), max(cid_x, cid_y)) not in used_pair_keys
+
+            start_idx = int(rng.integers(0, len(stem_candidates)))
+            chosen_pair_info: tuple[str, WordForm, list[tuple[str, WordForm]]] | None = None
+            chosen_fallback_info: tuple[str, WordForm, list[tuple[str, WordForm]]] | None = None
+            for offset in range(len(stem_candidates)):
+                idx_a = (start_idx + offset) % len(stem_candidates)
+                cand_left_cid, cand_left_form = stem_candidates[idx_a]
+                cand_left_len = _stem_slot_count(cand_left_form)
+                cand_left_cnt = len(
+                    [
+                        m
+                        for m in cand_left_form.morphs
+                        if m.role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM)
+                    ]
+                )
+                b_other = [
                     pair
                     for i, pair in enumerate(stem_candidates)
-                    if i != idx_a and left_stem_len + _stem_slot_count(pair[1]) <= 9
+                    if i != idx_a
+                    and _pair_is_unused(cand_left_cid, pair[0])
+                    and pair[1].etymon_id != cand_left_form.etymon_id
+                    and cand_left_len + _stem_slot_count(pair[1]) <= 9
+                    and cand_left_cnt
+                    + len(
+                        [
+                            m
+                            for m in pair[1].morphs
+                            if m.role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM)
+                        ]
+                    )
+                    <= 3
                 ]
-
-            if not bounded_other and forced_mechanism is None:
-                # Would create > 9-segment monster; fall back cleanly to pool_shift or coinage.
-                mechanism = "pool_shift" if new_pool else "coinage"
-            else:
-                if bounded_other:
-                    other_candidates = bounded_other
-                else:
-                    other_candidates = [
+                if not b_other:
+                    b_other = [
                         pair
                         for i, pair in enumerate(stem_candidates)
                         if i != idx_a
-                        and pair[1].etymon_id != left_form.etymon_id
-                        and left_stem_count
-                        + len(
-                            [m for m in pair[1].morphs if m.role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM)]
-                        )
-                        <= 3
+                        and _pair_is_unused(cand_left_cid, pair[0])
+                        and cand_left_len + _stem_slot_count(pair[1]) <= 9
                     ]
-                    if not other_candidates:
-                        other_candidates = [
-                            pair
-                            for i, pair in enumerate(stem_candidates)
-                            if i != idx_a and pair[1].etymon_id != left_form.etymon_id
-                        ]
-                    if not other_candidates:
-                        other_candidates = [pair for i, pair in enumerate(stem_candidates) if i != idx_a]
+                if b_other:
+                    chosen_pair_info = (cand_left_cid, cand_left_form, b_other)
+                    break
+                if chosen_fallback_info is None:
+                    fb_other = [
+                        pair
+                        for i, pair in enumerate(stem_candidates)
+                        if i != idx_a and _pair_is_unused(cand_left_cid, pair[0])
+                    ]
+                    if fb_other:
+                        chosen_fallback_info = (cand_left_cid, cand_left_form, fb_other)
+
+            if chosen_pair_info is None and forced_mechanism is None:
+                # Either > 9-segment monster or all candidate pairs already coined on this lineage.
+                mechanism = "pool_shift" if new_pool else "coinage"
+            else:
+                if chosen_pair_info is not None:
+                    left_cid, left_form, other_candidates = chosen_pair_info
+                elif chosen_fallback_info is not None:
+                    left_cid, left_form, other_candidates = chosen_fallback_info
+                else:
+                    left_cid, left_form = stem_candidates[start_idx]
+                    other_candidates = [
+                        pair for i, pair in enumerate(stem_candidates) if i != start_idx
+                    ]
 
                 right_cid, right_form = other_candidates[int(rng.integers(0, len(other_candidates)))]
 
@@ -1157,10 +1266,12 @@ def replace_single_concept(
                         grammar=grammar,
                         syllabify_fn=syllabify_fn,
                     )
-                    cit_cell = next(
-                        c for c in new_paradigm.cells if c.cell_id == new_paradigm.citation_cell_id
+                    new_paradigm, new_primary_form = _resolve_active_modal_citation_cell(
+                        new_core,
+                        old_entry.pos,
+                        new_paradigm,
+                        active_citation_cell_by_pos=active_citation_cell_by_pos,
                     )
-                    new_primary_form = cit_cell.form
                     # Target slots on the inflected citation form corresponding to compound stems
                     # (skipping any inflectional PREFIX/SUFFIX slots cleanly).
                     morph_roles = {m.morph_id: m.role for m in new_primary_form.morphs}
@@ -1266,14 +1377,19 @@ def replace_single_concept(
                 citation_cell_id=pool_entry.paradigm.citation_cell_id,
                 cells=tuple(cloned_cells),
             )
-            cit_cell = next(c for c in new_paradigm.cells if c.cell_id == new_paradigm.citation_cell_id)
-            new_primary_form = cit_cell.form
+            new_paradigm, new_primary_form = _resolve_active_modal_citation_cell(
+                new_core,
+                old_entry.pos,
+                new_paradigm,
+                active_citation_cell_by_pos=active_citation_cell_by_pos,
+            )
         elif paradigm_templates is not None:
             stem_only = _extract_stem_only_form(
                 src_pool_form,
                 new_form_id=f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_pstem{step_order}",
                 variety_id=variety_id,
                 concept_id=target_concept_id,
+                paradigm=pool_entry.paradigm,
             )
             new_paradigm = inflect_stem(
                 stem_only,
@@ -1289,8 +1405,12 @@ def replace_single_concept(
                 grammar=grammar,
                 syllabify_fn=syllabify_fn,
             )
-            cit_cell = next(c for c in new_paradigm.cells if c.cell_id == new_paradigm.citation_cell_id)
-            new_primary_form = cit_cell.form
+            new_paradigm, new_primary_form = _resolve_active_modal_citation_cell(
+                new_core,
+                old_entry.pos,
+                new_paradigm,
+                active_citation_cell_by_pos=active_citation_cell_by_pos,
+            )
         else:
             new_primary_form = _clone_form_for_concept(
                 src_pool_form,
@@ -1366,10 +1486,12 @@ def replace_single_concept(
                 grammar=grammar,
                 syllabify_fn=syllabify_fn,
             )
-            cit_cell = next(
-                c for c in new_paradigm.cells if c.cell_id == new_paradigm.citation_cell_id
+            new_paradigm, new_primary_form = _resolve_active_modal_citation_cell(
+                new_core,
+                old_entry.pos,
+                new_paradigm,
+                active_citation_cell_by_pos=active_citation_cell_by_pos,
             )
-            new_primary_form = cit_cell.form
         else:
             new_primary_form = coin_stem
 
@@ -1486,6 +1608,8 @@ def trigger_lexical_replacement(
     t_lo_ky: float | None = None,
     t_hi_ky: float | None = None,
     jitter_seed: int | None = None,
+    active_citation_cell_by_pos: Mapping[PartOfSpeech, str] | None = None,
+    used_compound_pairs: Collection[tuple[str, str]] | None = None,
 ) -> LexicalReplacementResult:
     """Sweep core concepts on one branch/interval and trigger replacements by concept stability.
 
@@ -1533,6 +1657,11 @@ def trigger_lexical_replacement(
     replaced: list[str] = []
     all_edges: list[DerivationEdge] = []
     all_events: list[SimulationEventTruth] = []
+    live_used_pairs: set[tuple[str, str]] = (
+        {(min(str(a), str(b)), max(str(a), str(b))) for a, b in used_compound_pairs}
+        if used_compound_pairs is not None
+        else set()
+    )
     step_cursor = step_order_start
 
     for cid in ordered_cids:
@@ -1587,6 +1716,8 @@ def trigger_lexical_replacement(
             t_lo_ky=t_lo_ky,
             t_hi_ky=t_hi_ky,
             jitter_seed=jitter_seed,
+            active_citation_cell_by_pos=active_citation_cell_by_pos,
+            used_compound_pairs=live_used_pairs,
         )
         current_core = dict(res.core_lexicon)
         current_pool = dict(res.latent_pool)
@@ -1594,8 +1725,23 @@ def trigger_lexical_replacement(
         replaced.extend(res.replaced_concept_ids)
         all_edges.extend(res.edges)
         all_events.extend(res.events)
+        for ev_c in res.events:
+            if ev_c.details.get("mechanism") == "compound":
+                l_src = ev_c.details.get("left_source_concept_id")
+                r_src = ev_c.details.get("right_source_concept_id")
+                if isinstance(l_src, str) and isinstance(r_src, str):
+                    live_used_pairs.add((min(l_src, r_src), max(l_src, r_src)))
         boosted = boosted or res.erosion_compounding_boosted
         step_cursor += 1
+
+    # Preserve exact causal execution order while guaranteeing monotonically non-decreasing
+    # continuous timestamps across step_order within this slice (zero step_order/time inversions).
+    if len(all_events) > 1:
+        sorted_ts = sorted(ev.time_from_root_ky for ev in all_events)
+        all_events = [
+            ev.model_copy(update={"time_from_root_ky": t_val})
+            for ev, t_val in zip(all_events, sorted_ts, strict=True)
+        ]
 
     return LexicalReplacementResult(
         core_lexicon=current_core,

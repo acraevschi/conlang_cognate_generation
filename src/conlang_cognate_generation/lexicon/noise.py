@@ -60,40 +60,43 @@ from conlang_cognate_generation.schemas.word_state import (
     WordForm,
 )
 
-# Canonical Miller-Nicely perceptual confusion sets (place, voicing, manner/diacritic, vowels).
+# Canonical Miller-Nicely perceptual confusion sets (same-manner + classic 1-feature pairs, adjacent place).
 _MILLER_NICELY_NEIGHBORS: Final[dict[str, tuple[str, ...]]] = {
-    # Voicing & place stop confusions
-    "p": ("b", "t", "k", "pʰ", "f"),
-    "b": ("p", "d", "g", "β", "v"),
-    "t": ("d", "p", "k", "tʰ", "t̪"),
-    "d": ("t", "b", "g", "d̪", "ɾ"),
-    "k": ("g", "t", "p", "kʰ", "q"),
-    "g": ("k", "d", "b", "ɣ", "ɢ"),
-    "q": ("k", "ɢ", "qʰ", "χ"),
-    "ʔ": ("h", "k", "t"),
-    # Fricatives & sibilants (high place confusion in Miller-Nicely 1955)
-    "f": ("θ", "v", "ɸ", "p", "s"),
-    "v": ("ð", "f", "β", "b", "z"),
-    "θ": ("f", "s", "ð", "t̪"),
-    "ð": ("v", "z", "θ", "d̪"),
-    "s": ("ʃ", "z", "θ", "ts", "sʰ"),
+    # Voicing & adjacent-place stop confusions
+    "p": ("b", "t", "pʰ", "ɸ"),
+    "b": ("p", "d", "β"),
+    "t": ("d", "p", "k", "tʰ", "t̪", "ts", "ɾ"),
+    "d": ("t", "b", "g", "d̪", "dz", "ð", "ɾ"),
+    "k": ("g", "t", "kʰ", "q", "c"),
+    "g": ("k", "d", "ɣ", "ɢ", "ɟ"),
+    "q": ("k", "ɢ", "qʰ", "ʔ"),
+    "ʔ": ("q", "k"),
+    # Fricatives & sibilants (same-manner adjacent-place + classic stop/affricate pairs)
+    "f": ("θ", "v", "ɸ", "s"),
+    "v": ("ð", "f", "β", "z"),
+    "ɸ": ("f", "β", "p"),
+    "β": ("v", "ɸ", "b", "w"),
+    "θ": ("f", "s", "ð"),
+    "ð": ("v", "z", "θ", "d"),
+    "s": ("ʃ", "z", "θ", "ts", "h"),
     "z": ("ʒ", "s", "ð", "dz"),
     "ʃ": ("s", "ɕ", "ʒ", "tʃ"),
     "ʒ": ("z", "ʑ", "ʃ", "dʒ"),
-    "x": ("χ", "h", "ɣ", "k"),
+    "x": ("χ", "h", "ɣ"),
     "ɣ": ("ʁ", "x", "g"),
-    "h": ("x", "ɦ", "ʔ"),
-    # Nasals & liquids
-    "m": ("n", "ŋ", "b"),
-    "n": ("m", "ɲ", "ŋ", "d", "l"),
-    "ɲ": ("n", "ŋ", "j"),
-    "ŋ": ("n", "m", "ɲ", "g"),
-    "l": ("r", "ɾ", "ɭ", "n"),
+    "h": ("x", "ɦ", "χ"),
+    # Nasals (same-manner adjacent place only)
+    "m": ("n",),
+    "n": ("m", "ɲ", "ŋ"),
+    "ɲ": ("n", "ŋ"),
+    "ŋ": ("n", "ɲ"),
+    # Liquids (same-manner + classic ɾ<->d/r)
+    "l": ("r", "ɾ", "ɭ"),
     "r": ("ɾ", "l", "ɹ", "ʀ"),
     "ɾ": ("r", "d", "l"),
-    # Glides (strictly non-syllabic perceptual neighbors; no cross-syllabic vowels)
-    "w": ("ʋ", "β", "j"),
-    "j": ("ʝ", "ɲ", "w"),
+    # Glides (adjacent-place only; strictly bans w <-> j)
+    "w": ("ʋ", "β"),
+    "j": ("ʝ",),
     # Vowels (strictly height / tenseness / length slips; no front<->back or high-vowel rounding flips)
     "i": ("ɪ", "e", "iː"),
     "ɪ": ("i", "e", "ɛ"),
@@ -112,6 +115,100 @@ _MILLER_NICELY_NEIGHBORS: Final[dict[str, tuple[str, ...]]] = {
     "ɨ": ("ə", "ɨː"),
     "ɯ": ("ɤ", "ɯː"),
 }
+
+_CLASSIC_FIELDWORK_MANNER_PAIRS: Final[frozenset[frozenset[str]]] = frozenset(
+    {
+        frozenset({"b", "β"}),
+        frozenset({"d", "ð"}),
+        frozenset({"g", "ɣ"}),
+        frozenset({"p", "ɸ"}),
+        frozenset({"ɾ", "d"}),
+        frozenset({"ɾ", "r"}),
+        frozenset({"s", "ts"}),
+        frozenset({"z", "dz"}),
+        frozenset({"ʃ", "tʃ"}),
+        frozenset({"ʒ", "dʒ"}),
+        frozenset({"w", "ʋ"}),
+        frozenset({"w", "β"}),
+        frozenset({"j", "ʝ"}),
+        frozenset({"s", "h"}),
+    }
+)
+
+
+def _major_manner_class(sym: str) -> str:
+    """Return the coarse major manner class for fieldwork confusion hygiene."""
+    fv = get_feature_vector(sym)
+    if fv["syllabic"] == "+":
+        return "vowel"
+    if fv["sonorant"] == "+":
+        if fv["nasal"] == "+":
+            return "nasal"
+        if fv["consonantal"] == "+":
+            return "liquid"
+        return "glide"
+    if fv["continuant"] == "+":
+        return "fricative"
+    return "stop"
+
+
+def _consonant_place_rank(sym: str) -> float:
+    """Return front-to-back articulator zone rank for consonant place-adjacency gating.
+
+    Scale:
+    - ``0.0``: labial (``p, b, f, v, ɸ, β, m, w, ʋ``)
+    - ``1.0``: anterior coronal (``t, d, s, z, θ, ð, n, l, r, ɾ, ts, dz``)
+    - ``1.5``: non-anterior coronal (``ʃ, ʒ, tʃ, dʒ, ʈ, ɖ, ʂ, ʐ, ɳ, ɭ``)
+    - ``2.0``: palatal (``c, ɟ, ç, ʝ, ɕ, ʑ, ɲ, ʎ, j``)
+    - ``2.5``: velar (``k, g, x, ɣ, ŋ, ɰ, kʷ, gʷ``)
+    - ``3.0``: uvular (``q, ɢ, χ, ʁ, ɴ, ʀ``)
+    - ``4.0``: pharyngeal / glottal (``ʔ, h, ɦ, ħ, ʕ``)
+    """
+    fv = get_feature_vector(sym)
+    # Labial glide w/ʋ is labial (0.0), never palatal/velar (blocks w <-> j).
+    if fv["labial"] == "+" and (fv["dorsal"] != "+" or fv["consonantal"] == "-"):
+        return 0.0
+    if fv["coronal"] == "+":
+        return 1.0 if fv["anterior"] == "+" else 1.5
+    if fv["dorsal"] == "+":
+        if fv["back"] == "-":
+            return 2.0
+        if fv["high"] == "+":
+            return 2.5
+        return 3.0
+    return 4.0
+
+
+def _is_valid_consonant_slip(canon: str, cand: str) -> bool:
+    """Require same major manner class (or classic 1-feature fieldwork pair) AND adjacent place."""
+    if canon == cand:
+        return False
+    fv_a = get_feature_vector(canon)
+    fv_b = get_feature_vector(cand)
+    if fv_a["syllabic"] != "-" or fv_b["syllabic"] != "-":
+        return False
+
+    manner_a = _major_manner_class(canon)
+    manner_b = _major_manner_class(cand)
+    pair = frozenset((canon, cand))
+    is_classic = pair in _CLASSIC_FIELDWORK_MANNER_PAIRS
+    if manner_a != manner_b and not is_classic:
+        return False
+
+    # Never confuse labial <-> palatal/velar/uvular/laryngeal (explicitly blocks w <-> j, p <-> k, m <-> ŋ).
+    rank_a = _consonant_place_rank(canon)
+    rank_b = _consonant_place_rank(cand)
+    if not is_classic and abs(rank_a - rank_b) > 1.5 + 1e-9:
+        return False
+
+    # Glides must stay strictly within adjacent labial/palatal phonetic neighbors (no w <-> j).
+    if manner_a == "glide" and manner_b == "glide" and abs(rank_a - rank_b) > 1.0 + 1e-9:
+        return False
+
+    # Prenasalized stops / ejectives / implosives / clicks: do not jump manner or cross-airstream wildly.
+    if not is_classic and feature_distance(canon, cand) > 0.36:
+        return False
+    return True
 
 _LIQUID_BUNDLE = STANDARD_NATURAL_CLASSES["LIQUID"]
 _SONORANT_C_BUNDLE = {"syllabic": "-", "sonorant": "+"}
@@ -320,11 +417,11 @@ def sample_miller_nicely_confusion(
             return False
         if (get_feature_vector(cand)["syllabic"] == "+") != is_vowel:
             return False
-        if is_vowel and not _is_valid_vowel_slip(canon, cand):
-            return False
-        return True
+        if is_vowel:
+            return _is_valid_vowel_slip(canon, cand)
+        return _is_valid_consonant_slip(canon, cand)
 
-    # 1. Curated Miller-Nicely perceptual neighbors passing vowel-hygiene checks.
+    # 1. Curated Miller-Nicely perceptual neighbors passing manner + place / vowel-hygiene checks.
     curated: list[str] = []
     for cand in _MILLER_NICELY_NEIGHBORS.get(canon, ()):
         c_norm = canonicalize_bipa_token(cand)
@@ -343,7 +440,7 @@ def sample_miller_nicely_confusion(
                 continue
             d = feature_distance(canon, cand)
             inv_all_valid.append((d, cand))
-            if d <= 0.25 and (is_vowel or get_feature_vector(cand)["sonorant"] == fv["sonorant"]):
+            if d <= 0.25:
                 inv_neighbors.append((d, cand))
         inv_neighbors.sort(key=lambda item: (item[0], item[1]))
         inv_all_valid.sort(key=lambda item: (item[0], item[1]))
@@ -351,7 +448,7 @@ def sample_miller_nicely_confusion(
     candidates: list[str] = []
     seen: set[str] = set()
     if inventory is not None:
-        # Prefer curated Miller-Nicely perceptual neighbors in inventory first, then close same-sonority neighbors.
+        # Prefer curated Miller-Nicely perceptual neighbors in inventory first, then close valid neighbors.
         for cand in curated:
             if cand in clean_inv_set and cand not in seen:
                 seen.add(cand)
@@ -366,14 +463,16 @@ def sample_miller_nicely_confusion(
                 if cand not in seen and _is_allowed_oov_transcriptional_variant(canon, cand):
                     seen.add(cand)
                     candidates.append(cand)
-        # Fallback within inventory if no curated or close same-sonority match existed.
+        # Fallback within inventory strictly honoring same-manner + adjacent-place / vowel hygiene.
         if not candidates:
-            same_son = [
-                (d, cand)
-                for d, cand in inv_all_valid
-                if is_vowel or get_feature_vector(cand)["sonorant"] == fv["sonorant"]
-            ]
-            for _, cand in (same_son or inv_all_valid)[:4]:
+            for _, cand in inv_all_valid[:4]:
+                if cand not in seen:
+                    seen.add(cand)
+                    candidates.append(cand)
+        # If no valid in-inventory neighbor exists (e.g. lone glide 'w' or lone 'nː'),
+        # prefer a curated classic/1-feature neighbor rather than violating manner/place!
+        if not candidates:
+            for cand in curated:
                 if cand not in seen:
                     seen.add(cand)
                     candidates.append(cand)
@@ -384,7 +483,7 @@ def sample_miller_nicely_confusion(
                 candidates.append(cand)
 
     if not candidates:
-        # Final fallback: 1-feature transcriptional variants across BIPA closure, then nearest valid same-class.
+        # Final fallback: strictly same-manner + adjacent-place (or valid vowel) across BIPA closure.
         oov_scored = [
             (feature_distance(canon, seg), seg)
             for seg in ALL_BIPA_SEGMENTS
@@ -403,13 +502,7 @@ def sample_miller_nicely_confusion(
             if scored:
                 candidates = [seg for _, seg in scored[:5]]
             else:
-                any_same = [
-                    (feature_distance(canon, seg), seg)
-                    for seg in ALL_BIPA_SEGMENTS
-                    if seg != canon and (get_feature_vector(seg)["syllabic"] == "+") == is_vowel
-                ]
-                any_same.sort(key=lambda item: (item[0], item[1]))
-                candidates = [seg for _, seg in any_same[:5]]
+                return canon
 
     # Weight exponentially toward smaller perceptual feature distance (slightly preferring in-inventory).
     dists = np.array([feature_distance(canon, c) for c in candidates], dtype=np.float64)
@@ -1051,6 +1144,7 @@ def apply_leaf_transcription_noise(
     inventory: Sequence[str] | None = None,
     respect_existing_noise: bool = True,
     syllabify_fn: SyllabifyFn | None = None,
+    slip_non_citation_paradigm_cells: bool = False,
 ) -> NoiseApplicationResult:
     """Apply leaf-only fieldwork transcription noise calibrated to ``transcription_slip_rate``.
 
@@ -1059,6 +1153,11 @@ def apply_leaf_transcription_noise(
     transcription slips toward ``transcription_slip_rate`` (never starved by historical
     ``"diffusion"`` or ``"sporadic"`` flags!), guaranteeing every leaf gets its calibrated
     fieldwork slip rate (~1.0% ``light_default``, ~3.5% ``fieldwork_noisy``).
+
+    Maintains the strict invariant ``citation_forms[0] ≡ paradigm.cells[citation_cell_id]``
+    whenever a citation form receives a slip. When ``slip_non_citation_paradigm_cells=True``
+    (e.g. ``config.morphology.export_paradigms``), also applies independent fieldwork slips
+    at ``transcription_slip_rate`` to non-citation paradigm cells.
     """
     slip_rate = float(noise_config.transcription_slip_rate)
     leaf_rate = float(noise_config.leaf_word_noise_rate)
@@ -1079,9 +1178,13 @@ def apply_leaf_transcription_noise(
             if "fieldwork" in f.noise_channels
         )
         already_rate = already_fieldwork / float(all_forms_count)
-        if already_rate >= effective_target:
+        if already_rate >= effective_target and not slip_non_citation_paradigm_cells:
             return NoiseApplicationResult(lexemes=dict(leaf_lexemes))
-        p_slip = min(1.0, (effective_target - already_rate) / max(1e-9, 1.0 - already_rate))
+        p_slip = (
+            0.0
+            if already_rate >= effective_target
+            else min(1.0, (effective_target - already_rate) / max(1e-9, 1.0 - already_rate))
+        )
     else:
         p_slip = effective_target
 
@@ -1097,13 +1200,14 @@ def apply_leaf_transcription_noise(
     for cid in sorted(leaf_lexemes):
         entry = leaf_lexemes[cid]
         new_cit_forms: list[WordForm] = []
-        changed_entry = False
+        changed_citation = False
+        changed_non_cit_cell = False
 
         for f_idx, form in enumerate(entry.citation_forms):
             if respect_existing_noise and "fieldwork" in form.noise_channels:
                 new_cit_forms.append(form)
                 continue
-            if float(rng.random()) >= p_slip:
+            if p_slip <= 0.0 or float(rng.random()) >= p_slip:
                 new_cit_forms.append(form)
                 continue
 
@@ -1117,7 +1221,7 @@ def apply_leaf_transcription_noise(
                 syllabify_fn=syllabify_fn,
             )
             new_cit_forms.append(noisy_form)
-            changed_entry = True
+            changed_citation = True
             affected_forms.append(noisy_form.form_id)
             edges.append(
                 DerivationEdge(
@@ -1136,17 +1240,73 @@ def apply_leaf_transcription_noise(
             )
             edge_counter += 1
 
-        if changed_entry:
-            new_par = entry.paradigm
-            if new_par is not None:
-                primary_form = new_cit_forms[0]
-                new_cells = tuple(
-                    c.model_copy(update={"form": primary_form})
-                    if c.cell_id == new_par.citation_cell_id
-                    else c
-                    for c in new_par.cells
-                )
-                new_par = new_par.model_copy(update={"cells": new_cells})
+        new_par = entry.paradigm
+        if new_par is not None:
+            primary_form = new_cit_forms[0]
+            rebuilt_cells: list[ParadigmCell] = []
+            for c in new_par.cells:
+                if c.cell_id == new_par.citation_cell_id:
+                    if changed_citation:
+                        synced_cit = (
+                            primary_form
+                            if primary_form.cell_id == c.cell_id
+                            else primary_form.model_copy(update={"cell_id": c.cell_id})
+                        )
+                        if primary_form.cell_id != c.cell_id:
+                            new_cit_forms[0] = synced_cit
+                        rebuilt_cells.append(c.model_copy(update={"form": synced_cit}))
+                    else:
+                        rebuilt_cells.append(c)
+                elif slip_non_citation_paradigm_cells:
+                    if respect_existing_noise and "fieldwork" in c.form.noise_channels:
+                        rebuilt_cells.append(c)
+                    elif float(rng.random()) < effective_target:
+                        cell_fid = (
+                            f"F_{sanitize_id_fragment(c.form.variety_id)}_"
+                            f"{sanitize_id_fragment(cid)}_{sanitize_id_fragment(c.cell_id)}_ln{step_order}"
+                        )
+                        (
+                            noisy_cell_form,
+                            cell_slip_note,
+                            c_src_sids,
+                            c_tgt_sids,
+                            c_src_tids,
+                            c_tgt_tids,
+                        ) = _apply_transcription_slip_to_form(
+                            c.form,
+                            new_form_id=cell_fid,
+                            inventory=inventory,
+                            rng=rng,
+                            noise_level=noise_config.level,
+                            syllabify_fn=syllabify_fn,
+                        )
+                        rebuilt_cells.append(c.model_copy(update={"form": noisy_cell_form}))
+                        changed_non_cit_cell = True
+                        affected_forms.append(noisy_cell_form.form_id)
+                        edges.append(
+                            DerivationEdge(
+                                edge_id=f"E_{safe_branch}_{step_order}_LEAFNOISE_{edge_counter}",
+                                branch_id=branch_id,
+                                event_id=event_id,
+                                tag=EdgeTag.NOISE,
+                                source_form_id=c.form.form_id,
+                                target_form_id=noisy_cell_form.form_id,
+                                source_slot_ids=c_src_sids,
+                                target_slot_ids=c_tgt_sids,
+                                source_tone_ids=c_src_tids,
+                                target_tone_ids=c_tgt_tids,
+                                note=f"leaf_transcription:cell={c.cell_id}:{cell_slip_note}",
+                            )
+                        )
+                        edge_counter += 1
+                    else:
+                        rebuilt_cells.append(c)
+                else:
+                    rebuilt_cells.append(c)
+            if changed_citation or changed_non_cit_cell:
+                new_par = new_par.model_copy(update={"cells": tuple(rebuilt_cells)})
+
+        if changed_citation or changed_non_cit_cell:
             updated[cid] = entry.model_copy(
                 update={
                     "citation_forms": tuple(new_cit_forms),

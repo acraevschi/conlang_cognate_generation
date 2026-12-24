@@ -661,7 +661,8 @@ def simulate_geography(
         if k < 2:
             for edge in active:
                 branch_iso_samples_t[edge.branch_id].append(t_val)
-                branch_iso_samples_s[edge.branch_id].append(1.0)
+                s_solo = 1.0 if branch_island_group[edge.branch_id] is not None else 0.0
+                branch_iso_samples_s[edge.branch_id].append(s_solo)
             continue
 
         coords = np.array(
@@ -688,8 +689,17 @@ def simulate_geography(
         median_c = max(float(np.median(densities)), floor)
         iso_scores = np.exp(-densities / median_c)
 
+        mainland_count = sum(1 for g in groups if g is None)
+        has_island_peer = any(g is not None for g in groups)
+
         for idx, edge in enumerate(active):
-            s_val = min(1.0, max(0.0, float(iso_scores[idx])))
+            if groups[idx] is None and mainland_count == 1 and has_island_peer:
+                # Sole remaining mainland trunk whose contemporaneous sister(s) jumped to an
+                # island (e.g. basal N00->L06 island + N00->N01 mainland): staying on the
+                # mainland is baseline, NOT island isolation!
+                s_val = 0.0
+            else:
+                s_val = min(1.0, max(0.0, float(iso_scores[idx])))
             branch_iso_samples_t[edge.branch_id].append(t_val)
             branch_iso_samples_s[edge.branch_id].append(s_val)
 
