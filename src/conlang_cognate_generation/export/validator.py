@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import csv
 import json
 import logging
 from pathlib import Path
@@ -395,7 +396,48 @@ def validate_bundle(
             except Exception as exc:
                 errors.append(f"Could not hash solver_input/cldf: {exc}")
 
+        # Check (a): every solver_input/cldf/forms.csv stripped segment (excluding boundaries & Chao tones)
+        # must be present in solver_input/leaf_phoneme_classes.json.
+        solver_forms_csv = root / "solver_input" / "cldf" / "forms.csv"
+        solver_leaf_pc_path = root / "solver_input" / "leaf_phoneme_classes.json"
+        if solver_forms_csv.is_file() and solver_leaf_pc_path.is_file():
+            try:
+                leaf_pc_obj = PhonemeClassFile.model_validate_json(
+                    solver_leaf_pc_path.read_text(encoding="utf-8")
+                )
+                declared_leaf_tokens = {
+                    unicodedata.normalize("NFC", entry.token) for entry in leaf_pc_obj.phonemes
+                } | {
+                    unicodedata.normalize("NFC", seg)
+                    for cls in leaf_pc_obj.resolved_classes()
+                    for seg in cls.members
+                }
+                missing_leaf_segs: set[str] = set()
+                with solver_forms_csv.open("r", encoding="utf-8", newline="") as fh:
+                    for row in csv.DictReader(fh):
+                        raw_segs = str(row.get("Segments") or "").split()
+                        for tok in raw_segs:
+                            tok_nfc = unicodedata.normalize("NFC", tok)
+                            stripped = tok_nfc.lstrip("ˈˌ")
+                            if not stripped or is_boundary_token(stripped) or is_chao_tone_token(stripped):
+                                continue
+                            if stripped not in declared_leaf_tokens:
+                                missing_leaf_segs.add(stripped)
+                if missing_leaf_segs:
+                    errors.append(
+                        "solver_input/leaf_phoneme_classes.json is missing stripped segment(s) "
+                        f"observed in solver_input/cldf/forms.csv: {sorted(missing_leaf_segs)}"
+                    )
+            except Exception as exc:
+                errors.append(
+                    f"Failed checking solver_input/cldf/forms.csv against leaf_phoneme_classes.json: {exc}"
+                )
+
         truth_dir = root / "truth"
+        blind_events_obj: EventsTruthFile | None = None
+        blind_paradigms_obj: ParadigmTableTruth | None = None
+        blind_traces_obj: DerivationTracesTruthFile | None = None
+        blind_proto_obj: ProtoLexiconTruthFile | None = None
         if require_truth:
             if not truth_dir.is_dir():
                 errors.append(f"Missing required truth/ directory in blind leaf bundle: {truth_dir}")
@@ -435,7 +477,15 @@ def validate_bundle(
                         continue
                     checked_files.append(f"truth/{fname}")
                     try:
-                        model_cls.model_validate_json(fpath.read_text(encoding="utf-8"))
+                        parsed_truth = model_cls.model_validate_json(fpath.read_text(encoding="utf-8"))
+                        if isinstance(parsed_truth, EventsTruthFile):
+                            blind_events_obj = parsed_truth
+                        elif isinstance(parsed_truth, ParadigmTableTruth):
+                            blind_paradigms_obj = parsed_truth
+                        elif isinstance(parsed_truth, DerivationTracesTruthFile):
+                            blind_traces_obj = parsed_truth
+                        elif isinstance(parsed_truth, ProtoLexiconTruthFile):
+                            blind_proto_obj = parsed_truth
                     except Exception as exc:
                         errors.append(f"Invalid truth/{fname}: {exc}")
 
@@ -485,6 +535,86 @@ def validate_bundle(
                         if cname == "cognates.csv":
                             lines = [ln for ln in cpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
                             num_cognate_rows = max(0, len(lines) - 1)
+
+                # Check (b): every fieldwork transcription noise event in truth/events.json
+                # must correspond to a has_noise leaf form.
+                if blind_events_obj is not None:
+                    fw_events = [
+                        ev
+                        for ev in blind_events_obj.events
+                        if ev.event_kind == "noise"
+                        and ev.details.get("noise_channel") == "leaf_fieldwork_transcription"
+                    ]
+                    if fw_events:
+                        known_leaf_has_noise: dict[str, bool] = {}
+                        known_leaf_fids: set[str] = set()
+                        forms_loans_path = cldf_truth_dir / "forms_loans.csv"
+                        if forms_loans_path.is_file():
+                            with forms_loans_path.open("r", encoding="utf-8", newline="") as fh:
+                                reader = csv.DictReader(fh)
+                                has_noise_col = bool(
+                                    reader.fieldnames and "Has_Noise" in reader.fieldnames
+                                )
+                                for row in reader:
+                                    rfid = str(row.get("Raw_Form_ID") or "").strip()
+                                    if rfid:
+                                        known_leaf_fids.add(rfid)
+                                        if has_noise_col:
+                                            known_leaf_has_noise[rfid] = _is_truthy_loan(
+                                                row.get("Has_Noise")
+                                            )
+                        if blind_proto_obj is not None:
+                            known_leaf_fids.update(blind_proto_obj.blind_form_id_map.keys())
+                            known_leaf_fids.update(blind_proto_obj.blind_form_id_map.values())
+                        if blind_paradigms_obj is not None:
+                            for par in blind_paradigms_obj.paradigms:
+                                for cell in par.cells:
+                                    cf = cell.form
+                                    known_leaf_fids.add(cf.form_id)
+                                    if cf.form_id in known_leaf_has_noise:
+                                        known_leaf_has_noise[cf.form_id] = (
+                                            known_leaf_has_noise[cf.form_id] and bool(cf.has_noise)
+                                        )
+                                    else:
+                                        known_leaf_has_noise[cf.form_id] = bool(cf.has_noise)
+                        noise_edge_targets = (
+                            {
+                                (e.event_id, e.target_form_id)
+                                for e in blind_traces_obj.edges
+                                if e.tag.value == "NOISE"
+                            }
+                            if blind_traces_obj is not None
+                            else set()
+                        )
+                        is_compact_events = (
+                            not any(e.affected_form_ids for e in blind_events_obj.events)
+                            and (blind_traces_obj is None or not blind_traces_obj.edges)
+                        )
+                        for ev in fw_events:
+                            if not ev.affected_form_ids:
+                                if not is_compact_events:
+                                    errors.append(
+                                        f"Fieldwork noise event {ev.event_id!r} in truth/events.json "
+                                        "lists zero affected_form_ids"
+                                    )
+                                continue
+                            for afid in ev.affected_form_ids:
+                                if known_leaf_fids and afid not in known_leaf_fids:
+                                    errors.append(
+                                        f"Fieldwork noise event {ev.event_id!r} references "
+                                        f"unknown non-leaf form_id {afid!r}"
+                                    )
+                                elif afid in known_leaf_has_noise:
+                                    if not known_leaf_has_noise[afid]:
+                                        errors.append(
+                                            f"Fieldwork noise event {ev.event_id!r} targets leaf "
+                                            f"form {afid!r} with has_noise=False"
+                                        )
+                                elif blind_traces_obj is not None and (ev.event_id, afid) not in noise_edge_targets:
+                                    errors.append(
+                                        f"Fieldwork noise event {ev.event_id!r} targets form {afid!r} "
+                                        "without matching NOISE derivation edge"
+                                    )
 
         if family_id is not None and root.name != family_id:
             msg = f"Bundle directory name {root.name!r} does not match dataset_id {family_id!r}."
@@ -1020,6 +1150,9 @@ def validate_bundle(
 
     proto_lex_truth: ProtoLexiconTruthFile | None = None
     branch_rules_truth: BranchRulesTruthFile | None = None
+    events_truth: EventsTruthFile | None = None
+    paradigms_truth: ParadigmTableTruth | None = None
+    traces_truth: DerivationTracesTruthFile | None = None
     truth_rel = manifest.truth_dir if manifest is not None else "truth"
     if truth_rel is None:
         if require_truth:
@@ -1052,6 +1185,12 @@ def validate_bundle(
                                     )
                     elif isinstance(parsed, BranchRulesTruthFile):
                         branch_rules_truth = parsed
+                    elif isinstance(parsed, EventsTruthFile):
+                        events_truth = parsed
+                    elif isinstance(parsed, ParadigmTableTruth):
+                        paradigms_truth = parsed
+                    elif isinstance(parsed, DerivationTracesTruthFile):
+                        traces_truth = parsed
                 except Exception as exc:
                     errors.append(f"Invalid {rel_name}: {exc}")
             rext_path = truth_dir / "rule_extensions.json"
@@ -1071,6 +1210,63 @@ def validate_bundle(
                     errors.append(f"Invalid {rel_rext}: {exc}")
         elif require_truth:
             errors.append(f"Required truth directory {truth_rel!r} is missing")
+
+    # Cross-check fieldwork noise events in standard layout truth/events.json against leaf forms.
+    if events_truth is not None:
+        std_fw_events = [
+            ev
+            for ev in events_truth.events
+            if ev.event_kind == "noise"
+            and ev.details.get("noise_channel") == "leaf_fieldwork_transcription"
+        ]
+        if std_fw_events:
+            std_par_noise: dict[str, bool] = {}
+            std_known_fids: set[str] = set(cldf_form_ids)
+            if proto_lex_truth is not None:
+                std_known_fids.update(proto_lex_truth.blind_form_id_map.keys())
+                std_known_fids.update(proto_lex_truth.blind_form_id_map.values())
+            if paradigms_truth is not None:
+                for par in paradigms_truth.paradigms:
+                    for cell in par.cells:
+                        std_known_fids.add(cell.form.form_id)
+                        std_par_noise[cell.form.form_id] = bool(cell.form.has_noise)
+            std_noise_edges = (
+                {
+                    (e.event_id, e.target_form_id)
+                    for e in traces_truth.edges
+                    if e.tag.value == "NOISE"
+                }
+                if traces_truth is not None
+                else set()
+            )
+            std_is_compact_events = (
+                not any(e.affected_form_ids for e in events_truth.events)
+                and (traces_truth is None or not traces_truth.edges)
+            )
+            for ev in std_fw_events:
+                if not ev.affected_form_ids:
+                    if not std_is_compact_events:
+                        errors.append(
+                            f"{truth_rel}/events.json fieldwork noise event {ev.event_id!r} "
+                            "lists zero affected_form_ids"
+                        )
+                    continue
+                for afid in ev.affected_form_ids:
+                    if std_known_fids and afid not in std_known_fids:
+                        errors.append(
+                            f"{truth_rel}/events.json fieldwork noise event {ev.event_id!r} "
+                            f"references unknown leaf form_id {afid!r}"
+                        )
+                    elif afid in std_par_noise and not std_par_noise[afid]:
+                        errors.append(
+                            f"{truth_rel}/events.json fieldwork noise event {ev.event_id!r} "
+                            f"targets paradigm leaf form {afid!r} with has_noise=False"
+                        )
+                    elif traces_truth is not None and (ev.event_id, afid) not in std_noise_edges:
+                        errors.append(
+                            f"{truth_rel}/events.json fieldwork noise event {ev.event_id!r} "
+                            f"targets form {afid!r} without matching NOISE derivation edge"
+                        )
 
     # Cross-check branch_rules.json class references against phoneme_classes.json.
     if branch_rules_truth is not None and resolved_pc_class_ids is not None:

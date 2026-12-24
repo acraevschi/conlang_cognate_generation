@@ -1390,6 +1390,8 @@ def write_blind_solver_cldf(
                 "Parameter_ID": form.concept_id,
                 "Loan": "true" if form.is_loan else "false",
                 "Loan_Event_ID": form.loan_event_id or "",
+                "Has_Noise": "true" if form.has_noise else "false",
+                "Noise_Channels": ",".join(form.noise_channels),
                 "Segments": " ".join(tokens),
             }
         )
@@ -1599,6 +1601,8 @@ def write_blind_solver_cldf(
             "Parameter_ID",
             "Loan",
             "Loan_Event_ID",
+            "Has_Noise",
+            "Noise_Channels",
             "Segments",
         ),
         truth_loan_rows,

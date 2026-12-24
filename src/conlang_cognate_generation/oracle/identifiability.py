@@ -67,6 +67,7 @@ from conlang_cognate_generation.phonology.rules import (
     ExecutableSoundRule,
     RuleOperation,
     apply_rule_to_form,
+    resolve_vowel_harmony_target,
 )
 from conlang_cognate_generation.phonology.syllable import (
     SyllabificationGrammar,
@@ -847,14 +848,12 @@ def _fast_apply_vowel_harmony(
             if hkey in _HARMONY_TARGET_CACHE:
                 target_sym = _HARMONY_TARGET_CACHE[hkey]
             else:
-                target_sym = apply_feature_delta(
-                    sym, {h_feat: trigger_val}, allow_nearest_fallback=False
+                target_sym = resolve_vowel_harmony_target(
+                    sym,
+                    h_feat,
+                    trigger_val,
+                    allow_nearest_fallback=allow_fb,
                 )
-                if target_sym is None and allow_fb:
-                    target_sym = nearest_bipa_segment(
-                        old_fv.with_updates({h_feat: trigger_val}),
-                        candidates=_ALL_VOWELS_ORACLE,
-                    )
                 _HARMONY_TARGET_CACHE[hkey] = target_sym
             if target_sym is None or target_sym == sym:
                 continue
@@ -1722,7 +1721,7 @@ class _CascadeEngine:
                 step.rule.operation is RuleOperation.SUBSTITUTE
                 and not step.rule.left_context_predicates
                 and not step.rule.right_context_predicates
-                and (step.preserves_syllabicity or not curr.tones)
+                and step.preserves_syllabicity
             ):
                 if step.uses_syllable_pos and (syls_dirty or not curr.syllables):
                     curr = syllabify_word(
@@ -1780,6 +1779,7 @@ class _CascadeEngine:
                 grammar=eff_grammar,
                 prosody_cfg=eff_prosody_cfg,
                 tone_map=tmap,
+                inventory=active_inv,
                 branch_id=branch_id,
                 _skip_pre_syllabify=(bool(curr.syllables) and not syls_dirty),
                 _skip_post_syllabify=skip_post,
