@@ -21,6 +21,7 @@ import numpy as np
 from conlang_cognate_generation.lexicon.initializer import (
     ConceptProfile,
     SyllabifyFn,
+    _is_checked_coda_symbol,
     generate_phonotactic_segments,
     sanitize_id_fragment,
 )
@@ -32,10 +33,13 @@ from conlang_cognate_generation.morphology.paradigms import (
     resolve_seam_hiatus,
 )
 from conlang_cognate_generation.phonology.features import (
+    canonicalize_bipa_token,
     get_feature_vector,
     is_chao_tone_token,
+    parse_chao_tone,
     validate_bipa_token,
 )
+from conlang_cognate_generation.phonology.phonotactics import SINOSPHERE_ALLOWED_CODAS
 from conlang_cognate_generation.phonology.prosody import chao_to_targets
 from conlang_cognate_generation.phonology.syllable import (
     SyllabificationGrammar,
@@ -301,6 +305,154 @@ def _dock_default_tones_on_inserted_vowels(
     return tuple(out_tones)
 
 
+def _pick_declared_tone_spec_for_syllable(
+    tone_realization_map: Mapping[str, str],
+    *,
+    is_checked: bool,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    checked_tone_categories: Sequence[str] = (),
+    existing_tones: Sequence[ToneAuto] = (),
+) -> tuple[tuple[ToneLevelVal, ...], str, str] | None:
+    """Deterministically pick a declared ``(targets, chao, category)`` matching checked vs smooth status."""
+    valid_map = {
+        cat: chao
+        for cat, chao in sorted(tone_realization_map.items())
+        if is_chao_tone_token(chao)
+    }
+    if not valid_map:
+        return None
+    checked_set = (set(checked_tone_categories) & set(valid_map)) | {
+        c for c in valid_map if c.upper().startswith("D")
+    }
+    if is_checked and checked_set:
+        pool = [(c, valid_map[c]) for c in sorted(checked_set)]
+    else:
+        smooth_pool = [(c, valid_map[c]) for c in sorted(valid_map) if c not in checked_set]
+        pool = smooth_pool or [(c, valid_map[c]) for c in sorted(valid_map)]
+
+    def _score(item: tuple[str, str]) -> tuple[int, float, str]:
+        cat, chao = item
+        lvls = parse_chao_tone(chao)
+        spread = max(lvls) - min(lvls)
+        mean_dist = abs((sum(lvls) / float(len(lvls))) - 3.0)
+        return (spread, mean_dist, cat)
+
+    best_cat, best_chao = min(pool, key=_score)
+    tgts = (
+        tone_targets_map[best_cat]
+        if (tone_targets_map is not None and best_cat in tone_targets_map)
+        else chao_to_targets(best_chao)
+    )
+    return tgts, best_chao, best_cat
+
+
+def _dock_tones_on_fused_toneless_syllables(
+    slots: Sequence[SegSlot],
+    boundaries: Sequence[BoundarySlot],
+    tones: Sequence[ToneAuto],
+    *,
+    form_id_fragment: str,
+    tone_realization_map: Mapping[str, str] | None = None,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    tone_domain: ToneDomain | None = None,
+    checked_tone_categories: Sequence[str] = (),
+    inventory: Any | None = None,
+    grammar: SyllabificationGrammar | None = None,
+) -> tuple[tuple[ToneAuto, ...], tuple[str, ...]]:
+    """Dock valid declared tones onto newly fused toneless syllables in ``OMNISYLLABIC_CONTOUR`` (Iter-5 RCC.2)."""
+    eff_tone_map = tone_realization_map
+    if eff_tone_map is None and inventory is not None and getattr(inventory, "is_tonal", False):
+        eff_tone_map = getattr(inventory, "tone_realization_map", None) or None
+    eff_domain = tone_domain
+    if eff_domain is None and inventory is not None:
+        eff_domain = getattr(inventory, "tone_domain", None)
+    eff_checked = tuple(checked_tone_categories)
+    if not eff_checked and inventory is not None:
+        eff_checked = tuple(getattr(inventory, "checked_tone_categories", ()) or ())
+
+    if eff_domain is not ToneDomain.OMNISYLLABIC_CONTOUR or not eff_tone_map:
+        return tuple(tones), ()
+
+    tmp_form = WordForm.model_construct(
+        form_id=f"F_{form_id_fragment}_ftchk",
+        variety_id="N00",
+        concept_id="C0",
+        cell_id="citation",
+        slots=tuple(slots),
+        boundaries=tuple(boundaries),
+        morphs=(),
+        tones=tuple(tones),
+        syllables=(),
+        etymon_id="E0",
+    )
+    syl_form = (
+        syllabify_word(tmp_form, grammar=grammar)
+        if grammar is not None
+        else syllabify_word(tmp_form)
+    )
+    slot_by_id = {s.slot_id: s for s in syl_form.slots}
+    docked_sids = {t.docked_nucleus_slot_id for t in tones if t.docked_nucleus_slot_id}
+
+    out_tones = list(tones)
+    used_tids = {t.tone_id for t in out_tones}
+    dock_notes: list[str] = []
+    n_syls = len(syl_form.syllables)
+
+    for syl_idx, syl in enumerate(syl_form.syllables):
+        if not syl.nucleus_slot_ids:
+            continue
+        nuc_id = syl.nucleus_slot_ids[0]
+        if nuc_id in docked_sids:
+            continue
+        nuc_sym = canonicalize_bipa_token(slot_by_id[nuc_id].symbol)
+        has_coda = bool(syl.coda_slot_ids)
+        # Skip reduced open non-final minor presyllables (ə / ɨ) only; dock every non-ə/ɨ
+        # syllable (and every closed or final syllable) so fused words have 0 toneless syllables.
+        if nuc_sym in ("ə", "ɨ") and not has_coda and syl_idx < n_syls - 1:
+            continue
+        is_checked = has_coda and _is_checked_coda_symbol(
+            slot_by_id[syl.coda_slot_ids[-1]].symbol
+        )
+        t_spec = _pick_declared_tone_spec_for_syllable(
+            eff_tone_map,
+            is_checked=is_checked,
+            tone_targets_map=tone_targets_map,
+            checked_tone_categories=eff_checked,
+            existing_tones=out_tones,
+        )
+        if t_spec is None:
+            continue
+        tgts, chao, cat = t_spec
+        tid = f"T_{form_id_fragment}_fus_{syl_idx}"
+        while tid in used_tids:
+            tid = f"{tid}_x"
+        used_tids.add(tid)
+        out_tones.append(
+            ToneAuto(
+                tone_id=tid,
+                targets=tgts,
+                docked_nucleus_slot_id=nuc_id,
+                surface_chao=chao,
+                tone_category=cat,
+            )
+        )
+        docked_sids.add(nuc_id)
+        dock_notes.append(f"fused_tone_dock:{cat}({chao})")
+
+    if not dock_notes:
+        return tuple(tones), ()
+
+    slot_pos = {s.slot_id: idx for idx, s in enumerate(slots)}
+    out_tones.sort(
+        key=lambda t: (
+            slot_pos.get(t.docked_nucleus_slot_id, len(slots))
+            if t.docked_nucleus_slot_id is not None
+            else len(slots) + 1
+        )
+    )
+    return tuple(out_tones), tuple(dock_notes)
+
+
 def _attach_affix_to_word_form(
     form: WordForm,
     affix_segments: Sequence[str],
@@ -320,8 +472,10 @@ def _attach_affix_to_word_form(
     available_consonants: Sequence[str] | None = None,
     syllabify_fn: SyllabifyFn | None = None,
     grammar: SyllabificationGrammar | None = None,
+    boundary_symbol: Literal["-", "+"] = "-",
+    morph_role: MorphRole | None = None,
 ) -> tuple[WordForm, tuple[str, ...]]:
-    """Attach a ``-``-bounded prefix or suffix morph to ``form`` without clobbering existing morphs."""
+    """Attach a ``-``-bounded (or isolating ``+``-bounded) prefix or suffix morph to ``form``."""
     _ = rng
     if not affix_segments:
         return form, ()
@@ -334,10 +488,11 @@ def _attach_affix_to_word_form(
         suffix_n += 1
         affix_mid = f"M_{safe_fid}_aff_{suffix_n}"
 
+    eff_morph_role = morph_role if morph_role is not None else role
     affix_morph = Morph(
         morph_id=affix_mid,
         etymon_id=affix_etymon_id,
-        role=role,
+        role=eff_morph_role,
         gloss=affix_gloss,
         is_borrowed=False,
     )
@@ -426,7 +581,7 @@ def _attach_affix_to_word_form(
         ]
         new_bound = BoundarySlot(
             boundary_id=new_bid,
-            symbol="-",
+            symbol=boundary_symbol,
             after_slot_index=shift - 1,
             left_morph_id=new_slots[shift - 1].morph_id,
             right_morph_id=new_slots[shift].morph_id,
@@ -447,7 +602,7 @@ def _attach_affix_to_word_form(
         ]
         new_bound = BoundarySlot(
             boundary_id=new_bid,
-            symbol="-",
+            symbol=boundary_symbol,
             after_slot_index=len(form.slots) - 1,
             left_morph_id=new_slots[len(form.slots) - 1].morph_id,
             right_morph_id=new_slots[len(form.slots)].morph_id,
@@ -483,11 +638,15 @@ def _attach_affix_to_word_form(
             checked_tone_categories=checked_tone_categories,
         )
     new_stress_sid = form.lexical_stress_slot_id
-    affix_seams = {
-        idx
-        for idx in range(len(new_slots) - 1)
-        if (new_slots[idx].morph_id == affix_mid) != (new_slots[idx + 1].morph_id == affix_mid)
-    }
+    affix_seams = (
+        {
+            idx
+            for idx in range(len(new_slots) - 1)
+            if (new_slots[idx].morph_id == affix_mid) != (new_slots[idx + 1].morph_id == affix_mid)
+        }
+        if boundary_symbol == "-"
+        else set()
+    )
     if affix_seams:
         (
             new_slots,
@@ -677,6 +836,9 @@ def apply_clade_affixation(
     donor_lexemes: Mapping[str, LexemeEntry] | None = None,
     available_vowels: Sequence[str] | None = None,
     grammar: SyllabificationGrammar | None = None,
+    is_isolating: bool = False,
+    affix_tone_category: str | None = None,
+    allowed_codas: Sequence[str] | None = None,
 ) -> ParadigmEvolutionResult:
     """Attach a clade-specific fossilized prefix or suffix across a semantic cluster or POS subset."""
     if not lexemes:
@@ -749,6 +911,19 @@ def apply_clade_affixation(
                 available_vowels=avail_v,
                 grammar=grammar,
             )
+            if (
+                eroded
+                and allowed_codas is not None
+                and get_feature_vector(eroded[-1])["syllabic"] == "-"
+                and canonicalize_bipa_token(eroded[-1])
+                not in {canonicalize_bipa_token(c) for c in allowed_codas}
+            ):
+                # Keep only legal open/licensed-coda semi-affix under Sinosphere coda constraints.
+                trimmed = eroded[:-1]
+                if trimmed and any(get_feature_vector(s)["syllabic"] == "+" for s in trimmed):
+                    eroded = trimmed
+                else:
+                    eroded = ()
             if eroded:
                 segs = eroded
                 grammaticalized = True
@@ -757,7 +932,10 @@ def apply_clade_affixation(
                 gram_src_form = "".join(src_syms)
 
         if not segs:
-            raw_skels = ("CV", "V") if chosen_role is MorphRole.PREFIX else ("V", "CV", "VC")
+            if is_isolating:
+                raw_skels = ("CV", "CVC") if (grammar is None or grammar.max_coda >= 1) else ("CV",)
+            else:
+                raw_skels = ("CV", "V") if chosen_role is MorphRole.PREFIX else ("V", "CV", "VC")
             if grammar is not None:
                 filtered_skels = tuple(
                     s
@@ -778,6 +956,14 @@ def apply_clade_affixation(
                 phonotactic=priors.phonotactic if priors is not None else None,
                 grammar=grammar,
             )
+            if (
+                allowed_codas is not None
+                and len(segs) >= 2
+                and get_feature_vector(segs[-1])["syllabic"] == "-"
+                and canonicalize_bipa_token(segs[-1])
+                not in {canonicalize_bipa_token(c) for c in allowed_codas}
+            ):
+                segs = segs[:-1]
 
     # Select target subset: explicit IDs > explicit cluster > explicit POS > auto cluster/POS.
     scope_kind = "explicit"
@@ -852,9 +1038,49 @@ def apply_clade_affixation(
     else:
         eff_policy = AffixTonePolicy.TONELESS
 
+    # Iter-5 RCC.2: In isolating / TONAL_SINOSPHERE systems, route clade_affixation as
+    # tone-bearing `+` compounding (like Chinese 老-/阿-) carrying a valid declared tone
+    # from node_tone_realizations (respecting checked D* vs smooth non-D*) rather than a
+    # toneless hyphenated `-` affix!
+    eff_boundary_sym: Literal["-", "+"] = "+" if is_isolating else "-"
+    eff_morph_role: MorphRole = MorphRole.COMPOUND_STEM if is_isolating else chosen_role
+    chosen_iso_tone_cat: str | None = None
+
     affix_slot_tones: dict[int, tuple[tuple[ToneLevelVal, ...], str, str | None]] | None = {}
     if eff_tone_map:
-        if eff_policy is AffixTonePolicy.TONELESS:
+        if is_isolating:
+            valid_tmap = {
+                cat: chao
+                for cat, chao in sorted(eff_tone_map.items())
+                if is_chao_tone_token(chao)
+            }
+            if valid_tmap:
+                checked_set = (set(eff_checked) & set(valid_tmap)) | {
+                    c for c in valid_tmap if c.upper().startswith("D")
+                }
+                ends_checked = (
+                    bool(segs)
+                    and get_feature_vector(segs[-1])["syllabic"] == "-"
+                    and _is_checked_coda_symbol(segs[-1])
+                )
+                if affix_tone_category is not None and affix_tone_category in valid_tmap:
+                    chosen_iso_tone_cat = affix_tone_category
+                else:
+                    if ends_checked and checked_set:
+                        tone_pool = sorted(checked_set)
+                    else:
+                        tone_pool = sorted(c for c in valid_tmap if c not in checked_set) or sorted(valid_tmap)
+                    chosen_iso_tone_cat = tone_pool[int(rng.integers(0, len(tone_pool)))]
+                iso_chao = valid_tmap[chosen_iso_tone_cat]
+                iso_tgts = (
+                    tone_targets_map[chosen_iso_tone_cat]
+                    if (tone_targets_map is not None and chosen_iso_tone_cat in tone_targets_map)
+                    else chao_to_targets(iso_chao)
+                )
+                for seg_idx, sym in enumerate(segs):
+                    if get_feature_vector(sym)["syllabic"] == "+":
+                        affix_slot_tones[seg_idx] = (iso_tgts, iso_chao, chosen_iso_tone_cat)
+        elif eff_policy is AffixTonePolicy.TONELESS:
             affix_slot_tones = {}
         elif eff_policy is AffixTonePolicy.DEFAULT_LOW:
             t_targets, t_chao, t_cat = resolve_policy_affix_tone(
@@ -904,6 +1130,8 @@ def apply_clade_affixation(
                     available_consonants=consonants,
                     syllabify_fn=syllabify_fn,
                     grammar=grammar,
+                    boundary_symbol=eff_boundary_sym,
+                    morph_role=eff_morph_role,
                 )
                 new_cells.append(cell.model_copy(update={"form": new_form}))
                 affected_forms.append(new_form.form_id)
@@ -951,6 +1179,8 @@ def apply_clade_affixation(
                 available_consonants=consonants,
                 syllabify_fn=syllabify_fn,
                 grammar=grammar,
+                boundary_symbol=eff_boundary_sym,
+                morph_role=eff_morph_role,
             )
             updated[cid] = entry.model_copy(
                 update={"citation_forms": (new_form,) + entry.citation_forms[1:]}
@@ -980,7 +1210,12 @@ def apply_clade_affixation(
         "scope_kind": scope_kind,
         "affected_count": len(affected_concepts),
         "grammaticalized": grammaticalized,
+        "boundary_symbol": eff_boundary_sym,
     }
+    if is_isolating:
+        event_details["isolating_compound"] = True
+        if chosen_iso_tone_cat is not None:
+            event_details["affix_tone_category"] = chosen_iso_tone_cat
     if grammaticalized:
         event_details["grammaticalized_from_etymon_id"] = gram_src_etymon_id
         event_details["grammaticalized_from_concept_id"] = gram_src_cid
@@ -1183,6 +1418,9 @@ def apply_reduplication(
     donor_lexemes: Mapping[str, LexemeEntry] | None = None,
     available_vowels: Sequence[str] | None = None,
     grammar: SyllabificationGrammar | None = None,
+    is_isolating: bool = False,
+    affix_tone_category: str | None = None,
+    allowed_codas: Sequence[str] | None = None,
 ) -> ParadigmEvolutionResult:
     """Apply partial (``CV-``) or full stem reduplication to selected lexemes."""
     if not lexemes:
@@ -1480,6 +1718,25 @@ def _fuse_word_form_boundaries_with_notes(
                 checked_tone_categories=checked_tone_categories,
                 inventory=inventory,
             )
+
+    # Iter-5 RCC.2: Across ALL presets with ToneDomain.OMNISYLLABIC_CONTOUR, whenever fusing
+    # boundaries into a single phonological word, immediately dock a valid declared tone from
+    # node_tone_realizations (respecting checked D* vs smooth non-D*) onto any newly fused
+    # toneless non-ə/ɨ syllable inside the logged EVT_FUSION event!
+    fused_tones, fusion_tone_notes = _dock_tones_on_fused_toneless_syllables(
+        fused_slots,
+        fused_boundaries,
+        fused_tones,
+        form_id_fragment=safe_fid,
+        tone_realization_map=tone_realization_map,
+        tone_targets_map=tone_targets_map,
+        tone_domain=tone_domain,
+        checked_tone_categories=checked_tone_categories,
+        inventory=inventory,
+        grammar=grammar,
+    )
+    if fusion_tone_notes:
+        hiatus_notes = hiatus_notes + fusion_tone_notes
 
     fused = WordForm(
         form_id=validate_safe_identifier(new_form_id, field_name="form_id"),

@@ -45,11 +45,13 @@ from conlang_cognate_generation.morphology.paradigms import (
     resolve_policy_affix_tone,
 )
 from conlang_cognate_generation.phonology.features import (
+    canonicalize_bipa_token,
     get_feature_vector,
     validate_bipa_token,
 )
 from conlang_cognate_generation.phonology.phonotactics import (
     SINOSPHERE_ALLOWED_CODAS,
+    DonorEnvelope,
     PhonotacticSampler,
 )
 from conlang_cognate_generation.phonology.prosody import (
@@ -60,6 +62,7 @@ from conlang_cognate_generation.phonology.syllable import (
     DEFAULT_MEDIAL_GLIDES,
     SyllabificationGrammar,
     find_phonotactic_violations,
+    is_skeleton_licit_for_grammar,
     syllabify_word,
 )
 from conlang_cognate_generation.priors.loader import BundledPriors, ConceptPriors, PhonotacticPriors
@@ -954,6 +957,224 @@ def _build_tone_derived_core_stem_form(
     return derived, True
 
 
+_LIVE_COINAGE_SAMPLER_CACHE: dict[tuple[Any, ...], PhonotacticSampler] = {}
+
+
+def _collect_live_core_inventory_segments(
+    core_lexicon: Mapping[str, LexemeEntry],
+    consonants: Sequence[str],
+    vowels: Sequence[str],
+    *,
+    inventory: Any | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return ``(live_c, live_v)`` attested (count >= 1) in ``core_lexicon`` (incl. paradigms) AND ``inventory``.
+
+    Deterministic and consumes **0 draws** from any RNG stream (Iter-5 RCC.1).
+    Prevents fresh coinages from resurrecting extinct 0-count segments (e.g. ``ɔ``) or
+    unattested segments (e.g. ``nʲ, oː``) while preserving rare living phonemes (``count >= 1``).
+    """
+    canon_c = tuple(dict.fromkeys(canonicalize_bipa_token(c) for c in consonants))
+    canon_v = tuple(dict.fromkeys(canonicalize_bipa_token(v) for v in vowels))
+
+    inv_allowed: set[str] | None = None
+    if inventory is not None:
+        raw_active = getattr(inventory, "all_active_segments", None)
+        if raw_active is None:
+            raw_active = getattr(inventory, "all_segments", None)
+        if raw_active is not None:
+            inv_allowed = {canonicalize_bipa_token(s) for s in raw_active}
+
+    attested: set[str] = set()
+    for entry in core_lexicon.values():
+        for form in entry.citation_forms:
+            if "fieldwork" in form.noise_channels:
+                continue
+            for slot in form.slots:
+                attested.add(canonicalize_bipa_token(slot.symbol))
+        if entry.paradigm is not None:
+            for cell in entry.paradigm.cells:
+                if "fieldwork" in cell.form.noise_channels:
+                    continue
+                for slot in cell.form.slots:
+                    attested.add(canonicalize_bipa_token(slot.symbol))
+
+    if attested:
+        live_c = tuple(
+            c for c in canon_c if c in attested and (inv_allowed is None or c in inv_allowed)
+        )
+        live_v = tuple(
+            v for v in canon_v if v in attested and (inv_allowed is None or v in inv_allowed)
+        )
+    else:
+        live_c = tuple(c for c in canon_c if inv_allowed is None or c in inv_allowed)
+        live_v = tuple(v for v in canon_v if inv_allowed is None or v in inv_allowed)
+
+    return (live_c or canon_c), (live_v or canon_v)
+
+
+def _build_live_coinage_sampler(
+    live_c: tuple[str, ...],
+    live_v: tuple[str, ...],
+    *,
+    sampler: PhonotacticSampler | None,
+    phonotactic: PhonotacticPriors | None,
+    donor_envelope: DonorEnvelope | None,
+    grammar: SyllabificationGrammar | None,
+) -> PhonotacticSampler | None:
+    """Deterministically build or filter a ``PhonotacticSampler`` strictly over ``(live_c, live_v)`` (0 RNG draws)."""
+    eff_priors = (
+        sampler.phonotactic_priors
+        if (sampler is not None and sampler.phonotactic_priors is not None)
+        else phonotactic
+    )
+    eff_donor = (
+        sampler.donor
+        if (sampler is not None and sampler.donor is not None)
+        else donor_envelope
+    )
+    eff_gram = grammar if grammar is not None else (sampler.grammar if sampler is not None else None)
+
+    if (
+        sampler is not None
+        and sampler.consonants == live_c
+        and sampler.vowels == live_v
+        and (eff_gram is None or sampler.grammar == eff_gram)
+        and (eff_donor is None or sampler.donor == eff_donor)
+    ):
+        return sampler
+
+    if sampler is None and eff_donor is None and eff_priors is None:
+        return None
+
+    g_key = (
+        (
+            eff_gram.max_onset,
+            eff_gram.max_coda,
+            eff_gram.allow_medial_glide,
+            eff_gram.allow_medial_liquid,
+            eff_gram.medial_glide_only,
+            eff_gram.licensed_onset_classes,
+        )
+        if eff_gram is not None
+        else None
+    )
+    donor_key = (
+        (
+            eff_donor.donor_id,
+            eff_donor.max_onset,
+            eff_donor.max_coda,
+            eff_donor.licensed_onset_classes,
+            eff_donor.licensed_coda_classes,
+        )
+        if eff_donor is not None
+        else None
+    )
+    cache_key = (live_c, live_v, id(eff_priors), donor_key, g_key)
+    cached = _LIVE_COINAGE_SAMPLER_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    if len(_LIVE_COINAGE_SAMPLER_CACHE) >= 64:
+        _LIVE_COINAGE_SAMPLER_CACHE.clear()
+    built = PhonotacticSampler(
+        live_c,
+        live_v,
+        phonotactic_priors=eff_priors,
+        donor_envelope=eff_donor,
+        grammar=eff_gram,
+    )
+    _LIVE_COINAGE_SAMPLER_CACHE[cache_key] = built
+    return built
+
+
+def _has_vv_hiatus(segs: Sequence[str]) -> bool:
+    """Return True iff ``segs`` contains two adjacent syllabic vowel tokens."""
+    for i in range(len(segs) - 1):
+        if (
+            get_feature_vector(segs[i])["syllabic"] == "+"
+            and get_feature_vector(segs[i + 1])["syllabic"] == "+"
+        ):
+            return True
+    return False
+
+
+def _sample_coinage_skeleton(
+    phonotactic: PhonotacticPriors | None,
+    rng: np.random.Generator,
+    *,
+    min_length: int,
+    max_length: int,
+    grammar: SyllabificationGrammar | None,
+    sampler: PhonotacticSampler | None,
+    prefer_no_vv: bool = True,
+) -> str:
+    """Sample a licit coinage CV skeleton preferring C-medial templates over ``VV``-hiatus templates."""
+    if sampler is not None:
+        gram = grammar if grammar is not None else sampler.grammar
+        eff_max_len = min(max_length, 5) if getattr(sampler, "_strict_sinosphere_coda", False) else max_length
+        has_glides = any(s in DEFAULT_MEDIAL_GLIDES for s in sampler.consonants)
+        medial_glide_only = bool(getattr(sampler, "_medial_glide_only", False))
+
+        def _sino_ok(sk: str) -> bool:
+            return not (medial_glide_only and not has_glides and sk.startswith("CC"))
+
+        if sampler.donor is not None and sampler.donor.cv_template_probs:
+            eligible = [
+                (sk, p)
+                for sk, p in sampler.donor.cv_template_probs.items()
+                if "V" in sk
+                and "VVV" not in sk
+                and min_length <= len(sk) <= eff_max_len
+                and is_skeleton_licit_for_grammar(sk, gram)
+                and _sino_ok(sk)
+            ]
+            if not eligible:
+                eligible = [
+                    (sk, p)
+                    for sk, p in sampler.donor.cv_template_probs.items()
+                    if "V" in sk
+                    and "VVV" not in sk
+                    and is_skeleton_licit_for_grammar(sk, gram)
+                    and _sino_ok(sk)
+                ]
+            if prefer_no_vv and eligible:
+                c_medial = [(sk, p) for sk, p in eligible if "VV" not in sk]
+                if c_medial:
+                    eligible = c_medial
+            eligible = sampler._cap_consonantless_mass(eligible, max_cless_share=0.02)
+            if eligible:
+                eligible = sampler._clip_c_init_mass(eligible, min_c_init=0.60, max_c_init=0.95)
+                probs = np.array([max(1e-8, p) for _, p in eligible], dtype=np.float64)
+                probs /= float(np.sum(probs))
+                return eligible[int(rng.choice(len(eligible), p=probs))][0]
+
+    if phonotactic is not None and phonotactic.morpheme_cv_templates:
+        eligible_t = [
+            (t.skeleton, float(t.prob))
+            for t in phonotactic.morpheme_cv_templates
+            if "V" in t.skeleton
+            and "VVV" not in t.skeleton
+            and min_length <= len(t.skeleton) <= max_length
+            and (grammar is None or is_skeleton_licit_for_grammar(t.skeleton, grammar))
+        ]
+        if prefer_no_vv and eligible_t:
+            c_medial_t = [(sk, p) for sk, p in eligible_t if "VV" not in sk]
+            if c_medial_t:
+                eligible_t = c_medial_t
+        if eligible_t:
+            probs = np.array([max(1e-8, p) for _, p in eligible_t], dtype=np.float64)
+            probs /= float(np.sum(probs))
+            return eligible_t[int(rng.choice(len(eligible_t), p=probs))][0]
+
+    return sample_cv_skeleton(
+        phonotactic,
+        rng,
+        min_length=min_length,
+        max_length=max_length,
+        grammar=grammar,
+        sampler=sampler,
+    )
+
+
 def _sample_coinage_segments_with_canon(
     consonants: Sequence[str],
     vowels: Sequence[str],
@@ -965,7 +1186,7 @@ def _sample_coinage_segments_with_canon(
     inventory: Any | None,
     preset: PresetName | None,
 ) -> tuple[str, ...]:
-    """Sample phonotactically licit coinage segments obeying Sinosphere canon & onset hygiene."""
+    """Sample phonotactically licit coinage segments obeying Sinosphere canon, live inventory, & C-medial preference."""
     is_sino = preset is PresetName.TONAL_SINOSPHERE
     coda_only_avoid: set[str] = {"ŋ"}
     if is_sino:
@@ -974,14 +1195,20 @@ def _sample_coinage_segments_with_canon(
         coda_only_avoid.update(getattr(inventory, "marginal_consonants", ()) or ())
         coda_only_avoid.update(getattr(inventory, "loan_only_segments", ()) or ())
 
-    core_onsets = tuple(c for c in consonants if c not in coda_only_avoid)
-    eff_c = tuple(consonants)
-    eff_v = tuple(vowels)
+    eff_c = tuple(dict.fromkeys(canonicalize_bipa_token(c) for c in consonants))
+    eff_v = tuple(dict.fromkeys(canonicalize_bipa_token(v) for v in vowels))
+    allowed_segs = set(eff_c) | set(eff_v)
+    core_onsets = tuple(c for c in eff_c if c not in coda_only_avoid)
     sino_codas = tuple(c for c in eff_c if c in SINOSPHERE_ALLOWED_CODAS)
     sino_glides = tuple(c for c in eff_c if c in DEFAULT_MEDIAL_GLIDES)
+    prefer_no_vv = bool(eff_c)
 
-    def _is_valid_coinage(segs: tuple[str, ...]) -> bool:
+    def _is_valid_coinage(segs: tuple[str, ...], *, allow_vv: bool = False) -> bool:
         if not segs:
+            return False
+        if any(canonicalize_bipa_token(s) not in allowed_segs for s in segs):
+            return False
+        if not allow_vv and prefer_no_vv and _has_vv_hiatus(segs):
             return False
         if core_onsets and get_feature_vector(segs[0])["syllabic"] == "-" and segs[0] in coda_only_avoid:
             return False
@@ -1013,8 +1240,9 @@ def _sample_coinage_segments_with_canon(
                     return False
         return True
 
-    max_len = 6 if is_sino else 6
-    for _ in range(32):
+    max_len = 5 if is_sino else 6
+    for attempt in range(32):
+        allow_vv = attempt >= 24
         if is_sino and sampler is None:
             n_syl = 1 if float(rng.random()) < 0.45 else 2
             segs_list: list[str] = []
@@ -1039,13 +1267,14 @@ def _sample_coinage_segments_with_canon(
                     segs_list.append(sino_codas[int(rng.integers(0, len(sino_codas)))])
             cand = tuple(segs_list)
         else:
-            skel = sample_cv_skeleton(
+            skel = _sample_coinage_skeleton(
                 phonotactic,
                 rng,
                 min_length=2,
                 max_length=max_len,
                 grammar=grammar,
                 sampler=sampler,
+                prefer_no_vv=(prefer_no_vv and not allow_vv),
             )
             cand = generate_phonotactic_segments(
                 skel,
@@ -1063,7 +1292,7 @@ def _sample_coinage_segments_with_canon(
                 and cand[0] in coda_only_avoid
             ):
                 cand = (core_onsets[int(rng.integers(0, len(core_onsets)))],) + cand[1:]
-        if _is_valid_coinage(cand):
+        if _is_valid_coinage(cand, allow_vv=allow_vv):
             return cand
 
     # Guaranteed valid fallback (strictly 1-syllable CV / CVC with core onset & licensed coda).
@@ -1193,6 +1422,7 @@ def replace_single_concept(
     max_synonyms: int = 2,
     grammar: SyllabificationGrammar | None = None,
     sampler: PhonotacticSampler | None = None,
+    donor_envelope: DonorEnvelope | None = None,
     stress_system: str | None = None,
     syllabify_fn: SyllabifyFn | None = None,
     t_lo_ky: float | None = None,
@@ -1843,13 +2073,27 @@ def replace_single_concept(
     if mechanism == "coinage":
         coin_etymon = f"ETY_COIN_{safe_branch}_{step_order}_{safe_cid}"
         phonotactic = priors.phonotactic if priors is not None else None
+        # Iter-5 RCC.1: Deterministically filter/build PhonotacticSampler (0 shared RNG draws)
+        # strictly over segments currently attested (count >= 1) in core_lexicon (incl. paradigms)
+        # AND in st.inventory so 0-count extinct / unattested phonemes can never be coined.
+        live_c, live_v = _collect_live_core_inventory_segments(
+            new_core, consonants, vowels, inventory=inventory
+        )
+        live_sampler = _build_live_coinage_sampler(
+            live_c,
+            live_v,
+            sampler=sampler,
+            phonotactic=phonotactic,
+            donor_envelope=donor_envelope,
+            grammar=grammar,
+        )
         segs = _sample_coinage_segments_with_canon(
-            consonants,
-            vowels,
+            live_c,
+            live_v,
             rng,
             phonotactic=phonotactic,
             grammar=grammar,
-            sampler=sampler,
+            sampler=live_sampler,
             inventory=inventory,
             preset=preset,
         )
@@ -1886,7 +2130,7 @@ def replace_single_concept(
                 variety_id=variety_id,
                 concept_id=target_concept_id,
                 form_id_prefix=f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_coin{step_order}",
-                available_vowels=vowels,
+                available_vowels=live_v,
                 affix_tone_policy=eff_policy,
                 tone_realization_map=eff_tone_map,
                 tone_targets_map=tone_targets_map,
@@ -1908,7 +2152,7 @@ def replace_single_concept(
                 coin_stem = repair_form_phonotactic_violations(
                     coin_stem,
                     grammar,
-                    available_vowels=vowels,
+                    available_vowels=live_v,
                     tone_realization_map=eff_tone_map,
                     tone_targets_map=tone_targets_map,
                     checked_tone_categories=eff_checked,
@@ -2025,6 +2269,7 @@ def trigger_lexical_replacement(
     max_synonyms: int = 2,
     grammar: SyllabificationGrammar | None = None,
     sampler: PhonotacticSampler | None = None,
+    donor_envelope: DonorEnvelope | None = None,
     stress_system: str | None = None,
     syllabify_fn: SyllabifyFn | None = None,
     t_lo_ky: float | None = None,
@@ -2135,6 +2380,7 @@ def trigger_lexical_replacement(
             max_synonyms=max_synonyms,
             grammar=grammar,
             sampler=sampler,
+            donor_envelope=donor_envelope,
             stress_system=stress_system,
             syllabify_fn=syllabify_fn,
             t_lo_ky=t_lo_ky,

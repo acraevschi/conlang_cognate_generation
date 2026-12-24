@@ -1276,6 +1276,9 @@ def apply_intraword_tone_constraints(
 
     slot_by_id: dict[str, SegSlot] = {s.slot_id: s for s in syllabified.slots}
     morph_role_by_id: dict[str, MorphRole] = {m.morph_id: m.role for m in syllabified.morphs}
+    morph_lexicalized_by_id: dict[str, bool] = {
+        m.morph_id: bool(m.lexicalized) for m in syllabified.morphs
+    }
     max_t = int(prosody_cfg.max_targets_per_tbu)
 
     orig_tone_by_nuc: dict[str, ToneAuto] = {
@@ -1454,8 +1457,9 @@ def apply_intraword_tone_constraints(
 
             for syl_pos, syl in enumerate(dom_syls):
                 nuc_id = syl.nucleus_slot_ids[0]
-                role = morph_role_by_id.get(slot_by_id[nuc_id].morph_id, MorphRole.ROOT)
-                if role not in _AFFIX_MORPH_ROLES:
+                mid = slot_by_id[nuc_id].morph_id
+                role = morph_role_by_id.get(mid, MorphRole.ROOT)
+                if role not in _AFFIX_MORPH_ROLES or morph_lexicalized_by_id.get(mid, False):
                     continue
                 if is_reduced_minor_presyllable(syl, domain_len, syl_pos, slot_by_id, prosody_cfg):
                     tone_by_nuc.pop(nuc_id, None)
@@ -1961,6 +1965,7 @@ def enforce_tone_domain_invariants(
 
     slot_by_id = {s.slot_id: s for s in syllabified.slots}
     morph_role_by_id = {m.morph_id: m.role for m in syllabified.morphs}
+    morph_lexicalized_by_id = {m.morph_id: bool(m.lexicalized) for m in syllabified.morphs}
     tone_map = inventory.tone_realization_map
     max_t = int(prosody_cfg.max_targets_per_tbu)
     checked_cats = set(inventory.checked_tone_categories)
@@ -1994,8 +1999,11 @@ def enforce_tone_domain_invariants(
         major_root_syls = [
             (pos, syl)
             for pos, syl in enumerate(dom_syls)
-            if morph_role_by_id.get(slot_by_id[syl.nucleus_slot_ids[0]].morph_id, MorphRole.ROOT)
-            not in _AFFIX_MORPH_ROLES
+            if (
+                morph_role_by_id.get(slot_by_id[syl.nucleus_slot_ids[0]].morph_id, MorphRole.ROOT)
+                not in _AFFIX_MORPH_ROLES
+                or morph_lexicalized_by_id.get(slot_by_id[syl.nucleus_slot_ids[0]].morph_id, False)
+            )
             and not is_reduced_minor_presyllable(syl, domain_len, pos, slot_by_id, prosody_cfg)
         ]
 

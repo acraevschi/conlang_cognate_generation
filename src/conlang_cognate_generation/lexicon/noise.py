@@ -27,18 +27,23 @@ from conlang_cognate_generation.phonology.features import (
     FEATURE_NAMES,
     STANDARD_NATURAL_CLASSES,
     canonicalize_bipa_token,
+    chao_tone_distance,
     feature_distance,
     format_chao_tone,
     get_feature_vector,
+    is_chao_tone_token,
     is_known_bipa_segment,
     matches_feature_bundle,
     parse_chao_tone,
     validate_bipa_token,
 )
 from conlang_cognate_generation.phonology.phonotactics import LARYNGEAL_SYMBOLS
+from conlang_cognate_generation.phonology.prosody import chao_to_targets
 from conlang_cognate_generation.phonology.syllable import (
+    DEFAULT_MEDIAL_GLIDES,
     SyllabificationGrammar,
     find_phonotactic_violations,
+    sonority_rank,
     syllabify_word,
 )
 from conlang_cognate_generation.schemas.common import (
@@ -59,6 +64,7 @@ from conlang_cognate_generation.schemas.word_state import (
     ParadigmCell,
     SegSlot,
     ToneAuto,
+    ToneLevelVal,
     WordForm,
 )
 
@@ -142,6 +148,15 @@ _CLASSIC_FIELDWORK_MANNER_PAIRS: Final[frozenset[frozenset[str]]] = frozenset(
 )
 
 
+_CONSONANT_MAJOR_PLACE_FEATURES: Final[tuple[str, ...]] = (
+    "labial",
+    "labiodental",
+    "coronal",
+    "anterior",
+    "distributed",
+    "dorsal",
+    "pharyngeal",
+)
 _CONSONANT_PLACE_FEATURES: Final[tuple[str, ...]] = (
     "labial",
     "labiodental",
@@ -171,6 +186,43 @@ _VOWEL_QUALITY_FEATURES: Final[tuple[str, ...]] = (
     "round",
     "tense",
 )
+
+
+def _is_secondary_palatalized(sym: str) -> bool:
+    """Return True iff consonant ``sym`` carries secondary palatalization (``ʲ``)."""
+    if "ʲ" in sym:
+        return True
+    fv = get_feature_vector(sym)
+    return (
+        fv["syllabic"] == "-"
+        and fv["dorsal"] != "+"
+        and (fv["labial"] == "+" or fv["coronal"] == "+")
+        and fv["high"] == "+"
+        and fv["back"] == "-"
+    )
+
+
+def _is_secondary_labialized(sym: str) -> bool:
+    """Return True iff consonant ``sym`` carries secondary labialization (``ʷ``)."""
+    if "ʷ" in sym:
+        return True
+    fv = get_feature_vector(sym)
+    return (
+        fv["syllabic"] == "-"
+        and fv["consonantal"] == "+"
+        and fv["round"] == "+"
+    )
+
+
+def _is_voiceless_glide(sym: str) -> bool:
+    """Return True iff ``sym`` is a voiceless glide (e.g. ``j̊``, ``w̥``)."""
+    fv = get_feature_vector(sym)
+    return (
+        fv["syllabic"] == "-"
+        and fv["consonantal"] == "-"
+        and fv["sonorant"] == "+"
+        and fv["voice"] == "-"
+    )
 
 
 def _major_manner_class(sym: str) -> str:
@@ -246,7 +298,19 @@ def _is_valid_consonant_slip(canon: str, cand: str) -> bool:
         or fv_a["creaky"] != fv_b["creaky"]
     )
     length_diff = fv_a["long"] != fv_b["long"]
-    place_diff = any(fv_a[k] != fv_b[k] for k in _CONSONANT_PLACE_FEATURES)
+    sec_pal_diff = _is_secondary_palatalized(canon) != _is_secondary_palatalized(cand)
+    sec_lab_diff = _is_secondary_labialized(canon) != _is_secondary_labialized(cand)
+    major_place_diff = any(fv_a[k] != fv_b[k] for k in _CONSONANT_MAJOR_PLACE_FEATURES)
+    if not major_place_diff:
+        # Dorsal height distinction (velar k/kʲ vs uvular q) is always a major-place change.
+        if fv_a["dorsal"] == "+" and fv_b["dorsal"] == "+" and fv_a["high"] != fv_b["high"]:
+            major_place_diff = True
+        elif not sec_pal_diff and not sec_lab_diff:
+            # Remaining pure dorsal place shifts (k <-> c, ŋ <-> ɲ, k <-> q).
+            major_place_diff = any(
+                fv_a[k] != fv_b[k] for k in ("high", "low", "back", "round")
+            )
+    place_diff = major_place_diff
     manner_diff = any(fv_a[k] != fv_b[k] for k in _CONSONANT_MANNER_FEATURES)
 
     pair = frozenset((canon, cand))
@@ -260,12 +324,17 @@ def _is_valid_consonant_slip(canon: str, cand: str) -> bool:
         return False
 
     # Strictly 1 phonetic dimension changed!
+    # Iter-5 RCD.4a: changing major place requires matching [±palatalized/labialized], and
+    # changing secondary articulation requires keeping the exact same major place
+    # (forbids p -> tʲ, k -> tʲ, pʲ -> t, ŋ -> nʲ, kʷ -> t).
     changed_dims = (
         int(voicing_diff)
         + int(asp_diff)
         + int(airstream_diff)
         + int(length_diff)
-        + int(place_diff)
+        + int(major_place_diff)
+        + int(sec_pal_diff)
+        + int(sec_lab_diff)
         + int(manner_diff)
     )
     if changed_dims != 1:
@@ -510,6 +579,72 @@ def should_skip_rule_diffusion(
     return float(rng.random()) < p_skip
 
 
+def _select_closed_inventory_tone_slip(
+    old_tone: ToneAuto,
+    tone_realization_map: Mapping[str, str],
+    rng: np.random.Generator,
+    *,
+    checked_tone_categories: Collection[str] = (),
+) -> tuple[str, str, tuple[ToneLevelVal, ...]] | None:
+    """Swap strictly to an existing adjacent tone category in ``tone_realization_map`` (Iter-5 RCD.1).
+
+    Matches checked (``D*``) vs smooth (non-``D*``) status; returns ``None`` if fewer than 2
+    compatible categories with distinct surface Chao realizations exist.
+    """
+    valid_map = {
+        cat: chao
+        for cat, chao in tone_realization_map.items()
+        if is_chao_tone_token(chao)
+    }
+    if len(valid_map) < 2:
+        return None
+
+    checked_set = (set(checked_tone_categories) & set(valid_map)) | {
+        c for c in valid_map if c.upper().startswith("D")
+    }
+    old_cat = old_tone.tone_category
+    old_chao = old_tone.surface_chao
+    if old_cat is not None and old_cat in valid_map:
+        is_checked = old_cat in checked_set
+    elif old_chao is not None:
+        matched_cats = [c for c, ch in valid_map.items() if ch == old_chao]
+        is_checked = bool(matched_cats) and all(c in checked_set for c in matched_cats)
+    else:
+        is_checked = False
+
+    compatible = sorted(checked_set) if is_checked else sorted(
+        c for c in valid_map if c not in checked_set
+    )
+    if len(compatible) < 2:
+        return None
+
+    alt_cats = [
+        c
+        for c in compatible
+        if c != old_cat and (old_chao is None or valid_map[c] != old_chao)
+    ]
+    if not alt_cats:
+        return None
+
+    if old_chao is not None and is_chao_tone_token(old_chao):
+        dists = np.array(
+            [float(chao_tone_distance(old_chao, valid_map[c])) for c in alt_cats],
+            dtype=np.float64,
+        )
+        weights = np.exp(-3.0 * dists)
+        w_sum = float(np.sum(weights))
+        if w_sum > 0.0:
+            probs = weights / w_sum
+            chosen_cat = alt_cats[int(rng.choice(len(alt_cats), p=probs))]
+        else:
+            chosen_cat = alt_cats[int(rng.integers(0, len(alt_cats)))]
+    else:
+        chosen_cat = alt_cats[int(rng.integers(0, len(alt_cats)))]
+
+    new_chao = valid_map[chosen_cat]
+    return chosen_cat, new_chao, chao_to_targets(new_chao)
+
+
 def perturb_chao_tone_slip(
     surface_chao: str,
     rng: np.random.Generator,
@@ -689,6 +824,98 @@ def _count_hiatus_pairs(slots_seq: Sequence[SegSlot]) -> int:
     )
 
 
+def _has_metathesis_phonotactic_violation(
+    cand_slots: Sequence[SegSlot],
+    boundaries: Sequence[Any],
+    grammar: SyllabificationGrammar | None,
+) -> bool:
+    """Return True if a metathesis output violates ``grammar``, onset licensing, or puts voiceless glides in onset (RCD.2)."""
+    if grammar is not None and find_phonotactic_violations(cand_slots, boundaries, grammar):
+        return True
+    tmp_form = WordForm.model_construct(
+        form_id="F_META_CHK",
+        variety_id="N00",
+        concept_id="C0",
+        cell_id="citation",
+        slots=tuple(cand_slots),
+        boundaries=tuple(boundaries),
+        morphs=(),
+        tones=(),
+        syllables=(),
+        etymon_id="E0",
+    )
+    syl_form = (
+        syllabify_word(tmp_form, grammar=grammar)
+        if grammar is not None
+        else syllabify_word(tmp_form)
+    )
+    slot_by_id = {s.slot_id: s.symbol for s in syl_form.slots}
+
+    for syl in syl_form.syllables:
+        pre_ids = syl.onset_slot_ids + syl.medial_slot_ids
+        pre_syms = [slot_by_id[sid] for sid in pre_ids]
+        coda_syms = [slot_by_id[sid] for sid in syl.coda_slot_ids]
+
+        # Ban voiceless glides (j̊, w̥, ...) in syllable onset / medial position.
+        if any(_is_voiceless_glide(sym) for sym in pre_syms):
+            return True
+
+        if grammar is not None:
+            strict_glide_only = grammar.medial_glide_only or (
+                "medial_glide_only" in grammar.licensed_onset_classes
+            )
+            if len(pre_syms) > grammar.max_onset:
+                # Permit CGV (len 2 under max_onset == 1) ONLY when glide medials are explicitly
+                # licensed on the grammar AND C2 is a voiced canonical medial glide (DEFAULT_MEDIAL_GLIDES).
+                glide_licensed = strict_glide_only or (
+                    "obstruent_glide" in grammar.licensed_onset_classes
+                )
+                if not (
+                    len(pre_syms) == 2
+                    and grammar.max_onset == 1
+                    and grammar.allow_medial_glide
+                    and glide_licensed
+                    and pre_syms[1] in DEFAULT_MEDIAL_GLIDES
+                    and pre_syms[0] not in DEFAULT_MEDIAL_GLIDES
+                    and pre_syms[0] not in LARYNGEAL_SYMBOLS
+                    and sonority_rank(pre_syms[0]) <= 5
+                ):
+                    return True
+            if len(coda_syms) > grammar.max_coda:
+                return True
+
+            if len(pre_syms) == 2:
+                if strict_glide_only:
+                    if (
+                        pre_syms[1] not in DEFAULT_MEDIAL_GLIDES
+                        or pre_syms[0] in DEFAULT_MEDIAL_GLIDES
+                        or pre_syms[0] in LARYNGEAL_SYMBOLS
+                    ):
+                        return True
+                elif grammar.licensed_onset_classes:
+                    r1 = sonority_rank(pre_syms[1])
+                    if (
+                        r1 == 6
+                        and "obstruent_glide" not in grammar.licensed_onset_classes
+                        and "medial_glide_only" not in grammar.licensed_onset_classes
+                        and "other_rising_cc" not in grammar.licensed_onset_classes
+                    ):
+                        return True
+                    if (
+                        r1 == 5
+                        and "obstruent_liquid" not in grammar.licensed_onset_classes
+                        and "other_rising_cc" not in grammar.licensed_onset_classes
+                    ):
+                        return True
+
+            if grammar.sonority_sequencing and len(coda_syms) >= 2:
+                c_ranks = [sonority_rank(s) for s in coda_syms]
+                if not all(c_ranks[i] > c_ranks[i + 1] for i in range(len(c_ranks) - 1)):
+                    return True
+
+    return False
+
+
 def _apply_stem_mutation_to_form(
     form: WordForm,
     *,
@@ -768,7 +995,7 @@ def _apply_stem_mutation_to_form(
         new_right_id = f"S_{safe_fid}_meta_{pos + 1}"
         slots[pos] = s_right.model_copy(update={"slot_id": new_left_id})
         slots[pos + 1] = s_left.model_copy(update={"slot_id": new_right_id})
-        if grammar is not None and find_phonotactic_violations(slots, form.boundaries, grammar):
+        if _has_metathesis_phonotactic_violation(slots, form.boundaries, grammar):
             return None
         remap = {s_right.slot_id: new_left_id, s_left.slot_id: new_right_id}
         new_tones = tuple(
@@ -956,6 +1183,8 @@ def _mutate_form_sporadically(
         trial = list(slots)
         trial[idx], trial[idx + 1] = trial[idx + 1], trial[idx]
         if not _is_candidate_licit(trial):
+            continue
+        if _has_metathesis_phonotactic_violation(trial, form.boundaries, grammar):
             continue
         fv_l = get_feature_vector(sym_l)
         fv_r = get_feature_vector(sym_r)
@@ -1208,8 +1437,9 @@ def _apply_transcription_slip_to_form(
     segment_counts: Mapping[str, int] | None = None,
     tone_domain: ToneDomain | None = None,
     tone_realization_map: Mapping[str, str] | None = None,
+    checked_tone_categories: Collection[str] = (),
 ) -> tuple[WordForm, str, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
-    """Apply one fieldwork transcription slip (tone slip or single-dim in-inventory Miller-Nicely)."""
+    """Apply one fieldwork transcription slip (closed-inventory tone slip or single-dim in-inventory Miller-Nicely)."""
     safe_fid = sanitize_id_fragment(new_form_id)
     merged_channels = tuple(
         ch for ch in ("diffusion", "sporadic", "fieldwork")
@@ -1227,41 +1457,62 @@ def _apply_transcription_slip_to_form(
         )
     )
 
-    # 25% chance of a tone transcription slip when the form carries surface Chao tones.
+    # Iter-5 RCD.1: Closed-inventory tonal fieldwork slips. Swap strictly to an existing adjacent
+    # tone category in tone_realization_map (matching checked D* vs smooth non-D*; skip if < 2
+    # compatible categories exist so fieldwork noise NEVER injects an undeclared OOV tone!).
     chao_tone_indices = [idx for idx, t in enumerate(form.tones) if t.surface_chao is not None]
-    if not is_privative_tone and chao_tone_indices and float(rng.random()) < 0.25:
+    if (
+        not is_privative_tone
+        and chao_tone_indices
+        and tone_realization_map
+        and float(rng.random()) < 0.25
+    ):
         t_idx = chao_tone_indices[int(rng.integers(0, len(chao_tone_indices)))]
         old_tone = form.tones[t_idx]
         assert old_tone.surface_chao is not None
-        new_chao = perturb_chao_tone_slip(old_tone.surface_chao, rng)
-        new_tid = f"T_{safe_fid}_ns_{t_idx}"
-        new_tones = list(form.tones)
-        new_tones[t_idx] = old_tone.model_copy(update={"tone_id": new_tid, "surface_chao": new_chao})
+        closed_slip = _select_closed_inventory_tone_slip(
+            old_tone,
+            tone_realization_map,
+            rng,
+            checked_tone_categories=checked_tone_categories,
+        )
+        if closed_slip is not None:
+            new_cat, new_chao, new_targets = closed_slip
+            new_tid = f"T_{safe_fid}_ns_{t_idx}"
+            new_tones = list(form.tones)
+            new_tones[t_idx] = old_tone.model_copy(
+                update={
+                    "tone_id": new_tid,
+                    "tone_category": new_cat,
+                    "surface_chao": new_chao,
+                    "targets": new_targets,
+                }
+            )
 
-        # Update DerivedSyllable.tone_id if syllables exist and no syllabify_fn will rebuild them.
-        new_syls = tuple(
-            syl.model_copy(update={"tone_id": new_tid}) if syl.tone_id == old_tone.tone_id else syl
-            for syl in form.syllables
-        )
-        noisy_form = form.model_copy(
-            update={
-                "form_id": validate_safe_identifier(new_form_id, field_name="form_id"),
-                "tones": tuple(new_tones),
-                "syllables": () if syllabify_fn is not None else new_syls,
-                "has_noise": True,
-                "noise_channels": merged_channels,
-            }
-        )
-        if syllabify_fn is not None:
-            noisy_form = syllabify_fn(noisy_form)
-        return (
-            noisy_form,
-            f"tone_slip:{old_tone.surface_chao}->{new_chao}",
-            (),
-            (),
-            (old_tone.tone_id,),
-            (new_tid,),
-        )
+            # Update DerivedSyllable.tone_id if syllables exist and no syllabify_fn will rebuild them.
+            new_syls = tuple(
+                syl.model_copy(update={"tone_id": new_tid}) if syl.tone_id == old_tone.tone_id else syl
+                for syl in form.syllables
+            )
+            noisy_form = form.model_copy(
+                update={
+                    "form_id": validate_safe_identifier(new_form_id, field_name="form_id"),
+                    "tones": tuple(new_tones),
+                    "syllables": () if syllabify_fn is not None else new_syls,
+                    "has_noise": True,
+                    "noise_channels": merged_channels,
+                }
+            )
+            if syllabify_fn is not None:
+                noisy_form = syllabify_fn(noisy_form)
+            return (
+                noisy_form,
+                f"tone_slip:{old_tone.surface_chao}->{new_chao}",
+                (),
+                (),
+                (old_tone.tone_id,),
+                (new_tid,),
+            )
 
     # Segmental Miller-Nicely perceptual confusion: strictly single-dimension, in-inventory,
     # and licensed in coda position when allowed_codas is active (e.g. TONAL_SINOSPHERE).
@@ -1361,6 +1612,7 @@ def apply_leaf_transcription_noise(
     allowed_codas: Collection[str] | None = None,
     tone_domain: ToneDomain | None = None,
     tone_realization_map: Mapping[str, str] | None = None,
+    checked_tone_categories: Collection[str] = (),
 ) -> NoiseApplicationResult:
     """Apply leaf-only fieldwork transcription noise calibrated to ``transcription_slip_rate``.
 
@@ -1451,6 +1703,7 @@ def apply_leaf_transcription_noise(
                 segment_counts=leaf_seg_counts,
                 tone_domain=tone_domain,
                 tone_realization_map=tone_realization_map,
+                checked_tone_categories=checked_tone_categories,
             )
             new_cit_forms.append(noisy_form)
             changed_citation = True

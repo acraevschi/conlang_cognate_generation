@@ -53,6 +53,7 @@ from conlang_cognate_generation.phonology.features import (
     validate_bipa_token,
 )
 from conlang_cognate_generation.phonology import prosody as _prosody_mod
+from conlang_cognate_generation.phonology.phonotactics import SINOSPHERE_ALLOWED_CODAS
 from conlang_cognate_generation.phonology.prosody import chao_to_targets
 from conlang_cognate_generation.phonology.syllable import (
     SyllabificationGrammar,
@@ -67,6 +68,7 @@ from conlang_cognate_generation.schemas.common import (
     NonEmptyStr,
     NonNegFloat,
     PosFloat,
+    PresetName,
     SynthPhyloModel,
     ToneDomain,
     UnitFloat,
@@ -1220,6 +1222,125 @@ def compute_expected_borrowing_rates_per_ky(
     return out
 
 
+def _nativize_coda_consonant(
+    symbol: str,
+    allowed_codas: Collection[str],
+    recipient_consonants: Sequence[str],
+) -> tuple[str, float]:
+    """Repair a coda consonant outside ``allowed_codas`` to the nearest licensed coda (Iter-5 RCC.3).
+
+    For ``TONAL_SINOSPHERE`` (``{'m','n','ŋ','p','t','k','ʔ','j','w'}``):
+    - Liquids (``-l, -r, -ɾ, -ɹ, ...``) -> ``-n`` (else nearest nasal/glide in ``legal_pool``).
+    - Voiced stops -> homorganic voiceless stop (``-b -> -p``, ``-d -> -t``, ``-g -> -k``).
+    - Fricatives / affricates -> homorganic voiceless stop or glide (``-f -> -p/-w``,
+      ``-s/-ʃ/-θ -> -t/-j/-n``, ``-x/-h -> -k/-ʔ``).
+    """
+    canon = canonicalize_bipa_token(symbol)
+    allowed_canon = tuple(sorted({canonicalize_bipa_token(c) for c in allowed_codas}))
+    if not allowed_canon:
+        return canon, 0.0
+    allowed_set = set(allowed_canon)
+    if canon in allowed_set:
+        return canon, 0.0
+
+    recip_c_set = {canonicalize_bipa_token(c) for c in recipient_consonants}
+    legal_pool = tuple(c for c in allowed_canon if c in recip_c_set) or allowed_canon
+    legal_set = set(legal_pool)
+
+    fv = get_feature_vector(canon)
+
+    def _pick_preferred(prefs: Sequence[str]) -> str | None:
+        for pref in prefs:
+            if pref in legal_set:
+                return pref
+        return None
+
+    mapped: str | None = None
+    is_liquid = (
+        fv["lateral"] == "+"
+        or fv["vibrant"] == "+"
+        or (fv["sonorant"] == "+" and fv["consonantal"] == "+" and fv["nasal"] == "-")
+    )
+    if is_liquid:
+        mapped = _pick_preferred(("n", "m", "ŋ", "j", "w"))
+    elif fv["nasal"] == "+":
+        if fv["labial"] == "+":
+            mapped = _pick_preferred(("m", "n", "ŋ"))
+        elif fv["dorsal"] == "+":
+            mapped = _pick_preferred(("ŋ", "n", "m"))
+        else:
+            mapped = _pick_preferred(("n", "ŋ", "m"))
+    elif fv["sonorant"] == "+" and fv["consonantal"] == "-":
+        mapped = _pick_preferred(("w", "j", "ŋ", "n") if fv["round"] == "+" else ("j", "w", "n"))
+    elif fv["sonorant"] == "-":
+        is_stop = fv["continuant"] == "-" and fv["delayed_release"] == "-"
+        if fv["labial"] == "+" or fv["labiodental"] == "+":
+            mapped = _pick_preferred(("p", "m", "w") if is_stop else ("p", "w", "m"))
+        elif fv["coronal"] == "+":
+            mapped = _pick_preferred(("t", "n", "j") if is_stop else ("t", "n", "j", "k"))
+        elif fv["dorsal"] == "+":
+            mapped = _pick_preferred(("k", "ʔ", "ŋ") if is_stop else ("k", "ʔ", "ŋ", "t"))
+        else:
+            mapped = _pick_preferred(("ʔ", "k", "t", "n"))
+
+    if mapped is None:
+        mapped = nearest_bipa_segment(fv, candidates=legal_pool)
+    return mapped, float(feature_distance(canon, mapped))
+
+
+def _repair_borrowed_disallowed_codas(
+    slots: Sequence[SegSlot],
+    boundaries: Sequence[BoundarySlot],
+    allowed_codas: Collection[str],
+    recipient_consonants: Sequence[str],
+    recipient_grammar: SyllabificationGrammar | None,
+) -> tuple[tuple[SegSlot, ...], int, list[float]]:
+    """Repair any coda consonant outside ``allowed_codas`` on a borrowed stem."""
+    if not slots or not allowed_codas:
+        return tuple(slots), 0, []
+    allowed_set = {canonicalize_bipa_token(c) for c in allowed_codas}
+    tmp_form = WordForm.model_construct(
+        form_id="F_CODA_CHK",
+        variety_id="N00",
+        concept_id="C0",
+        cell_id="citation",
+        slots=tuple(slots),
+        boundaries=tuple(boundaries),
+        morphs=(),
+        tones=(),
+        syllables=(),
+        etymon_id="E0",
+    )
+    syl_form = (
+        syllabify_word(tmp_form, grammar=recipient_grammar)
+        if recipient_grammar is not None
+        else syllabify_word(tmp_form)
+    )
+    coda_sids: set[str] = set()
+    for syl in syl_form.syllables:
+        coda_sids.update(syl.coda_slot_ids)
+    if not coda_sids:
+        return tuple(slots), 0, []
+
+    out_slots: list[SegSlot] = []
+    repaired_n = 0
+    dists: list[float] = []
+    for sl in slots:
+        canon = canonicalize_bipa_token(sl.symbol)
+        if (
+            sl.slot_id in coda_sids
+            and get_feature_vector(canon)["syllabic"] == "-"
+            and canon not in allowed_set
+        ):
+            mapped, dist = _nativize_coda_consonant(canon, allowed_set, recipient_consonants)
+            out_slots.append(sl.model_copy(update={"symbol": mapped}))
+            repaired_n += 1
+            dists.append(dist)
+        else:
+            out_slots.append(sl)
+    return tuple(out_slots), repaired_n, dists
+
+
 def execute_borrowing_event(
     *,
     concept_id: str,
@@ -1256,6 +1377,8 @@ def execute_borrowing_event(
     stress_system: str | None = None,
     syllabify_fn: SyllabifyFn | None = None,
     retain_inherited_as_synonym: bool = False,
+    preset: PresetName | None = None,
+    allowed_codas: Collection[str] | None = None,
 ) -> tuple[LexemeEntry, LoanCognacyMetadata, DerivationEdge, SimulationEventTruth]:
     """Copy a donor citation stem, nativize out-of-inventory segments, and re-inflect in recipient."""
     safe_branch = sanitize_id_fragment(recipient_branch_id)
@@ -1491,6 +1614,32 @@ def execute_borrowing_event(
             repair_preference=repair_preference,
         )
     )
+    # Iter-5 RCC.3: Enforce Sinosphere (or explicit) licensed coda repair BEFORE tone nativization
+    # so repaired codas (e.g. -l/-r -> -n, fricatives -> stops) receive exact checked/smooth tones.
+    eff_allowed_codas: frozenset[str] | None = (
+        frozenset(canonicalize_bipa_token(c) for c in allowed_codas)
+        if allowed_codas is not None
+        else (SINOSPHERE_ALLOWED_CODAS if preset is PresetName.TONAL_SINOSPHERE else None)
+    )
+    if eff_allowed_codas is not None:
+        repaired_slots, coda_repairs, coda_dists = _repair_borrowed_disallowed_codas(
+            repaired_slots,
+            repaired_boundaries,
+            eff_allowed_codas,
+            recipient_consonants,
+            recipient_grammar,
+        )
+        if coda_repairs > 0:
+            repairs_count += coda_repairs
+            nativized_count += coda_repairs
+            distances.extend(coda_dists)
+            mean_dist = float(sum(distances) / len(distances)) if distances else 0.0
+            repair_strategy = (
+                "coda_nativization"
+                if repair_strategy == "none"
+                else f"{repair_strategy}+coda_nativization"
+            )
+
     surviving_slot_ids = {s.slot_id for s in repaired_slots}
     donor_tone_by_new_slot = {
         sid: tone for sid, tone in donor_tone_by_new_slot.items() if sid in surviving_slot_ids
@@ -1499,9 +1648,15 @@ def execute_borrowing_event(
     imported_marginal_segments = tuple(
         s for s in imported_marginal_segments if s in surviving_syms
     )
-    if repairs_count > 0 or imported_marginal_segments != metadata.imported_marginal_segments:
+    if (
+        repairs_count > 0
+        or nativized_count != metadata.nativized_segment_count
+        or imported_marginal_segments != metadata.imported_marginal_segments
+    ):
         metadata = metadata.model_copy(
             update={
+                "nativized_segment_count": nativized_count,
+                "mean_nativization_distance": mean_dist,
                 "phonotactic_repairs": repairs_count,
                 "repair_strategy": repair_strategy,
                 "imported_marginal_segments": imported_marginal_segments,
@@ -1677,11 +1832,13 @@ def _build_external_substrate_form(
     rng: np.random.Generator,
     priors: BundledPriors | None = None,
     grammar: SyllabificationGrammar | None = None,
+    preset: PresetName | None = None,
 ) -> WordForm:
     """Generate a synthetic external-substrate source form carrying a genuine substrate signature.
 
     Guarantees ``>= 4`` segments or ``>= 1`` non-recipient substrate segment while staying
-    strictly licit under ``grammar``.
+    strictly licit under ``grammar``. Under ``TONAL_SINOSPHERE``, softly prefers ``1-2``
+    syllables without imposing a hard ``<= 2``-syllable cap (allowing occasional 3-syl loans).
     """
     recip_c_set = {canonicalize_bipa_token(c) for c in recipient_consonants}
     recip_v_set = {canonicalize_bipa_token(v) for v in recipient_vowels}
@@ -1692,16 +1849,26 @@ def _build_external_substrate_form(
     sub_v = tuple(dict.fromkeys(list(recipient_vowels) + list(_SUBSTRATE_EXTRA_VOWELS)))
     phonotactic = priors.phonotactic if priors is not None else None
     sub_gram = grammar if grammar is not None else SyllabificationGrammar(max_onset=2, max_coda=2)
-    skel = sample_cv_skeleton(phonotactic, rng, min_length=4, max_length=6, grammar=sub_gram)
+    is_sino = preset is PresetName.TONAL_SINOSPHERE
+    if is_sino and float(rng.random()) < 0.80:
+        min_l, max_l = 2, 5
+    else:
+        min_l, max_l = 4, 6
+    skel = sample_cv_skeleton(phonotactic, rng, min_length=min_l, max_length=max_l, grammar=sub_gram)
     segs = list(
         generate_phonotactic_segments(
             skel, sub_c, sub_v, rng, phonotactic=phonotactic, grammar=sub_gram
         )
     )
-    if len(segs) < 4:
+    if len(segs) < (2 if is_sino else 4):
         segs = list(
             generate_phonotactic_segments(
-                "CVCV", sub_c, sub_v, rng, phonotactic=phonotactic, grammar=sub_gram
+                "CVC" if is_sino else "CVCV",
+                sub_c,
+                sub_v,
+                rng,
+                phonotactic=phonotactic,
+                grammar=sub_gram,
             )
         )
 
@@ -1809,6 +1976,8 @@ def simulate_time_slice_borrowing(
     min_t_by_branch_concept: Mapping[tuple[str, str], float] | None = None,
     same_etymon_loan_counter: list[int] | None = None,
     max_same_etymon_loans_per_family: int = 1,
+    preset: PresetName | None = None,
+    allowed_codas: Collection[str] | None = None,
 ) -> BorrowingResult:
     """Simulate ``ContacTrees`` horizontal borrowing on ``recipient_branch_id`` across ``[t_start_ky, t_end_ky]``."""
     dt = float(t_end_ky) - float(t_start_ky)
@@ -2077,6 +2246,7 @@ def simulate_time_slice_borrowing(
                 rng=loan_rng,
                 priors=priors,
                 grammar=recipient_grammar,
+                preset=preset,
             )
             is_ext = True
             base_lo_t = max(float(t_start_ky), float(branch_geo.t_start_ky))
@@ -2134,6 +2304,8 @@ def simulate_time_slice_borrowing(
             rng=loan_rng,
             syllabify_fn=syllabify_fn,
             retain_inherited_as_synonym=is_same_etymon_doublet,
+            preset=preset,
+            allowed_codas=allowed_codas,
         )
         # Iter-3 RC6: Post-nativization self-cognate & no-op guard (for same-etymon or
         # post-replacement re-borrowing across distinct real varieties).
@@ -2455,6 +2627,8 @@ def simulate_time_slice_borrowing(
                     wanderwort_hop=hop,
                     syllabify_fn=next_syl,
                     retain_inherited_as_synonym=relay_is_same_ety,
+                    preset=preset,
+                    allowed_codas=allowed_codas,
                 )
                 relay_before_f = next_entry_before.citation_forms[0]
                 relay_after_f = relay_entry.citation_forms[0]
