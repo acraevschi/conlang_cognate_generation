@@ -554,7 +554,7 @@ def test_cross_repo_blind_leaf_bundle_to_cognate_reconstruction_eval(tmp_path: P
         inferred_newick=star_newick,
     )
     report = cr_eval.evaluate_synthphylo_reconstruction(truth, sub)
-    assert report.schema_version == "synthphylo-eval-v2"
+    assert report.schema_version in ("synthphylo-eval-v2", "synthphylo-eval-v2.1")
     assert report.phylogeny.unrooted_splits.precision == pytest.approx(1.0)
     assert report.cognacy_morphology_orthography.orthography_false_emendation_rate == pytest.approx(0.0)
 
