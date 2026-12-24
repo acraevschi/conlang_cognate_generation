@@ -45,7 +45,11 @@ from conlang_cognate_generation.phonology.features import (
     get_feature_vector,
     validate_bipa_token,
 )
-from conlang_cognate_generation.phonology.syllable import SyllabificationGrammar
+from conlang_cognate_generation.phonology.phonotactics import PhonotacticSampler
+from conlang_cognate_generation.phonology.syllable import (
+    SyllabificationGrammar,
+    find_phonotactic_violations,
+)
 from conlang_cognate_generation.priors.loader import BundledPriors, ConceptPriors, PhonotacticPriors
 from conlang_cognate_generation.schemas.common import (
     AffixTonePolicy,
@@ -255,6 +259,11 @@ def _extract_stem_only_form(
         t for t in form.tones if t.docked_nucleus_slot_id is None or t.docked_nucleus_slot_id in kept_slot_ids
     )
 
+    kept_stress_sid = (
+        form.lexical_stress_slot_id
+        if form.lexical_stress_slot_id is not None and form.lexical_stress_slot_id in kept_slot_ids
+        else None
+    )
     stem = WordForm(
         form_id=validate_safe_identifier(new_form_id, field_name="form_id"),
         variety_id=validate_safe_identifier(variety_id, field_name="variety_id"),
@@ -269,6 +278,8 @@ def _extract_stem_only_form(
         is_loan=form.is_loan,
         loan_event_id=form.loan_event_id,
         has_noise=form.has_noise,
+        lexical_stress_slot_id=kept_stress_sid,
+        lexical_stress_syllable_index=form.lexical_stress_syllable_index,
     )
     if syllabify_fn is not None:
         stem = syllabify_fn(stem)
@@ -326,6 +337,11 @@ def _clone_form_for_concept(
         for idx, t in enumerate(form.tones)
     )
 
+    remapped_stress_sid = (
+        slot_map.get(form.lexical_stress_slot_id)
+        if form.lexical_stress_slot_id is not None
+        else None
+    )
     cloned = WordForm(
         form_id=validate_safe_identifier(new_form_id, field_name="form_id"),
         variety_id=validate_safe_identifier(variety_id, field_name="variety_id"),
@@ -340,6 +356,8 @@ def _clone_form_for_concept(
         is_loan=form.is_loan,
         loan_event_id=form.loan_event_id,
         has_noise=form.has_noise,
+        lexical_stress_slot_id=remapped_stress_sid,
+        lexical_stress_syllable_index=form.lexical_stress_syllable_index,
     )
     if syllabify_fn is not None:
         cloned = syllabify_fn(cloned)
@@ -473,6 +491,20 @@ def _build_compound_stem_form(
 
     # Compounding is a native word-formation event: keep form.is_loan=False (loan_event_id=None)
     # while each constituent Morph and SegSlot strictly preserves its own is_borrowed provenance.
+    cmpd_stress_sid = (
+        right_slot_map.get(right_stem.lexical_stress_slot_id)
+        if right_stem.lexical_stress_slot_id is not None
+        else (
+            left_slot_map.get(left_stem.lexical_stress_slot_id)
+            if left_stem.lexical_stress_slot_id is not None
+            else None
+        )
+    )
+    cmpd_stress_idx = (
+        right_stem.lexical_stress_syllable_index
+        if right_stem.lexical_stress_slot_id is not None
+        else left_stem.lexical_stress_syllable_index
+    )
     compound_form = WordForm(
         form_id=validate_safe_identifier(new_form_id, field_name="form_id"),
         variety_id=validate_safe_identifier(variety_id, field_name="variety_id"),
@@ -487,6 +519,8 @@ def _build_compound_stem_form(
         is_loan=False,
         loan_event_id=None,
         has_noise=left_stem.has_noise or right_stem.has_noise,
+        lexical_stress_slot_id=cmpd_stress_sid,
+        lexical_stress_syllable_index=cmpd_stress_idx,
     )
     if syllabify_fn is not None:
         compound_form = syllabify_fn(compound_form)
@@ -568,6 +602,8 @@ def _build_derived_core_stem_form(
     tone_realization_map: Mapping[str, str] | None = None,
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
     checked_tone_categories: Sequence[str] = (),
+    grammar: SyllabificationGrammar | None = None,
+    sampler: PhonotacticSampler | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> WordForm:
     """Attach a short ``-``-bounded derivational suffix (``CV``/``V``) onto ``src_stem``."""
@@ -579,15 +615,9 @@ def _build_derived_core_stem_form(
         syllabify_fn=None,
     )
     safe_fid = sanitize_id_fragment(new_form_id)
-    skel = "CV" if (consonants and float(rng.random()) < 0.65) else "V"
-    aff_segs = generate_phonotactic_segments(
-        skel,
-        consonants,
-        vowels,
-        rng,
-        phonotactic=phonotactic,
+    stem_ends_in_c = (
+        bool(cloned.slots) and get_feature_vector(cloned.slots[-1].symbol)["syllabic"] == "-"
     )
-
     deriv_mid = f"M_{safe_fid}_deriv"
     deriv_morph = Morph(
         morph_id=deriv_mid,
@@ -595,16 +625,59 @@ def _build_derived_core_stem_form(
         role=MorphRole.SUFFIX,
         is_borrowed=False,
     )
-    deriv_slots = tuple(
-        SegSlot(
-            slot_id=f"S_{safe_fid}_d{idx}",
-            symbol=validate_bipa_token(sym, allow_chao_tone=False),
-            morph_id=deriv_mid,
-            origin_etymon_id=deriv_etymon_id,
-            is_borrowed=False,
+
+    chosen_deriv_slots: tuple[SegSlot, ...] | None = None
+    for attempt in range(8):
+        if attempt < 6 and consonants and (not (stem_ends_in_c and grammar is not None and grammar.max_coda == 0)) and float(rng.random()) < 0.65:
+            skel = "CV"
+        else:
+            skel = "V"
+        aff_segs = generate_phonotactic_segments(
+            skel,
+            consonants,
+            vowels,
+            rng,
+            phonotactic=phonotactic,
+            grammar=grammar,
+            sampler=sampler,
         )
-        for idx, sym in enumerate(aff_segs)
-    )
+        cand_slots = tuple(
+            SegSlot(
+                slot_id=f"S_{safe_fid}_d{idx}",
+                symbol=validate_bipa_token(sym, allow_chao_tone=False),
+                morph_id=deriv_mid,
+                origin_etymon_id=deriv_etymon_id,
+                is_borrowed=False,
+            )
+            for idx, sym in enumerate(aff_segs)
+        )
+        if grammar is None:
+            chosen_deriv_slots = cand_slots
+            break
+        join_b = BoundarySlot(
+            boundary_id=f"B_{safe_fid}_deriv",
+            symbol="-",
+            after_slot_index=len(cloned.slots) - 1,
+            left_morph_id=cloned.slots[-1].morph_id,
+            right_morph_id=deriv_mid,
+        )
+        if not find_phonotactic_violations(
+            cloned.slots + cand_slots, cloned.boundaries + (join_b,), grammar
+        ):
+            chosen_deriv_slots = cand_slots
+            break
+    if chosen_deriv_slots is None:
+        v_sym = validate_bipa_token(vowels[0] if vowels else "a", allow_chao_tone=False)
+        chosen_deriv_slots = (
+            SegSlot(
+                slot_id=f"S_{safe_fid}_d0",
+                symbol=v_sym,
+                morph_id=deriv_mid,
+                origin_etymon_id=deriv_etymon_id,
+                is_borrowed=False,
+            ),
+        )
+    deriv_slots = chosen_deriv_slots
     join_boundary = BoundarySlot(
         boundary_id=f"B_{safe_fid}_deriv",
         symbol="-",
@@ -657,6 +730,8 @@ def _build_derived_core_stem_form(
         is_loan=cloned.is_loan,
         loan_event_id=cloned.loan_event_id,
         has_noise=cloned.has_noise,
+        lexical_stress_slot_id=cloned.lexical_stress_slot_id,
+        lexical_stress_syllable_index=cloned.lexical_stress_syllable_index,
     )
     if syllabify_fn is not None:
         derived = syllabify_fn(derived)
@@ -734,6 +809,8 @@ def replace_single_concept(
     target_word_length_segments: float = 5.0,
     max_synonyms: int = 2,
     grammar: SyllabificationGrammar | None = None,
+    sampler: PhonotacticSampler | None = None,
+    stress_system: str | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> LexicalReplacementResult:
     """Replace one core concept via pool shift, compounding, or fresh coinage."""
@@ -858,6 +935,8 @@ def replace_single_concept(
                     tone_realization_map=eff_tone_map,
                     tone_targets_map=tone_targets_map,
                     checked_tone_categories=eff_checked,
+                    grammar=grammar,
+                    sampler=sampler,
                     syllabify_fn=syllabify_fn if paradigm_templates is None else None,
                 )
 
@@ -873,6 +952,7 @@ def replace_single_concept(
                     tone_realization_map=eff_tone_map,
                     tone_targets_map=tone_targets_map,
                     checked_tone_categories=eff_checked,
+                    grammar=grammar,
                     syllabify_fn=syllabify_fn,
                 )
                 cit_cell = next(
@@ -1028,6 +1108,7 @@ def replace_single_concept(
                         tone_realization_map=eff_tone_map,
                         tone_targets_map=tone_targets_map,
                         checked_tone_categories=eff_checked,
+                        grammar=grammar,
                         syllabify_fn=syllabify_fn,
                     )
                     cit_cell = next(
@@ -1159,6 +1240,7 @@ def replace_single_concept(
                 tone_realization_map=eff_tone_map,
                 tone_targets_map=tone_targets_map,
                 checked_tone_categories=eff_checked,
+                grammar=grammar,
                 syllabify_fn=syllabify_fn,
             )
             cit_cell = next(c for c in new_paradigm.cells if c.cell_id == new_paradigm.citation_cell_id)
@@ -1198,7 +1280,7 @@ def replace_single_concept(
         coin_etymon = f"ETY_COIN_{safe_branch}_{step_order}_{safe_cid}"
         phonotactic = priors.phonotactic if priors is not None else None
         skel = sample_cv_skeleton(
-            phonotactic, rng, min_length=2, max_length=6, grammar=grammar
+            phonotactic, rng, min_length=2, max_length=6, grammar=grammar, sampler=sampler
         )
         segs = generate_phonotactic_segments(
             skel,
@@ -1206,6 +1288,8 @@ def replace_single_concept(
             vowels,
             rng,
             phonotactic=phonotactic,
+            grammar=grammar,
+            sampler=sampler,
         )
         coin_stem = build_stem_word_form(
             form_id=f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_coin{step_order}",
@@ -1219,6 +1303,7 @@ def replace_single_concept(
             tone_domain=eff_domain,
             checked_tone_categories=eff_checked,
             syllabify_fn=syllabify_fn if paradigm_templates is None else None,
+            stress_system=stress_system,
         )
         if paradigm_templates is not None:
             new_paradigm = inflect_stem(
@@ -1232,6 +1317,7 @@ def replace_single_concept(
                 tone_realization_map=eff_tone_map,
                 tone_targets_map=tone_targets_map,
                 checked_tone_categories=eff_checked,
+                grammar=grammar,
                 syllabify_fn=syllabify_fn,
             )
             cit_cell = next(
@@ -1340,6 +1426,8 @@ def trigger_lexical_replacement(
     shared_turnover_coupling: float = 0.70,
     max_synonyms: int = 2,
     grammar: SyllabificationGrammar | None = None,
+    sampler: PhonotacticSampler | None = None,
+    stress_system: str | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> LexicalReplacementResult:
     """Sweep core concepts on one branch/interval and trigger replacements by concept stability.
@@ -1436,6 +1524,8 @@ def trigger_lexical_replacement(
             target_word_length_segments=target_word_length_segments,
             max_synonyms=max_synonyms,
             grammar=grammar,
+            sampler=sampler,
+            stress_system=stress_system,
             syllabify_fn=syllabify_fn,
         )
         current_core = dict(res.core_lexicon)

@@ -10,6 +10,7 @@ Supports all three presets in ``NoiseLevel``:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import hashlib
 import math
 from typing import Final, Literal
 
@@ -32,10 +33,16 @@ from conlang_cognate_generation.phonology.features import (
     parse_chao_tone,
     validate_bipa_token,
 )
-from conlang_cognate_generation.phonology.syllable import syllabify_word
+from conlang_cognate_generation.phonology.phonotactics import LARYNGEAL_SYMBOLS
+from conlang_cognate_generation.phonology.syllable import (
+    SyllabificationGrammar,
+    find_phonotactic_violations,
+    syllabify_word,
+)
 from conlang_cognate_generation.schemas.common import (
     NoiseLevel,
     NonEmptyStr,
+    RuleFamily,
     SynthPhyloModel,
     validate_safe_identifier,
 )
@@ -114,6 +121,78 @@ class NoiseApplicationResult(SynthPhyloModel):
     events: tuple[SimulationEventTruth, ...] = ()
     affected_concept_ids: tuple[NonEmptyStr, ...] = ()
     affected_form_ids: tuple[NonEmptyStr, ...] = ()
+
+
+_REDUCTIVE_OPERATIONS: Final[frozenset[str]] = frozenset(
+    {"delete", "coalesce", "compensatory_lengthening"}
+)
+
+
+def diffusion_uniform_for_lexeme(
+    master_seed: int,
+    branch_id: str,
+    rule_id: str,
+    lexeme_id: str,
+) -> float:
+    """Stateless SHA-256 uniform draw in ``[0, 1)`` for CRN-safe lexeme diffusion decisions."""
+    key = f"{int(master_seed)}|diff|{branch_id}|{rule_id}|{lexeme_id}".encode("utf-8")
+    digest = hashlib.sha256(key).digest()
+    val = int.from_bytes(digest[:8], "big")
+    return val / float(1 << 64)
+
+
+def should_skip_lexeme_diffusion(
+    noise_config: NoiseConfig,
+    stability_gamma: float,
+    *,
+    master_seed: int,
+    branch_id: str,
+    rule_id: str,
+    lexeme_id: str,
+    rule_family: RuleFamily | str,
+    operation: str,
+    is_latent: bool = False,
+    marked_cluster_output: bool = False,
+    rate_scale: float = 1.0,
+) -> bool:
+    """CRN-safe, paradigm-coherent, Bybee-signed lexical diffusion exception decision.
+
+    - Clamps non-core pool items to ``gamma_eff = 1.0`` and core items to ``max(0.45, gamma)``.
+    - Reductive rules (``delete``, ``coalesce``, ``compensatory_lengthening``, ``LENITION``):
+      skip *less* on high-frequency core words (low ``gamma_eff``) and *more* on low-frequency
+      words or when the rule output produces a marked cluster.
+    - Non-reductive rules (``FORTITION``, ``EPENTHESIS``, ``VOWEL_SHIFT``, ``PALATALIZATION``,
+      ``MERGER_SPLIT``, ``ASSIMILATION``): skip *more* on high-frequency core words.
+    - Uses a fixed constant normalizer (zero cross-word summation) and a stateless SHA-256
+      uniform per ``(master_seed, branch_id, rule_id, lexeme_id)`` so Track A/B/C stay 100%
+      CRN-invariant and all paradigm cells of one lexeme move coherently.
+    """
+    if noise_config.level is NoiseLevel.STERILE:
+        return False
+    base = float(noise_config.lexical_diffusion_exception_rate) * float(rate_scale)
+    if base <= 0.0:
+        return False
+
+    gamma_eff = 1.0 if is_latent else max(0.45, float(stability_gamma))
+    fam_str = rule_family.value if isinstance(rule_family, RuleFamily) else str(rule_family)
+    is_reductive = (operation in _REDUCTIVE_OPERATIONS) or (fam_str == RuleFamily.LENITION.value)
+
+    if is_reductive:
+        # Low gamma_eff (high frequency) -> smaller modulation -> fewer skips.
+        raw_mod = math.sqrt(gamma_eff)
+        modulation = min(1.65, max(0.60, raw_mod))
+        if marked_cluster_output:
+            modulation = min(2.2, modulation * 1.45)
+        fixed_norm = 0.96
+    else:
+        # Low gamma_eff (high frequency) -> larger modulation -> more skips.
+        raw_mod = 1.0 / math.sqrt(gamma_eff)
+        modulation = min(1.65, max(0.60, raw_mod))
+        fixed_norm = 0.94
+
+    p_skip = min(0.50, max(0.0, base * modulation * fixed_norm))
+    u = diffusion_uniform_for_lexeme(master_seed, branch_id, rule_id, lexeme_id)
+    return u < p_skip
 
 
 def should_skip_rule_diffusion(
@@ -229,12 +308,30 @@ def _mutate_form_sporadically(
     inventory: Sequence[str] | None,
     rng: np.random.Generator,
     kind: Literal["metathesis", "liquid_dissimilation", "auto"] = "auto",
+    grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> tuple[WordForm, str, tuple[str, ...], tuple[str, ...]] | None:
-    """Apply either liquid dissimilation or adjacent stem metathesis to ``form``."""
+    """Apply either liquid dissimilation or adjacent stem metathesis to ``form``.
+
+    When ``grammar`` is provided, rejects any candidate mutation that introduces
+    ``find_phonotactic_violations``, adjacent double laryngeals, or identical adjacent
+    consonants (preventing illegal collapses like ``b s e dz n -> b e s dz n``).
+    """
     slots = list(form.slots)
     if len(slots) < 2:
         return None
+
+    def _is_candidate_licit(cand_slots: Sequence[SegSlot]) -> bool:
+        for i in range(len(cand_slots) - 1):
+            a = cand_slots[i].symbol
+            b = cand_slots[i + 1].symbol
+            if a in LARYNGEAL_SYMBOLS and b in LARYNGEAL_SYMBOLS:
+                return False
+            if a == b and get_feature_vector(a)["syllabic"] == "-":
+                return False
+        if grammar is not None and find_phonotactic_violations(cand_slots, form.boundaries, grammar):
+            return False
+        return True
 
     # Check for liquid dissimilation (two identical liquids in the same word -> dissimilate second).
     liquid_positions = [
@@ -259,10 +356,15 @@ def _mutate_form_sporadically(
             ]
             if not alt_liquids:
                 alt_liquids = [cand for cand in ("l", "r", "ɾ") if cand != sym]
-            if alt_liquids:
-                can_dissim = True
-                dissim_idx = idxs[-1]
-                dissim_replacement = canonicalize_bipa_token(alt_liquids[0])
+            for alt_liq in alt_liquids:
+                cand_rep = canonicalize_bipa_token(alt_liq)
+                trial = list(slots)
+                trial[idxs[-1]] = slots[idxs[-1]].model_copy(update={"symbol": cand_rep})
+                if _is_candidate_licit(trial):
+                    can_dissim = True
+                    dissim_idx = idxs[-1]
+                    dissim_replacement = cand_rep
+                    break
 
     chosen_kind: Literal["metathesis", "liquid_dissimilation"]
     if kind == "liquid_dissimilation":
@@ -287,6 +389,11 @@ def _mutate_form_sporadically(
             else t
             for t in form.tones
         )
+        new_lex_sid = (
+            new_sid
+            if form.lexical_stress_slot_id == old_slot.slot_id
+            else form.lexical_stress_slot_id
+        )
         mutated = WordForm(
             form_id=validate_safe_identifier(new_form_id, field_name="form_id"),
             variety_id=form.variety_id,
@@ -301,11 +408,13 @@ def _mutate_form_sporadically(
             is_loan=form.is_loan,
             loan_event_id=form.loan_event_id,
             has_noise=True,
+            lexical_stress_slot_id=new_lex_sid,
+            lexical_stress_syllable_index=form.lexical_stress_syllable_index,
         )
         if syllabify_fn is not None:
             mutated = syllabify_fn(mutated)
         elif form.syllables:
-            mutated = syllabify_word(mutated)
+            mutated = syllabify_word(mutated, grammar=grammar)
         return mutated, "liquid_dissimilation", (old_slot.slot_id,), (new_sid,)
 
     # Adjacent non-identical metathesis within a single morpheme (never crosses morph boundary).
@@ -319,7 +428,20 @@ def _mutate_form_sporadically(
     ]
     if not swappable:
         return None
-    pos = swappable[int(rng.integers(0, len(swappable)))]
+
+    perm = rng.permutation(len(swappable))
+    chosen_pos: int | None = None
+    for p_i in perm:
+        cand_pos = swappable[int(p_i)]
+        trial = list(slots)
+        trial[cand_pos], trial[cand_pos + 1] = trial[cand_pos + 1], trial[cand_pos]
+        if _is_candidate_licit(trial):
+            chosen_pos = cand_pos
+            break
+    if chosen_pos is None:
+        return None
+
+    pos = chosen_pos
     s_left = slots[pos]
     s_right = slots[pos + 1]
     new_left_id = f"S_{safe_fid}_meta_{pos}"
@@ -333,6 +455,11 @@ def _mutate_form_sporadically(
         if t.docked_nucleus_slot_id is not None
         else t
         for t in form.tones
+    )
+    new_lex_sid = (
+        remap.get(form.lexical_stress_slot_id, form.lexical_stress_slot_id)
+        if form.lexical_stress_slot_id is not None
+        else None
     )
     mutated = WordForm(
         form_id=validate_safe_identifier(new_form_id, field_name="form_id"),
@@ -348,11 +475,13 @@ def _mutate_form_sporadically(
         is_loan=form.is_loan,
         loan_event_id=form.loan_event_id,
         has_noise=True,
+        lexical_stress_slot_id=new_lex_sid,
+        lexical_stress_syllable_index=form.lexical_stress_syllable_index,
     )
     if syllabify_fn is not None:
         mutated = syllabify_fn(mutated)
     elif form.syllables:
-        mutated = syllabify_word(mutated)
+        mutated = syllabify_word(mutated, grammar=grammar)
     return (
         mutated,
         "sporadic_metathesis",
@@ -373,6 +502,7 @@ def apply_sporadic_branch_mutation(
     mutation_rate: float | None = None,
     kind: Literal["metathesis", "liquid_dissimilation", "auto"] = "auto",
     target_concept_ids: Sequence[str] | None = None,
+    grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> NoiseApplicationResult:
     """Apply rare sporadic branch mutations (metathesis / liquid dissimilation).
@@ -417,6 +547,7 @@ def apply_sporadic_branch_mutation(
             inventory=inventory,
             rng=rng,
             kind=kind,
+            grammar=grammar,
             syllabify_fn=syllabify_fn,
         )
         if res is None:
@@ -546,6 +677,11 @@ def _apply_transcription_slip_to_form(
         for t in form.tones
     )
 
+    new_lex_sid = (
+        new_sid
+        if form.lexical_stress_slot_id == old_slot.slot_id
+        else form.lexical_stress_slot_id
+    )
     noisy_form = form.model_copy(
         update={
             "form_id": validate_safe_identifier(new_form_id, field_name="form_id"),
@@ -553,6 +689,7 @@ def _apply_transcription_slip_to_form(
             "tones": new_tones,
             "syllables": (),
             "has_noise": True,
+            "lexical_stress_slot_id": new_lex_sid,
         }
     )
     if syllabify_fn is not None:
@@ -720,7 +857,9 @@ __all__ = [
     "NoiseApplicationResult",
     "apply_leaf_transcription_noise",
     "apply_sporadic_branch_mutation",
+    "diffusion_uniform_for_lexeme",
     "perturb_chao_tone_slip",
     "sample_miller_nicely_confusion",
+    "should_skip_lexeme_diffusion",
     "should_skip_rule_diffusion",
 ]

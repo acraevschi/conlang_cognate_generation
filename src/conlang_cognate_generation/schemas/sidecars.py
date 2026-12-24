@@ -390,6 +390,8 @@ class ProtoFormTruth(SynthPhyloModel):
     etymon_id: NonEmptyStr
     gold_evidence_kind: GoldEvidenceKind = GoldEvidenceKind.SYNTHETIC
     validity_by_view: tuple[ViewValidityRecord, ...] = ()
+    stressed_syllable_index: NonNegInt | None = None
+    stressed_vowel_index: NonNegInt | None = None
 
     @field_validator("form_id", "node_id", "concept_id", mode="after")
     @classmethod
@@ -490,6 +492,8 @@ class ChronologicalRuleTruth(SynthPhyloModel):
     feature_delta: dict[NonEmptyStr, Literal["+", "-", "0"]]
     left_context_predicate: dict[NonEmptyStr, Literal["+", "-", "0"]] = Field(default_factory=dict)
     right_context_predicate: dict[NonEmptyStr, Literal["+", "-", "0"]] = Field(default_factory=dict)
+    left_context_predicates: tuple[dict[NonEmptyStr, NonEmptyStr], ...] = ()
+    right_context_predicates: tuple[dict[NonEmptyStr, NonEmptyStr], ...] = ()
     syllable_position: Literal[
         "any",
         "onset",
@@ -513,6 +517,7 @@ class ChronologicalRuleTruth(SynthPhyloModel):
     aspirate_devoiced: bool = False
     allow_nearest_fallback: bool = True
     respect_compound_boundary: bool = True
+    enforce_hard_pronounceability: bool = True
     min_domain_slots_after: PosInt = 1
     min_domain_syllables_before: PosInt = 1
     max_domain_slots_before: PosInt | None = None
@@ -544,6 +549,30 @@ class ChronologicalRuleTruth(SynthPhyloModel):
         unknown = set(value) - set(FEATURE_NAMES)
         if unknown:
             raise ValueError(f"Unknown feature key(s) in ChronologicalRuleTruth: {sorted(unknown)}")
+        return value
+
+    @field_validator("left_context_predicates", "right_context_predicates", mode="after")
+    @classmethod
+    def _validate_multi_slot_predicates(
+        cls,
+        value: tuple[dict[str, str], ...],
+    ) -> tuple[dict[str, str], ...]:
+        allowed_keys = set(FEATURE_NAMES) | {"_stressed", "_boundary"}
+        for slot_pred in value:
+            unknown = set(slot_pred) - allowed_keys
+            if unknown:
+                raise ValueError(
+                    f"Unknown feature/anchor key(s) in multi-slot context predicate: {sorted(unknown)}"
+                )
+            for k, v in slot_pred.items():
+                if k == "_stressed":
+                    if v not in ("+", "-"):
+                        raise ValueError(f"_stressed anchor value must be '+' or '-', got {v!r}")
+                elif k == "_boundary":
+                    if v != "#":
+                        raise ValueError(f"_boundary anchor value must be '#', got {v!r}")
+                elif v not in ("+", "-", "0"):
+                    raise ValueError(f"Invalid ternary feature value {v!r} for {k!r}")
         return value
 
 
@@ -589,6 +618,7 @@ class ProtoLexiconTruthFile(SynthPhyloModel):
     node_tone_regimes: dict[NonEmptyStr, ToneRegime] = Field(default_factory=dict)
     node_tone_domains: dict[NonEmptyStr, ToneDomain] = Field(default_factory=dict)
     node_stress_systems: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
+    leaf_stress_transcribed: dict[NonEmptyStr, bool] = Field(default_factory=dict)
     node_syllable_grammars: dict[NonEmptyStr, dict[NonEmptyStr, int]] = Field(default_factory=dict)
     node_marginal_inventories: dict[NonEmptyStr, tuple[NonEmptyStr, ...]] = Field(default_factory=dict)
     blind_leaf_id_map: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
@@ -635,6 +665,35 @@ class ParadigmTableTruth(SynthPhyloModel):
     family_id: NonEmptyStr
     morphology_profile: MorphologyProfile
     paradigms: tuple[InflectionalParadigm, ...] = ()
+
+
+class RuleExtensionRecord(SynthPhyloModel):
+    """Exact non-skipped citation-form extension triples for one ``(branch_id, rule_id)``."""
+
+    branch_id: NonEmptyStr
+    rule_id: NonEmptyStr
+    step_order: NonNegInt
+    operation: NonEmptyStr
+    affected_concept_ids: tuple[NonEmptyStr, ...] = ()
+    extension_triples: tuple[tuple[NonEmptyStr, NonEmptyStr, NonEmptyStr], ...] = ()
+
+
+class RuleExtensionsTruthFile(SynthPhyloModel):
+    """Serialized `truth/rule_extensions.json` (Contract 2 with ``cognate-reconstruction``)."""
+
+    schema_version: Literal["synthphylo-truth-v1", "synthphylo-truth-v1.1"] = TRUTH_SCHEMA_VERSION
+    family_id: NonEmptyStr
+    dataset_id: NonEmptyStr
+    rule_extensions: tuple[RuleExtensionRecord, ...] = ()
+
+    @model_validator(mode="after")
+    def _check_dataset_matches_family(self) -> RuleExtensionsTruthFile:
+        if self.dataset_id != self.family_id:
+            raise ValueError(
+                f"RuleExtensionsTruthFile dataset_id ({self.dataset_id!r}) must equal "
+                f"family_id ({self.family_id!r})"
+            )
+        return self
 
 
 # ---------------------------------------------------------------------------
@@ -838,6 +897,7 @@ EXPORTABLE_SCHEMA_MODELS: Final[dict[str, type[SynthPhyloModel]]] = {
     "events_truth": EventsTruthFile,
     "derivation_traces_truth": DerivationTracesTruthFile,
     "paradigm_table_truth": ParadigmTableTruth,
+    "rule_extensions_truth": RuleExtensionsTruthFile,
     "identifiability_oracle": IdentifiabilityOracleFile,
     "phoneme_classes": PhonemeClassFile,
 }
@@ -883,6 +943,8 @@ __all__ = [
     "PhonemeEntrySpec",
     "ProtoFormTruth",
     "ProtoLexiconTruthFile",
+    "RuleExtensionRecord",
+    "RuleExtensionsTruthFile",
     "SimulationEventTruth",
     "ViewSliceSummary",
     "ViewValidityRecord",

@@ -36,6 +36,7 @@ from conlang_cognate_generation.phonology.features import (
 from conlang_cognate_generation.phonology.prosody import chao_to_targets
 from conlang_cognate_generation.phonology.syllable import (
     SyllabificationGrammar,
+    find_phonotactic_violations,
     is_skeleton_licit_for_grammar,
     syllabify_word,
 )
@@ -96,6 +97,131 @@ def _lexicon_mean_segment_length(lexemes: Mapping[str, LexemeEntry]) -> float:
     return sum(len(ent.citation_forms[0].slots) for ent in lexemes.values()) / float(len(lexemes))
 
 
+_SEAM_EPENTHETIC_VOWELS: tuple[str, ...] = ("ə", "i", "u", "e", "a")
+
+
+def _pick_seam_epenthetic_vowel(
+    available_vowels: Sequence[str] | None,
+    slots: Sequence[SegSlot],
+) -> str:
+    v_pool: list[str] = []
+    if available_vowels:
+        for v in available_vowels:
+            cv = validate_bipa_token(v, allow_chao_tone=False)
+            if get_feature_vector(cv)["syllabic"] == "+" and cv not in v_pool:
+                v_pool.append(cv)
+    if not v_pool:
+        for s in slots:
+            if get_feature_vector(s.symbol)["syllabic"] == "+" and s.symbol not in v_pool:
+                v_pool.append(s.symbol)
+    v_set = set(v_pool)
+    for pref in _SEAM_EPENTHETIC_VOWELS:
+        if pref in v_set:
+            return pref
+    return v_pool[0] if v_pool else "a"
+
+
+def _repair_seam_violations_preserving_morphs(
+    slots: Sequence[SegSlot],
+    boundaries: Sequence[BoundarySlot],
+    grammar: SyllabificationGrammar,
+    *,
+    available_vowels: Sequence[str] | None,
+    form_id_fragment: str,
+    prefer_morph_id: str | None = None,
+    max_passes: int = 3,
+) -> tuple[tuple[SegSlot, ...], tuple[BoundarySlot, ...]]:
+    """Repair phonotactic violations across a morphological seam via minimal epenthesis.
+
+    Keeps every ``SegSlot.morph_id`` span strictly contiguous and every ``BoundarySlot``
+    synchronized so ``compute_morpheme_slices()`` remains 100% disjoint and valid.
+    """
+    cur_slots = list(slots)
+    cur_bounds = list(sorted(boundaries, key=lambda b: b.after_slot_index))
+    if not cur_slots:
+        return tuple(cur_slots), tuple(cur_bounds)
+    if not find_phonotactic_violations(cur_slots, cur_bounds, grammar):
+        return tuple(cur_slots), tuple(cur_bounds)
+
+    ep_v = _pick_seam_epenthetic_vowel(available_vowels, cur_slots)
+    existing_sids = {s.slot_id for s in cur_slots}
+    ep_seq = 0
+
+    for _ in range(max_passes):
+        violations = find_phonotactic_violations(cur_slots, cur_bounds, grammar)
+        if not violations:
+            break
+        viol = violations[0]
+        kind = str(viol["kind"])
+        v_idx = tuple(int(i) for i in viol["slot_indices"])
+        if not v_idx:
+            break
+
+        if kind == "onset_cluster":
+            ins_pos = (v_idx[0] + 1) if len(v_idx) >= 2 else v_idx[0]
+        elif kind == "coda_cluster":
+            ins_pos = (v_idx[-1] + 1) if grammar.max_coda == 0 else (v_idx[-1] if len(v_idx) >= 2 else v_idx[-1] + 1)
+        else:
+            split_off = max(1, min(len(v_idx) - 1, grammar.max_coda if grammar.max_coda > 0 else 1))
+            ins_pos = v_idx[split_off] if len(v_idx) >= 2 else (v_idx[0] + 1)
+
+        ins_pos = max(0, min(len(cur_slots), ins_pos))
+        # Choose an adjacent slot as morph owner so every morph_id remains strictly contiguous.
+        left_s = cur_slots[ins_pos - 1] if ins_pos > 0 else None
+        right_s = cur_slots[ins_pos] if ins_pos < len(cur_slots) else None
+        if prefer_morph_id is not None and left_s is not None and left_s.morph_id == prefer_morph_id:
+            anchor = left_s
+            attach_to_left = True
+        elif prefer_morph_id is not None and right_s is not None and right_s.morph_id == prefer_morph_id:
+            anchor = right_s
+            attach_to_left = False
+        elif left_s is not None:
+            anchor = left_s
+            attach_to_left = True
+        else:
+            assert right_s is not None
+            anchor = right_s
+            attach_to_left = False
+
+        while f"S_{form_id_fragment}_sep{ep_seq}" in existing_sids:
+            ep_seq += 1
+        sid = f"S_{form_id_fragment}_sep{ep_seq}"
+        existing_sids.add(sid)
+        ep_seq += 1
+        ep_slot = SegSlot(
+            slot_id=sid,
+            symbol=ep_v,
+            morph_id=anchor.morph_id,
+            origin_etymon_id=anchor.origin_etymon_id,
+            is_borrowed=anchor.is_borrowed,
+        )
+        cur_slots.insert(ins_pos, ep_slot)
+        rebuilt_b: list[BoundarySlot] = []
+        for b in cur_bounds:
+            # If boundary was right between ins_pos - 1 and ins_pos:
+            # - attach_to_left puts ep_slot on the left morph -> boundary shifts to ins_pos.
+            # - attach_to_right puts ep_slot on the right morph -> boundary stays at ins_pos - 1.
+            if b.after_slot_index > ins_pos - 1:
+                new_after = b.after_slot_index + 1
+            elif b.after_slot_index == ins_pos - 1 and attach_to_left:
+                new_after = b.after_slot_index + 1
+            else:
+                new_after = b.after_slot_index
+            if 0 <= new_after < len(cur_slots) - 1:
+                rebuilt_b.append(
+                    b.model_copy(
+                        update={
+                            "after_slot_index": new_after,
+                            "left_morph_id": cur_slots[new_after].morph_id,
+                            "right_morph_id": cur_slots[new_after + 1].morph_id,
+                        }
+                    )
+                )
+        cur_bounds = rebuilt_b
+
+    return tuple(cur_slots), tuple(cur_bounds)
+
+
 def _attach_affix_to_word_form(
     form: WordForm,
     affix_segments: Sequence[str],
@@ -110,6 +236,7 @@ def _attach_affix_to_word_form(
     affix_tone_policy: AffixTonePolicy | None = None,
     checked_tone_categories: Sequence[str] = (),
     rng: np.random.Generator | None = None,
+    available_vowels: Sequence[str] | None = None,
     syllabify_fn: SyllabifyFn | None = None,
     grammar: SyllabificationGrammar | None = None,
 ) -> tuple[WordForm, tuple[str, ...]]:
@@ -246,6 +373,19 @@ def _attach_affix_to_word_form(
             sorted(kept_bounds + [new_bound], key=lambda b: b.after_slot_index)
         )
 
+    if grammar is not None:
+        before_viols = find_phonotactic_violations(form.slots, form.boundaries, grammar)
+        after_viols = find_phonotactic_violations(new_slots, new_boundaries, grammar)
+        if len(after_viols) > len(before_viols):
+            new_slots, new_boundaries = _repair_seam_violations_preserving_morphs(
+                new_slots,
+                new_boundaries,
+                grammar,
+                available_vowels=available_vowels,
+                form_id_fragment=safe_fid,
+                prefer_morph_id=affix_mid,
+            )
+
     new_form = WordForm(
         form_id=validate_safe_identifier(new_form_id, field_name="form_id"),
         variety_id=form.variety_id,
@@ -260,12 +400,14 @@ def _attach_affix_to_word_form(
         is_loan=form.is_loan,
         loan_event_id=form.loan_event_id,
         has_noise=form.has_noise,
+        lexical_stress_slot_id=form.lexical_stress_slot_id,
+        lexical_stress_syllable_index=form.lexical_stress_syllable_index,
     )
     if syllabify_fn is not None:
         new_form = syllabify_fn(new_form)
     elif form.syllables:
         new_form = syllabify_word(new_form, grammar=grammar)
-    return new_form, tuple(s.slot_id for s in affix_slots)
+    return new_form, tuple(s.slot_id for s in new_slots if s.morph_id == affix_mid)
 
 
 def _is_affix_skeleton_valid_for_grammar(
@@ -274,22 +416,18 @@ def _is_affix_skeleton_valid_for_grammar(
     *,
     role: Literal[MorphRole.PREFIX, MorphRole.SUFFIX],
 ) -> bool:
-    """Return True iff an affix CV ``skeleton`` respects ``grammar`` bounds."""
+    """Return True iff an affix CV ``skeleton`` contains a vowel and respects ``grammar`` bounds."""
+    _ = role
+    if "V" not in skeleton:
+        return False
     if grammar is None:
         return True
-    if "V" in skeleton:
-        if grammar.max_coda == 0 and not skeleton.endswith("V"):
-            return False
-        first_v = skeleton.find("V")
-        if first_v > grammar.max_onset:
-            return False
-        return is_skeleton_licit_for_grammar(skeleton, grammar)
-    return (
-        skeleton == "C"
-        and role is MorphRole.PREFIX
-        and grammar.max_onset >= 2
-        and grammar.max_coda >= 1
-    )
+    if grammar.max_coda == 0 and not skeleton.endswith("V"):
+        return False
+    first_v = skeleton.find("V")
+    if first_v > grammar.max_onset:
+        return False
+    return is_skeleton_licit_for_grammar(skeleton, grammar)
 
 
 def _erode_donor_to_affix_segments(
@@ -358,17 +496,7 @@ def _erode_donor_to_affix_segments(
         )
         return best[3]
 
-    # Single-consonant fallback only when no valid vowel exists and grammar permits it.
-    if role is MorphRole.PREFIX:
-        if _is_affix_skeleton_valid_for_grammar("C", grammar, role=role):
-            for sym, tag in zip(canon_syms, tags, strict=True):
-                if tag == "C":
-                    return (sym,)
-    elif grammar is None or grammar.max_coda >= 2:
-        for sym, tag in zip(reversed(canon_syms), reversed(tags), strict=True):
-            if tag == "C":
-                return (sym,)
-
+    # Never erode to a bare consonant-only affix (prevents illegal #CC / CC# edge clusters).
     return ()
 
 
@@ -399,6 +527,7 @@ def apply_clade_affixation(
     syllabify_fn: SyllabifyFn | None = None,
     grammaticalization_probability: float = 0.65,
     donor_lexemes: Mapping[str, LexemeEntry] | None = None,
+    available_vowels: Sequence[str] | None = None,
     grammar: SyllabificationGrammar | None = None,
 ) -> ParadigmEvolutionResult:
     """Attach a clade-specific fossilized prefix or suffix across a semantic cluster or POS subset."""
@@ -480,7 +609,7 @@ def apply_clade_affixation(
                 gram_src_form = "".join(src_syms)
 
         if not segs:
-            raw_skels = ("CV", "C", "V") if chosen_role is MorphRole.PREFIX else ("V", "CV", "VC")
+            raw_skels = ("CV", "V") if chosen_role is MorphRole.PREFIX else ("V", "CV", "VC")
             if grammar is not None:
                 filtered_skels = tuple(
                     s
@@ -499,6 +628,7 @@ def apply_clade_affixation(
                 vowels,
                 rng,
                 phonotactic=priors.phonotactic if priors is not None else None,
+                grammar=grammar,
             )
 
     # Select target subset: explicit IDs > explicit cluster > explicit POS > auto cluster/POS.
@@ -617,6 +747,7 @@ def apply_clade_affixation(
                     affix_tone_policy=eff_policy,
                     checked_tone_categories=eff_checked,
                     rng=None,
+                    available_vowels=vowels,
                     syllabify_fn=syllabify_fn,
                     grammar=grammar,
                 )
@@ -859,6 +990,8 @@ def _reduplicate_word_form(
         is_loan=form.is_loan,
         loan_event_id=form.loan_event_id,
         has_noise=form.has_noise,
+        lexical_stress_slot_id=form.lexical_stress_slot_id,
+        lexical_stress_syllable_index=form.lexical_stress_syllable_index,
     )
     if syllabify_fn is not None:
         rebuilt = syllabify_fn(rebuilt)
@@ -891,6 +1024,7 @@ def apply_reduplication(
     syllabify_fn: SyllabifyFn | None = None,
     grammaticalization_probability: float = 0.65,
     donor_lexemes: Mapping[str, LexemeEntry] | None = None,
+    available_vowels: Sequence[str] | None = None,
     grammar: SyllabificationGrammar | None = None,
 ) -> ParadigmEvolutionResult:
     """Apply partial (``CV-``) or full stem reduplication to selected lexemes."""
@@ -1047,10 +1181,16 @@ def fuse_word_form_boundaries(
     *,
     boundary_symbol: Literal["+", "-", "any"] = "any",
     new_form_id: str,
+    available_vowels: Sequence[str] | None = None,
     syllabify_fn: SyllabifyFn | None = None,
     grammar: SyllabificationGrammar | None = None,
 ) -> tuple[WordForm, tuple[BoundarySlot, ...]]:
-    """Remove matching ``BoundarySlot``s from ``form`` while keeping ``SegSlot.morph_id`` intact."""
+    """Remove matching ``BoundarySlot``s from ``form`` while keeping ``SegSlot.morph_id`` intact.
+
+    When removing a ``+`` compound boundary exposes a phonotactic violation under ``grammar``,
+    repairs the newly exposed seam via minimal epenthesis while keeping every ``morph_id``
+    contiguous and disjoint.
+    """
     if not form.boundaries:
         return form, ()
 
@@ -1076,13 +1216,28 @@ def fuse_word_form_boundaries(
         if 0 <= b.after_slot_index < len(form.slots) - 1
     )
 
+    fused_slots = form.slots
+    fused_boundaries = aligned_kept
+    if (
+        grammar is not None
+        and any(b.symbol == "+" for b in removed)
+        and find_phonotactic_violations(fused_slots, fused_boundaries, grammar)
+    ):
+        fused_slots, fused_boundaries = _repair_seam_violations_preserving_morphs(
+            fused_slots,
+            fused_boundaries,
+            grammar,
+            available_vowels=available_vowels,
+            form_id_fragment=sanitize_id_fragment(new_form_id),
+        )
+
     fused = WordForm(
         form_id=validate_safe_identifier(new_form_id, field_name="form_id"),
         variety_id=form.variety_id,
         concept_id=form.concept_id,
         cell_id=form.cell_id,
-        slots=form.slots,
-        boundaries=aligned_kept,
+        slots=fused_slots,
+        boundaries=fused_boundaries,
         morphs=form.morphs,
         tones=form.tones,
         syllables=(),
@@ -1090,6 +1245,8 @@ def fuse_word_form_boundaries(
         is_loan=form.is_loan,
         loan_event_id=form.loan_event_id,
         has_noise=form.has_noise,
+        lexical_stress_slot_id=form.lexical_stress_slot_id,
+        lexical_stress_syllable_index=form.lexical_stress_syllable_index,
     )
     if syllabify_fn is not None:
         fused = syllabify_fn(fused)
@@ -1118,6 +1275,7 @@ def apply_boundary_fusion(
     syllabify_fn: SyllabifyFn | None = None,
     grammaticalization_probability: float = 0.65,
     donor_lexemes: Mapping[str, LexemeEntry] | None = None,
+    available_vowels: Sequence[str] | None = None,
     grammar: SyllabificationGrammar | None = None,
 ) -> ParadigmEvolutionResult:
     """Fuse ``+`` or ``-`` boundaries on fossilized forms while keeping ``SegSlot.morph_id`` intact.
@@ -1185,6 +1343,7 @@ def apply_boundary_fusion(
                     cell.form,
                     boundary_symbol=boundary_symbol,
                     new_form_id=new_fid,
+                    available_vowels=available_vowels,
                     syllabify_fn=syllabify_fn,
                     grammar=grammar,
                 )
@@ -1227,6 +1386,7 @@ def apply_boundary_fusion(
                 old_form,
                 boundary_symbol=boundary_symbol,
                 new_form_id=new_fid,
+                available_vowels=available_vowels,
                 syllabify_fn=syllabify_fn,
                 grammar=grammar,
             )

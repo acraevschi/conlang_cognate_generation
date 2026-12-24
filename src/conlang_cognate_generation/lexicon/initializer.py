@@ -29,9 +29,16 @@ from conlang_cognate_generation.phonology.features import (
     realize_tone_autosegment,
     validate_bipa_token,
 )
+from conlang_cognate_generation.phonology.phonotactics import (
+    LARYNGEAL_SYMBOLS,
+    DonorEnvelope,
+    PhonotacticSampler,
+    is_coda_consonant_licensed,
+)
 from conlang_cognate_generation.phonology.prosody import chao_to_targets
 from conlang_cognate_generation.phonology.syllable import (
     SyllabificationGrammar,
+    find_phonotactic_violations,
     is_skeleton_licit_for_grammar,
 )
 from conlang_cognate_generation.priors.loader import (
@@ -46,6 +53,7 @@ from conlang_cognate_generation.schemas.common import (
     NonEmptyStr,
     PartOfSpeech,
     PosFloat,
+    PresetName,
     SandhiRegime,
     SynthPhyloModel,
     ToneDomain,
@@ -280,6 +288,36 @@ def _positional_segment_weights(
     return raw / total
 
 
+_SAMPLER_CACHE: dict[tuple[Any, ...], PhonotacticSampler] = {}
+
+
+def _get_cached_phonotactic_sampler(
+    clean_c: tuple[str, ...],
+    clean_v: tuple[str, ...],
+    phonotactic: PhonotacticPriors,
+    grammar: SyllabificationGrammar | None,
+) -> PhonotacticSampler:
+    g_key = (
+        (grammar.max_onset, grammar.max_coda, grammar.allow_medial_glide, grammar.allow_medial_liquid)
+        if grammar is not None
+        else None
+    )
+    key = (clean_c, clean_v, id(phonotactic), g_key)
+    cached = _SAMPLER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if len(_SAMPLER_CACHE) >= 24:
+        _SAMPLER_CACHE.clear()
+    sampler = PhonotacticSampler(
+        clean_c,
+        clean_v,
+        phonotactic_priors=phonotactic,
+        grammar=grammar,
+    )
+    _SAMPLER_CACHE[key] = sampler
+    return sampler
+
+
 def sample_cv_skeleton(
     phonotactic: PhonotacticPriors | None,
     rng: np.random.Generator,
@@ -287,13 +325,23 @@ def sample_cv_skeleton(
     min_length: int = 2,
     max_length: int = 8,
     grammar: SyllabificationGrammar | None = None,
+    sampler: PhonotacticSampler | None = None,
 ) -> str:
     """Sample a CV morpheme template containing at least one vowel nucleus.
 
+    When ``sampler`` is supplied (with an empirical donor envelope), delegates to
+    ``sampler.sample_skeleton``; otherwise samples from ``phonotactic.morpheme_cv_templates``.
     When ``grammar`` is provided, restricts candidate templates to skeletons
     satisfying ``is_skeleton_licit_for_grammar(skel, grammar)`` (falling back to
     ``"CV"`` / ``"CVCV"`` if all templates are filtered out).
     """
+    if sampler is not None:
+        return sampler.sample_skeleton(
+            rng,
+            min_length=min_length,
+            max_length=max_length,
+            grammar=grammar,
+        )
     if phonotactic is None or not phonotactic.morpheme_cv_templates:
         fallback_pairs: tuple[tuple[str, float], ...] = (
             ("CV", 0.28),
@@ -347,9 +395,22 @@ def generate_phonotactic_segments(
     rng: np.random.Generator,
     *,
     phonotactic: PhonotacticPriors | None = None,
+    grammar: SyllabificationGrammar | None = None,
+    sampler: PhonotacticSampler | None = None,
 ) -> tuple[str, ...]:
-    """Realize a CV skeleton as canonical BIPA tokens weighted by positional phonotactics."""
+    """Realize a CV skeleton as canonical BIPA tokens weighted by positional + Model C phonotactics."""
+    if sampler is not None:
+        return sampler.sample_segments(skeleton, rng, grammar=grammar)
+
     clean_c, clean_v = _split_and_validate_inventory(consonants, vowels)
+    if (
+        phonotactic is not None
+        and getattr(phonotactic, "phonotactic_model", None)
+        and len(skeleton) >= 2
+        and all(ch in ("C", "V") for ch in skeleton)
+    ):
+        cached_sampler = _get_cached_phonotactic_sampler(clean_c, clean_v, phonotactic, grammar)
+        return cached_sampler.sample_segments(skeleton, rng, grammar=grammar)
 
     c_weights = {
         pos: _positional_segment_weights(clean_c, is_vowel=False, position=pos, phonotactic=phonotactic)
@@ -643,6 +704,7 @@ def build_stem_word_form(
     keep_reduced_presyllables_toneless: bool = True,
     inventory: Any | None = None,
     syllabify_fn: SyllabifyFn | None = None,
+    stress_system: str | None = None,
 ) -> WordForm:
     """Build a valid single-morpheme ``WordForm`` with domain-aware initial ``ToneAuto``s."""
     morph_id = f"M_{sanitize_id_fragment(form_id)}_0"
@@ -660,6 +722,17 @@ def build_stem_word_form(
                 is_borrowed=False,
             )
         )
+
+    lex_stress_slot_id: str | None = None
+    lex_stress_syl_idx: int | None = None
+    if stress_system == "lexical":
+        vowel_slot_ids = [
+            s.slot_id for s in slots if get_feature_vector(s.symbol)["syllabic"] == "+"
+        ]
+        if vowel_slot_ids:
+            pick_v = 0 if len(vowel_slot_ids) == 1 else int(rng.integers(0, len(vowel_slot_ids)))
+            lex_stress_slot_id = vowel_slot_ids[pick_v]
+            lex_stress_syl_idx = pick_v
 
     eff_tone_map: Mapping[str, str] | None = tone_realization_map
     if eff_tone_map is None and inventory is not None and getattr(inventory, "is_tonal", False):
@@ -698,6 +771,8 @@ def build_stem_word_form(
         tones=(),
         syllables=(),
         etymon_id=etymon_id,
+        lexical_stress_slot_id=lex_stress_slot_id,
+        lexical_stress_syllable_index=lex_stress_syl_idx,
     )
 
     syl_base = syllabify_fn(base_form) if syllabify_fn is not None else base_form
@@ -1107,6 +1182,8 @@ def generate_unique_root_form(
     min_skeleton_length: int = 2,
     max_skeleton_length: int = 8,
     grammar: SyllabificationGrammar | None = None,
+    sampler: PhonotacticSampler | None = None,
+    stress_system: str | None = None,
     syllabify_fn: SyllabifyFn | None = None,
     max_attempts: int = 96,
 ) -> WordForm:
@@ -1121,6 +1198,7 @@ def generate_unique_root_form(
                 min_length=min_skeleton_length,
                 max_length=max_skeleton_length,
                 grammar=grammar,
+                sampler=sampler,
             )
         elif attempt < 72:
             skeleton = sample_cv_skeleton(
@@ -1129,6 +1207,7 @@ def generate_unique_root_form(
                 min_length=max(4, min_skeleton_length),
                 max_length=max(8, max_skeleton_length),
                 grammar=grammar,
+                sampler=sampler,
             )
         else:
             # Progressive length escalation guarantees termination even on tiny inventories.
@@ -1141,6 +1220,8 @@ def generate_unique_root_form(
             clean_v,
             rng,
             phonotactic=phonotactic,
+            grammar=grammar,
+            sampler=sampler,
         )
         form = build_stem_word_form(
             form_id=form_id,
@@ -1156,6 +1237,7 @@ def generate_unique_root_form(
             keep_reduced_presyllables_toneless=keep_reduced_presyllables_toneless,
             inventory=inventory,
             syllabify_fn=syllabify_fn,
+            stress_system=stress_system,
         )
         surface = form.serialize_tokens()
         if surface not in seen_surfaces:
@@ -1172,6 +1254,8 @@ def generate_unique_root_form(
             clean_v,
             rng,
             phonotactic=None,
+            grammar=grammar,
+            sampler=sampler,
         )
         form = build_stem_word_form(
             form_id=form_id,
@@ -1187,6 +1271,7 @@ def generate_unique_root_form(
             keep_reduced_presyllables_toneless=keep_reduced_presyllables_toneless,
             inventory=inventory,
             syllabify_fn=syllabify_fn,
+            stress_system=stress_system,
         )
         surface = form.serialize_tokens()
         if surface not in seen_surfaces:
@@ -1202,13 +1287,22 @@ def ensure_inventory_coverage(
     vowels: Sequence[str],
     seen_surfaces: set[tuple[str, ...]],
     *,
+    grammar: SyllabificationGrammar | None = None,
+    sampler: PhonotacticSampler | None = None,
+    rng: np.random.Generator | None = None,
+    stress_system: str | None = None,
+    tone_realization_map: Mapping[str, str] | None = None,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    tone_domain: ToneDomain | None = None,
+    checked_tone_categories: Sequence[str] = (),
+    keep_reduced_presyllables_toneless: bool = True,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> tuple[str, ...]:
     """Deterministically seed any unattested root inventory segments into ``latent_pool`` stems.
 
     Guarantees 100% attestation of every consonant and vowel across ``core_lexicon ∪ latent_pool``
-    at ``t = 0`` without introducing homophony or un-attesting any already-attested segment.
-    Returns the tuple of segments that were seeded.
+    at ``t = 0`` without introducing homophony, phonotactic grammar violations, or un-attesting
+    any already-attested segment. Returns the tuple of segments that were seeded.
     """
     seg_counts: Counter[str] = Counter()
     for lex in (core_lexicon, latent_pool):
@@ -1226,6 +1320,18 @@ def ensure_inventory_coverage(
     pool_keys = sorted(latent_pool)
     core_keys = sorted(core_lexicon)
     touched_keys: set[str] = set()
+    donor_coda_classes = (
+        sampler.donor.licensed_coda_classes
+        if (sampler is not None and sampler.donor is not None)
+        else ()
+    )
+    sampler_c_index = {c: i for i, c in enumerate(sampler.consonants)} if sampler is not None else {}
+
+    def _is_singleton_c_slot(slots_seq: Sequence[SegSlot], idx: int) -> bool:
+        n_s = len(slots_seq)
+        left_c = idx > 0 and get_feature_vector(slots_seq[idx - 1].symbol)["syllabic"] == "-"
+        right_c = idx + 1 < n_s and get_feature_vector(slots_seq[idx + 1].symbol)["syllabic"] == "-"
+        return not left_c and not right_c
 
     def _try_seed_in_lexicon(
         target_lex: dict[str, LexemeEntry],
@@ -1234,12 +1340,15 @@ def ensure_inventory_coverage(
         need_vowel: bool,
         *,
         require_count_ge_2: bool,
+        singleton_c_only: bool = False,
+        respect_donor_coda: bool = True,
     ) -> bool:
         # Prefer untouched entries first so rare segments spread cleanly across distinct stems.
         ordered = [k for k in ordered_keys if k not in touched_keys] + [
             k for k in ordered_keys if k in touched_keys
         ]
         is_reduced_v = need_vowel and seg in _REDUCED_PRESYLLABLE_VOWELS
+        is_laryngeal = (not need_vowel) and (seg in LARYNGEAL_SYMBOLS)
         for key in ordered:
             entry = target_lex[key]
             form = entry.citation_forms[0]
@@ -1257,13 +1366,32 @@ def ensure_inventory_coverage(
                 if require_count_ge_2 and seg_counts[old_sym] < 2:
                     continue
                 if not need_vowel:
+                    is_singleton = _is_singleton_c_slot(form.slots, s_idx)
+                    if singleton_c_only and not is_singleton:
+                        continue
+                    # Never create adjacent identical consonants or laryngeal-consonant clusters (e.g. *ʔrama).
                     if (s_idx > 0 and form.slots[s_idx - 1].symbol == seg) or (
                         s_idx + 1 < n_slots and form.slots[s_idx + 1].symbol == seg
+                    ):
+                        continue
+                    if is_laryngeal and grammar is not None and not is_singleton:
+                        continue
+                    if (
+                        respect_donor_coda
+                        and donor_coda_classes
+                        and s_idx == n_slots - 1
+                        and sampler is not None
+                        and seg in sampler_c_index
+                        and not is_coda_consonant_licensed(
+                            sampler_c_index[seg], donor_coda_classes, sampler._props
+                        )
                     ):
                         continue
 
                 new_slots = list(form.slots)
                 new_slots[s_idx] = old_slot.model_copy(update={"symbol": seg})
+                if grammar is not None and find_phonotactic_violations(new_slots, form.boundaries, grammar):
+                    continue
                 candidate = form.model_copy(update={"slots": tuple(new_slots), "syllables": ()})
                 if syllabify_fn is not None:
                     candidate = syllabify_fn(candidate)
@@ -1282,21 +1410,104 @@ def ensure_inventory_coverage(
                 return True
         return False
 
+    def _try_replace_with_licit_cv_stem(
+        target_lex: dict[str, LexemeEntry],
+        ordered_keys: list[str],
+        seg: str,
+        need_vowel: bool,
+    ) -> bool:
+        """Fallback: replace an eligible pool/core entry with a guaranteed-licit CVCV/CV stem."""
+        if not consonants or not vowels:
+            return False
+        local_rng = rng if rng is not None else np.random.default_rng(0)
+        ordered = [k for k in ordered_keys if k not in touched_keys] + [
+            k for k in ordered_keys if k in touched_keys
+        ]
+        safe_c_list = [c for c in consonants if c not in LARYNGEAL_SYMBOLS] or list(consonants)
+        for key in ordered:
+            entry = target_lex[key]
+            old_form = entry.citation_forms[0]
+            old_c = Counter(s.symbol for s in old_form.slots)
+            if any(seg_counts[sym] - cnt <= 0 for sym, cnt in old_c.items()):
+                continue
+            old_surface = old_form.serialize_tokens()
+            for attempt in range(24):
+                v0 = vowels[attempt % len(vowels)]
+                v1 = vowels[(attempt // max(1, len(vowels))) % len(vowels)]
+                c0 = safe_c_list[attempt % len(safe_c_list)]
+                c1 = safe_c_list[(attempt + 1) % len(safe_c_list)]
+                if need_vowel:
+                    cand_segs: tuple[str, ...] = (c0, seg, c1, v1) if attempt < 16 else (c0, v0, c1, seg)
+                else:
+                    cand_segs = (seg, v0, c1, v1) if attempt < 16 else (c0, v0, seg, v1)
+                candidate = build_stem_word_form(
+                    form_id=old_form.form_id,
+                    variety_id=old_form.variety_id,
+                    concept_id=old_form.concept_id,
+                    etymon_id=old_form.etymon_id,
+                    segments=cand_segs,
+                    rng=local_rng,
+                    tone_realization_map=tone_realization_map,
+                    tone_targets_map=tone_targets_map,
+                    tone_domain=tone_domain,
+                    checked_tone_categories=checked_tone_categories,
+                    keep_reduced_presyllables_toneless=keep_reduced_presyllables_toneless,
+                    syllabify_fn=syllabify_fn,
+                    stress_system=stress_system,
+                )
+                if grammar is not None and find_phonotactic_violations(
+                    candidate.slots, candidate.boundaries, grammar
+                ):
+                    continue
+                new_surface = candidate.serialize_tokens()
+                if new_surface in seen_surfaces:
+                    continue
+                seen_surfaces.discard(old_surface)
+                seen_surfaces.add(new_surface)
+                seg_counts.subtract(old_c)
+                seg_counts.update(Counter(s.symbol for s in candidate.slots))
+                target_lex[key] = entry.model_copy(
+                    update={"citation_forms": (candidate,) + entry.citation_forms[1:]}
+                )
+                touched_keys.add(key)
+                return True
+        return False
+
     for seg in missing:
         if seg_counts[seg] > 0:
             continue
         need_vowel = get_feature_vector(seg)["syllabic"] == "+"
-        placed = _try_seed_in_lexicon(
-            latent_pool, pool_keys, seg, need_vowel, require_count_ge_2=True
-        )
+        placed = False
+        if not need_vowel:
+            # First pass: strictly singleton onset/intervocalic slots respecting donor coda licensing.
+            placed = _try_seed_in_lexicon(
+                latent_pool, pool_keys, seg, need_vowel, require_count_ge_2=True, singleton_c_only=True
+            )
+            if not placed:
+                placed = _try_seed_in_lexicon(
+                    core_lexicon, core_keys, seg, need_vowel, require_count_ge_2=True, singleton_c_only=True
+                )
+        if not placed:
+            placed = _try_seed_in_lexicon(
+                latent_pool, pool_keys, seg, need_vowel, require_count_ge_2=True
+            )
         if not placed:
             placed = _try_seed_in_lexicon(
                 core_lexicon, core_keys, seg, need_vowel, require_count_ge_2=True
             )
         if not placed:
             placed = _try_seed_in_lexicon(
-                latent_pool, pool_keys, seg, need_vowel, require_count_ge_2=False
+                latent_pool,
+                pool_keys,
+                seg,
+                need_vowel,
+                require_count_ge_2=False,
+                respect_donor_coda=False,
             )
+        if not placed:
+            placed = _try_replace_with_licit_cv_stem(latent_pool, pool_keys, seg, need_vowel)
+        if not placed:
+            placed = _try_replace_with_licit_cv_stem(core_lexicon, core_keys, seg, need_vowel)
         if placed:
             seeded.append(seg)
 
@@ -1391,6 +1602,11 @@ def _clone_root_form_for_target(
         for idx, t in enumerate(base_form.tones)
     )
 
+    remapped_stress_sid = (
+        slot_map.get(base_form.lexical_stress_slot_id)
+        if base_form.lexical_stress_slot_id is not None
+        else None
+    )
     cloned = WordForm(
         form_id=validate_safe_identifier(form_id, field_name="form_id"),
         variety_id=validate_safe_identifier(variety_id, field_name="variety_id"),
@@ -1405,6 +1621,8 @@ def _clone_root_form_for_target(
         is_loan=base_form.is_loan,
         loan_event_id=base_form.loan_event_id,
         has_noise=base_form.has_noise,
+        lexical_stress_slot_id=remapped_stress_sid,
+        lexical_stress_syllable_index=base_form.lexical_stress_syllable_index,
     )
     if syllabify_fn is not None:
         cloned = syllabify_fn(cloned)
@@ -1554,6 +1772,8 @@ def _build_t0_derived_form(
         is_loan=False,
         loan_event_id=None,
         has_noise=False,
+        lexical_stress_slot_id=cloned_base.lexical_stress_slot_id,
+        lexical_stress_syllable_index=cloned_base.lexical_stress_syllable_index,
     )
     if syllabify_fn is not None:
         derived = syllabify_fn(derived)
@@ -1578,6 +1798,7 @@ def _apply_initial_clics3_links(
     checked_tone_categories: Sequence[str],
     rng: np.random.Generator,
     grammar: SyllabificationGrammar | None = None,
+    sampler: PhonotacticSampler | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> tuple[int, int]:
     """Apply ``t = 0`` CLICS3 cross-concept derivation and colexification on ``core_lexicon``.
@@ -1659,6 +1880,8 @@ def _apply_initial_clics3_links(
                     clean_v,
                     rng,
                     phonotactic=priors.phonotactic,
+                    grammar=grammar,
+                    sampler=sampler,
                 )
                 cand_form = _build_t0_derived_form(
                     base_form,
@@ -1674,6 +1897,10 @@ def _apply_initial_clics3_links(
                     checked_tone_categories=checked_tone_categories,
                     syllabify_fn=syllabify_fn,
                 )
+                if grammar is not None and find_phonotactic_violations(
+                    cand_form.slots, cand_form.boundaries, grammar
+                ):
+                    continue
                 new_surface = cand_form.serialize_tokens()
                 if new_surface in seen_surfaces:
                     continue
@@ -1757,6 +1984,8 @@ def initialize_proto_lexicon(
     root_variety_id: str = "N00",
     inventory: Any | None = None,
     grammar: SyllabificationGrammar | None = None,
+    donor_envelope: DonorEnvelope | None = None,
+    sampler: PhonotacticSampler | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> InitializedProtoLexicon:
     """Initialize the root proto-lexicon (``N_core`` + ``latent_pool_multiplier * N_core``).
@@ -1768,6 +1997,21 @@ def initialize_proto_lexicon(
     """
     validate_safe_identifier(root_variety_id, field_name="root_variety_id")
     clean_c, clean_v = _split_and_validate_inventory(consonants, vowels)
+
+    eff_sampler = sampler
+    if (
+        eff_sampler is None
+        and config.preset is not PresetName.GOLDEN_FIXTURE
+        and getattr(priors.phonotactic, "phonotactic_model", None)
+    ):
+        eff_sampler = PhonotacticSampler(
+            clean_c,
+            clean_v,
+            phonotactic_priors=priors.phonotactic,
+            donor_envelope=donor_envelope,
+            grammar=grammar,
+        )
+    eff_stress = config.prosody_tone.stress_system
 
     core_profiles, pool_profiles, debug_glosses = sample_concept_profiles(
         config.lexicon,
@@ -1812,6 +2056,8 @@ def initialize_proto_lexicon(
             checked_tone_categories=checked_tone_categories,
             keep_reduced_presyllables_toneless=keep_reduced,
             grammar=grammar,
+            sampler=eff_sampler,
+            stress_system=eff_stress,
             syllabify_fn=syllabify_fn,
         )
         core_lexicon[prof.concept_id] = LexemeEntry(
@@ -1841,6 +2087,8 @@ def initialize_proto_lexicon(
             checked_tone_categories=checked_tone_categories,
             keep_reduced_presyllables_toneless=keep_reduced,
             grammar=grammar,
+            sampler=eff_sampler,
+            stress_system=eff_stress,
             syllabify_fn=syllabify_fn,
         )
         latent_pool[prof.concept_id] = LexemeEntry(
@@ -1858,6 +2106,15 @@ def initialize_proto_lexicon(
         clean_c,
         clean_v,
         seen_surfaces,
+        grammar=grammar,
+        sampler=eff_sampler,
+        rng=rng,
+        stress_system=eff_stress,
+        tone_realization_map=tone_realization_map,
+        tone_targets_map=tone_targets_map,
+        tone_domain=tone_domain,
+        checked_tone_categories=checked_tone_categories,
+        keep_reduced_presyllables_toneless=keep_reduced,
         syllabify_fn=syllabify_fn,
     )
 
@@ -1879,6 +2136,7 @@ def initialize_proto_lexicon(
         checked_tone_categories=checked_tone_categories,
         rng=rng,
         grammar=grammar,
+        sampler=eff_sampler,
         syllabify_fn=syllabify_fn,
     )
 

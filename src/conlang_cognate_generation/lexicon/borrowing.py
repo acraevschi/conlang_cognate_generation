@@ -865,6 +865,7 @@ def execute_borrowing_event(
     rng: np.random.Generator | None = None,
     wanderwort_chain_id: str | None = None,
     wanderwort_hop: int = 0,
+    stress_system: str | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> tuple[LexemeEntry, LoanCognacyMetadata, DerivationEdge, SimulationEventTruth]:
     """Copy a donor citation stem, nativize out-of-inventory segments, and re-inflect in recipient."""
@@ -1118,6 +1119,21 @@ def execute_borrowing_event(
             }
         )
 
+    loan_stress_sid: str | None = None
+    loan_stress_idx: int | None = None
+    if stress_system == "lexical":
+        v_sids = [
+            s.slot_id for s in repaired_slots if get_feature_vector(s.symbol)["syllabic"] == "+"
+        ]
+        if v_sids:
+            pick_v = (
+                int(rng.integers(0, len(v_sids)))
+                if (rng is not None and len(v_sids) > 1)
+                else 0
+            )
+            loan_stress_sid = v_sids[pick_v]
+            loan_stress_idx = pick_v
+
     base_borrowed_stem = WordForm(
         form_id=stem_fid,
         variety_id=validate_safe_identifier(recipient_variety_id, field_name="variety_id"),
@@ -1132,6 +1148,8 @@ def execute_borrowing_event(
         is_loan=True,
         loan_event_id=loan_event_id,
         has_noise=donor_form.has_noise,
+        lexical_stress_slot_id=loan_stress_sid,
+        lexical_stress_syllable_index=loan_stress_idx,
     )
     adapted_tones = _nativize_stem_tones_for_recipient(
         base_stem=base_borrowed_stem,
@@ -1158,6 +1176,7 @@ def execute_borrowing_event(
             tone_realization_map=eff_tone_map,
             tone_targets_map=recipient_tone_targets_map,
             checked_tone_categories=eff_checked,
+            grammar=recipient_grammar,
             syllabify_fn=syllabify_fn,
         )
         cit_cell = next(c for c in new_paradigm.cells if c.cell_id == new_paradigm.citation_cell_id)
@@ -1237,13 +1256,17 @@ def _build_external_substrate_form(
     recipient_vowels: Sequence[str],
     rng: np.random.Generator,
     priors: BundledPriors | None = None,
+    grammar: SyllabificationGrammar | None = None,
 ) -> WordForm:
     """Generate a synthetic external-substrate source form prior to recipient nativization."""
     sub_c = tuple(dict.fromkeys(list(recipient_consonants) + list(_SUBSTRATE_EXTRA_CONSONANTS)))
     sub_v = tuple(dict.fromkeys(list(recipient_vowels) + list(_SUBSTRATE_EXTRA_VOWELS)))
     phonotactic = priors.phonotactic if priors is not None else None
-    skel = sample_cv_skeleton(phonotactic, rng, min_length=2, max_length=6)
-    segs = generate_phonotactic_segments(skel, sub_c, sub_v, rng, phonotactic=phonotactic)
+    sub_gram = grammar if grammar is not None else SyllabificationGrammar(max_onset=2, max_coda=2)
+    skel = sample_cv_skeleton(phonotactic, rng, min_length=2, max_length=6, grammar=sub_gram)
+    segs = generate_phonotactic_segments(
+        skel, sub_c, sub_v, rng, phonotactic=phonotactic, grammar=sub_gram
+    )
 
     safe_branch = sanitize_id_fragment(recipient_branch_id)
     safe_cid = sanitize_id_fragment(concept_id)
@@ -1466,6 +1489,7 @@ def simulate_time_slice_borrowing(
                 recipient_vowels=recipient_vowels,
                 rng=rng,
                 priors=priors,
+                grammar=recipient_grammar,
             )
             is_ext = True
             base_lo_t = max(float(t_start_ky), float(branch_geo.t_start_ky))

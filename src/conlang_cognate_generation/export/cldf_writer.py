@@ -39,9 +39,12 @@ import unicodedata
 import pycldf
 
 from conlang_cognate_generation.phonology.features import (
+    get_feature_vector,
     is_boundary_token,
+    is_chao_tone_token,
     validate_bipa_token,
 )
+from conlang_cognate_generation.rng import SeedHierarchy
 from conlang_cognate_generation.schemas.common import (
     LoanCognacyMode,
     PresetName,
@@ -114,6 +117,7 @@ class CLDFExportResult:
     blind_cognateset_map: dict[str, str] = field(default_factory=dict)
     blind_form_id_map: dict[str, str] = field(default_factory=dict)
     blind_leaf_id_map: dict[str, str] = field(default_factory=dict)
+    leaf_stress_transcribed: dict[str, bool] = field(default_factory=dict)
 
 
 class ZeroLeakageAuditReport(SynthPhyloModel):
@@ -157,6 +161,7 @@ class BlindSolverCLDFExportResult:
     blind_cognateset_map: dict[str, str] = field(default_factory=dict)
     blind_form_id_map: dict[str, str] = field(default_factory=dict)
     blind_cell_id_map: dict[str, str] = field(default_factory=dict)
+    leaf_stress_transcribed: dict[str, bool] = field(default_factory=dict)
 
 
 def _sanitize_cldf_id(raw: str) -> str:
@@ -191,8 +196,84 @@ def validate_cldf_segment_token(token: str) -> str:
         raise ValueError(f"Segment token {nfc!r} must not contain whitespace")
     if is_boundary_token(nfc):
         return nfc
+    if nfc.startswith("ˈ") and len(nfc) > 1:
+        bare = nfc[1:]
+        validate_bipa_token(bare, allow_chao_tone=False)
+        if get_feature_vector(bare)["syllabic"] != "+":
+            raise ValueError(
+                f"Primary stress marker 'ˈ' may only prefix a syllabic vowel token, got {nfc!r}"
+            )
+        return nfc
     validate_bipa_token(nfc, allow_chao_tone=True)
     return nfc
+
+
+def resolve_leaf_stress_transcription_map(
+    config: SimulationConfig,
+    leaf_ids: Sequence[str],
+    node_stress_systems: Mapping[str, str] | None = None,
+) -> dict[str, bool]:
+    """Deterministically draw per-leaf fieldwork ``ˈ`` transcription flags on an export-only RNG stream.
+
+    Keys are raw leaf IDs (matching ``ProtoLexiconTruthFile.node_stress_systems``).
+    Uses a dedicated ``("export", "leaf_stress_transcription:<raw_leaf_id>")`` stream so
+    Track A/B/C simulation RNG and CRN invariance are 100% unaffected.
+    """
+    prob = float(config.phonology.leaf_stress_transcription_probability)
+    seeds = SeedHierarchy(config.seed)
+    result: dict[str, bool] = {}
+    for raw_lid in leaf_ids:
+        stress_sys = node_stress_systems.get(raw_lid, "none") if node_stress_systems else "none"
+        if stress_sys == "none" or prob <= 0.0:
+            result[raw_lid] = False
+        elif prob >= 1.0:
+            result[raw_lid] = True
+        else:
+            rng = seeds.generator("export", subkey=f"leaf_stress_transcription:{raw_lid}")
+            result[raw_lid] = bool(rng.random() < prob)
+    return result
+
+
+def apply_stress_mark_to_form_tokens(
+    form: WordForm,
+    *,
+    transcribe_stress: bool,
+) -> tuple[str, ...]:
+    """Prepend Unicode ``ˈ`` (U+02C8) onto primary vowel nuclei of stressed syllables when enabled.
+
+    Preserves exact 1-to-1 token length and boundary positions so ``Segment_Slice`` spans
+    stay 100% identical to bare segmental tokenization.
+    """
+    raw_tokens = form.serialize_tokens()
+    if not transcribe_stress or not form.syllables:
+        return raw_tokens
+    stressed_nucleus_sids = {
+        syl.nucleus_slot_ids[0]
+        for syl in form.syllables
+        if syl.stressed and syl.nucleus_slot_ids
+    }
+    if not stressed_nucleus_sids:
+        return raw_tokens
+
+    marked: list[str] = []
+    slot_cursor = 0
+    n_slots = len(form.slots)
+    for tok in raw_tokens:
+        if is_boundary_token(tok) or is_chao_tone_token(tok):
+            marked.append(tok)
+            continue
+        if slot_cursor < n_slots:
+            slot = form.slots[slot_cursor]
+            slot_cursor += 1
+            if (
+                slot.slot_id in stressed_nucleus_sids
+                and not tok.startswith("ˈ")
+                and get_feature_vector(tok.lstrip("ˈˌ"))["syllabic"] == "+"
+            ):
+                marked.append(unicodedata.normalize("NFC", f"ˈ{tok}"))
+                continue
+        marked.append(tok)
+    return tuple(marked)
 
 
 def format_surface_form(tokens: Sequence[str]) -> str:
@@ -398,17 +479,21 @@ def compute_cldf_dataset_sha256(cldf_dir: Path | str) -> str:
 
 def _validate_and_extract_slices(
     form: WordForm,
+    *,
+    transcribe_stress: bool = False,
 ) -> tuple[tuple[str, ...], tuple[tuple[str, int, int, tuple[str, ...]], ...]]:
     """Serialize tokens and enforce strict disjoint complete morpheme-slice invariants."""
-    tokens = tuple(validate_cldf_segment_token(tok) for tok in form.serialize_tokens())
-    slices = form.compute_morpheme_slices()
-    if not slices:
+    raw_tokens = apply_stress_mark_to_form_tokens(form, transcribe_stress=transcribe_stress)
+    tokens = tuple(validate_cldf_segment_token(tok) for tok in raw_tokens)
+    raw_slices = form.compute_morpheme_slices()
+    if not raw_slices:
         raise ValueError(f"Form {form.form_id!r} produced zero morpheme slices")
 
     covered: set[int] = set()
     seen_morph_ids: set[str] = set()
     prev_end = 0
-    for morph_id, start, end, slice_tokens in slices:
+    resolved_slices: list[tuple[str, int, int, tuple[str, ...]]] = []
+    for morph_id, start, end, orig_slice_tokens in raw_slices:
         if morph_id in seen_morph_ids:
             raise ValueError(
                 f"Form {form.form_id!r} splits morph {morph_id!r} across multiple discontinuous slices"
@@ -424,10 +509,12 @@ def _validate_and_extract_slices(
                 f"Form {form.form_id!r} has overlapping or unsorted morpheme slices "
                 f"(prev_end={prev_end}, start={start})"
             )
-        if tokens[start - 1 : end] != slice_tokens:
+        span_tokens = tokens[start - 1 : end]
+        bare_span = tuple(t.lstrip("ˈˌ") for t in span_tokens)
+        if bare_span != orig_slice_tokens:
             raise ValueError(
-                f"Form {form.form_id!r} slice tokens {slice_tokens!r} do not match "
-                f"serialized tokens {tokens[start - 1 : end]!r}"
+                f"Form {form.form_id!r} slice tokens {orig_slice_tokens!r} do not match "
+                f"serialized tokens {span_tokens!r}"
             )
         for one_based_idx in range(start, end + 1):
             tok = tokens[one_based_idx - 1]
@@ -438,6 +525,7 @@ def _validate_and_extract_slices(
                 )
             covered.add(one_based_idx)
         prev_end = end
+        resolved_slices.append((morph_id, start, end, span_tokens))
 
     expected_non_boundary = {
         idx for idx, tok in enumerate(tokens, start=1) if not is_boundary_token(tok)
@@ -450,7 +538,7 @@ def _validate_and_extract_slices(
             f"Form {form.form_id!r} morpheme slices do not cover all non-boundary tokens "
             f"(missing 1-based indices: {missing})"
         )
-    return tokens, slices
+    return tokens, tuple(resolved_slices)
 
 
 def write_cldf_wordlist(
@@ -469,6 +557,7 @@ def write_cldf_wordlist(
     branch_lengths: Mapping[str, float] | None = None,
     proto_lexicons: ProtoLexiconTruthFile | None = None,
     blind_maps: BlindExportMaps | None = None,
+    leaf_stress_transcribed: Mapping[str, bool] | None = None,
 ) -> CLDFExportResult:
     """Write a complete ``pycldf``-valid CLDF Wordlist and Newick files under ``bundle_root``.
 
@@ -671,12 +760,25 @@ def write_cldf_wordlist(
             ),
         )
 
+    resolved_stress_map = (
+        dict(leaf_stress_transcribed)
+        if leaf_stress_transcribed is not None
+        else resolve_leaf_stress_transcription_map(
+            config,
+            phylogeny.leaf_ids,
+            proto_lexicons.node_stress_systems if proto_lexicons is not None else None,
+        )
+    )
+
     form_rows: list[dict[str, object]] = []
     cognate_rows: list[dict[str, object]] = []
     seen_cog_ids: set[str] = set()
 
     for form in sorted_forms:
-        tokens, slices = _validate_and_extract_slices(form)
+        tokens, slices = _validate_and_extract_slices(
+            form,
+            transcribe_stress=bool(resolved_stress_map.get(form.variety_id, False)),
+        )
         surface = format_surface_form(tokens)
         morph_by_id = {m.morph_id: m for m in form.morphs}
         exported_form_id = (
@@ -754,9 +856,13 @@ def write_cldf_wordlist(
     if use_export_paradigms:
         seen_par_ids: set[str] = set()
         for paradigm in sorted_paradigms:
+            par_transcribe = bool(resolved_stress_map.get(paradigm.variety_id, False))
             for cell_idx, cell in enumerate(paradigm.cells, start=1):
                 cell_tokens = tuple(
-                    validate_cldf_segment_token(tok) for tok in cell.form.serialize_tokens()
+                    validate_cldf_segment_token(tok)
+                    for tok in apply_stress_mark_to_form_tokens(
+                        cell.form, transcribe_stress=par_transcribe
+                    )
                 )
                 cell_surface = format_surface_form(cell_tokens)
                 par_row_id = _sanitize_cldf_id(
@@ -840,6 +946,7 @@ def write_cldf_wordlist(
             if active_blind_maps is not None
             else {}
         ),
+        leaf_stress_transcribed=resolved_stress_map,
     )
 
 
@@ -1053,6 +1160,7 @@ def write_blind_solver_cldf(
     branch_lengths: Mapping[str, float] | None = None,
     proto_lexicons: ProtoLexiconTruthFile | None = None,
     blind_maps: BlindExportMaps | None = None,
+    leaf_stress_transcribed: Mapping[str, bool] | None = None,
     compact_json: bool = False,
 ) -> BlindSolverCLDFExportResult:
     """Write physically isolated ``solver_input/`` (zero-leakage) and ``truth/cldf_truth/`` tables."""
@@ -1182,13 +1290,26 @@ def write_blind_solver_cldf(
         ),
     )
 
+    resolved_stress_map = (
+        dict(leaf_stress_transcribed)
+        if leaf_stress_transcribed is not None
+        else resolve_leaf_stress_transcription_map(
+            config,
+            phylogeny.leaf_ids,
+            proto_lexicons.node_stress_systems if proto_lexicons is not None else None,
+        )
+    )
+
     solver_form_rows: list[dict[str, object]] = []
     truth_cognate_rows: list[dict[str, object]] = []
     truth_loan_rows: list[dict[str, object]] = []
     seen_cog_ids: set[str] = set()
 
     for form in sorted_forms:
-        tokens, slices = _validate_and_extract_slices(form)
+        tokens, slices = _validate_and_extract_slices(
+            form,
+            transcribe_stress=bool(resolved_stress_map.get(form.variety_id, False)),
+        )
         surface = format_surface_form(tokens)
         morph_by_id = {m.morph_id: m for m in form.morphs}
         blind_lid = active_maps.raw_to_blind_leaf[form.variety_id]
@@ -1258,13 +1379,17 @@ def write_blind_solver_cldf(
         )
         for paradigm in blind_sorted_paradigms:
             blind_lid = active_maps.raw_to_blind_leaf[paradigm.variety_id]
+            par_transcribe = bool(resolved_stress_map.get(paradigm.variety_id, False))
             ordered_cells = sorted(
                 paradigm.cells,
                 key=lambda c: active_maps.raw_to_blind_cell[c.cell_id],
             )
             for cell_idx, cell in enumerate(ordered_cells, start=1):
                 cell_tokens = tuple(
-                    validate_cldf_segment_token(tok) for tok in cell.form.serialize_tokens()
+                    validate_cldf_segment_token(tok)
+                    for tok in apply_stress_mark_to_form_tokens(
+                        cell.form, transcribe_stress=par_transcribe
+                    )
                 )
                 cell_surface = format_surface_form(cell_tokens)
                 opaque_cell_id = active_maps.raw_to_blind_cell[cell.cell_id]
@@ -1325,11 +1450,20 @@ def write_blind_solver_cldf(
     # 3. Write optional leaf_phoneme_classes.json strictly from solver-visible leaf tokens.
     leaf_pc_path: Path | None = None
     if include_leaf_phoneme_classes:
+        solver_visible_tokens: list[str] = []
+        for row in solver_form_rows:
+            segs_list = row.get("Segments")
+            if isinstance(segs_list, list):
+                solver_visible_tokens.extend(str(t) for t in segs_list)
+        if use_export_paradigms:
+            for row in solver_paradigm_rows:
+                segs_list = row.get("Segments")
+                if isinstance(segs_list, list):
+                    solver_visible_tokens.extend(str(t) for t in segs_list)
         leaf_pc: PhonemeClassFile = compile_leaf_only_phoneme_classes_file(
             config.family_id,
-            sorted_forms,
-            leaf_paradigms=sorted_paradigms,
-            include_paradigms=use_export_paradigms,
+            solver_visible_tokens,
+            include_paradigms=False,
         )
         leaf_pc.resolved_classes()
         leaf_pc_path = solver_input_dir / "leaf_phoneme_classes.json"
@@ -1450,6 +1584,7 @@ def write_blind_solver_cldf(
         blind_cognateset_map=dict(active_maps.blind_to_raw_cognateset),
         blind_form_id_map=dict(active_maps.blind_to_raw_form_id),
         blind_cell_id_map=dict(active_maps.blind_to_raw_cell),
+        leaf_stress_transcribed=resolved_stress_map,
     )
 
 
@@ -1629,7 +1764,9 @@ def verify_zero_leakage_bundle(
                 if isinstance(segs, str):
                     segs = segs.split()
                 for tok in segs:
-                    observed_tokens.add(unicodedata.normalize("NFC", str(tok)))
+                    tok_nfc = unicodedata.normalize("NFC", str(tok))
+                    observed_tokens.add(tok_nfc)
+                    observed_tokens.add(tok_nfc.lstrip("ˈˌ"))
 
             par_csv_exists = (cldf_dir / "paradigms.csv").is_file()
             try:
@@ -1660,7 +1797,9 @@ def verify_zero_leakage_bundle(
                     if isinstance(segs, str):
                         segs = segs.split()
                     for tok in segs:
-                        observed_tokens.add(unicodedata.normalize("NFC", str(tok)))
+                        tok_nfc = unicodedata.normalize("NFC", str(tok))
+                        observed_tokens.add(tok_nfc)
+                        observed_tokens.add(tok_nfc.lstrip("ˈˌ"))
             elif par_csv_exists:
                 raw_par_cols = _physical_csv_header("paradigms.csv")
                 bad_par_cols = sorted(

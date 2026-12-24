@@ -39,6 +39,7 @@ from conlang_cognate_generation.schemas.sidecars import (
     ParadigmTableTruth,
     PhonemeClassFile,
     ProtoLexiconTruthFile,
+    RuleExtensionsTruthFile,
 )
 
 _SLICE_RE: Final[re.Pattern[str]] = re.compile(r"^(\d+)(?::(\d+))?$")
@@ -437,6 +438,21 @@ def validate_bundle(
                         model_cls.model_validate_json(fpath.read_text(encoding="utf-8"))
                     except Exception as exc:
                         errors.append(f"Invalid truth/{fname}: {exc}")
+
+                rext_path = truth_dir / "rule_extensions.json"
+                if rext_path.is_file():
+                    checked_files.append("truth/rule_extensions.json")
+                    try:
+                        rext_obj = RuleExtensionsTruthFile.model_validate_json(
+                            rext_path.read_text(encoding="utf-8")
+                        )
+                        if family_id is not None and rext_obj.family_id != family_id:
+                            errors.append(
+                                f"truth/rule_extensions.json family_id ({rext_obj.family_id!r}) != "
+                                f"manifest family_id ({family_id!r})"
+                            )
+                    except Exception as exc:
+                        errors.append(f"Invalid truth/rule_extensions.json: {exc}")
 
                 full_pc_path = truth_dir / "full_phoneme_classes.json"
                 if full_pc_path.is_file():
@@ -1038,6 +1054,21 @@ def validate_bundle(
                         branch_rules_truth = parsed
                 except Exception as exc:
                     errors.append(f"Invalid {rel_name}: {exc}")
+            rext_path = truth_dir / "rule_extensions.json"
+            if rext_path.is_file():
+                rel_rext = f"{truth_rel}/rule_extensions.json"
+                checked_files.append(rel_rext)
+                try:
+                    rext_parsed = RuleExtensionsTruthFile.model_validate_json(
+                        rext_path.read_text(encoding="utf-8")
+                    )
+                    if family_id is not None and rext_parsed.family_id != family_id:
+                        errors.append(
+                            f"{rel_rext} family_id ({rext_parsed.family_id!r}) != "
+                            f"manifest.family_id ({family_id!r})"
+                        )
+                except Exception as exc:
+                    errors.append(f"Invalid {rel_rext}: {exc}")
         elif require_truth:
             errors.append(f"Required truth directory {truth_rel!r} is missing")
 

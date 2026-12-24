@@ -72,6 +72,7 @@ from conlang_cognate_generation.lexicon.initializer import (
 from conlang_cognate_generation.lexicon.noise import (
     apply_leaf_transcription_noise,
     apply_sporadic_branch_mutation,
+    should_skip_lexeme_diffusion,
     should_skip_rule_diffusion,
 )
 from conlang_cognate_generation.lexicon.replacement import (
@@ -125,6 +126,11 @@ from conlang_cognate_generation.phonology.prosody import (
     sample_standalone_stress_shift,
     select_coda_tonogenesis_target_regime,
 )
+from conlang_cognate_generation.phonology.phonotactics import (
+    DonorEnvelope,
+    has_marked_cluster_output,
+    select_donor_envelope,
+)
 from conlang_cognate_generation.phonology.rules import (
     ExecutableSoundRule,
     RuleOperation,
@@ -138,6 +144,7 @@ from conlang_cognate_generation.phonology.rules import (
     to_chronological_rule_truth,
 )
 from conlang_cognate_generation.phonology.syllable import (
+    StressSystem,
     SyllabificationGrammar,
     sonority_rank,
     syllabify_word,
@@ -151,6 +158,7 @@ from conlang_cognate_generation.schemas.common import (
     MorphologyProfile,
     NoiseLevel,
     PartOfSpeech,
+    PresetName,
     RuleFamily,
     SandhiRegime,
     ToneDomain,
@@ -167,6 +175,8 @@ from conlang_cognate_generation.schemas.sidecars import (
     PhonemeClassFile,
     ProtoFormTruth,
     ProtoLexiconTruthFile,
+    RuleExtensionRecord,
+    RuleExtensionsTruthFile,
     SimulationEventTruth,
 )
 from conlang_cognate_generation.schemas.word_state import (
@@ -221,6 +231,7 @@ class SimulationBundleData:
     node_forms_by_node: dict[str, dict[str, tuple[WordForm, ...]]]
     node_paradigms_by_node: dict[str, dict[str, InflectionalParadigm]]
     node_inventories: dict[str, PhonemeInventory]
+    rule_extensions: RuleExtensionsTruthFile | None = None
 
 
 @dataclass(frozen=True)
@@ -310,6 +321,7 @@ class _TrackABranchRecord:
     events: tuple[SimulationEventTruth, ...]
     end_stress_system: str = "none"
     end_grammar: SyllabificationGrammar = field(default_factory=SyllabificationGrammar)
+    rule_extensions: tuple[RuleExtensionRecord, ...] = ()
 
 
 @dataclass
@@ -858,6 +870,8 @@ def _clone_form_sim(
         is_loan=form.is_loan,
         loan_event_id=form.loan_event_id,
         has_noise=form.has_noise,
+        lexical_stress_slot_id=form.lexical_stress_slot_id,
+        lexical_stress_syllable_index=form.lexical_stress_syllable_index,
     )
 
 
@@ -1036,6 +1050,8 @@ def _precompile_substitute_rule_for_lexicon(
         feature_delta=dict(rule.feature_delta),
         left_context_predicate=dict(rule.left_context_predicate),
         right_context_predicate=dict(rule.right_context_predicate),
+        left_context_predicates=rule.left_context_predicates,
+        right_context_predicates=rule.right_context_predicates,
         syllable_position=rule.syllable_position,
         target_symbols=rule.target_symbols,
         explicit_mapping=resolved_map,
@@ -1052,8 +1068,96 @@ def _precompile_substitute_rule_for_lexicon(
         min_domain_slots_after=rule.min_domain_slots_after,
         min_domain_syllables_before=rule.min_domain_syllables_before,
         max_domain_slots_before=rule.max_domain_slots_before,
+        enforce_hard_pronounceability=rule.enforce_hard_pronounceability,
         description=rule.description,
     )
+
+
+def _strip_stress_marker(sym: str) -> str:
+    return sym.lstrip("ˈˌ")
+
+
+def _extract_form_rule_extension_triples(
+    cid: str,
+    rule: ExecutableSoundRule,
+    old_form: WordForm,
+    new_form: WordForm,
+    edges: Sequence[DerivationEdge],
+) -> list[tuple[str, str, str]]:
+    """Extract exact ``(concept_id, before_seg, after_seg)`` triples from one citation-form firing."""
+    triples: list[tuple[str, str, str]] = []
+    op = rule.operation
+    old_by_id = {s.slot_id: _strip_stress_marker(s.symbol) for s in old_form.slots}
+    new_by_id = {s.slot_id: _strip_stress_marker(s.symbol) for s in new_form.slots}
+
+    if op in (
+        RuleOperation.SUBSTITUTE,
+        RuleOperation.VOWEL_HARMONY,
+        RuleOperation.REGISTROGENESIS_ONSET,
+    ):
+        if len(old_form.slots) == len(new_form.slots):
+            for s_old, s_new in zip(old_form.slots, new_form.slots, strict=True):
+                b_sym = _strip_stress_marker(s_old.symbol)
+                a_sym = _strip_stress_marker(s_new.symbol)
+                if b_sym != a_sym:
+                    triples.append((cid, b_sym, a_sym))
+            return triples
+    elif op is RuleOperation.DELETE:
+        for s_old in old_form.slots:
+            if s_old.slot_id not in new_by_id:
+                triples.append((cid, _strip_stress_marker(s_old.symbol), "Ø"))
+        return triples
+    elif op is RuleOperation.EPENTHESIS:
+        for s_new in new_form.slots:
+            if s_new.slot_id not in old_by_id:
+                triples.append((cid, "Ø", _strip_stress_marker(s_new.symbol)))
+        return triples
+    elif op is RuleOperation.TONOGENESIS_CODA:
+        for s_old in old_form.slots:
+            if s_old.slot_id not in new_by_id:
+                triples.append((cid, _strip_stress_marker(s_old.symbol), "Ø"))
+        return triples
+
+    # Edge-driven extraction for METATHESIS, SPLIT, COALESCE, COMPENSATORY_LENGTHENING,
+    # and fallback if lengths differed.
+    for edge in edges:
+        if edge.tag is EdgeTag.META and len(edge.source_slot_ids) >= 2:
+            a = old_by_id.get(edge.source_slot_ids[0])
+            b = old_by_id.get(edge.source_slot_ids[1])
+            if a and b:
+                triples.append((cid, f"{a} {b}", f"{b} {a}"))
+        elif edge.tag is EdgeTag.SPLIT and edge.source_slot_ids and len(edge.target_slot_ids) >= 2:
+            src = old_by_id.get(edge.source_slot_ids[0])
+            t1 = new_by_id.get(edge.target_slot_ids[0])
+            t2 = new_by_id.get(edge.target_slot_ids[1])
+            if src and t1 and t2:
+                triples.append((cid, src, f"{t1} {t2}"))
+        elif edge.tag is EdgeTag.COAL and len(edge.source_slot_ids) >= 2 and edge.target_slot_ids:
+            s1 = old_by_id.get(edge.source_slot_ids[0])
+            s2 = old_by_id.get(edge.source_slot_ids[1])
+            dst = new_by_id.get(edge.target_slot_ids[0])
+            if s1 and s2 and dst:
+                triples.append((cid, f"{s1} {s2}", dst))
+        elif edge.tag is EdgeTag.COMP_LEN and len(edge.source_slot_ids) >= 2 and edge.target_slot_ids:
+            sv = old_by_id.get(edge.source_slot_ids[0])
+            sc = old_by_id.get(edge.source_slot_ids[1])
+            dst = new_by_id.get(edge.target_slot_ids[0])
+            if sv and sc and dst:
+                triples.append((cid, f"{sv} {sc}", dst))
+        elif edge.tag is EdgeTag.SUB and edge.source_slot_ids and edge.target_slot_ids:
+            src = old_by_id.get(edge.source_slot_ids[0])
+            dst = new_by_id.get(edge.target_slot_ids[0])
+            if src and dst and src != dst:
+                triples.append((cid, src, dst))
+        elif edge.tag is EdgeTag.DEL and edge.source_slot_ids:
+            src = old_by_id.get(edge.source_slot_ids[0])
+            if src:
+                triples.append((cid, src, "Ø"))
+        elif edge.tag is EdgeTag.INS and edge.target_slot_ids:
+            dst = new_by_id.get(edge.target_slot_ids[0])
+            if dst:
+                triples.append((cid, "Ø", dst))
+    return triples
 
 
 def _apply_rule_to_lexicon(
@@ -1070,9 +1174,12 @@ def _apply_rule_to_lexicon(
     prosody_cfg_override: ProsodyToneConfig | None = None,
     concept_profiles: Mapping[str, ConceptProfile] | None = None,
     diffusion_rng: np.random.Generator | None = None,
+    diffusion_master_seed: int | None = None,
     diffusion_rate_scale: float = 1.0,
     evolve_paradigms: bool = True,
     record_edges: bool = True,
+    extension_triples_out: list[tuple[str, str, str]] | None = None,
+    extension_cids_out: list[str] | None = None,
 ) -> tuple[
     dict[str, LexemeEntry],
     list[DerivationEdge],
@@ -1119,7 +1226,11 @@ def _apply_rule_to_lexicon(
     noise_edge_idx = 0
     safe_branch = _cldf_frag(branch_id)
     noise_cfg = config.noise
-    if diffusion_rng is not None and diffusion_rate_scale < 1.0 and noise_cfg.level is not NoiseLevel.STERILE:
+    diffusion_active = (
+        (diffusion_master_seed is not None or diffusion_rng is not None)
+        and noise_cfg.level is not NoiseLevel.STERILE
+    )
+    if diffusion_active and diffusion_rate_scale < 1.0:
         scaled_rate = max(0.0, float(noise_cfg.lexical_diffusion_exception_rate) * diffusion_rate_scale)
         eff_noise_cfg = noise_cfg.model_copy(update={"lexical_diffusion_exception_rate": scaled_rate})
     else:
@@ -1128,6 +1239,8 @@ def _apply_rule_to_lexicon(
     use_fast_subst = (
         rule.operation is RuleOperation.SUBSTITUTE
         and bool(rule.explicit_mapping)
+        and not rule.left_context_predicates
+        and not rule.right_context_predicates
         and rule.syllable_position not in ("onset", "nucleus", "coda", "stressed", "unstressed")
     )
     is_coda_tono = rule.operation is RuleOperation.TONOGENESIS_CODA
@@ -1138,22 +1251,16 @@ def _apply_rule_to_lexicon(
         not is_tono_rule and active_inventory is not None and active_inventory.is_tonal
     )
 
-    def _apply_one(
-        form: WordForm,
-        *,
-        allow_skip: bool,
-        gamma: float,
-    ) -> tuple[WordForm, bool, bool]:
-        nonlocal noise_edge_idx, rule_edge_idx
+    def _compute_candidate(form: WordForm) -> tuple[WordForm, list[DerivationEdge], bool]:
         if not _rule_could_apply(rule, form):
-            return form, False, False
+            return form, [], False
         if is_coda_tono:
             eff_reg = (
                 target_tone_inv.tone_regime
                 if (target_tone_inv is not None and target_tone_inv.tone_regime is not ToneRegime.ATONAL)
                 else ToneRegime.COMPLEX
             )
-            new_form, edges, changed = apply_coda_tonogenesis_to_form(
+            return apply_coda_tonogenesis_to_form(
                 form,
                 tone_map=tone_map,
                 prosody_cfg=eff_prosody_cfg,
@@ -1171,13 +1278,13 @@ def _apply_rule_to_lexicon(
                 event_id=event_id,
                 edge_counter_start=rule_edge_idx,
             )
-        elif is_onset_reg:
+        if is_onset_reg:
             eff_reg = (
                 target_tone_inv.tone_regime
                 if (target_tone_inv is not None and target_tone_inv.tone_regime is not ToneRegime.ATONAL)
                 else ToneRegime.COMPLEX
             )
-            new_form, edges, changed = apply_onset_registrogenesis_to_form(
+            return apply_onset_registrogenesis_to_form(
                 form,
                 tone_map=tone_map,
                 prosody_cfg=eff_prosody_cfg,
@@ -1196,8 +1303,8 @@ def _apply_rule_to_lexicon(
                 event_id=event_id,
                 edge_counter_start=rule_edge_idx,
             )
-        elif use_fast_subst and (preserves_syllabicity or not form.tones):
-            new_form, edges, changed = _fast_apply_substitute_sim(
+        if use_fast_subst and (preserves_syllabicity or not form.tones):
+            return _fast_apply_substitute_sim(
                 form,
                 rule,
                 branch_id=branch_id,
@@ -1207,47 +1314,31 @@ def _apply_rule_to_lexicon(
                 stress_system=eff_prosody_cfg.stress_system,
                 edge_offset=rule_edge_idx,
             )
-        else:
-            new_form, edges, changed = apply_rule_to_form(
-                form,
-                rule,
-                grammar=grammar,
-                prosody_cfg=eff_prosody_cfg,
-                tone_map=tone_map,
-                branch_id=branch_id,
-                event_id=event_id,
-                _skip_pre_syllabify=bool(form.syllables),
-                _skip_post_syllabify=(
-                    can_skip_post_syl
-                    and bool(form.syllables)
-                    and (preserves_sonority_and_medial or not _has_adjacent_consonants(form.slots))
-                ),
-            )
-        if not changed:
-            return form, False, False
-        if (
-            allow_skip
-            and not is_tono_rule
-            and diffusion_rng is not None
-            and should_skip_rule_diffusion(eff_noise_cfg, gamma, diffusion_rng)
-        ):
-            skipped_form = form.model_copy(update={"has_noise": True})
-            if record_edges:
-                noise_edges.append(
-                    DerivationEdge(
-                        edge_id=f"E_{safe_branch}_{_cldf_frag(rule.rule_id)}_DIFF_{noise_edge_idx}",
-                        branch_id=branch_id,
-                        event_id=f"EVT_DIFF_{safe_branch}_{_cldf_frag(rule.rule_id)}",
-                        tag=EdgeTag.NOISE,
-                        source_form_id=form.form_id,
-                        target_form_id=skipped_form.form_id,
-                        source_slot_ids=tuple(s.slot_id for s in form.slots),
-                        target_slot_ids=tuple(s.slot_id for s in skipped_form.slots),
-                        note=f"lexical_diffusion_skip:{rule.rule_id}",
-                    )
-                )
-                noise_edge_idx += 1
-            return skipped_form, False, True
+        return apply_rule_to_form(
+            form,
+            rule,
+            grammar=grammar,
+            prosody_cfg=eff_prosody_cfg,
+            tone_map=tone_map,
+            branch_id=branch_id,
+            event_id=event_id,
+            _skip_pre_syllabify=bool(form.syllables),
+            _skip_post_syllabify=(
+                can_skip_post_syl
+                and bool(form.syllables)
+                and (preserves_sonority_and_medial or not _has_adjacent_consonants(form.slots))
+            ),
+        )
+
+    def _finalize_changed(
+        orig_form: WordForm,
+        cand_form: WordForm,
+        edges: list[DerivationEdge],
+        *,
+        record_extension_cid: str | None = None,
+    ) -> WordForm:
+        nonlocal rule_edge_idx
+        new_form = cand_form
         if enforce_post_constraints and active_inventory is not None:
             new_form, _ = apply_intraword_tone_constraints(
                 new_form,
@@ -1256,22 +1347,75 @@ def _apply_rule_to_lexicon(
                 grammar=grammar,
                 emit_edges=False,
             )
-        # Track 1-to-1 symbol transitions for merger/split detection.
-        if len(form.slots) == len(new_form.slots):
-            for s_old, s_new in zip(form.slots, new_form.slots, strict=True):
+        if len(orig_form.slots) == len(new_form.slots):
+            for s_old, s_new in zip(orig_form.slots, new_form.slots, strict=True):
                 if s_old.symbol != s_new.symbol:
                     transitions.add((s_old.symbol, s_new.symbol))
+        if record_extension_cid is not None and extension_triples_out is not None:
+            triples = _extract_form_rule_extension_triples(
+                record_extension_cid, rule, orig_form, new_form, edges
+            )
+            if triples:
+                extension_triples_out.extend(triples)
+                if extension_cids_out is not None:
+                    extension_cids_out.append(record_extension_cid)
         if record_edges and edges:
-            if is_tono_rule or (use_fast_subst and (preserves_syllabicity or not form.tones)):
-                rule_edges.extend(edges)
-                rule_edge_idx += len(edges)
-            else:
-                for edge in edges:
-                    rule_edges.append(
-                        edge.model_copy(update={"edge_id": f"{event_id}_e{rule_edge_idx:04d}"})
-                    )
-                    rule_edge_idx += 1
-        return new_form, True, False
+            for edge in edges:
+                rule_edges.append(
+                    edge.model_copy(update={"edge_id": f"{event_id}_e{rule_edge_idx:04d}"})
+                )
+                rule_edge_idx += 1
+        return new_form
+
+    def _record_skip_edge(form: WordForm) -> WordForm:
+        nonlocal noise_edge_idx
+        skipped_form = form.model_copy(update={"has_noise": True})
+        if record_edges:
+            noise_edges.append(
+                DerivationEdge(
+                    edge_id=f"E_{safe_branch}_{_cldf_frag(rule.rule_id)}_DIFF_{noise_edge_idx}",
+                    branch_id=branch_id,
+                    event_id=f"EVT_DIFF_{safe_branch}_{_cldf_frag(rule.rule_id)}",
+                    tag=EdgeTag.NOISE,
+                    source_form_id=form.form_id,
+                    target_form_id=skipped_form.form_id,
+                    source_slot_ids=tuple(s.slot_id for s in form.slots),
+                    target_slot_ids=tuple(s.slot_id for s in skipped_form.slots),
+                    note=f"lexical_diffusion_skip:{rule.rule_id}",
+                )
+            )
+            noise_edge_idx += 1
+        return skipped_form
+
+    def _decide_lexeme_skip(
+        cid: str,
+        entry: LexemeEntry,
+        gamma: float,
+        cand_cit_form: WordForm | None,
+    ) -> bool:
+        if not diffusion_active or is_tono_rule:
+            return False
+        if diffusion_master_seed is not None:
+            marked_out = (
+                has_marked_cluster_output(cand_cit_form, grammar)
+                if cand_cit_form is not None
+                else False
+            )
+            return should_skip_lexeme_diffusion(
+                eff_noise_cfg,
+                gamma,
+                master_seed=diffusion_master_seed,
+                branch_id=branch_id,
+                rule_id=rule.rule_id,
+                lexeme_id=cid,
+                rule_family=rule.rule_family,
+                operation=rule.operation.value,
+                is_latent=entry.is_latent,
+                marked_cluster_output=marked_out,
+            )
+        if diffusion_rng is not None:
+            return should_skip_rule_diffusion(eff_noise_cfg, gamma, diffusion_rng)
+        return False
 
     for cid in sorted(lexicon):
         entry = lexicon[cid]
@@ -1282,49 +1426,138 @@ def _apply_rule_to_lexicon(
 
         if evolve_paradigms and entry.paradigm is not None:
             par = entry.paradigm
-            new_cells: list[ParadigmCell] = []
-            new_cit_form: WordForm | None = None
+            # Evaluate primary citation cell first so diffusion is decided ONCE per lexeme
+            # across citation + all paradigm cells + synonyms (100% paradigm-coherent & CRN-safe).
+            cit_cell = next(
+                (c for c in par.cells if c.cell_id == par.citation_cell_id),
+                par.cells[0],
+            )
+            cit_cand, cit_edges, cit_chg = _compute_candidate(cit_cell.form)
+
+            # Check if any cell or synonym changes so we only skip if the rule actually targets the lexeme.
+            cell_results: dict[str, tuple[WordForm, list[DerivationEdge], bool]] = {
+                cit_cell.cell_id: (cit_cand, cit_edges, cit_chg)
+            }
+            any_target_chg = cit_chg
             for cell in par.cells:
-                is_cit = cell.cell_id == par.citation_cell_id
-                cform, chg, skp = _apply_one(cell.form, allow_skip=is_cit, gamma=gamma)
-                new_cells.append(cell.model_copy(update={"form": cform}) if (chg or skp) else cell)
-                if is_cit:
-                    new_cit_form = cform
-                if chg:
-                    entry_changed = True
-                    affected_fids.append(cform.form_id)
-                if skp:
-                    entry_skipped = True
-            assert new_cit_form is not None
-            new_syns: list[WordForm] = []
+                if cell.cell_id == cit_cell.cell_id:
+                    continue
+                cf, ce, cc = _compute_candidate(cell.form)
+                cell_results[cell.cell_id] = (cf, ce, cc)
+                if cc:
+                    any_target_chg = True
+            syn_results: list[tuple[WordForm, list[DerivationEdge], bool]] = []
             for syn in entry.citation_forms[1:]:
-                sform, chg, skp = _apply_one(syn, allow_skip=True, gamma=gamma)
-                new_syns.append(sform)
-                if chg:
-                    entry_changed = True
-                    affected_fids.append(sform.form_id)
-                if skp:
-                    entry_skipped = True
-            if entry_changed or entry_skipped:
+                sf, se, sc = _compute_candidate(syn)
+                syn_results.append((sf, se, sc))
+                if sc:
+                    any_target_chg = True
+
+            if any_target_chg and _decide_lexeme_skip(
+                cid, entry, gamma, cit_cand if cit_chg else None
+            ):
+                entry_skipped = True
+                skipped_cit = _record_skip_edge(cit_cell.form)
+                new_cells = tuple(
+                    cell.model_copy(update={"form": skipped_cit})
+                    if cell.cell_id == par.citation_cell_id
+                    else cell.model_copy(
+                        update={"form": cell.form.model_copy(update={"has_noise": True})}
+                    )
+                    for cell in par.cells
+                )
+                updated[cid] = entry.model_copy(
+                    update={
+                        "citation_forms": (skipped_cit,) + tuple(
+                            s.model_copy(update={"has_noise": True})
+                            for s in entry.citation_forms[1:]
+                        ),
+                        "paradigm": par.model_copy(update={"cells": new_cells}),
+                    }
+                )
+            elif any_target_chg:
+                new_cells_list: list[ParadigmCell] = []
+                new_cit_form: WordForm | None = None
+                for cell in par.cells:
+                    is_cit = cell.cell_id == par.citation_cell_id
+                    cf, ce, cc = cell_results[cell.cell_id]
+                    if cc:
+                        cform = _finalize_changed(
+                            cell.form,
+                            cf,
+                            ce,
+                            record_extension_cid=(cid if is_cit else None),
+                        )
+                        new_cells_list.append(cell.model_copy(update={"form": cform}))
+                        entry_changed = True
+                        affected_fids.append(cform.form_id)
+                        if is_cit:
+                            new_cit_form = cform
+                    else:
+                        new_cells_list.append(cell)
+                        if is_cit:
+                            new_cit_form = cell.form
+                assert new_cit_form is not None
+                new_syns: list[WordForm] = []
+                for syn, (sf, se, sc) in zip(entry.citation_forms[1:], syn_results, strict=True):
+                    if sc:
+                        sform = _finalize_changed(syn, sf, se)
+                        new_syns.append(sform)
+                        entry_changed = True
+                        affected_fids.append(sform.form_id)
+                    else:
+                        new_syns.append(syn)
                 updated[cid] = entry.model_copy(
                     update={
                         "citation_forms": (new_cit_form,) + tuple(new_syns),
-                        "paradigm": par.model_copy(update={"cells": tuple(new_cells)}),
+                        "paradigm": par.model_copy(update={"cells": tuple(new_cells_list)}),
                     }
                 )
             else:
                 updated[cid] = entry
         else:
-            new_cits: list[WordForm] = []
-            for form in entry.citation_forms:
-                nform, chg, skp = _apply_one(form, allow_skip=True, gamma=gamma)
-                new_cits.append(nform)
-                if chg:
-                    entry_changed = True
-                    affected_fids.append(nform.form_id)
-                if skp:
-                    entry_skipped = True
-            if entry_changed or entry_skipped:
+            cit_results: list[tuple[WordForm, list[DerivationEdge], bool]] = [
+                _compute_candidate(form) for form in entry.citation_forms
+            ]
+            any_target_chg = any(chg for _, _, chg in cit_results)
+            primary_cand = cit_results[0][0] if (cit_results and cit_results[0][2]) else None
+
+            if any_target_chg and _decide_lexeme_skip(cid, entry, gamma, primary_cand):
+                entry_skipped = True
+                skipped_primary = _record_skip_edge(entry.citation_forms[0])
+                new_cits_t = (skipped_primary,) + entry.citation_forms[1:]
+                new_par = entry.paradigm
+                if new_par is not None:
+                    new_par = new_par.model_copy(
+                        update={
+                            "cells": tuple(
+                                cell.model_copy(update={"form": skipped_primary})
+                                if cell.cell_id == new_par.citation_cell_id
+                                else cell
+                                for cell in new_par.cells
+                            )
+                        }
+                    )
+                updated[cid] = entry.model_copy(
+                    update={"citation_forms": new_cits_t, "paradigm": new_par}
+                )
+            elif any_target_chg:
+                new_cits: list[WordForm] = []
+                for f_idx, (form, (cf, ce, cc)) in enumerate(
+                    zip(entry.citation_forms, cit_results, strict=True)
+                ):
+                    if cc:
+                        nform = _finalize_changed(
+                            form,
+                            cf,
+                            ce,
+                            record_extension_cid=(cid if f_idx == 0 else None),
+                        )
+                        new_cits.append(nform)
+                        entry_changed = True
+                        affected_fids.append(nform.form_id)
+                    else:
+                        new_cits.append(form)
                 new_par = entry.paradigm
                 if new_par is not None:
                     cit_form = new_cits[0]
@@ -1486,7 +1719,7 @@ def _apply_tone_drift_map_to_lexicon(
 def _apply_tonoexodus_to_lexicon(
     lexicon: Mapping[str, LexemeEntry],
     *,
-    stress_system: Literal["initial", "penultimate", "final", "weight_sensitive", "none"],
+    stress_system: StressSystem,
     grammar: SyllabificationGrammar,
     branch_id: str,
     event_id: str,
@@ -1561,7 +1794,7 @@ def _apply_tonoexodus_to_lexicon(
 def _resyllabify_lexicon(
     lexicon: Mapping[str, LexemeEntry],
     grammar: SyllabificationGrammar,
-    stress_system: Literal["initial", "penultimate", "final", "weight_sensitive", "none"],
+    stress_system: StressSystem,
 ) -> tuple[dict[str, LexemeEntry], list[str], list[str]]:
     """Re-syllabify all citation forms and paradigm cells under ``(grammar, stress_system)``."""
     updated: dict[str, LexemeEntry] = {}
@@ -2126,6 +2359,7 @@ class _TrackABranchState:
     actions: list[_RecordedVerticalAction] = field(default_factory=list)
     exec_rules: list[ExecutableSoundRule] = field(default_factory=list)
     rule_truths: list[ChronologicalRuleTruth] = field(default_factory=list)
+    rule_extensions: list[RuleExtensionRecord] = field(default_factory=list)
     all_edges: list[DerivationEdge] = field(default_factory=list)
     all_events: list[SimulationEventTruth] = field(default_factory=list)
     adopted_areal_rule_ids: set[str] = field(default_factory=set)
@@ -2184,6 +2418,7 @@ def _run_track_a_vertical_spine(
     time_grid: Sequence[float],
     family_rule_rate_per_ky: float | None = None,
     branch_b100: Mapping[str, float] | None = None,
+    donor_envelope: DonorEnvelope | None = None,
 ) -> tuple[
     dict[str, _TrackABranchRecord],
     dict[str, dict[str, LexemeEntry]],
@@ -2390,6 +2625,8 @@ def _run_track_a_vertical_spine(
         pre_segments = st.inventory.segment_set
         ev_id = f"EVT_SC_{safe_bid}_{st.step_order:04d}"
 
+        ext_triples: list[tuple[str, str, str]] = []
+        ext_cids: list[str] = []
         new_core, c_edges, _, aff_cids, aff_fids, _, c_trans = _apply_rule_to_lexicon(
             st.core_lexicon,
             rule,
@@ -2402,6 +2639,8 @@ def _run_track_a_vertical_spine(
             post_tone_inventory=post_tone_inv,
             prosody_cfg_override=st.prosody_cfg,
             evolve_paradigms=True,
+            extension_triples_out=ext_triples,
+            extension_cids_out=ext_cids,
         )
         new_pool, _, _, _, pool_aff_fids, _, _ = _apply_rule_to_lexicon(
             st.latent_pool,
@@ -2474,6 +2713,8 @@ def _run_track_a_vertical_spine(
         is_conditioned = bool(
             rule.left_context_predicate
             or rule.right_context_predicate
+            or rule.left_context_predicates
+            or rule.right_context_predicates
             or rule.syllable_position != "any"
         )
         caused_split = (
@@ -2540,6 +2781,16 @@ def _run_track_a_vertical_spine(
         )
         st.exec_rules.append(rule)
         st.rule_truths.append(r_truth)
+        st.rule_extensions.append(
+            RuleExtensionRecord(
+                branch_id=bid,
+                rule_id=rule.rule_id,
+                step_order=st.step_order,
+                operation=rule.operation.value,
+                affected_concept_ids=tuple(dict.fromkeys(ext_cids)),
+                extension_triples=tuple(ext_triples),
+            )
+        )
         st.actions.append(
             _RecordedVerticalAction(
                 time_ky=t_ev,
@@ -2998,6 +3249,7 @@ def _run_track_a_vertical_spine(
                 rule_index=st.rule_counter,
                 branch_id=safe_bid,
                 grammar=st.grammar,
+                donor_envelope=donor_envelope,
             )
             to_run = sampled_rules[:remaining_slots]
             is_single_rule = len(to_run) == 1
@@ -3178,6 +3430,8 @@ def _run_track_a_vertical_spine(
                 fusion_probability=0.35,
                 target_word_length_segments=float(config.phonology.target_word_length_segments),
                 mean_length_override=morph_mean_len,
+                available_vowels=st.inventory.vowels,
+                grammar=st.grammar,
                 syllabify_fn=syllabify_fn,
             )
             if res.affected_concept_ids:
@@ -3493,6 +3747,7 @@ def _run_track_a_vertical_spine(
                 contact_borrowing_hazard_offset=loan_offset,
                 shared_turnover_coupling=coupling,
                 grammar=st.grammar,
+                stress_system=eff_stress,
                 syllabify_fn=syllabify_fn,
             )
             st.core_lexicon = _apply_intraword_constraints_to_lexicon_subset(
@@ -3818,6 +4073,7 @@ def _run_track_a_vertical_spine(
                 events=tuple(st.all_events),
                 end_stress_system=st.prosody_cfg.stress_system,
                 end_grammar=st.grammar,
+                rule_extensions=tuple(st.rule_extensions),
             )
             if not st.edge.is_terminal:
                 _spawn_children(child_id)
@@ -3850,6 +4106,7 @@ def _replay_chronological(
     branch_b100: Mapping[str, float] | None = None,
     clean_node_inv: Mapping[str, PhonemeInventory] | None = None,
     record_truth: bool = True,
+    rule_extensions_out: list[RuleExtensionRecord] | None = None,
 ) -> tuple[
     dict[str, dict[str, LexemeEntry]],
     dict[str, PhonemeInventory],
@@ -3887,6 +4144,7 @@ def _replay_chronological(
     node_promoted_core: dict[str, set[str]] = {phylogeny.root_id: set()}
     all_edges: list[DerivationEdge] = []
     all_events: list[SimulationEventTruth] = []
+    all_rule_extensions: list[RuleExtensionRecord] = []
 
     active: dict[str, _ActiveBranchState] = {}
 
@@ -3962,11 +4220,13 @@ def _replay_chronological(
                         RuleOperation.TONOGENESIS_CODA,
                         RuleOperation.REGISTROGENESIS_ONSET,
                     )
-                    diff_rng = (
-                        seeds.derive("noise", bid, "diffusion", act.rule.rule_id)
+                    diff_seed = (
+                        config.seed
                         if (enable_noise and config.noise.level is not NoiseLevel.STERILE)
                         else None
                     )
+                    ext_triples_rep: list[tuple[str, str, str]] | None = [] if record_truth else None
+                    ext_cids_rep: list[str] | None = [] if record_truth else None
                     prev_marginal = st.inventory.marginal_segments
                     new_core, c_edges, n_edges, aff_cids, aff_fids, skip_cids, c_trans = (
                         _apply_rule_to_lexicon(
@@ -3981,12 +4241,25 @@ def _replay_chronological(
                             post_tone_inventory=(act.post_inventory if is_tono else None),
                             prosody_cfg_override=st.prosody_cfg,
                             concept_profiles=concept_profiles,
-                            diffusion_rng=diff_rng,
+                            diffusion_master_seed=diff_seed,
                             diffusion_rate_scale=diffusion_rate_scale,
                             evolve_paradigms=True,
                             record_edges=record_truth,
+                            extension_triples_out=ext_triples_rep,
+                            extension_cids_out=ext_cids_rep,
                         )
                     )
+                    if record_truth and ext_triples_rep is not None and ext_cids_rep is not None:
+                        all_rule_extensions.append(
+                            RuleExtensionRecord(
+                                branch_id=bid,
+                                rule_id=act.rule.rule_id,
+                                step_order=act.step_order,
+                                operation=act.rule.operation.value,
+                                affected_concept_ids=tuple(dict.fromkeys(ext_cids_rep)),
+                                extension_triples=tuple(ext_triples_rep),
+                            )
+                        )
                     st.core_lexicon = new_core
                     if act.post_inventory is not None:
                         pre_segs = st.inventory.segment_set
@@ -4334,6 +4607,8 @@ def _replay_chronological(
                             config.phonology.target_word_length_segments
                         ),
                         mean_length_override=act.morph_mean_length,
+                        available_vowels=st.inventory.vowels,
+                        grammar=st.grammar,
                         syllabify_fn=_branch_syllabify,
                     )
                     if res.affected_concept_ids:
@@ -4714,7 +4989,7 @@ def _replay_chronological(
             else:
                 if (not enable_borrowing) or config.borrowing.nativize_segments:
                     base_end_inv = rec.end_inventory
-                    if st.promoted_core_segments or st.inventory.marginal_segments:
+                    if enable_borrowing or st.promoted_core_segments or st.inventory.marginal_segments:
                         clean_syms = {
                             canonicalize_bipa_token(s.symbol)
                             for ent in st.core_lexicon.values()
@@ -4735,6 +5010,16 @@ def _replay_chronological(
                             )
                             if kept_margs:
                                 base_end_inv = base_end_inv.with_marginal_segments(add=kept_margs)
+                        if enable_borrowing:
+                            extra_clean_loan = sorted(
+                                clean_syms
+                                - base_end_inv.segment_set
+                                - base_end_inv.marginal_segment_set
+                            )
+                            if extra_clean_loan:
+                                base_end_inv = base_end_inv.with_updated_segments(
+                                    add=extra_clean_loan
+                                )
                 else:
                     base_seed_inv = (
                         rec.end_inventory if st.had_phonological_mutation else st.inventory
@@ -4797,6 +5082,7 @@ def _replay_chronological(
                     time_from_root_ky=st.edge.t_end_ky,
                     rng=rng_sp,
                     inventory=st.inventory.all_segments,
+                    grammar=st.grammar,
                     syllabify_fn=_end_syllabify,
                 )
                 if sp_res.affected_concept_ids:
@@ -4897,6 +5183,8 @@ def _replay_chronological(
                 )
             )
 
+    if rule_extensions_out is not None:
+        rule_extensions_out.extend(all_rule_extensions)
     return node_core, node_inv, all_edges, all_events, cognate_overrides
 
 
@@ -4924,18 +5212,33 @@ def simulate_family(
     """Simulate a complete synthetic language family with truth ledgers and identifiability oracle."""
     resolved_priors = priors if priors is not None else load_bundled_priors(verify_sha256=True)
     seeds = SeedHierarchy(config.seed)
-    root_grammar = SyllabificationGrammar(
-        max_onset=(
-            config.phonology.initial_max_onset
-            if config.phonology.initial_max_onset is not None
-            else 2
-        ),
-        max_coda=(
-            config.phonology.initial_max_coda
-            if config.phonology.initial_max_coda is not None
-            else 2
-        ),
-    )
+    donor_envelope: DonorEnvelope | None = None
+    if config.preset is not PresetName.GOLDEN_FIXTURE:
+        rng_env = seeds.generator("phonology", subkey="donor_envelope")
+        donor_envelope = select_donor_envelope(
+            config,
+            resolved_priors.phonotactic,
+            rng_env,
+        )
+    if donor_envelope is not None:
+        base_g = donor_envelope.to_grammar()
+        root_grammar = base_g.with_limits(
+            max_onset=config.phonology.initial_max_onset,
+            max_coda=config.phonology.initial_max_coda,
+        )
+    else:
+        root_grammar = SyllabificationGrammar(
+            max_onset=(
+                config.phonology.initial_max_onset
+                if config.phonology.initial_max_onset is not None
+                else 2
+            ),
+            max_coda=(
+                config.phonology.initial_max_coda
+                if config.phonology.initial_max_coda is not None
+                else 2
+            ),
+        )
     grammar = root_grammar
     stress = config.prosody_tone.stress_system
 
@@ -4981,6 +5284,7 @@ def simulate_family(
         root_variety_id=phylogeny.root_id,
         inventory=root_inventory,
         grammar=root_grammar,
+        donor_envelope=donor_envelope,
         syllabify_fn=syllabify_fn,
     )
     if init_lex.tone_realization_map and (
@@ -5007,6 +5311,7 @@ def simulate_family(
         rng_par,
         priors=resolved_priors,
         inventory=root_inventory,
+        grammar=root_grammar,
         syllabify_fn=syllabify_fn,
         citation_only_latent_pool=True,
     )
@@ -5061,6 +5366,7 @@ def simulate_family(
         root_templates=root_templates,
         concept_profiles=concept_profiles,
         time_grid=time_grid,
+        donor_envelope=donor_envelope,
     )
     track_a_node_stress: dict[str, str] = {phylogeny.root_id: config.prosody_tone.stress_system}
     track_a_node_grammar: dict[str, SyllabificationGrammar] = {phylogeny.root_id: root_grammar}
@@ -5086,52 +5392,69 @@ def simulate_family(
         realized_events: list[SimulationEventTruth] = [
             ev for edge in phylogeny.preorder_edges() for ev in branch_records[edge.branch_id].events
         ]
+        realized_rule_extensions: list[RuleExtensionRecord] = [
+            rext
+            for edge in phylogeny.preorder_edges()
+            for rext in branch_records[edge.branch_id].rule_extensions
+        ]
         cognate_overrides: dict[tuple[str, str], tuple[str, bool]] = {}
         noise_free_leaf_forms = track_a_leaf_forms
         loan_free_leaf_forms = track_a_leaf_forms
     elif is_borrowing and not is_noisy:
-        realized_node_core, realized_node_inv, realized_edges, realized_events, cognate_overrides = (
-            _replay_chronological(
-                config=config,
-                priors=resolved_priors,
-                phylogeny=phylogeny,
-                geography=geography,
-                seeds=seeds,
-                grammar=root_grammar,
-                root_inventory=root_inventory,
-                root_core=root_core,
-                root_templates=root_templates,
-                concept_profiles=concept_profiles,
-                branch_records=branch_records,
-                time_grid=time_grid,
-                family_rule_rate_per_ky=family_rule_rate_per_ky,
-                branch_b100=branch_b100,
-                enable_borrowing=True,
-                enable_noise=False,
-            )
+        realized_rule_extensions = []
+        (
+            realized_node_core,
+            realized_node_inv,
+            realized_edges,
+            realized_events,
+            cognate_overrides,
+        ) = _replay_chronological(
+            config=config,
+            priors=resolved_priors,
+            phylogeny=phylogeny,
+            geography=geography,
+            seeds=seeds,
+            grammar=root_grammar,
+            root_inventory=root_inventory,
+            root_core=root_core,
+            root_templates=root_templates,
+            concept_profiles=concept_profiles,
+            branch_records=branch_records,
+            time_grid=time_grid,
+            family_rule_rate_per_ky=family_rule_rate_per_ky,
+            branch_b100=branch_b100,
+            enable_borrowing=True,
+            enable_noise=False,
+            rule_extensions_out=realized_rule_extensions,
         )
         noise_free_leaf_forms = _collect_leaf_forms(realized_node_core, phylogeny)
         loan_free_leaf_forms = track_a_leaf_forms
     elif not is_borrowing and is_noisy:
-        realized_node_core, realized_node_inv, realized_edges, realized_events, cognate_overrides = (
-            _replay_chronological(
-                config=config,
-                priors=resolved_priors,
-                phylogeny=phylogeny,
-                geography=geography,
-                seeds=seeds,
-                grammar=root_grammar,
-                root_inventory=root_inventory,
-                root_core=root_core,
-                root_templates=root_templates,
-                concept_profiles=concept_profiles,
-                branch_records=branch_records,
-                time_grid=time_grid,
-                family_rule_rate_per_ky=family_rule_rate_per_ky,
-                branch_b100=branch_b100,
-                enable_borrowing=False,
-                enable_noise=True,
-            )
+        realized_rule_extensions = []
+        (
+            realized_node_core,
+            realized_node_inv,
+            realized_edges,
+            realized_events,
+            cognate_overrides,
+        ) = _replay_chronological(
+            config=config,
+            priors=resolved_priors,
+            phylogeny=phylogeny,
+            geography=geography,
+            seeds=seeds,
+            grammar=root_grammar,
+            root_inventory=root_inventory,
+            root_core=root_core,
+            root_templates=root_templates,
+            concept_profiles=concept_profiles,
+            branch_records=branch_records,
+            time_grid=time_grid,
+            family_rule_rate_per_ky=family_rule_rate_per_ky,
+            branch_b100=branch_b100,
+            enable_borrowing=False,
+            enable_noise=True,
+            rule_extensions_out=realized_rule_extensions,
         )
         noise_free_leaf_forms = track_a_leaf_forms
         loan_free_leaf_forms = _collect_leaf_forms(realized_node_core, phylogeny)
@@ -5139,58 +5462,56 @@ def simulate_family(
         # Both borrowing and noise enabled: run Track B (noise-free), Track C (realized),
         # and loan-free counterfactual (for Level II loan ablation).
         # Track B also supplies the exact clean pre-noise node_inventories (incl. marginal loan
-        # phonemes & K-threshold promotions) so STERILE == LIGHT_DEFAULT == FIELDWORK_NOISY (B4).
-        need_track_b = (
-            (config.oracle.enabled and config.oracle.compute_level_ii)
-            or float(config.borrowing.marginal_phoneme_import_prob) > 0.0
-            or (not config.borrowing.nativize_segments)
+        # phonemes, K-threshold promotions, and native shifts on loans) so
+        # STERILE == LIGHT_DEFAULT == FIELDWORK_NOISY (B4/M6).
+        nf_node_core, nf_node_inv, _, _, _ = _replay_chronological(
+            config=config,
+            priors=resolved_priors,
+            phylogeny=phylogeny,
+            geography=geography,
+            seeds=seeds,
+            grammar=root_grammar,
+            root_inventory=root_inventory,
+            root_core=root_core,
+            root_templates=root_templates,
+            concept_profiles=concept_profiles,
+            branch_records=branch_records,
+            time_grid=time_grid,
+            family_rule_rate_per_ky=family_rule_rate_per_ky,
+            branch_b100=branch_b100,
+            enable_borrowing=True,
+            enable_noise=False,
+            record_truth=False,
         )
-        nf_node_inv: dict[str, PhonemeInventory] | None = None
-        if need_track_b:
-            nf_node_core, nf_node_inv, _, _, _ = _replay_chronological(
-                config=config,
-                priors=resolved_priors,
-                phylogeny=phylogeny,
-                geography=geography,
-                seeds=seeds,
-                grammar=root_grammar,
-                root_inventory=root_inventory,
-                root_core=root_core,
-                root_templates=root_templates,
-                concept_profiles=concept_profiles,
-                branch_records=branch_records,
-                time_grid=time_grid,
-                family_rule_rate_per_ky=family_rule_rate_per_ky,
-                branch_b100=branch_b100,
-                enable_borrowing=True,
-                enable_noise=False,
-                record_truth=False,
-            )
-            noise_free_leaf_forms = _collect_leaf_forms(nf_node_core, phylogeny)
-        else:
-            noise_free_leaf_forms = track_a_leaf_forms
+        noise_free_leaf_forms = _collect_leaf_forms(nf_node_core, phylogeny)
 
-        realized_node_core, realized_node_inv, realized_edges, realized_events, cognate_overrides = (
-            _replay_chronological(
-                config=config,
-                priors=resolved_priors,
-                phylogeny=phylogeny,
-                geography=geography,
-                seeds=seeds,
-                grammar=root_grammar,
-                root_inventory=root_inventory,
-                root_core=root_core,
-                root_templates=root_templates,
-                concept_profiles=concept_profiles,
-                branch_records=branch_records,
-                time_grid=time_grid,
-                family_rule_rate_per_ky=family_rule_rate_per_ky,
-                branch_b100=branch_b100,
-                clean_node_inv=nf_node_inv,
-                enable_borrowing=True,
-                enable_noise=True,
-                record_truth=True,
-            )
+        realized_rule_extensions = []
+        (
+            realized_node_core,
+            realized_node_inv,
+            realized_edges,
+            realized_events,
+            cognate_overrides,
+        ) = _replay_chronological(
+            config=config,
+            priors=resolved_priors,
+            phylogeny=phylogeny,
+            geography=geography,
+            seeds=seeds,
+            grammar=root_grammar,
+            root_inventory=root_inventory,
+            root_core=root_core,
+            root_templates=root_templates,
+            concept_profiles=concept_profiles,
+            branch_records=branch_records,
+            time_grid=time_grid,
+            family_rule_rate_per_ky=family_rule_rate_per_ky,
+            branch_b100=branch_b100,
+            clean_node_inv=nf_node_inv,
+            enable_borrowing=True,
+            enable_noise=True,
+            record_truth=True,
+            rule_extensions_out=realized_rule_extensions,
         )
         if config.oracle.enabled and config.oracle.compute_level_ii:
             lf_node_core, _, _, _, _ = _replay_chronological(
@@ -5321,6 +5642,13 @@ def simulate_family(
             sorted(all_rule_truths, key=lambda r: (r.time_from_root_ky, r.branch_id, r.step_order))
         ),
     )
+    rule_extensions_file = RuleExtensionsTruthFile(
+        family_id=config.family_id,
+        dataset_id=config.family_id,
+        rule_extensions=tuple(
+            sorted(realized_rule_extensions, key=lambda r: (r.branch_id, r.step_order, r.rule_id))
+        ),
+    )
     events_file = EventsTruthFile(
         family_id=config.family_id,
         events=tuple(
@@ -5379,6 +5707,7 @@ def simulate_family(
         node_forms_by_node=node_forms_by_node,
         node_paradigms_by_node=node_paradigms_by_node,
         node_inventories=realized_node_inv,
+        rule_extensions=rule_extensions_file,
     )
 
 
@@ -5463,6 +5792,7 @@ def write_bundle_to_dir(
             events=bundle.events,
             derivation_traces=bundle.derivation_traces,
             paradigms=bundle.paradigms,
+            rule_extensions=bundle.rule_extensions,
             oracle=bundle.oracle,
             full_phoneme_classes=bundle.phoneme_classes,
             include_config_snapshot=include_config_snapshot,
@@ -5487,6 +5817,7 @@ def write_bundle_to_dir(
             blind_cognateset_map=dict(blind_cldf_result.blind_cognateset_map),
             blind_form_id_map=dict(blind_cldf_result.blind_form_id_map),
             blind_leaf_id_map=dict(blind_cldf_result.blind_leaf_id_map),
+            leaf_stress_transcribed=dict(blind_cldf_result.leaf_stress_transcribed),
         )
         zero_leakage_report = verify_zero_leakage_bundle(root_path, raise_on_error=False)
         validation_report = validate_bundle(root_path)
@@ -5549,6 +5880,7 @@ def write_bundle_to_dir(
             adapter_view=adapter_view,
             branch_lengths=bundle.geography.effective_branch_lengths("phon"),
             blind_maps=blind_maps,
+            leaf_stress_transcribed=cldf_result.leaf_stress_transcribed,
             compact=compact_json,
         )
 
@@ -5561,6 +5893,7 @@ def write_bundle_to_dir(
         events=bundle.events,
         derivation_traces=bundle.derivation_traces,
         paradigms=bundle.paradigms,
+        rule_extensions=bundle.rule_extensions,
         oracle=bundle.oracle,
         phoneme_classes=bundle.phoneme_classes,
         has_workbench_payload=(workbench_result is not None),

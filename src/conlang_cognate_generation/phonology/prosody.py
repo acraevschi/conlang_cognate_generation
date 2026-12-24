@@ -133,6 +133,7 @@ _STRESS_REANALYSIS_PROBS: Final[tuple[float, ...]] = (0.55, 0.30, 0.15)
 _STANDALONE_STRESS_TRANSITIONS: Final[
     dict[StressSystem, tuple[tuple[StressSystem, ...], tuple[float, ...]]]
 ] = {
+    "lexical": (("initial", "penultimate", "weight_sensitive", "final"), (0.35, 0.35, 0.20, 0.10)),
     "weight_sensitive": (("penultimate", "initial", "final"), (0.45, 0.35, 0.20)),
     "penultimate": (("initial", "final", "weight_sensitive"), (0.45, 0.30, 0.25)),
     "initial": (("penultimate", "weight_sensitive", "final"), (0.50, 0.30, 0.20)),
@@ -2855,7 +2856,7 @@ def apply_onset_registrogenesis(
 def apply_tonoexodus_to_form(
     form: WordForm,
     *,
-    stress_system: Literal["initial", "penultimate", "final", "weight_sensitive", "none"] = "penultimate",
+    stress_system: StressSystem = "penultimate",
     grammar: SyllabificationGrammar | None = None,
     branch_id: str = "branch",
     event_id: str = "ev_tonoexodus",
@@ -3692,14 +3693,36 @@ def evaluate_syllable_grammar_drift(
             elif current_grammar.max_coda == 1 and closed_frac < 0.03:
                 new_max_coda = 0
 
-    if recent_vowel_syncope and current_grammar.max_onset == 1:
-        for form in form_list:
-            if any(
-                v["kind"] in ("onset_cluster", "medial_cluster")
-                for v in find_phonotactic_violations(form.slots, form.boundaries, current_grammar)
-            ):
-                new_max_onset = 2
-                break
+    if recent_vowel_syncope:
+        if current_grammar.max_coda == 0:
+            # Apocope (V > Ø / V C _ #) or medial syncope (V > Ø / V C _ C V) in an open-syllable
+            # language introduces single-consonant codas (CVC / VC.CV), expanding max_coda 0 -> 1.
+            coda_trigger_forms = 0
+            for form in form_list:
+                vs = find_phonotactic_violations(form.slots, form.boundaries, current_grammar)
+                if any(
+                    (v["kind"] == "coda_cluster" and len(v["slot_indices"]) >= 1)
+                    or (v["kind"] == "medial_cluster" and len(v["slot_indices"]) == 2)
+                    for v in vs
+                ):
+                    coda_trigger_forms += 1
+                    if coda_trigger_forms >= 2:
+                        new_max_coda = 1
+                        break
+
+        probe_grammar = (
+            current_grammar.with_limits(max_coda=new_max_coda)
+            if new_max_coda != current_grammar.max_coda
+            else current_grammar
+        )
+        if current_grammar.max_onset == 1:
+            for form in form_list:
+                if any(
+                    v["kind"] in ("onset_cluster", "medial_cluster")
+                    for v in find_phonotactic_violations(form.slots, form.boundaries, probe_grammar)
+                ):
+                    new_max_onset = 2
+                    break
 
     if new_max_onset == current_grammar.max_onset and new_max_coda == current_grammar.max_coda:
         return current_grammar

@@ -42,8 +42,10 @@ from conlang_cognate_generation.export.cldf_writer import (
     BlindExportMaps,
     _sanitize_cldf_id,
     _validate_cldf_id,
+    apply_stress_mark_to_form_tokens,
     build_blind_export_maps,
     resolve_cognate_assignment,
+    resolve_leaf_stress_transcription_map,
     validate_cldf_segment_token,
 )
 from conlang_cognate_generation.phonology.features import is_boundary_token
@@ -553,6 +555,7 @@ def build_workbench_payload_dict(
     adapter_view: EvaluationView | None = None,
     branch_lengths: Mapping[str, float] | None = None,
     blind_maps: BlindExportMaps | None = None,
+    leaf_stress_transcribed: Mapping[str, bool] | None = None,
 ) -> tuple[dict[str, Any], int, int]:
     """Build a strict ``WorkbenchPayload``-compatible JSON dict without importing downstream code.
 
@@ -620,12 +623,28 @@ def build_workbench_payload_dict(
         active_blind_maps.raw_to_blind_cognateset if active_blind_maps is not None else None
     )
 
+    resolved_stress_map = (
+        dict(leaf_stress_transcribed)
+        if leaf_stress_transcribed is not None
+        else resolve_leaf_stress_transcription_map(
+            config,
+            phylogeny.leaf_ids,
+            proto_lexicons.node_stress_systems if proto_lexicons is not None else None,
+        )
+    )
+
     forms_by_lang: dict[str, list[dict[str, Any]]] = {lid: [] for lid in phylogeny.leaf_ids}
     concept_ids_set: set[str] = set()
 
     cog_row_num = 2
     for form_row_num, form in enumerate(sorted_forms, start=2):
-        tokens = tuple(validate_cldf_segment_token(tok) for tok in form.serialize_tokens())
+        tokens = tuple(
+            validate_cldf_segment_token(tok)
+            for tok in apply_stress_mark_to_form_tokens(
+                form,
+                transcribe_stress=bool(resolved_stress_map.get(form.variety_id, False)),
+            )
+        )
         slices = form.compute_morpheme_slices()
         morph_by_id = {m.morph_id: m for m in form.morphs}
         exported_form_id = (
@@ -781,6 +800,7 @@ def write_workbench_payload(
     adapter_view: EvaluationView | None = None,
     branch_lengths: Mapping[str, float] | None = None,
     blind_maps: BlindExportMaps | None = None,
+    leaf_stress_transcribed: Mapping[str, bool] | None = None,
     compact: bool = False,
 ) -> WorkbenchPayloadResult:
     """Write ``<bundle_root>/workbench/<family_id>.payload.json`` with zero downstream imports."""
@@ -806,6 +826,7 @@ def write_workbench_payload(
         adapter_view=view,
         branch_lengths=branch_lengths,
         blind_maps=blind_maps,
+        leaf_stress_transcribed=leaf_stress_transcribed,
     )
 
     root_path = Path(bundle_root)

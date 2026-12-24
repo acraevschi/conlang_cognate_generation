@@ -83,6 +83,11 @@
           "title": "Dsl Projection",
           "type": "string"
         },
+        "enforce_hard_pronounceability": {
+          "default": true,
+          "title": "Enforce Hard Pronounceability",
+          "type": "boolean"
+        },
         "explicit_mapping": {
           "additionalProperties": {
             "minLength": 1,
@@ -171,6 +176,21 @@
           },
           "title": "Left Context Predicate",
           "type": "object"
+        },
+        "left_context_predicates": {
+          "default": [],
+          "items": {
+            "additionalProperties": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "propertyNames": {
+              "minLength": 1
+            },
+            "type": "object"
+          },
+          "title": "Left Context Predicates",
+          "type": "array"
         },
         "linkage_group_id": {
           "anyOf": [
@@ -268,6 +288,21 @@
           },
           "title": "Right Context Predicate",
           "type": "object"
+        },
+        "right_context_predicates": {
+          "default": [],
+          "items": {
+            "additionalProperties": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "propertyNames": {
+              "minLength": 1
+            },
+            "type": "object"
+          },
+          "title": "Right Context Predicates",
+          "type": "array"
         },
         "rule_family": {
           "$ref": "#/$defs/RuleFamily"

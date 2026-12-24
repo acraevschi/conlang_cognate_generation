@@ -219,6 +219,8 @@ def _clone_form(
         is_loan=form.is_loan,
         loan_event_id=form.loan_event_id,
         has_noise=form.has_noise,
+        lexical_stress_slot_id=form.lexical_stress_slot_id,
+        lexical_stress_syllable_index=form.lexical_stress_syllable_index,
     )
 
 
@@ -410,8 +412,27 @@ def _reconstruct_template_word_form(
         etymon_id=proto_form.etymon_id,
         is_loan=False,
         has_noise=False,
+        lexical_stress_syllable_index=proto_form.stressed_syllable_index,
     )
-    return syllabify_word(wf, grammar=grammar, stress_system=prosody_cfg.stress_system)
+    syl_wf = syllabify_word(wf, grammar=grammar, stress_system=prosody_cfg.stress_system)
+    if (
+        prosody_cfg.stress_system == "lexical"
+        and proto_form.stressed_syllable_index is not None
+        and 0 <= proto_form.stressed_syllable_index < len(syl_wf.syllables)
+        and syl_wf.syllables[proto_form.stressed_syllable_index].nucleus_slot_ids
+    ):
+        dock_sid = syl_wf.syllables[proto_form.stressed_syllable_index].nucleus_slot_ids[0]
+        syl_wf = syllabify_word(
+            syl_wf.model_copy(
+                update={
+                    "lexical_stress_slot_id": dock_sid,
+                    "lexical_stress_syllable_index": proto_form.stressed_syllable_index,
+                }
+            ),
+            grammar=grammar,
+            stress_system=prosody_cfg.stress_system,
+        )
+    return syl_wf
 
 
 # ---------------------------------------------------------------------------
@@ -558,6 +579,8 @@ def _compile_rule(
                 feature_delta=dict(rule.feature_delta),
                 left_context_predicate=dict(rule.left_context_predicate),
                 right_context_predicate=dict(rule.right_context_predicate),
+                left_context_predicates=rule.left_context_predicates,
+                right_context_predicates=rule.right_context_predicates,
                 syllable_position=rule.syllable_position,
                 target_symbols=rule.target_symbols,
                 explicit_mapping=resolved_map,
@@ -574,15 +597,27 @@ def _compile_rule(
                 min_domain_slots_after=rule.min_domain_slots_after,
                 min_domain_syllables_before=rule.min_domain_syllables_before,
                 max_domain_slots_before=rule.max_domain_slots_before,
+                enforce_hard_pronounceability=rule.enforce_hard_pronounceability,
                 description=rule.description,
             )
 
-    uses_syl = effective_rule.syllable_position in (
-        "onset",
-        "nucleus",
-        "coda",
-        "stressed",
-        "unstressed",
+    uses_syl = (
+        op is RuleOperation.DELETE
+        or effective_rule.syllable_position
+        in (
+            "onset",
+            "nucleus",
+            "coda",
+            "stressed",
+            "unstressed",
+        )
+        or any(
+            "_stressed" in pred
+            for pred in (
+                *effective_rule.left_context_predicates,
+                *effective_rule.right_context_predicates,
+            )
+        )
     )
     preserves_syl = (
         op is RuleOperation.SUBSTITUTE
@@ -1666,6 +1701,8 @@ class _CascadeEngine:
 
             if (
                 step.rule.operation is RuleOperation.SUBSTITUTE
+                and not step.rule.left_context_predicates
+                and not step.rule.right_context_predicates
                 and (step.preserves_syllabicity or not curr.tones)
             ):
                 if step.uses_syllable_pos and (syls_dirty or not curr.syllables):
@@ -1706,6 +1743,7 @@ class _CascadeEngine:
                             in (
                                 RuleOperation.TONOGENESIS_CODA,
                                 RuleOperation.REGISTROGENESIS_ONSET,
+                                RuleOperation.DELETE,
                                 RuleOperation.EPENTHESIS,
                                 RuleOperation.COALESCE,
                                 RuleOperation.SPLIT,

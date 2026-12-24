@@ -98,6 +98,7 @@ class PhonologyConfig(SynthPhyloModel):
     linkage_window_ky: NonNegFloat = Field(default=0.35)
     linkage_radius: PosFloat = Field(default=2.5)
     linkage_sharing_prob: UnitFloat = Field(default=0.35)
+    leaf_stress_transcription_probability: UnitFloat = Field(default=0.35)
 
     @model_validator(mode="after")
     def _validate_bounds(self) -> PhonologyConfig:
@@ -153,7 +154,7 @@ class ProsodyToneConfig(SynthPhyloModel):
     # --- Intra-word phonotactics & TBU limits ---
     max_targets_per_tbu: int = Field(default=3, ge=1, le=3)
     float_dock_direction: Literal["left", "right"] = "left"
-    stress_system: Literal["initial", "penultimate", "final", "weight_sensitive", "none"] = "penultimate"
+    stress_system: Literal["initial", "penultimate", "final", "weight_sensitive", "lexical", "none"] = "penultimate"
     standalone_stress_shift_rate_per_ky: NonNegFloat = Field(default=0.14)
     enforce_ocp_and_sandhi: bool = True
     enforce_checked_syllable_licensing: bool = True
@@ -558,6 +559,16 @@ class SimulationConfig(SynthPhyloModel):
             base_kwargs["family_id"] = family_id
         if seed is not None:
             base_kwargs["seed"] = seed
+        if (
+            preset_enum is PresetName.FUSIONAL_PARADIGMATIC
+            and "prosody_tone" not in overrides
+        ):
+            eff_seed = int(base_kwargs["seed"])
+            rng_fus = SeedHierarchy(eff_seed).generator("fusional_config", subkey="stress_system")
+            if float(rng_fus.random()) < 0.25:
+                base_kwargs["prosody_tone"] = base_kwargs["prosody_tone"].model_copy(
+                    update={"stress_system": "lexical"}
+                )
         base_kwargs.update(overrides)
         return cls(**base_kwargs)
 
@@ -637,18 +648,22 @@ def sample_open_simulation_config(
             export_paradigms=False,
         )
 
-    # 2. Initial stress system (weakly coupled to isolating morphology, never hard-locked)
-    stress_options: tuple[Literal["initial", "penultimate", "final", "weight_sensitive", "none"], ...] = (
+    # 2. Initial stress system (weakly coupled to isolating morphology, never hard-locked;
+    # ~15-20% free "lexical" stress enabling authentic PIE -> Germanic Verner's Law trajectories)
+    stress_options: tuple[
+        Literal["initial", "penultimate", "final", "weight_sensitive", "lexical", "none"], ...
+    ] = (
         "penultimate",
         "initial",
         "weight_sensitive",
+        "lexical",
         "final",
         "none",
     )
     stress_probs = (
-        (0.25, 0.20, 0.15, 0.15, 0.25)
+        (0.20, 0.16, 0.14, 0.15, 0.12, 0.23)
         if profile is MorphologyProfile.ISOLATING
-        else (0.30, 0.25, 0.20, 0.15, 0.10)
+        else (0.24, 0.20, 0.16, 0.18, 0.12, 0.10)
     )
     stress_system = stress_options[int(rng.choice(len(stress_options), p=stress_probs))]
 
@@ -1002,6 +1017,7 @@ def _preset_golden_fixture() -> dict[str, Any]:
             vowel_inventory_min=5,
             vowel_inventory_max=7,
             rule_rate_per_ky=2.8,
+            leaf_stress_transcription_probability=0.0,
         ),
         "prosody_tone": ProsodyToneConfig(tonogenesis_probability=0.35),
         "morphology": MorphologyConfig(

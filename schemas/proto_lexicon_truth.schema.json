@@ -186,6 +186,32 @@
           "title": "Node Id",
           "type": "string"
         },
+        "stressed_syllable_index": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stressed Syllable Index"
+        },
+        "stressed_vowel_index": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stressed Vowel Index"
+        },
         "tokens": {
           "items": {
             "minLength": 1,
@@ -340,6 +366,16 @@
       "minLength": 1,
       "title": "Family Id",
       "type": "string"
+    },
+    "leaf_stress_transcribed": {
+      "additionalProperties": {
+        "type": "boolean"
+      },
+      "propertyNames": {
+        "minLength": 1
+      },
+      "title": "Leaf Stress Transcribed",
+      "type": "object"
     },
     "newick": {
       "minLength": 1,

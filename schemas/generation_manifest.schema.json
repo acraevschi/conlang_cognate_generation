@@ -638,6 +638,13 @@
           "default": null,
           "title": "Initial Max Onset"
         },
+        "leaf_stress_transcription_probability": {
+          "default": 0.35,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Leaf Stress Transcription Probability",
+          "type": "number"
+        },
         "linkage_radius": {
           "default": 2.5,
           "exclusiveMinimum": 0.0,
@@ -932,6 +939,7 @@
             "penultimate",
             "final",
             "weight_sensitive",
+            "lexical",
             "none"
           ],
           "title": "Stress System",

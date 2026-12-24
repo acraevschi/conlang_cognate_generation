@@ -170,6 +170,8 @@ class WordForm(SynthPhyloModel):
     is_loan: bool = False
     loan_event_id: NonEmptyStr | None = None
     has_noise: bool = False
+    lexical_stress_slot_id: NonEmptyStr | None = None
+    lexical_stress_syllable_index: int | None = Field(default=None, ge=0)
 
     @field_validator("form_id", "variety_id", "concept_id", mode="after")
     @classmethod

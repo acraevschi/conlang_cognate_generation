@@ -38,6 +38,7 @@ from conlang_cognate_generation.phonology.features import (
 from conlang_cognate_generation.phonology.prosody import chao_to_targets
 from conlang_cognate_generation.phonology.syllable import (
     SyllabificationGrammar,
+    find_phonotactic_violations,
     is_skeleton_licit_for_grammar,
     syllabify_word,
 )
@@ -488,31 +489,47 @@ def _sample_distinct_affix_segments(
     rng: np.random.Generator,
     *,
     priors: BundledPriors | None = None,
+    grammar: SyllabificationGrammar | None = None,
 ) -> tuple[str, ...]:
     """Sample a phonotactically weighted affix avoiding collisions with ``used_affixes``."""
     phonotactic = priors.phonotactic if priors is not None else None
+    eff_skels: Sequence[str] = skeletons
+    if grammar is not None:
+        filtered = tuple(
+            s
+            for s in skeletons
+            if ("V" in s)
+            and (grammar.max_coda > 0 or s.endswith("V"))
+            and is_skeleton_licit_for_grammar(s, grammar)
+        )
+        if filtered:
+            eff_skels = filtered
+        else:
+            eff_skels = ("V", "CV") if grammar.max_onset >= 1 else ("V",)
     for _ in range(64):
-        skel = skeletons[int(rng.integers(0, len(skeletons)))]
+        skel = eff_skels[int(rng.integers(0, len(eff_skels)))]
         segs = generate_phonotactic_segments(
             skel,
             consonants,
             vowels,
             rng,
             phonotactic=phonotactic,
+            grammar=grammar,
         )
         if segs not in used_affixes:
             used_affixes.add(segs)
             return segs
-    # Fallback lengthen to CV first (stays length <= 2 for fusional classes), then CVC.
-    for fallback_skel in ("CV", "CVC"):
+    # Fallback lengthen to CV first (stays length <= 2 for fusional classes), then CVC/CVCV.
+    fb_list = ("CV", "CVCV") if (grammar is not None and grammar.max_coda == 0) else ("CV", "CVC")
+    for fallback_skel in fb_list:
         for _ in range(64):
             segs = generate_phonotactic_segments(
-                fallback_skel, consonants, vowels, rng, phonotactic=None
+                fallback_skel, consonants, vowels, rng, phonotactic=None, grammar=grammar
             )
             if segs not in used_affixes:
                 used_affixes.add(segs)
                 return segs
-    segs = generate_phonotactic_segments("CV", consonants, vowels, rng, phonotactic=None)
+    segs = generate_phonotactic_segments("CV", consonants, vowels, rng, phonotactic=None, grammar=grammar)
     used_affixes.add(segs)
     return segs
 
@@ -651,6 +668,7 @@ def build_paradigm_templates(
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
     affix_tone_policy: AffixTonePolicy | None = None,
     inventory: Any | None = None,
+    grammar: SyllabificationGrammar | None = None,
 ) -> ParadigmTemplateSet:
     """Build POS-level ``ParadigmTemplate``s calibrated to ``MorphologyConfig``."""
     profile = morphology_config.profile
@@ -768,7 +786,7 @@ def build_paradigm_templates(
                             role = MorphRole.SUFFIX
                             skels = ("CV", "VC", "CVC", "V")
                         segs = _sample_distinct_affix_segments(
-                            skels, clean_c, clean_v, used_affixes, rng, priors=priors
+                            skels, clean_c, clean_v, used_affixes, rng, priors=priors, grammar=grammar
                         )
                     t_targets, t_chao, t_cat = _pick_optional_affix_tone(
                         segs,
@@ -805,21 +823,29 @@ def build_paradigm_templates(
                         metaphony: Literal["none", "front", "raise", "round"] = "none"
                         early_fuse = False
                     elif is_citation:
-                        # Short fusional citation ending (e.g. Latin -s / -a / -t).
-                        cit_skels = ("V", "C") if is_archaic else ("V", "C", "VC")
+                        # Short fusional citation ending (avoiding bare C when grammar forbids codas).
+                        cit_skels = (
+                            ("V", "VC")
+                            if (grammar is not None and grammar.max_coda < 2)
+                            else (("V", "C") if is_archaic else ("V", "C", "VC"))
+                        )
                         segs = _sample_distinct_affix_segments(
-                            cit_skels, clean_c, clean_v, used_affixes, rng, priors=priors
+                            cit_skels, clean_c, clean_v, used_affixes, rng, priors=priors, grammar=grammar
                         )
                         metaphony = "none"
                         early_fuse = False
                     else:
                         obl_skels = (
-                            ("V", "C")
-                            if (is_archaic and profile is MorphologyProfile.FUSIONAL)
-                            else ("V", "VC", "C")
+                            ("V", "VC", "CV")
+                            if (grammar is not None and grammar.max_coda < 2)
+                            else (
+                                ("V", "C")
+                                if (is_archaic and profile is MorphologyProfile.FUSIONAL)
+                                else ("V", "VC", "C")
+                            )
                         )
                         segs = _sample_distinct_affix_segments(
-                            obl_skels, clean_c, clean_v, used_affixes, rng, priors=priors
+                            obl_skels, clean_c, clean_v, used_affixes, rng, priors=priors, grammar=grammar
                         )
                         metaphony_prob = 0.70 if is_archaic else (0.40 if is_minor else 0.35)
                         if float(rng.random()) < metaphony_prob:
@@ -1087,6 +1113,7 @@ def _inflect_single_cell_spec(
     eff_tone_map: Mapping[str, str] | None = None,
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
     eff_checked: Sequence[str] = (),
+    grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> ParadigmCell:
     """Inflect ``stem_form`` for a single ``ParadigmAffixSpec`` cell."""
@@ -1264,6 +1291,100 @@ def _inflect_single_cell_spec(
         if 0 <= b.after_slot_index < len(all_slots) - 1
     ]
 
+    if cell_spec.segments and grammar is not None:
+        before_viols = find_phonotactic_violations(cloned_stem_slots, cloned_boundaries, grammar)
+        after_viols = find_phonotactic_violations(all_slots, all_boundaries, grammar)
+        if len(after_viols) > len(before_viols):
+            # Insert minimal linking vowel(s) inside the affix morph at violating seams in a bounded loop
+            # (M4: re-check after each insertion so multi-seam cells cannot retain a residual violation).
+            ep_v = "a"
+            if available_vowels:
+                v_avail = [validate_bipa_token(v, allow_chao_tone=False) for v in available_vowels]
+                v_set = set(v_avail)
+                for pref in ("ə", "i", "u", "e", "a"):
+                    if pref in v_set:
+                        ep_v = pref
+                        break
+                else:
+                    if v_avail:
+                        ep_v = v_avail[0]
+            affix_mid_seam = f"M_{cell_form_id}_affix"
+            existing_sids = {s.slot_id for s in all_slots}
+            for pass_idx in range(3):
+                cur_viols = find_phonotactic_violations(all_slots, all_boundaries, grammar)
+                if len(cur_viols) <= len(before_viols):
+                    break
+                target_v = next(
+                    (
+                        v
+                        for v in cur_viols
+                        if any(
+                            0 <= i < len(all_slots) and all_slots[i].morph_id == affix_mid_seam
+                            for i in v["slot_indices"]
+                        )
+                    ),
+                    None,
+                )
+                if target_v is None:
+                    break
+                v_idxs = [int(i) for i in target_v["slot_indices"]]
+                aff_idxs = [i for i in v_idxs if all_slots[i].morph_id == affix_mid_seam]
+                stem_idxs = [i for i in v_idxs if all_slots[i].morph_id != affix_mid_seam]
+                if not aff_idxs:
+                    break
+                if stem_idxs:
+                    # Cluster spans the stem-affix seam: insert linking vowel at the affix side of the seam.
+                    if cell_spec.role is MorphRole.PREFIX:
+                        ins_idx = aff_idxs[-1] + 1
+                        shift_thresh = ins_idx - 1
+                    else:
+                        ins_idx = aff_idxs[0]
+                        shift_thresh = ins_idx
+                elif len(aff_idxs) >= 2:
+                    # Violating cluster lies entirely inside the affix morph: split inside the affix cluster.
+                    ins_idx = aff_idxs[0] + 1
+                    shift_thresh = ins_idx
+                else:
+                    # Single affix coda consonant violating max_coda=0: epenthesize vowel after it.
+                    ins_idx = aff_idxs[-1] + 1
+                    shift_thresh = ins_idx - 1 if cell_spec.role is MorphRole.PREFIX else ins_idx
+                sid = f"S_{cell_form_id}_affix_link_{pass_idx}"
+                while sid in existing_sids:
+                    sid = f"{sid}_x"
+                existing_sids.add(sid)
+                link_slot = SegSlot(
+                    slot_id=sid,
+                    symbol=ep_v,
+                    morph_id=affix_mid_seam,
+                    origin_etymon_id=cell_spec.etymon_id,
+                    is_borrowed=False,
+                )
+                all_slots.insert(ins_idx, link_slot)
+                all_boundaries = [
+                    b.model_copy(
+                        update={
+                            "after_slot_index": b.after_slot_index
+                            + (1 if b.after_slot_index >= shift_thresh else 0)
+                        }
+                    )
+                    for b in all_boundaries
+                ]
+                all_boundaries = [
+                    b.model_copy(
+                        update={
+                            "left_morph_id": all_slots[b.after_slot_index].morph_id,
+                            "right_morph_id": all_slots[b.after_slot_index + 1].morph_id,
+                        }
+                    )
+                    for b in sorted(all_boundaries, key=lambda item: item.after_slot_index)
+                    if 0 <= b.after_slot_index < len(all_slots) - 1
+                ]
+
+    remapped_stress_sid = (
+        slot_id_map.get(stem_form.lexical_stress_slot_id)
+        if stem_form.lexical_stress_slot_id is not None
+        else None
+    )
     cell_form = WordForm(
         form_id=cell_form_id,
         variety_id=target_variety,
@@ -1278,6 +1399,8 @@ def _inflect_single_cell_spec(
         is_loan=stem_form.is_loan,
         loan_event_id=stem_form.loan_event_id,
         has_noise=stem_form.has_noise,
+        lexical_stress_slot_id=remapped_stress_sid,
+        lexical_stress_syllable_index=stem_form.lexical_stress_syllable_index,
     )
     if syllabify_fn is not None:
         cell_form = syllabify_fn(cell_form)
@@ -1303,6 +1426,7 @@ def inflect_stem(
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
     checked_tone_categories: Sequence[str] = (),
     inventory: Any | None = None,
+    grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> InflectionalParadigm:
     """Inflect a stem ``WordForm`` across every cell of ``template``."""
@@ -1342,6 +1466,7 @@ def inflect_stem(
             eff_tone_map=eff_tone_map,
             tone_targets_map=tone_targets_map,
             eff_checked=eff_checked,
+            grammar=grammar,
             syllabify_fn=syllabify_fn,
         )
         for cell_spec in template.cells
@@ -1499,6 +1624,7 @@ def initialize_paradigms(
     priors: BundledPriors | None = None,
     affix_tone_policy: AffixTonePolicy | None = None,
     inventory: Any | None = None,
+    grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
     citation_only_latent_pool: bool = False,
 ) -> tuple[dict[str, LexemeEntry], dict[str, LexemeEntry], ParadigmTemplateSet]:
@@ -1528,6 +1654,7 @@ def initialize_paradigms(
         tone_targets_map=eff_targets_map,
         affix_tone_policy=eff_policy,
         inventory=inventory,
+        grammar=grammar,
     )
     concept_profiles = proto_lexicon.concept_profiles_by_id()
     target_variety = validate_safe_identifier(proto_lexicon.variety_id, field_name="variety_id")
@@ -1557,6 +1684,7 @@ def initialize_paradigms(
                     eff_tone_map=eff_tone_map,
                     tone_targets_map=eff_targets_map,
                     eff_checked=eff_checked,
+                    grammar=grammar,
                     syllabify_fn=syllabify_fn,
                 )
                 updated[cid] = entry.model_copy(
@@ -1576,6 +1704,7 @@ def initialize_paradigms(
                 tone_realization_map=eff_tone_map,
                 tone_targets_map=eff_targets_map,
                 checked_tone_categories=eff_checked,
+                grammar=grammar,
                 syllabify_fn=syllabify_fn,
             )
             citation_cell = next(c for c in paradigm.cells if c.cell_id == paradigm.citation_cell_id)
@@ -1780,6 +1909,13 @@ def _replace_morph_slots_by_analogy(
         ),
     )
 
+    rebuilt_lex_stress_sid = target_form.lexical_stress_slot_id
+    if rebuilt_lex_stress_sid is not None and rebuilt_lex_stress_sid not in surviving_slot_ids:
+        if new_span_vowels:
+            rebuilt_lex_stress_sid = new_span_vowels[0][0]
+        else:
+            rebuilt_lex_stress_sid = None
+
     rebuilt = WordForm(
         form_id=validate_safe_identifier(new_form_id, field_name="form_id"),
         variety_id=target_form.variety_id,
@@ -1794,6 +1930,8 @@ def _replace_morph_slots_by_analogy(
         is_loan=target_form.is_loan,
         loan_event_id=target_form.loan_event_id,
         has_noise=target_form.has_noise or (model_form is not None and model_form.has_noise),
+        lexical_stress_slot_id=rebuilt_lex_stress_sid,
+        lexical_stress_syllable_index=target_form.lexical_stress_syllable_index,
     )
     if syllabify_fn is not None:
         rebuilt = syllabify_fn(rebuilt)

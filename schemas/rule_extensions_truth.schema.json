@@ -1,0 +1,108 @@
+{
+  "$defs": {
+    "RuleExtensionRecord": {
+      "additionalProperties": false,
+      "description": "Exact non-skipped citation-form extension triples for one ``(branch_id, rule_id)``.",
+      "properties": {
+        "affected_concept_ids": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Affected Concept Ids",
+          "type": "array"
+        },
+        "branch_id": {
+          "minLength": 1,
+          "title": "Branch Id",
+          "type": "string"
+        },
+        "extension_triples": {
+          "default": [],
+          "items": {
+            "maxItems": 3,
+            "minItems": 3,
+            "prefixItems": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "minLength": 1,
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "title": "Extension Triples",
+          "type": "array"
+        },
+        "operation": {
+          "minLength": 1,
+          "title": "Operation",
+          "type": "string"
+        },
+        "rule_id": {
+          "minLength": 1,
+          "title": "Rule Id",
+          "type": "string"
+        },
+        "step_order": {
+          "minimum": 0,
+          "title": "Step Order",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "branch_id",
+        "rule_id",
+        "step_order",
+        "operation"
+      ],
+      "title": "RuleExtensionRecord",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Serialized `truth/rule_extensions.json` (Contract 2 with ``cognate-reconstruction``).",
+  "properties": {
+    "dataset_id": {
+      "minLength": 1,
+      "title": "Dataset Id",
+      "type": "string"
+    },
+    "family_id": {
+      "minLength": 1,
+      "title": "Family Id",
+      "type": "string"
+    },
+    "rule_extensions": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/RuleExtensionRecord"
+      },
+      "title": "Rule Extensions",
+      "type": "array"
+    },
+    "schema_version": {
+      "default": "synthphylo-truth-v1.1",
+      "enum": [
+        "synthphylo-truth-v1",
+        "synthphylo-truth-v1.1"
+      ],
+      "title": "Schema Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "family_id",
+    "dataset_id"
+  ],
+  "title": "RuleExtensionsTruthFile",
+  "type": "object"
+}

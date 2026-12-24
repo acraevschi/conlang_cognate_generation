@@ -133,6 +133,8 @@ from conlang_cognate_generation.schemas.sidecars import (
     PhonemeClassFile,
     ProtoFormTruth,
     ProtoLexiconTruthFile,
+    RuleExtensionRecord,
+    RuleExtensionsTruthFile,
     SimulationEventTruth,
 )
 from conlang_cognate_generation.schemas.word_state import (
@@ -226,6 +228,7 @@ def _build_golden_config(
             vowel_inventory_min=5,
             vowel_inventory_max=7,
             rule_rate_per_ky=2.5,
+            leaf_stress_transcription_probability=0.0,
         ),
         prosody_tone=ProsodyToneConfig(
             initial_tonal=False,
@@ -645,12 +648,17 @@ def _apply_rule_to_lexicons(
     ChronologicalRuleTruth,
     SimulationEventTruth,
     tuple[DerivationEdge, ...],
+    RuleExtensionRecord,
 ]:
     """Apply one ``ExecutableSoundRule`` uniformly to both core and co-evolving latent pool."""
+    from conlang_cognate_generation.engine.simulator import _extract_form_rule_extension_triples
+
     event_id = f"EVT_RULE_{sanitize_id_fragment(branch_id)}_{step_order:02d}_{sanitize_id_fragment(rule.rule_id)}"
     all_edges: list[DerivationEdge] = []
     affected_concepts: list[str] = []
     affected_forms: list[str] = []
+    ext_triples: list[tuple[str, str, str]] = []
+    ext_cids: list[str] = []
 
     def _run_dict(lex: dict[str, LexemeEntry], track_core: bool) -> dict[str, LexemeEntry]:
         out: dict[str, LexemeEntry] = {}
@@ -673,6 +681,11 @@ def _apply_rule_to_lexicons(
                         if track_core:
                             all_edges.extend(edges)
                             affected_forms.append(uf.form_id)
+                            if cell.cell_id == entry.paradigm.citation_cell_id:
+                                tr = _extract_form_rule_extension_triples(cid, rule, cell.form, uf, edges)
+                                if tr:
+                                    ext_triples.extend(tr)
+                                    ext_cids.append(cid)
                     new_cells.append(cell.model_copy(update={"form": uf}))
                 new_par = entry.paradigm.model_copy(update={"cells": tuple(new_cells)})
                 cit_cell = next(c for c in new_par.cells if c.cell_id == new_par.citation_cell_id)
@@ -698,7 +711,7 @@ def _apply_rule_to_lexicons(
                 )
             else:
                 new_cits = []
-                for cf in entry.citation_forms:
+                for f_idx, cf in enumerate(entry.citation_forms):
                     uf, edges, changed = apply_rule_to_form(
                         cf,
                         rule,
@@ -713,6 +726,11 @@ def _apply_rule_to_lexicons(
                         if track_core:
                             all_edges.extend(edges)
                             affected_forms.append(uf.form_id)
+                            if f_idx == 0:
+                                tr = _extract_form_rule_extension_triples(cid, rule, cf, uf, edges)
+                                if tr:
+                                    ext_triples.extend(tr)
+                                    ext_cids.append(cid)
                     new_cits.append(uf)
                 out[cid] = entry.model_copy(update={"citation_forms": tuple(new_cits)})
             if entry_changed and track_core:
@@ -758,7 +776,15 @@ def _apply_rule_to_lexicons(
             "affected_form_count": len(affected_forms),
         },
     )
-    return new_core, new_pool, rule_truth, event, tuple(all_edges)
+    rule_ext = RuleExtensionRecord(
+        branch_id=branch_id,
+        rule_id=rule.rule_id,
+        step_order=step_order,
+        operation=rule.operation.value,
+        affected_concept_ids=tuple(dict.fromkeys(ext_cids)),
+        extension_triples=tuple(ext_triples),
+    )
+    return new_core, new_pool, rule_truth, event, tuple(all_edges), rule_ext
 
 
 def _derive_inventory(
@@ -1043,6 +1069,7 @@ def build_golden_fixture_bundle(
     )
 
     all_rule_truths: list[ChronologicalRuleTruth] = []
+    all_rule_extensions: list[RuleExtensionRecord] = []
     all_events: list[SimulationEventTruth] = []
     all_edges: list[DerivationEdge] = []
     executable_rules_by_branch: dict[str, list[ExecutableSoundRule]] = {
@@ -1070,7 +1097,7 @@ def build_golden_fixture_bundle(
     ):
         rule = rules[rule_key]
         executable_rules_by_branch["N00->N01"].append(rule)
-        n01_core, n01_pool, rtruth, evt, edges = _apply_rule_to_lexicons(
+        n01_core, n01_pool, rtruth, evt, edges, rext = _apply_rule_to_lexicons(
             core=n01_core,
             pool=n01_pool,
             rule=rule,
@@ -1084,6 +1111,7 @@ def build_golden_fixture_bundle(
             caused_split=is_split,
         )
         all_rule_truths.append(rtruth)
+        all_rule_extensions.append(rext)
         all_events.append(evt)
         all_edges.extend(edges)
 
@@ -1130,7 +1158,7 @@ def build_golden_fixture_bundle(
     ):
         rule = rules[rule_key]
         executable_rules_by_branch["N00->N02"].append(rule)
-        n02_core, n02_pool, rtruth, evt, edges = _apply_rule_to_lexicons(
+        n02_core, n02_pool, rtruth, evt, edges, rext = _apply_rule_to_lexicons(
             core=n02_core,
             pool=n02_pool,
             rule=rule,
@@ -1144,6 +1172,7 @@ def build_golden_fixture_bundle(
             caused_split=is_split,
         )
         all_rule_truths.append(rtruth)
+        all_rule_extensions.append(rext)
         all_events.append(evt)
         all_edges.extend(edges)
 
@@ -1165,7 +1194,7 @@ def build_golden_fixture_bundle(
     for step_idx, (rule_key, t_ky) in ((4, ("east_lenition_p", 0.65)), (5, ("east_lenition_t", 0.70))):
         rule = rules[rule_key]
         executable_rules_by_branch["N00->N02"].append(rule)
-        n02_core, n02_pool, rtruth, evt, edges = _apply_rule_to_lexicons(
+        n02_core, n02_pool, rtruth, evt, edges, rext = _apply_rule_to_lexicons(
             core=n02_core,
             pool=n02_pool,
             rule=rule,
@@ -1179,6 +1208,7 @@ def build_golden_fixture_bundle(
             caused_split=True,
         )
         all_rule_truths.append(rtruth)
+        all_rule_extensions.append(rext)
         all_events.append(evt)
         all_edges.extend(edges)
 
@@ -1347,7 +1377,7 @@ def build_golden_fixture_bundle(
         ("N01->L02", l02_core, l02_pool, 1),
     ):
         executable_rules_by_branch[branch_id].append(tono_rule)
-        new_c, new_p, rtruth, evt, edges = _apply_rule_to_lexicons(
+        new_c, new_p, rtruth, evt, edges, rext = _apply_rule_to_lexicons(
             core=leaf_core_ref,
             pool=leaf_pool_ref,
             rule=tono_rule,
@@ -1366,11 +1396,12 @@ def build_golden_fixture_bundle(
         else:
             l02_core, l02_pool = new_c, new_p
         all_rule_truths.append(rtruth)
+        all_rule_extensions.append(rext)
         all_events.append(evt)
         all_edges.extend(edges)
 
     # Also apply tonogenesis to the loan-free shadow copy of L02 for exact loan ablation.
-    l02_core_loan_free, l02_pool_loan_free, _, _, _ = _apply_rule_to_lexicons(
+    l02_core_loan_free, l02_pool_loan_free, _, _, _, _ = _apply_rule_to_lexicons(
         core=l02_core_loan_free,
         pool=l02_pool_loan_free,
         rule=tono_rule,
@@ -1583,6 +1614,11 @@ def build_golden_fixture_bundle(
         family_id=config.family_id,
         rules=tuple(all_rule_truths),
     )
+    rule_extensions = RuleExtensionsTruthFile(
+        family_id=config.family_id,
+        dataset_id=config.family_id,
+        rule_extensions=tuple(all_rule_extensions),
+    )
     events_truth = EventsTruthFile(
         family_id=config.family_id,
         events=tuple(all_events),
@@ -1665,6 +1701,7 @@ def build_golden_fixture_bundle(
         node_forms_by_node=node_forms_by_node,
         node_paradigms_by_node=node_paradigms_by_node,
         node_inventories=node_inventories,
+        rule_extensions=rule_extensions,
     )
 
 
@@ -1702,9 +1739,25 @@ def write_golden_fixture(
             if bundle.oracle is not None
             else None
         )
+        compact_events = EventsTruthFile(
+            family_id=bundle.config.family_id,
+            events=tuple(
+                ev.model_copy(update={"affected_form_ids": ()})
+                for ev in bundle.events.events
+            ),
+        )
+        compact_rules = BranchRulesTruthFile(
+            family_id=bundle.config.family_id,
+            rules=tuple(
+                r.model_copy(update={"description": None})
+                for r in bundle.branch_rules.rules
+            ),
+        )
         bundle = replace(
             bundle,
             oracle=compact_oracle,
+            branch_rules=compact_rules,
+            events=compact_events,
             derivation_traces=DerivationTracesTruthFile(
                 family_id=bundle.config.family_id,
                 edges=(),
@@ -1713,6 +1766,11 @@ def write_golden_fixture(
                 family_id=bundle.config.family_id,
                 morphology_profile=bundle.config.morphology.profile,
                 paradigms=(),
+            ),
+            rule_extensions=RuleExtensionsTruthFile(
+                family_id=bundle.config.family_id,
+                dataset_id=bundle.config.family_id,
+                rule_extensions=(),
             ),
         )
     return export_simulation_bundle(

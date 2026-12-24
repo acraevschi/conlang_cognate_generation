@@ -31,7 +31,7 @@ from conlang_cognate_generation.schemas.word_state import (
     WordForm,
 )
 
-StressSystem = Literal["initial", "penultimate", "final", "weight_sensitive", "none"]
+StressSystem = Literal["initial", "penultimate", "final", "weight_sensitive", "lexical", "none"]
 SyllableRole = Literal["onset", "medial", "nucleus", "coda"]
 
 DEFAULT_MEDIAL_GLIDES: Final[frozenset[str]] = frozenset({"j", "w", "ɥ", "ɰ"})
@@ -244,12 +244,18 @@ def _split_onset_and_medial(
 def _pick_stressed_index(
     heavy_flags: list[bool],
     stress_system: StressSystem,
+    *,
+    lexical_target_index: int | None = None,
 ) -> int | None:
     """Choose the primary-stressed syllable index within one prosodic-word domain."""
     n = len(heavy_flags)
     if n == 0 or stress_system == "none":
         return None
     if n == 1:
+        return 0
+    if stress_system == "lexical":
+        if lexical_target_index is not None:
+            return max(0, min(n - 1, int(lexical_target_index)))
         return 0
     if stress_system == "initial":
         return 0
@@ -305,6 +311,10 @@ def _syllabify_domain(
     stress_system: StressSystem,
     docked_tone_by_slot: dict[str, str],
     start_syllable_index: int,
+    *,
+    lexical_stress_slot_id: str | None = None,
+    lexical_stress_syllable_index: int | None = None,
+    prev_stressed_slot_ids: frozenset[str] = frozenset(),
 ) -> list[DerivedSyllable]:
     """Syllabify one prosodic-word domain losslessly into ``DerivedSyllable``s."""
     # 1. Identify syllable nuclei (every +syllabic slot).
@@ -385,7 +395,28 @@ def _syllabify_domain(
                 l_flag = _fast_fv(domain_slots[nuc_pos].symbol)["long"] == "+"
             heavy_flags.append(l_flag)
 
-    stressed_idx = _pick_stressed_index(heavy_flags, stress_system)
+    lexical_target_idx: int | None = None
+    if stress_system == "lexical":
+        if lexical_stress_slot_id is not None:
+            for k, nuc_pos in enumerate(nucleus_positions):
+                if domain_slots[nuc_pos].slot_id == lexical_stress_slot_id:
+                    lexical_target_idx = k
+                    break
+        if lexical_target_idx is None and prev_stressed_slot_ids:
+            for k, nuc_pos in enumerate(nucleus_positions):
+                if domain_slots[nuc_pos].slot_id in prev_stressed_slot_ids:
+                    lexical_target_idx = k
+                    break
+        if lexical_target_idx is None and lexical_stress_syllable_index is not None:
+            # Surviving-adjacent fallback if the stressed vowel deleted.
+            rel_idx = lexical_stress_syllable_index - start_syllable_index
+            lexical_target_idx = max(0, min(num_syls - 1, rel_idx))
+
+    stressed_idx = _pick_stressed_index(
+        heavy_flags,
+        stress_system,
+        lexical_target_index=lexical_target_idx,
+    )
 
     # Assemble DerivedSyllable records.
     syllables: list[DerivedSyllable] = []
@@ -439,6 +470,8 @@ def syllabify_word(
     - Unfused ``+`` compound boundaries separate independent prosodic-word domains.
     - Unfused ``-`` affix boundaries allow heterosyllabic onset maximization across ``-``.
     - Links each syllable's ``tone_id`` to any ``ToneAuto`` docked on its nucleus slot.
+    - In ``stress_system == "lexical"`` mode, preserves each word's stored stressed nucleus
+      slot (shifting cleanly to an adjacent surviving syllable if the stressed vowel deletes).
     """
     gram = grammar if grammar is not None else _DEFAULT_SYLLABLE_GRAMMAR
     docked_tone_by_slot: dict[str, str] = {}
@@ -447,6 +480,16 @@ def syllabify_word(
             if tone.docked_nucleus_slot_id is not None and tone.docked_nucleus_slot_id not in docked_tone_by_slot:
                 docked_tone_by_slot[tone.docked_nucleus_slot_id] = tone.tone_id
 
+    prev_stressed_nucs: frozenset[str] = (
+        frozenset(
+            syl.nucleus_slot_ids[0]
+            for syl in form.syllables
+            if syl.stressed and syl.nucleus_slot_ids
+        )
+        if (stress_system == "lexical" and form.syllables)
+        else frozenset()
+    )
+
     if not form.boundaries:
         derived = _syllabify_domain(
             domain_slots=form.slots,
@@ -454,8 +497,17 @@ def syllabify_word(
             stress_system=stress_system,
             docked_tone_by_slot=docked_tone_by_slot,
             start_syllable_index=0,
+            lexical_stress_slot_id=form.lexical_stress_slot_id,
+            lexical_stress_syllable_index=form.lexical_stress_syllable_index,
+            prev_stressed_slot_ids=prev_stressed_nucs,
         )
-        return form.model_copy(update={"syllables": tuple(derived)})
+        updates: dict[str, Any] = {"syllables": tuple(derived)}
+        if stress_system == "lexical":
+            first_st = next((s for s in derived if s.stressed and s.nucleus_slot_ids), None)
+            if first_st is not None:
+                updates["lexical_stress_slot_id"] = first_st.nucleus_slot_ids[0]
+                updates["lexical_stress_syllable_index"] = first_st.syllable_index
+        return form.model_copy(update=updates)
 
     derived_all: list[DerivedSyllable] = []
     for start, end in _domain_spans(form, gram):
@@ -465,10 +517,48 @@ def syllabify_word(
             stress_system=stress_system,
             docked_tone_by_slot=docked_tone_by_slot,
             start_syllable_index=len(derived_all),
+            lexical_stress_slot_id=form.lexical_stress_slot_id,
+            lexical_stress_syllable_index=form.lexical_stress_syllable_index,
+            prev_stressed_slot_ids=prev_stressed_nucs,
         )
         derived_all.extend(domain_syls)
 
-    return form.model_copy(update={"syllables": tuple(derived_all)})
+    updates = {"syllables": tuple(derived_all)}
+    if stress_system == "lexical":
+        first_st = next((s for s in derived_all if s.stressed and s.nucleus_slot_ids), None)
+        if first_st is not None:
+            updates["lexical_stress_slot_id"] = first_st.nucleus_slot_ids[0]
+            updates["lexical_stress_syllable_index"] = first_st.syllable_index
+    return form.model_copy(update=updates)
+
+
+def primary_stressed_syllable_index(form: WordForm) -> int | None:
+    """Return the 0-based ``syllable_index`` of the first stressed syllable in ``form``, or ``None``."""
+    for syl in form.syllables:
+        if syl.stressed:
+            return int(syl.syllable_index)
+    return None
+
+
+def primary_stressed_vowel_index(form: WordForm) -> int | None:
+    """Return the 0-based ordinal among syllabic vowel slots of the primary stressed nucleus, or ``None``.
+
+    Invariant to hiatus (``VV`` = 2 syllables) vs. diphthong (``VV`` = 1 syllable) conventions.
+    """
+    stressed_sid: str | None = None
+    for syl in form.syllables:
+        if syl.stressed and syl.nucleus_slot_ids:
+            stressed_sid = syl.nucleus_slot_ids[0]
+            break
+    if stressed_sid is None:
+        return None
+    v_ord = 0
+    for slot in form.slots:
+        if _fast_fv(slot.symbol)["syllabic"] == "+":
+            if slot.slot_id == stressed_sid:
+                return v_ord
+            v_ord += 1
+    return None
 
 
 def slot_syllable_map(
@@ -619,6 +709,8 @@ __all__ = [
     "SyllableRole",
     "find_phonotactic_violations",
     "is_skeleton_licit_for_grammar",
+    "primary_stressed_syllable_index",
+    "primary_stressed_vowel_index",
     "slot_syllable_map",
     "sonority_rank",
     "syllabify_word",

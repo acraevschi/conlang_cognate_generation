@@ -15,6 +15,10 @@ from conlang_cognate_generation.export.cldf_writer import (
     CLDFExportResult,
     compute_cldf_dataset_sha256,
 )
+from conlang_cognate_generation.phonology.syllable import (
+    primary_stressed_syllable_index,
+    primary_stressed_vowel_index,
+)
 from conlang_cognate_generation.priors.loader import load_bundled_priors
 from conlang_cognate_generation.schemas.common import GoldEvidenceKind, SynthPhyloModel
 from conlang_cognate_generation.schemas.config import SimulationConfig
@@ -29,6 +33,7 @@ from conlang_cognate_generation.schemas.sidecars import (
     PhonemeClassFile,
     ProtoFormTruth,
     ProtoLexiconTruthFile,
+    RuleExtensionsTruthFile,
     ViewValidityRecord,
     export_json_schemas,
 )
@@ -40,6 +45,7 @@ TRUTH_FILENAMES: tuple[str, ...] = (
     "events.json",
     "derivation_traces.json",
     "paradigms.json",
+    "rule_extensions.json",
 )
 
 
@@ -123,6 +129,8 @@ def build_proto_form_truth(
         etymon_id=form.etymon_id,
         gold_evidence_kind=gold_evidence_kind,
         validity_by_view=tuple(validity_by_view),
+        stressed_syllable_index=primary_stressed_syllable_index(form),
+        stressed_vowel_index=primary_stressed_vowel_index(form),
     )
 
 
@@ -136,6 +144,7 @@ def write_sidecar_bundle(
     events: EventsTruthFile,
     derivation_traces: DerivationTracesTruthFile,
     paradigms: ParadigmTableTruth,
+    rule_extensions: RuleExtensionsTruthFile | None = None,
     oracle: IdentifiabilityOracleFile | None = None,
     phoneme_classes: PhonemeClassFile | None = None,
     has_workbench_payload: bool = False,
@@ -175,12 +184,13 @@ def write_sidecar_bundle(
             f"config.family_id ({config.family_id!r})"
         )
 
-    # 1. Write truth/*.json (populating blind ID reverse maps on proto_lexicons when present)
+    # 1. Write truth/*.json (populating blind ID reverse maps & leaf stress transcription map)
     proto_lexicons_to_write = proto_lexicons
     if (
         cldf_result.blind_cognateset_map
         or cldf_result.blind_form_id_map
         or cldf_result.blind_leaf_id_map
+        or cldf_result.leaf_stress_transcribed
     ):
         proto_updates: dict[str, object] = {}
         if not proto_lexicons.blind_cognateset_map and cldf_result.blind_cognateset_map:
@@ -189,10 +199,27 @@ def write_sidecar_bundle(
             proto_updates["blind_form_id_map"] = dict(cldf_result.blind_form_id_map)
         if not proto_lexicons.blind_leaf_id_map and cldf_result.blind_leaf_id_map:
             proto_updates["blind_leaf_id_map"] = dict(cldf_result.blind_leaf_id_map)
+        if not proto_lexicons.leaf_stress_transcribed and cldf_result.leaf_stress_transcribed:
+            proto_updates["leaf_stress_transcribed"] = dict(cldf_result.leaf_stress_transcribed)
         if proto_updates:
             proto_lexicons_to_write = ProtoLexiconTruthFile.model_validate(
                 {**proto_lexicons.model_dump(mode="python"), **proto_updates}
             )
+
+    resolved_rule_extensions = (
+        rule_extensions
+        if rule_extensions is not None
+        else RuleExtensionsTruthFile(
+            family_id=config.family_id,
+            dataset_id=config.family_id,
+            rule_extensions=(),
+        )
+    )
+    if resolved_rule_extensions.family_id != config.family_id:
+        raise ValueError(
+            f"rule_extensions.family_id ({resolved_rule_extensions.family_id!r}) != "
+            f"config.family_id ({config.family_id!r})"
+        )
 
     truth_dir = root_path / "truth"
     truth_dir.mkdir(parents=True, exist_ok=True)
@@ -202,6 +229,7 @@ def write_sidecar_bundle(
         "events.json": events,
         "derivation_traces.json": derivation_traces,
         "paradigms.json": paradigms,
+        "rule_extensions.json": resolved_rule_extensions,
     }
     truth_files: dict[str, Path] = {}
     for filename, model in truth_models.items():
@@ -313,6 +341,7 @@ def write_blind_truth_sidecars(
     events: EventsTruthFile,
     derivation_traces: DerivationTracesTruthFile,
     paradigms: ParadigmTableTruth,
+    rule_extensions: RuleExtensionsTruthFile | None = None,
     oracle: IdentifiabilityOracleFile | None = None,
     full_phoneme_classes: PhonemeClassFile | None = None,
     include_config_snapshot: bool = False,
@@ -363,6 +392,8 @@ def write_blind_truth_sidecars(
         proto_updates["blind_cognateset_map"] = dict(blind_cldf_result.blind_cognateset_map)
     if blind_cldf_result.blind_form_id_map:
         proto_updates["blind_form_id_map"] = dict(blind_cldf_result.blind_form_id_map)
+    if not proto_lexicons.leaf_stress_transcribed and blind_cldf_result.leaf_stress_transcribed:
+        proto_updates["leaf_stress_transcribed"] = dict(blind_cldf_result.leaf_stress_transcribed)
     proto_lexicons_to_write = (
         ProtoLexiconTruthFile.model_validate(
             {**proto_lexicons.model_dump(mode="python"), **proto_updates}
@@ -371,12 +402,28 @@ def write_blind_truth_sidecars(
         else proto_lexicons
     )
 
+    resolved_rule_extensions = (
+        rule_extensions
+        if rule_extensions is not None
+        else RuleExtensionsTruthFile(
+            family_id=config.family_id,
+            dataset_id=config.family_id,
+            rule_extensions=(),
+        )
+    )
+    if resolved_rule_extensions.family_id != config.family_id:
+        raise ValueError(
+            f"rule_extensions.family_id ({resolved_rule_extensions.family_id!r}) != "
+            f"config.family_id ({config.family_id!r})"
+        )
+
     truth_models: dict[str, SynthPhyloModel] = {
         "proto_lexicons.json": proto_lexicons_to_write,
         "branch_rules.json": branch_rules,
         "events.json": events,
         "derivation_traces.json": derivation_traces,
         "paradigms.json": paradigms,
+        "rule_extensions.json": resolved_rule_extensions,
     }
     truth_files: dict[str, Path] = {}
     for filename, model in truth_models.items():

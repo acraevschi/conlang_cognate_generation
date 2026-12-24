@@ -487,6 +487,32 @@
           "title": "Is Loan",
           "type": "boolean"
         },
+        "lexical_stress_slot_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lexical Stress Slot Id"
+        },
+        "lexical_stress_syllable_index": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lexical Stress Syllable Index"
+        },
         "loan_event_id": {
           "anyOf": [
             {
