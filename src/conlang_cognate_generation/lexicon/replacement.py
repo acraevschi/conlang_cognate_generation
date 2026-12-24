@@ -41,21 +41,33 @@ from conlang_cognate_generation.lexicon.initializer import (
 from conlang_cognate_generation.morphology.paradigms import (
     ParadigmTemplateSet,
     inflect_stem,
+    repair_form_phonotactic_violations,
     resolve_policy_affix_tone,
 )
 from conlang_cognate_generation.phonology.features import (
     get_feature_vector,
     validate_bipa_token,
 )
-from conlang_cognate_generation.phonology.phonotactics import PhonotacticSampler
+from conlang_cognate_generation.phonology.phonotactics import (
+    SINOSPHERE_ALLOWED_CODAS,
+    PhonotacticSampler,
+)
+from conlang_cognate_generation.phonology.prosody import (
+    chao_to_targets,
+    is_chao_tone_token,
+)
 from conlang_cognate_generation.phonology.syllable import (
+    DEFAULT_MEDIAL_GLIDES,
     SyllabificationGrammar,
     find_phonotactic_violations,
+    syllabify_word,
 )
 from conlang_cognate_generation.priors.loader import BundledPriors, ConceptPriors, PhonotacticPriors
 from conlang_cognate_generation.schemas.common import (
     AffixTonePolicy,
+    MorphologyProfile,
     NonEmptyStr,
+    PresetName,
     SynthPhyloModel,
     ToneDomain,
     validate_safe_identifier,
@@ -247,6 +259,7 @@ def _extract_stem_only_form(
     concept_id: str,
     syllabify_fn: SyllabifyFn | None = None,
     paradigm: InflectionalParadigm | None = None,
+    strip_all_inflectional: bool = False,
 ) -> WordForm:
     """Strip active inflectional prefixes/suffixes, keeping root/compound/lexicalized morphs intact.
 
@@ -254,6 +267,9 @@ def _extract_stem_only_form(
     inflectional affix morph (e.g. a fused ``prs_3sg``/``pst_3sg`` marker absent from the
     other cells of that paradigm) so ``core_colex_shift`` derivation never stacks tense/case
     markers (``-ne-ne-ne``), while still preserving genuine stem-level ``lexicalized=True`` morphs.
+    When ``strip_all_inflectional=True`` (used during bare-stem compounding), strips EVERY
+    ``ETY_AFFIX_*`` inflectional prefix/suffix (even if fused/lexicalized on a single cell) so
+    compounds never absorb case/number affixes as roots or stack doubled endings (``-ri-ri``).
     """
     other_cell_etymons: set[str] = set()
     has_other_cells = False
@@ -268,6 +284,8 @@ def _extract_stem_only_form(
     def _is_single_cell_inflection(m: Morph) -> bool:
         if m.role not in (MorphRole.PREFIX, MorphRole.SUFFIX):
             return False
+        if strip_all_inflectional and m.etymon_id.startswith("ETY_AFFIX_"):
+            return True
         if not has_other_cells:
             return False
         return (
@@ -283,8 +301,14 @@ def _extract_stem_only_form(
             or (m.lexicalized and not _is_single_cell_inflection(m))
         )
     ]
+    if strip_all_inflectional:
+        non_affix = [m for m in stem_morphs if not m.etymon_id.startswith("ETY_AFFIX_")]
+        if non_affix:
+            stem_morphs = non_affix
     if not stem_morphs:
-        stem_morphs = [form.morphs[0]]
+        stem_morphs = [
+            m for m in form.morphs if m.role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM)
+        ] or [form.morphs[0]]
     stem_mid_set = {m.morph_id for m in stem_morphs}
 
     kept_indices = [idx for idx, s in enumerate(form.slots) if s.morph_id in stem_mid_set]
@@ -439,20 +463,32 @@ def _build_compound_stem_form(
     variety_id: str,
     concept_id: str,
     compound_etymon_id: str,
+    left_paradigm: InflectionalParadigm | None = None,
+    right_paradigm: InflectionalParadigm | None = None,
+    grammar: SyllabificationGrammar | None = None,
+    available_vowels: Sequence[str] | None = None,
+    tone_realization_map: Mapping[str, str] | None = None,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    checked_tone_categories: Sequence[str] = (),
+    tone_domain: ToneDomain | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> tuple[WordForm, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
-    """Join two active stems with a ``+`` ``BoundarySlot`` preserving both component ``etymon_id``s."""
+    """Join two bare stems with a ``+`` ``BoundarySlot`` preserving both component ``etymon_id``s."""
     left_stem = _extract_stem_only_form(
         left_form,
         new_form_id=f"{new_form_id}_Ltmp",
         variety_id=variety_id,
         concept_id=concept_id,
+        paradigm=left_paradigm,
+        strip_all_inflectional=True,
     )
     right_stem = _extract_stem_only_form(
         right_form,
         new_form_id=f"{new_form_id}_Rtmp",
         variety_id=variety_id,
         concept_id=concept_id,
+        paradigm=right_paradigm,
+        strip_all_inflectional=True,
     )
 
     safe_fid = sanitize_id_fragment(new_form_id)
@@ -466,11 +502,20 @@ def _build_compound_stem_form(
         # Mark modifier component as COMPOUND_STEM while preserving its etymon_id.
         morphs.append(m.model_copy(update={"morph_id": nmid, "role": MorphRole.COMPOUND_STEM}))
 
+    # Identify head morph in right_stem (prefer non-affix ROOT/COMPOUND_STEM, else last morph).
+    right_head_idx = next(
+        (
+            i
+            for i in range(len(right_stem.morphs) - 1, -1, -1)
+            if right_stem.morphs[i].role in (MorphRole.ROOT, MorphRole.COMPOUND_STEM)
+            and not right_stem.morphs[i].etymon_id.startswith("ETY_AFFIX_")
+        ),
+        len(right_stem.morphs) - 1,
+    )
     for idx, m in enumerate(right_stem.morphs):
         nmid = f"M_{safe_fid}_R{idx}"
         right_morph_map[m.morph_id] = nmid
-        # Head component retains ROOT on its primary morph (preserving its etymon_id).
-        role = MorphRole.ROOT if idx == len(right_stem.morphs) - 1 else MorphRole.COMPOUND_STEM
+        role = MorphRole.ROOT if idx == right_head_idx else MorphRole.COMPOUND_STEM
         morphs.append(m.model_copy(update={"morph_id": nmid, "role": role}))
 
     left_slot_map: dict[str, str] = {}
@@ -594,7 +639,20 @@ def _build_compound_stem_form(
         lexical_stress_slot_id=cmpd_stress_sid,
         lexical_stress_syllable_index=cmpd_stress_idx,
     )
-    if syllabify_fn is not None:
+    if grammar is not None and find_phonotactic_violations(
+        compound_form.slots, compound_form.boundaries, grammar
+    ):
+        compound_form = repair_form_phonotactic_violations(
+            compound_form,
+            grammar,
+            available_vowels=available_vowels,
+            tone_realization_map=tone_realization_map,
+            tone_targets_map=tone_targets_map,
+            checked_tone_categories=checked_tone_categories,
+            tone_domain=tone_domain,
+            syllabify_fn=syllabify_fn,
+        )
+    elif syllabify_fn is not None:
         compound_form = syllabify_fn(compound_form)
 
     left_src_ids = tuple(s.slot_id for s in left_stem.slots)
@@ -674,6 +732,7 @@ def _build_derived_core_stem_form(
     tone_realization_map: Mapping[str, str] | None = None,
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
     checked_tone_categories: Sequence[str] = (),
+    tone_domain: ToneDomain | None = None,
     grammar: SyllabificationGrammar | None = None,
     sampler: PhonotacticSampler | None = None,
     syllabify_fn: SyllabifyFn | None = None,
@@ -776,6 +835,7 @@ def _build_derived_core_stem_form(
                 stem_form=cloned,
                 affix_role=MorphRole.SUFFIX,
                 checked_tone_categories=checked_tone_categories,
+                tone_domain=tone_domain,
             )
             if tgts is not None and chao is not None:
                 all_tones.append(
@@ -806,9 +866,212 @@ def _build_derived_core_stem_form(
         lexical_stress_slot_id=cloned.lexical_stress_slot_id,
         lexical_stress_syllable_index=cloned.lexical_stress_syllable_index,
     )
-    if syllabify_fn is not None:
+    if grammar is not None and find_phonotactic_violations(
+        derived.slots, derived.boundaries, grammar
+    ):
+        derived = repair_form_phonotactic_violations(
+            derived,
+            grammar,
+            available_vowels=vowels,
+            tone_realization_map=tone_realization_map,
+            tone_targets_map=tone_targets_map,
+            checked_tone_categories=checked_tone_categories,
+            tone_domain=tone_domain,
+            syllabify_fn=syllabify_fn,
+        )
+    elif syllabify_fn is not None:
         derived = syllabify_fn(derived)
     return derived
+
+
+def _build_tone_derived_core_stem_form(
+    src_stem: WordForm,
+    *,
+    new_form_id: str,
+    variety_id: str,
+    concept_id: str,
+    tone_realization_map: Mapping[str, str] | None,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None,
+    checked_tone_categories: Sequence[str],
+    rng: np.random.Generator,
+    syllabify_fn: SyllabifyFn | None = None,
+) -> tuple[WordForm, bool]:
+    """Derive a tonal stem by shifting one smooth-syllable tone category (Sinosphere tone-change)."""
+    cloned = _clone_form_for_concept(
+        src_stem,
+        new_form_id=new_form_id,
+        variety_id=variety_id,
+        concept_id=concept_id,
+        syllabify_fn=None,
+    )
+    if not tone_realization_map or not cloned.tones:
+        return (syllabify_fn(cloned) if syllabify_fn is not None else cloned), False
+
+    checked_set = set(checked_tone_categories)
+    smooth_cats = tuple(
+        sorted(
+            c
+            for c, chao in tone_realization_map.items()
+            if c not in checked_set and not c.upper().startswith("D") and is_chao_tone_token(chao)
+        )
+    )
+    if len(smooth_cats) < 2:
+        return (syllabify_fn(cloned) if syllabify_fn is not None else cloned), False
+
+    smooth_indices = [
+        idx
+        for idx, t in enumerate(cloned.tones)
+        if t.tone_category is None
+        or (t.tone_category not in checked_set and not t.tone_category.upper().startswith("D"))
+    ]
+    if not smooth_indices:
+        return (syllabify_fn(cloned) if syllabify_fn is not None else cloned), False
+
+    pick_idx = smooth_indices[-1]
+    cur_t = cloned.tones[pick_idx]
+    alt_cats = [c for c in smooth_cats if c != cur_t.tone_category]
+    if not alt_cats:
+        return (syllabify_fn(cloned) if syllabify_fn is not None else cloned), False
+
+    new_cat = alt_cats[int(rng.integers(0, len(alt_cats)))]
+    new_chao = tone_realization_map[new_cat]
+    new_tgts = (
+        tone_targets_map[new_cat]
+        if tone_targets_map is not None and new_cat in tone_targets_map
+        else chao_to_targets(new_chao)
+    )
+    new_tones = list(cloned.tones)
+    new_tones[pick_idx] = cur_t.model_copy(
+        update={
+            "tone_category": new_cat,
+            "surface_chao": new_chao,
+            "targets": new_tgts,
+        }
+    )
+    derived = cloned.model_copy(update={"tones": tuple(new_tones), "syllables": ()})
+    if syllabify_fn is not None:
+        derived = syllabify_fn(derived)
+    return derived, True
+
+
+def _sample_coinage_segments_with_canon(
+    consonants: Sequence[str],
+    vowels: Sequence[str],
+    rng: np.random.Generator,
+    *,
+    phonotactic: PhonotacticPriors | None,
+    grammar: SyllabificationGrammar | None,
+    sampler: PhonotacticSampler | None,
+    inventory: Any | None,
+    preset: PresetName | None,
+) -> tuple[str, ...]:
+    """Sample phonotactically licit coinage segments obeying Sinosphere canon & onset hygiene."""
+    is_sino = preset is PresetName.TONAL_SINOSPHERE
+    coda_only_avoid: set[str] = {"ŋ"}
+    if is_sino:
+        coda_only_avoid.add("ʔ")
+    if inventory is not None:
+        coda_only_avoid.update(getattr(inventory, "marginal_consonants", ()) or ())
+        coda_only_avoid.update(getattr(inventory, "loan_only_segments", ()) or ())
+
+    core_onsets = tuple(c for c in consonants if c not in coda_only_avoid)
+    eff_c = tuple(consonants)
+    eff_v = tuple(vowels)
+    sino_codas = tuple(c for c in eff_c if c in SINOSPHERE_ALLOWED_CODAS)
+    sino_glides = tuple(c for c in eff_c if c in DEFAULT_MEDIAL_GLIDES)
+
+    def _is_valid_coinage(segs: tuple[str, ...]) -> bool:
+        if not segs:
+            return False
+        if core_onsets and get_feature_vector(segs[0])["syllabic"] == "-" and segs[0] in coda_only_avoid:
+            return False
+        tmp = WordForm(
+            form_id="F_COIN_CHK",
+            variety_id="N00",
+            concept_id="CONCEPT_000",
+            slots=tuple(SegSlot(slot_id=f"S{i}", symbol=s, morph_id="M0") for i, s in enumerate(segs)),
+            morphs=(Morph(morph_id="M0", etymon_id="ETY_CHK", role=MorphRole.ROOT),),
+            etymon_id="ETY_CHK",
+        )
+        if grammar is not None and find_phonotactic_violations(tmp.slots, (), grammar):
+            return False
+        if is_sino:
+            syl_wf = syllabify_word(tmp, grammar=grammar)
+            if not (1 <= len(syl_wf.syllables) <= 2):
+                return False
+            slot_map = {s.slot_id: s.symbol for s in syl_wf.slots}
+            for syl in syl_wf.syllables:
+                on = [slot_map[sid] for sid in syl.onset_slot_ids]
+                cd = [slot_map[sid] for sid in syl.coda_slot_ids]
+                if len(on) > 2:
+                    return False
+                if len(on) == 2 and on[1] not in DEFAULT_MEDIAL_GLIDES:
+                    return False
+                if len(cd) > 1:
+                    return False
+                if any(c not in SINOSPHERE_ALLOWED_CODAS for c in cd):
+                    return False
+        return True
+
+    max_len = 6 if is_sino else 6
+    for _ in range(32):
+        if is_sino and sampler is None:
+            n_syl = 1 if float(rng.random()) < 0.45 else 2
+            segs_list: list[str] = []
+            for s_i in range(n_syl):
+                onset_pool = core_onsets if (s_i == 0 and core_onsets) else eff_c
+                if onset_pool:
+                    c1 = onset_pool[int(rng.integers(0, len(onset_pool)))]
+                    segs_list.append(c1)
+                    if (
+                        sino_glides
+                        and (grammar is None or grammar.max_onset >= 2)
+                        and c1 not in DEFAULT_MEDIAL_GLIDES
+                        and float(rng.random()) < 0.22
+                    ):
+                        segs_list.append(sino_glides[int(rng.integers(0, len(sino_glides)))])
+                segs_list.append(eff_v[int(rng.integers(0, len(eff_v)))])
+                if (
+                    sino_codas
+                    and (grammar is None or grammar.max_coda >= 1)
+                    and float(rng.random()) < 0.45
+                ):
+                    segs_list.append(sino_codas[int(rng.integers(0, len(sino_codas)))])
+            cand = tuple(segs_list)
+        else:
+            skel = sample_cv_skeleton(
+                phonotactic,
+                rng,
+                min_length=2,
+                max_length=max_len,
+                grammar=grammar,
+                sampler=sampler,
+            )
+            cand = generate_phonotactic_segments(
+                skel,
+                eff_c,
+                eff_v,
+                rng,
+                phonotactic=phonotactic,
+                grammar=grammar,
+                sampler=sampler,
+            )
+            if (
+                core_onsets
+                and cand
+                and get_feature_vector(cand[0])["syllabic"] == "-"
+                and cand[0] in coda_only_avoid
+            ):
+                cand = (core_onsets[int(rng.integers(0, len(core_onsets)))],) + cand[1:]
+        if _is_valid_coinage(cand):
+            return cand
+
+    # Guaranteed valid fallback (strictly 1-syllable CV / CVC with core onset & licensed coda).
+    c_init = (core_onsets or eff_c)[int(rng.integers(0, len(core_onsets or eff_c)))]
+    v_nuc = eff_v[int(rng.integers(0, len(eff_v)))]
+    if sino_codas and is_sino and (grammar is None or grammar.max_coda >= 1) and float(rng.random()) < 0.50:
+        return (c_init, v_nuc, sino_codas[int(rng.integers(0, len(sino_codas)))])
+    return (c_init, v_nuc)
 
 
 def _select_pool_candidate(
@@ -937,6 +1200,8 @@ def replace_single_concept(
     jitter_seed: int | None = None,
     active_citation_cell_by_pos: Mapping[PartOfSpeech, str] | None = None,
     used_compound_pairs: Collection[tuple[str, str]] | None = None,
+    preset: PresetName | None = None,
+    is_isolating: bool = False,
 ) -> LexicalReplacementResult:
     """Replace one core concept via pool shift, compounding, or fresh coinage."""
     if target_concept_id not in core_lexicon:
@@ -956,6 +1221,14 @@ def replace_single_concept(
     eff_checked = tuple(checked_tone_categories)
     if not eff_checked and inventory is not None:
         eff_checked = tuple(getattr(inventory, "checked_tone_categories", ()) or ())
+    eff_isolating = (
+        bool(is_isolating)
+        or (preset is PresetName.TONAL_SINOSPHERE)
+        or (
+            paradigm_templates is not None
+            and paradigm_templates.profile is MorphologyProfile.ISOLATING
+        )
+    )
 
     old_entry = core_lexicon[target_concept_id]
     target_prof = concept_profiles.get(
@@ -1046,6 +1319,69 @@ def replace_single_concept(
                     concept_id=target_concept_id,
                     syllabify_fn=syllabify_fn if paradigm_templates is None else None,
                 )
+            elif eff_isolating:
+                # Iter-3 RC2(c): In TONAL_SINOSPHERE / isolating profiles, NEVER attach a
+                # hyphenated toneless suffix (`-tʃu`). Use tone-change derivation or `+`
+                # compounding with a toned syllable instead.
+                used_tone_deriv = False
+                prefer_tone = bool(eff_tone_map) and float(rng.random()) < 0.55
+                if prefer_tone:
+                    adopted_stem, used_tone_deriv = _build_tone_derived_core_stem_form(
+                        src_stem,
+                        new_form_id=stem_fid,
+                        variety_id=variety_id,
+                        concept_id=target_concept_id,
+                        tone_realization_map=eff_tone_map,
+                        tone_targets_map=tone_targets_map,
+                        checked_tone_categories=eff_checked,
+                        rng=rng,
+                        syllabify_fn=syllabify_fn if paradigm_templates is None else None,
+                    )
+                    if used_tone_deriv:
+                        submode = "tone_derivation"
+                if not used_tone_deriv:
+                    partner_cands = [
+                        (p_cid, p_ent)
+                        for p_cid, p_ent in sorted(new_core.items())
+                        if p_cid not in (target_concept_id, src_cid)
+                        and not p_ent.citation_forms[0].has_noise
+                        and p_ent.citation_forms[0].etymon_id != src_stem.etymon_id
+                        and _stem_slot_count(p_ent.citation_forms[0]) <= 4
+                    ]
+                    if partner_cands:
+                        p_cid, p_ent = partner_cands[int(rng.integers(0, len(partner_cands)))]
+                        deriv_etymon_id = f"ETY_CMPD_{safe_branch}_{step_order}_{safe_cid}"
+                        adopted_stem, _, _, _, _ = _build_compound_stem_form(
+                            src_core_form,
+                            p_ent.citation_forms[0],
+                            new_form_id=stem_fid,
+                            variety_id=variety_id,
+                            concept_id=target_concept_id,
+                            compound_etymon_id=deriv_etymon_id,
+                            left_paradigm=src_core_entry.paradigm,
+                            right_paradigm=p_ent.paradigm,
+                            grammar=grammar,
+                            available_vowels=vowels,
+                            tone_realization_map=eff_tone_map,
+                            tone_targets_map=tone_targets_map,
+                            checked_tone_categories=eff_checked,
+                            tone_domain=eff_domain,
+                            syllabify_fn=syllabify_fn if paradigm_templates is None else None,
+                        )
+                        submode = "compound_derivation"
+                    else:
+                        adopted_stem, used_tone_deriv = _build_tone_derived_core_stem_form(
+                            src_stem,
+                            new_form_id=stem_fid,
+                            variety_id=variety_id,
+                            concept_id=target_concept_id,
+                            tone_realization_map=eff_tone_map,
+                            tone_targets_map=tone_targets_map,
+                            checked_tone_categories=eff_checked,
+                            rng=rng,
+                            syllabify_fn=syllabify_fn if paradigm_templates is None else None,
+                        )
+                        submode = "tone_derivation" if used_tone_deriv else "colexification"
             else:
                 deriv_etymon_id = f"ETY_DERIV_{safe_branch}_{step_order}_{safe_cid}"
                 adopted_stem = _build_derived_core_stem_form(
@@ -1062,6 +1398,7 @@ def replace_single_concept(
                     tone_realization_map=eff_tone_map,
                     tone_targets_map=tone_targets_map,
                     checked_tone_categories=eff_checked,
+                    tone_domain=eff_domain,
                     grammar=grammar,
                     sampler=sampler,
                     syllabify_fn=syllabify_fn if paradigm_templates is None else None,
@@ -1079,6 +1416,7 @@ def replace_single_concept(
                     tone_realization_map=eff_tone_map,
                     tone_targets_map=tone_targets_map,
                     checked_tone_categories=eff_checked,
+                    tone_domain=eff_domain,
                     grammar=grammar,
                     syllabify_fn=syllabify_fn,
                 )
@@ -1089,6 +1427,19 @@ def replace_single_concept(
                     active_citation_cell_by_pos=active_citation_cell_by_pos,
                 )
             else:
+                if grammar is not None and find_phonotactic_violations(
+                    adopted_stem.slots, adopted_stem.boundaries, grammar
+                ):
+                    adopted_stem = repair_form_phonotactic_violations(
+                        adopted_stem,
+                        grammar,
+                        available_vowels=vowels,
+                        tone_realization_map=eff_tone_map,
+                        tone_targets_map=tone_targets_map,
+                        checked_tone_categories=eff_checked,
+                        tone_domain=eff_domain,
+                        syllabify_fn=syllabify_fn,
+                    )
                 new_primary_form = adopted_stem
 
             edges.append(
@@ -1241,6 +1592,16 @@ def replace_single_concept(
 
                 cmpd_etymon = f"ETY_CMPD_{safe_branch}_{step_order}_{safe_cid}"
                 cmpd_stem_fid = f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_cmpd{step_order}"
+                left_par = (
+                    new_core[left_cid].paradigm
+                    if left_cid in new_core
+                    else (new_pool[left_cid].paradigm if left_cid in new_pool else None)
+                )
+                right_par = (
+                    new_core[right_cid].paradigm
+                    if right_cid in new_core
+                    else (new_pool[right_cid].paradigm if right_cid in new_pool else None)
+                )
                 cmpd_stem, l_src, l_tgt, r_src, r_tgt = _build_compound_stem_form(
                     left_form,
                     right_form,
@@ -1248,6 +1609,14 @@ def replace_single_concept(
                     variety_id=variety_id,
                     concept_id=target_concept_id,
                     compound_etymon_id=cmpd_etymon,
+                    left_paradigm=left_par,
+                    right_paradigm=right_par,
+                    grammar=grammar,
+                    available_vowels=vowels,
+                    tone_realization_map=eff_tone_map,
+                    tone_targets_map=tone_targets_map,
+                    checked_tone_categories=eff_checked,
+                    tone_domain=eff_domain,
                     syllabify_fn=syllabify_fn if paradigm_templates is None else None,
                 )
 
@@ -1263,6 +1632,7 @@ def replace_single_concept(
                         tone_realization_map=eff_tone_map,
                         tone_targets_map=tone_targets_map,
                         checked_tone_categories=eff_checked,
+                        tone_domain=eff_domain,
                         grammar=grammar,
                         syllabify_fn=syllabify_fn,
                     )
@@ -1353,7 +1723,8 @@ def replace_single_concept(
         proto_pool_etymon_id = src_pool_form.etymon_id
 
         if pool_entry.paradigm is not None and pool_entry.pos is old_entry.pos:
-            # Preserve the co-evolved paradigm directly under the new concept_id.
+            # Preserve the co-evolved paradigm directly under the new concept_id,
+            # repairing any max_onset/max_coda seam violations under the active grammar.
             cloned_cells: list[ParadigmCell] = []
             for cell in pool_entry.paradigm.cells:
                 cfid = f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_{sanitize_id_fragment(cell.cell_id)}_ps{step_order}"
@@ -1364,6 +1735,19 @@ def replace_single_concept(
                     concept_id=target_concept_id,
                     syllabify_fn=syllabify_fn,
                 )
+                if grammar is not None and find_phonotactic_violations(
+                    cform.slots, cform.boundaries, grammar
+                ):
+                    cform = repair_form_phonotactic_violations(
+                        cform,
+                        grammar,
+                        available_vowels=vowels,
+                        tone_realization_map=eff_tone_map,
+                        tone_targets_map=tone_targets_map,
+                        checked_tone_categories=eff_checked,
+                        tone_domain=eff_domain,
+                        syllabify_fn=syllabify_fn,
+                    )
                 cloned_cells.append(cell.model_copy(update={"form": cform}))
             new_paradigm = InflectionalParadigm(
                 paradigm_id=validate_safe_identifier(
@@ -1402,6 +1786,7 @@ def replace_single_concept(
                 tone_realization_map=eff_tone_map,
                 tone_targets_map=tone_targets_map,
                 checked_tone_categories=eff_checked,
+                tone_domain=eff_domain,
                 grammar=grammar,
                 syllabify_fn=syllabify_fn,
             )
@@ -1419,6 +1804,19 @@ def replace_single_concept(
                 concept_id=target_concept_id,
                 syllabify_fn=syllabify_fn,
             )
+            if grammar is not None and find_phonotactic_violations(
+                new_primary_form.slots, new_primary_form.boundaries, grammar
+            ):
+                new_primary_form = repair_form_phonotactic_violations(
+                    new_primary_form,
+                    grammar,
+                    available_vowels=vowels,
+                    tone_realization_map=eff_tone_map,
+                    tone_targets_map=tone_targets_map,
+                    checked_tone_categories=eff_checked,
+                    tone_domain=eff_domain,
+                    syllabify_fn=syllabify_fn,
+                )
 
         edges.append(
             DerivationEdge(
@@ -1445,17 +1843,26 @@ def replace_single_concept(
     if mechanism == "coinage":
         coin_etymon = f"ETY_COIN_{safe_branch}_{step_order}_{safe_cid}"
         phonotactic = priors.phonotactic if priors is not None else None
-        skel = sample_cv_skeleton(
-            phonotactic, rng, min_length=2, max_length=6, grammar=grammar, sampler=sampler
-        )
-        segs = generate_phonotactic_segments(
-            skel,
+        segs = _sample_coinage_segments_with_canon(
             consonants,
             vowels,
             rng,
             phonotactic=phonotactic,
             grammar=grammar,
             sampler=sampler,
+            inventory=inventory,
+            preset=preset,
+        )
+        # Always pass real grammar/syllabify_fn to build_stem_word_form so checked D* vs smooth
+        # tone assignment uses the active SyllabificationGrammar (never open-syllable D2!).
+        coin_syl_fn = (
+            syllabify_fn
+            if syllabify_fn is not None
+            else (
+                (lambda wf: syllabify_word(wf, grammar=grammar))
+                if grammar is not None
+                else None
+            )
         )
         coin_stem = build_stem_word_form(
             form_id=f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_coin{step_order}",
@@ -1468,7 +1875,8 @@ def replace_single_concept(
             tone_targets_map=tone_targets_map,
             tone_domain=eff_domain,
             checked_tone_categories=eff_checked,
-            syllabify_fn=syllabify_fn if paradigm_templates is None else None,
+            syllabify_fn=coin_syl_fn,
+            grammar=grammar,
             stress_system=stress_system,
         )
         if paradigm_templates is not None:
@@ -1483,6 +1891,7 @@ def replace_single_concept(
                 tone_realization_map=eff_tone_map,
                 tone_targets_map=tone_targets_map,
                 checked_tone_categories=eff_checked,
+                tone_domain=eff_domain,
                 grammar=grammar,
                 syllabify_fn=syllabify_fn,
             )
@@ -1493,6 +1902,19 @@ def replace_single_concept(
                 active_citation_cell_by_pos=active_citation_cell_by_pos,
             )
         else:
+            if grammar is not None and find_phonotactic_violations(
+                coin_stem.slots, coin_stem.boundaries, grammar
+            ):
+                coin_stem = repair_form_phonotactic_violations(
+                    coin_stem,
+                    grammar,
+                    available_vowels=vowels,
+                    tone_realization_map=eff_tone_map,
+                    tone_targets_map=tone_targets_map,
+                    checked_tone_categories=eff_checked,
+                    tone_domain=eff_domain,
+                    syllabify_fn=syllabify_fn,
+                )
             new_primary_form = coin_stem
 
         edges.append(
@@ -1610,6 +2032,8 @@ def trigger_lexical_replacement(
     jitter_seed: int | None = None,
     active_citation_cell_by_pos: Mapping[PartOfSpeech, str] | None = None,
     used_compound_pairs: Collection[tuple[str, str]] | None = None,
+    preset: PresetName | None = None,
+    is_isolating: bool = False,
 ) -> LexicalReplacementResult:
     """Sweep core concepts on one branch/interval and trigger replacements by concept stability.
 
@@ -1718,6 +2142,8 @@ def trigger_lexical_replacement(
             jitter_seed=jitter_seed,
             active_citation_cell_by_pos=active_citation_cell_by_pos,
             used_compound_pairs=live_used_pairs,
+            preset=preset,
+            is_isolating=is_isolating,
         )
         current_core = dict(res.core_lexicon)
         current_pool = dict(res.latent_pool)

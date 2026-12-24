@@ -313,6 +313,7 @@ def _attach_affix_to_word_form(
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
     affix_slot_tones: Mapping[int, tuple[tuple[ToneLevelVal, ...], str, str | None]] | None = None,
     affix_tone_policy: AffixTonePolicy | None = None,
+    tone_domain: ToneDomain | None = None,
     checked_tone_categories: Sequence[str] = (),
     rng: np.random.Generator | None = None,
     available_vowels: Sequence[str] | None = None,
@@ -372,6 +373,7 @@ def _attach_affix_to_word_form(
                     stem_form=form,
                     affix_role=role,
                     checked_tone_categories=checked_tone_categories,
+                    tone_domain=tone_domain,
                 )
                 if t_chao is not None and t_targets is not None:
                     chosen_spec = (t_targets, t_chao, t_cat)
@@ -381,6 +383,7 @@ def _attach_affix_to_word_form(
                     tone_realization_map=tone_realization_map,
                     tone_targets_map=tone_targets_map,
                     checked_tone_categories=checked_tone_categories,
+                    tone_domain=tone_domain,
                 )
                 if t_chao is not None and t_targets is not None:
                     chosen_spec = (t_targets, t_chao, t_cat)
@@ -475,6 +478,7 @@ def _attach_affix_to_word_form(
             form_id_fragment=safe_fid,
             tone_realization_map=tone_realization_map,
             tone_targets_map=tone_targets_map,
+            tone_domain=tone_domain,
             checked_tone_categories=checked_tone_categories,
         )
     new_stress_sid = form.lexical_stress_slot_id
@@ -808,6 +812,9 @@ def apply_clade_affixation(
         if inventory is not None
         else ()
     )
+    eff_domain: ToneDomain | None = (
+        getattr(inventory, "tone_domain", None) if inventory is not None else None
+    )
     if affix_tone_policy is not None:
         eff_policy = affix_tone_policy
     elif inventory is not None:
@@ -827,6 +834,7 @@ def apply_clade_affixation(
                 tone_realization_map=eff_tone_map,
                 tone_targets_map=tone_targets_map,
                 checked_tone_categories=eff_checked,
+                tone_domain=eff_domain,
             )
             if t_chao is not None and t_targets is not None:
                 for seg_idx, sym in enumerate(segs):
@@ -861,6 +869,7 @@ def apply_clade_affixation(
                     tone_targets_map=tone_targets_map,
                     affix_slot_tones=affix_slot_tones,
                     affix_tone_policy=eff_policy,
+                    tone_domain=eff_domain,
                     checked_tone_categories=eff_checked,
                     rng=None,
                     available_vowels=vowels,

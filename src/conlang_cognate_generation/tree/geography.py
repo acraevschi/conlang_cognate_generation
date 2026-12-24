@@ -293,7 +293,8 @@ class SimulatedGeography:
 
         d_eff = self.effective_distance(donor.branch_id, recipient.branch_id, t_ky)
         scale = float(self.borrowing_config.spatial_decay_scale)
-        return math.exp(-(d_eff * d_eff) / (2.0 * scale * scale))
+        eff_sigma = max(1e-6, 0.52 * scale)
+        return math.exp(-(d_eff * d_eff) / (2.0 * eff_sigma * eff_sigma))
 
     def donor_contact_weights(
         self,
@@ -454,7 +455,8 @@ def _compute_slice_contact_densities(
     else:
         d_eff = d_euclid
 
-    kernel = np.exp(-(d_eff * d_eff) / (2.0 * bandwidth * bandwidth))
+    eff_sigma = max(1e-6, 0.52 * float(bandwidth))
+    kernel = np.exp(-(d_eff * d_eff) / (2.0 * eff_sigma * eff_sigma))
     np.fill_diagonal(kernel, 0.0)
     return np.sum(kernel, axis=1)
 

@@ -228,7 +228,9 @@ def _pick_default_epenthetic_tone_spec(
         unchecked = [
             (cat, chao)
             for cat, chao in sorted(tone_realization_map.items())
-            if cat not in checked_set and is_chao_tone_token(chao)
+            if cat not in checked_set
+            and not cat.upper().startswith("D")
+            and is_chao_tone_token(chao)
         ]
         pool = unchecked or [
             (cat, chao)
@@ -715,23 +717,75 @@ def _sample_distinct_affix_segments(
 _AFFIX_LEVEL_CHAO: Final[dict[ToneLevelVal, str]] = {"H": "⁵", "M": "³", "L": "¹"}
 
 
+def _is_privative_tone_system_par(
+    tone_realization_map: Mapping[str, str] | None,
+    tone_domain: ToneDomain | None = None,
+) -> bool:
+    """Return True when the active tone system is privative/culminative (unaccented = zero ToneAuto)."""
+    if tone_domain in (ToneDomain.SYLLABLE_PRIVATIVE, ToneDomain.WORD_CULMINATIVE):
+        return True
+    if not tone_realization_map:
+        return False
+    return len(tone_realization_map) == 1 and "H" in tone_realization_map
+
+
 def _pick_level_tone_for_target(
     desired_target: ToneLevelVal,
     smooth_cats: Sequence[str],
     tone_realization_map: Mapping[str, str],
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None,
-) -> tuple[tuple[ToneLevelVal, ...], str, str | None]:
-    """Select a level tone category matching ``desired_target``, else a single-digit Chao level."""
+    *,
+    tone_domain: ToneDomain | None = None,
+) -> tuple[tuple[ToneLevelVal, ...] | None, str | None, str | None]:
+    """Select a declared smooth category matching ``desired_target``; never emit undeclared Chao."""
+    if _is_privative_tone_system_par(tone_realization_map, tone_domain):
+        if desired_target != "H":
+            return None, None, None
+        for cat in smooth_cats:
+            if cat == "H" and is_chao_tone_token(tone_realization_map[cat]):
+                chao = tone_realization_map[cat]
+                tgts: tuple[ToneLevelVal, ...] = (
+                    tone_targets_map[cat]
+                    if tone_targets_map is not None and cat in tone_targets_map
+                    else chao_to_targets(chao)
+                )
+                return tgts, chao, cat
+        return None, None, None
+
     for cat in smooth_cats:
         chao = tone_realization_map[cat]
-        tgts: tuple[ToneLevelVal, ...] = (
+        if not is_chao_tone_token(chao):
+            continue
+        tgts = (
             tone_targets_map[cat]
             if tone_targets_map is not None and cat in tone_targets_map
-            else (chao_to_targets(chao) if is_chao_tone_token(chao) else ("M",))
+            else chao_to_targets(chao)
         )
         if tgts == (desired_target,):
             return tgts, chao, cat
-    return (desired_target,), _AFFIX_LEVEL_CHAO[desired_target], None
+
+    # Fall back to the closest declared smooth category in tone_realization_map (closed inventory!).
+    valid_smooth = [c for c in smooth_cats if is_chao_tone_token(tone_realization_map[c])]
+    if not valid_smooth:
+        return None, None, None
+    goal_pitch = 5.0 if desired_target == "H" else (3.0 if desired_target == "M" else 1.0)
+
+    def _dist_key(cat: str) -> tuple[int, float, int, str]:
+        chao = tone_realization_map[cat]
+        lvls = parse_chao_tone(chao)
+        is_non_level = 0 if len(set(lvls)) <= 1 else 1
+        mean_p = sum(lvls) / float(len(lvls))
+        span = max(lvls) - min(lvls)
+        return (is_non_level, abs(mean_p - goal_pitch), span, cat)
+
+    best_cat = min(valid_smooth, key=_dist_key)
+    best_chao = tone_realization_map[best_cat]
+    best_tgts = (
+        tone_targets_map[best_cat]
+        if tone_targets_map is not None and best_cat in tone_targets_map
+        else chao_to_targets(best_chao)
+    )
+    return best_tgts, best_chao, best_cat
 
 
 def _adjacent_stem_edge_target(
@@ -763,16 +817,27 @@ def resolve_policy_affix_tone(
     stem_form: WordForm | None = None,
     affix_role: MorphRole = MorphRole.SUFFIX,
     checked_tone_categories: Sequence[str] = (),
+    tone_domain: ToneDomain | None = None,
 ) -> tuple[tuple[ToneLevelVal, ...] | None, str | None, str | None]:
     """Deterministically resolve an affix's ``(targets, surface_chao, tone_category)`` per ``AffixTonePolicy``."""
     if not tone_realization_map or affix_policy is AffixTonePolicy.TONELESS:
         return None, None, None
 
-    all_cats = tuple(sorted(tone_realization_map))
+    all_cats = tuple(sorted(c for c in tone_realization_map if is_chao_tone_token(tone_realization_map[c])))
+    if not all_cats:
+        return None, None, None
     checked_set = set(checked_tone_categories) & set(all_cats)
-    smooth_cats = tuple(c for c in all_cats if c not in checked_set) or all_cats
+    smooth_cats = tuple(
+        c for c in all_cats if c not in checked_set and not c.upper().startswith("D")
+    ) or all_cats
+
+    is_priv = _is_privative_tone_system_par(tone_realization_map, tone_domain)
 
     if affix_policy is AffixTonePolicy.DEFAULT_LOW:
+        if is_priv:
+            # Privative H/Ø systems: unmarked default affix carries zero ToneAuto (never '¹¹' or 'H').
+            return None, None, None
+
         def _low_level_key(cat: str) -> tuple[int, float, int, str]:
             chao = tone_realization_map[cat]
             lvls = parse_chao_tone(chao) if is_chao_tone_token(chao) else (3,)
@@ -795,7 +860,11 @@ def resolve_policy_affix_tone(
         if edge_target is None:
             return None, None, None
         return _pick_level_tone_for_target(
-            edge_target, smooth_cats, tone_realization_map, tone_targets_map
+            edge_target,
+            smooth_cats,
+            tone_realization_map,
+            tone_targets_map,
+            tone_domain=tone_domain,
         )
 
     # AffixTonePolicy.POLAR
@@ -803,7 +872,11 @@ def resolve_policy_affix_tone(
         return None, None, None
     desired: ToneLevelVal = "L" if edge_target == "H" else "H"
     return _pick_level_tone_for_target(
-        desired, smooth_cats, tone_realization_map, tone_targets_map
+        desired,
+        smooth_cats,
+        tone_realization_map,
+        tone_targets_map,
+        tone_domain=tone_domain,
     )
 
 
@@ -815,6 +888,7 @@ def _pick_optional_affix_tone(
     *,
     affix_tone_policy: AffixTonePolicy | None = None,
     checked_tone_categories: Sequence[str] = (),
+    tone_domain: ToneDomain | None = None,
 ) -> tuple[tuple[ToneLevelVal, ...] | None, str | None, str | None]:
     """Deterministically resolve static template tone for a vocalic affix via ``AffixTonePolicy``."""
     _ = rng
@@ -832,6 +906,7 @@ def _pick_optional_affix_tone(
         tone_realization_map=tone_realization_map,
         tone_targets_map=tone_targets_map,
         checked_tone_categories=checked_tone_categories,
+        tone_domain=tone_domain,
     )
 
 
@@ -866,6 +941,9 @@ def build_paradigm_templates(
         tuple(getattr(inventory, "checked_tone_categories", ()) or ())
         if inventory is not None
         else ()
+    )
+    eff_domain: ToneDomain | None = (
+        getattr(inventory, "tone_domain", None) if inventory is not None else None
     )
 
     templates: dict[PartOfSpeech, ParadigmTemplate] = {}
@@ -1002,6 +1080,7 @@ def build_paradigm_templates(
                         rng,
                         affix_tone_policy=eff_policy,
                         checked_tone_categories=eff_checked,
+                        tone_domain=eff_domain,
                     )
                     pv_segs = _build_post_vowel_hiatus_allomorph(
                         segs, role=role, consonants=clean_c, grammar=grammar
@@ -1095,6 +1174,7 @@ def build_paradigm_templates(
                         rng,
                         affix_tone_policy=eff_policy,
                         checked_tone_categories=eff_checked,
+                        tone_domain=eff_domain,
                     )
                     pv_segs = _build_post_vowel_hiatus_allomorph(
                         segs, role=role, consonants=clean_c, grammar=grammar
@@ -1666,6 +1746,7 @@ def adapt_paradigm_templates_to_inventory(
     tone_map = dict(getattr(inventory, "tone_realization_map", {}) or {})
     policy = getattr(inventory, "affix_tone_policy", AffixTonePolicy.TONELESS)
     checked_cats = tuple(getattr(inventory, "checked_tone_categories", ()) or ())
+    inv_domain: ToneDomain | None = getattr(inventory, "tone_domain", None)
 
     inv_cons = tuple(
         sorted(
@@ -1701,6 +1782,7 @@ def adapt_paradigm_templates_to_inventory(
                 tone_realization_map=tone_map,
                 tone_targets_map=tone_targets_map,
                 checked_tone_categories=checked_cats,
+                tone_domain=inv_domain,
             )
         else:
             # TONELESS keeps affixes toneless; STEM_SPREAD and POLAR resolve dynamically per stem.
@@ -2086,6 +2168,203 @@ def _apply_fusional_metaphony_to_slots(
     return slots
 
 
+def repair_form_phonotactic_violations(
+    form: WordForm,
+    grammar: SyllabificationGrammar | None,
+    *,
+    available_vowels: Sequence[str] | None = None,
+    tone_realization_map: Mapping[str, str] | None = None,
+    tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
+    checked_tone_categories: Sequence[str] = (),
+    tone_domain: ToneDomain | None = None,
+    syllabify_fn: SyllabifyFn | None = None,
+    max_passes: int = 6,
+) -> WordForm:
+    """Repair any ``max_onset`` / ``max_coda`` / medial-cluster violations via bounded epenthesis.
+
+    Runs up to ``max_passes`` passes of ``find_phonotactic_violations``, preferring insertion at
+    affix-side morph seams when a violating cluster spans a morph boundary, otherwise splitting
+    illegal onset/coda/medial clusters with an in-inventory epenthetic vowel while keeping
+    boundaries, contiguous morphs, and omnisyllabic tones strictly valid.
+    """
+    if grammar is None or not form.slots:
+        return form
+    if not find_phonotactic_violations(form.slots, form.boundaries, grammar):
+        return form
+
+    v_candidates: list[str] = []
+    if available_vowels:
+        for v in available_vowels:
+            cv = validate_bipa_token(v, allow_chao_tone=False)
+            if get_feature_vector(cv)["syllabic"] == "+" and cv not in v_candidates:
+                v_candidates.append(cv)
+    if not v_candidates:
+        for s in form.slots:
+            if get_feature_vector(s.symbol)["syllabic"] == "+" and s.symbol not in v_candidates:
+                v_candidates.append(s.symbol)
+    v_cand_set = set(v_candidates)
+    ep_v = "a"
+    for pref in ("ə", "i", "u", "e", "a"):
+        if pref in v_cand_set:
+            ep_v = pref
+            break
+    else:
+        if v_candidates:
+            ep_v = v_candidates[0]
+
+    cur_slots = list(form.slots)
+    cur_bounds = list(sorted(form.boundaries, key=lambda b: b.after_slot_index))
+    cur_tones = list(form.tones)
+    safe_fid = sanitize_id_fragment(form.form_id)
+    existing_sids = {s.slot_id for s in cur_slots}
+    existing_tids = {t.tone_id for t in cur_tones}
+
+    is_omni = _is_omnisyllabic_tonal_context(
+        cur_tones, cur_slots, tone_realization_map, tone_domain=tone_domain
+    )
+    ep_t_spec = (
+        _pick_default_epenthetic_tone_spec(
+            tone_realization_map,
+            tone_targets_map=tone_targets_map,
+            checked_tone_categories=checked_tone_categories,
+            existing_tones=cur_tones,
+        )
+        if is_omni
+        else None
+    )
+
+    morph_role_by_id = {m.morph_id: m.role for m in form.morphs}
+    changed = False
+
+    for pass_idx in range(max(1, int(max_passes))):
+        viols = find_phonotactic_violations(cur_slots, cur_bounds, grammar)
+        if not viols:
+            break
+        v_entry = viols[0]
+        kind = str(v_entry["kind"])
+        v_idxs = [int(i) for i in v_entry["slot_indices"] if 0 <= int(i) < len(cur_slots)]
+        if not v_idxs:
+            break
+
+        # Detect if violation spans a morph seam; prefer inserting inside an affix morph at the seam.
+        seam_split: tuple[int, SegSlot, bool] | None = None
+        for k in range(len(v_idxs) - 1):
+            i_left, i_right = v_idxs[k], v_idxs[k + 1]
+            if i_right == i_left + 1 and cur_slots[i_left].morph_id != cur_slots[i_right].morph_id:
+                r_left = morph_role_by_id.get(cur_slots[i_left].morph_id, MorphRole.ROOT)
+                r_right = morph_role_by_id.get(cur_slots[i_right].morph_id, MorphRole.ROOT)
+                if r_right in (MorphRole.SUFFIX, MorphRole.PREFIX) and r_left not in (
+                    MorphRole.SUFFIX,
+                    MorphRole.PREFIX,
+                ):
+                    seam_split = (i_right, cur_slots[i_right], False)
+                elif r_left in (MorphRole.SUFFIX, MorphRole.PREFIX) and r_right not in (
+                    MorphRole.SUFFIX,
+                    MorphRole.PREFIX,
+                ):
+                    seam_split = (i_right, cur_slots[i_left], True)
+                else:
+                    seam_split = (i_right, cur_slots[i_right], False)
+                break
+
+        if seam_split is not None:
+            ins_pos, anchor, attach_left = seam_split
+        else:
+            if kind == "onset_cluster":
+                ins_pos = (v_idxs[0] + 1) if len(v_idxs) >= 2 else v_idxs[0]
+            elif kind == "coda_cluster":
+                ins_pos = (
+                    (v_idxs[-1] + 1)
+                    if grammar.max_coda == 0
+                    else (v_idxs[-1] if len(v_idxs) >= 2 else v_idxs[-1] + 1)
+                )
+            else:
+                split_off = max(
+                    1, min(len(v_idxs) - 1, grammar.max_coda if grammar.max_coda > 0 else 1)
+                )
+                ins_pos = v_idxs[split_off] if len(v_idxs) >= 2 else (v_idxs[0] + 1)
+            ins_pos = max(0, min(len(cur_slots), ins_pos))
+            if ins_pos > 0:
+                anchor = cur_slots[ins_pos - 1]
+                attach_left = True
+            else:
+                anchor = cur_slots[ins_pos]
+                attach_left = False
+
+        sid = f"S_{safe_fid}_phrep_{pass_idx}"
+        while sid in existing_sids:
+            sid = f"{sid}_x"
+        existing_sids.add(sid)
+        cur_slots.insert(
+            ins_pos,
+            SegSlot(
+                slot_id=sid,
+                symbol=ep_v,
+                morph_id=anchor.morph_id,
+                origin_etymon_id=anchor.origin_etymon_id,
+                is_borrowed=anchor.is_borrowed,
+            ),
+        )
+        shifted_b: list[BoundarySlot] = []
+        for b in cur_bounds:
+            if b.after_slot_index > ins_pos - 1:
+                new_after = b.after_slot_index + 1
+            elif b.after_slot_index == ins_pos - 1 and attach_left:
+                new_after = b.after_slot_index + 1
+            else:
+                new_after = b.after_slot_index
+            if 0 <= new_after < len(cur_slots) - 1:
+                shifted_b.append(
+                    b.model_copy(
+                        update={
+                            "after_slot_index": new_after,
+                            "left_morph_id": cur_slots[new_after].morph_id,
+                            "right_morph_id": cur_slots[new_after + 1].morph_id,
+                        }
+                    )
+                )
+        cur_bounds = shifted_b
+        if ep_t_spec is not None:
+            ep_tgts, ep_chao, ep_cat = ep_t_spec
+            ep_tid = f"T_{safe_fid}_phrep_{pass_idx}"
+            while ep_tid in existing_tids:
+                ep_tid = f"{ep_tid}_x"
+            existing_tids.add(ep_tid)
+            cur_tones.append(
+                ToneAuto(
+                    tone_id=ep_tid,
+                    targets=ep_tgts,
+                    docked_nucleus_slot_id=sid,
+                    surface_chao=ep_chao,
+                    tone_category=ep_cat,
+                )
+            )
+        changed = True
+
+    if not changed:
+        return form
+
+    slot_order = {s.slot_id: idx for idx, s in enumerate(cur_slots)}
+    cur_tones.sort(
+        key=lambda t: (
+            slot_order.get(t.docked_nucleus_slot_id, len(cur_slots))
+            if t.docked_nucleus_slot_id is not None
+            else len(cur_slots) + 1
+        )
+    )
+    repaired = form.model_copy(
+        update={
+            "slots": tuple(cur_slots),
+            "boundaries": tuple(cur_bounds),
+            "tones": tuple(cur_tones),
+            "syllables": (),
+        }
+    )
+    if syllabify_fn is not None:
+        return syllabify_fn(repaired)
+    return syllabify_word(repaired, grammar=grammar)
+
+
 def _inflect_single_cell_spec(
     stem_form: WordForm,
     cell_spec: ParadigmAffixSpec,
@@ -2098,6 +2377,7 @@ def _inflect_single_cell_spec(
     eff_tone_map: Mapping[str, str] | None = None,
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
     eff_checked: Sequence[str] = (),
+    tone_domain: ToneDomain | None = None,
     grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> ParadigmCell:
@@ -2220,17 +2500,20 @@ def _inflect_single_cell_spec(
                         stem_form=stem_form,
                         affix_role=cell_spec.role,
                         checked_tone_categories=eff_checked,
+                        tone_domain=tone_domain,
                     )
                 elif cell_spec.surface_chao is not None and cell_spec.tone_targets is not None:
-                    t_targets = cell_spec.tone_targets
-                    t_chao = cell_spec.surface_chao
-                    t_cat = cell_spec.tone_category
+                    if not _is_privative_tone_system_par(eff_tone_map, tone_domain):
+                        t_targets = cell_spec.tone_targets
+                        t_chao = cell_spec.surface_chao
+                        t_cat = cell_spec.tone_category
                 elif eff_policy is AffixTonePolicy.DEFAULT_LOW and eff_tone_map:
                     t_targets, t_chao, t_cat = resolve_policy_affix_tone(
                         affix_policy=AffixTonePolicy.DEFAULT_LOW,
                         tone_realization_map=eff_tone_map,
                         tone_targets_map=tone_targets_map,
                         checked_tone_categories=eff_checked,
+                        tone_domain=tone_domain,
                     )
                 if t_chao is not None and t_targets is not None:
                     all_tones.append(
@@ -2362,7 +2645,9 @@ def _inflect_single_cell_spec(
                     is_borrowed=False,
                 )
                 all_slots.insert(ins_idx, link_slot)
-                if _is_omnisyllabic_tonal_context(all_tones, cloned_stem_slots, eff_tone_map):
+                if _is_omnisyllabic_tonal_context(
+                    all_tones, cloned_stem_slots, eff_tone_map, tone_domain=tone_domain
+                ):
                     ep_t_spec = _pick_default_epenthetic_tone_spec(
                         eff_tone_map,
                         tone_targets_map=tone_targets_map,
@@ -2457,7 +2742,22 @@ def _inflect_single_cell_spec(
         lexical_stress_slot_id=remapped_stress_sid,
         lexical_stress_syllable_index=stem_form.lexical_stress_syllable_index,
     )
-    if syllabify_fn is not None:
+    if grammar is not None and find_phonotactic_violations(
+        cell_form.slots, cell_form.boundaries, grammar
+    ):
+        # Iter-3 RC4: repair residual seam or stem coda/onset violations unconditionally
+        # (even when the incoming stem already carried a violation, e.g. joml + -nu -> jomlənu).
+        cell_form = repair_form_phonotactic_violations(
+            cell_form,
+            grammar,
+            available_vowels=available_vowels,
+            tone_realization_map=eff_tone_map,
+            tone_targets_map=tone_targets_map,
+            checked_tone_categories=eff_checked,
+            tone_domain=tone_domain,
+            syllabify_fn=syllabify_fn,
+        )
+    elif syllabify_fn is not None:
         cell_form = syllabify_fn(cell_form)
 
     return ParadigmCell(
@@ -2480,6 +2780,7 @@ def inflect_stem(
     tone_realization_map: Mapping[str, str] | None = None,
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
     checked_tone_categories: Sequence[str] = (),
+    tone_domain: ToneDomain | None = None,
     inventory: Any | None = None,
     grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
@@ -2508,6 +2809,9 @@ def inflect_stem(
     eff_checked = tuple(checked_tone_categories)
     if not eff_checked and inventory is not None:
         eff_checked = tuple(getattr(inventory, "checked_tone_categories", ()) or ())
+    eff_domain = tone_domain
+    if eff_domain is None and inventory is not None:
+        eff_domain = getattr(inventory, "tone_domain", None)
 
     cells = [
         _inflect_single_cell_spec(
@@ -2521,6 +2825,7 @@ def inflect_stem(
             eff_tone_map=eff_tone_map,
             tone_targets_map=tone_targets_map,
             eff_checked=eff_checked,
+            tone_domain=eff_domain,
             grammar=grammar,
             syllabify_fn=syllabify_fn,
         )
@@ -2833,6 +3138,7 @@ def _replace_morph_slots_by_analogy(
     tone_realization_map: Mapping[str, str] | None = None,
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
     checked_tone_categories: Sequence[str] = (),
+    tone_domain: ToneDomain | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> tuple[WordForm, tuple[str, ...], tuple[str, ...]] | None:
     """Replace ``target_morph_id``'s slots in ``target_form`` with cloned ``model_slots``."""
@@ -3007,7 +3313,7 @@ def _replace_morph_slots_by_analogy(
             if v_candidates:
                 ep_v = v_candidates[0]
         is_omni_tonal = _is_omnisyllabic_tonal_context(
-            rebuilt_tones, rebuilt_slots, tone_realization_map
+            rebuilt_tones, rebuilt_slots, tone_realization_map, tone_domain=tone_domain
         )
         ep_t_spec = (
             _pick_default_epenthetic_tone_spec(
@@ -3021,7 +3327,7 @@ def _replace_morph_slots_by_analogy(
         )
         existing_sids_r = {s.slot_id for s in rebuilt_slots}
         existing_tids_r = {t.tone_id for t in rebuilt_tones}
-        for pass_idx in range(3):
+        for pass_idx in range(6):
             viols = find_phonotactic_violations(rebuilt_slots, rebuilt_boundaries, grammar)
             if not viols:
                 break
@@ -3321,6 +3627,7 @@ def apply_analogical_leveling(
     tone_realization_map: Mapping[str, str] | None = None,
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
     checked_tone_categories: Sequence[str] = (),
+    tone_domain: ToneDomain | None = None,
     grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
     concept_rng_factory: Callable[[str, str], np.random.Generator] | None = None,
@@ -3530,6 +3837,7 @@ def apply_analogical_leveling(
                             tone_realization_map=tone_realization_map,
                             tone_targets_map=tone_targets_map,
                             checked_tone_categories=checked_tone_categories,
+                            tone_domain=tone_domain,
                             syllabify_fn=syllabify_fn,
                         )
                         if replaced is None:
@@ -3667,6 +3975,7 @@ def apply_analogical_leveling(
                                         tone_realization_map=tone_realization_map,
                                         tone_targets_map=tone_targets_map,
                                         checked_tone_categories=checked_tone_categories,
+                                        tone_domain=tone_domain,
                                         syllabify_fn=syllabify_fn,
                                     )
                                     if replaced is None:
@@ -3723,6 +4032,7 @@ def apply_analogical_leveling(
                                     tone_realization_map=tone_realization_map,
                                     tone_targets_map=tone_targets_map,
                                     checked_tone_categories=checked_tone_categories,
+                                    tone_domain=tone_domain,
                                     syllabify_fn=syllabify_fn,
                                 )
                                 if replaced is not None:
@@ -3836,6 +4146,7 @@ def apply_analogical_leveling(
                     tone_realization_map=tone_realization_map,
                     tone_targets_map=tone_targets_map,
                     checked_tone_categories=checked_tone_categories,
+                    tone_domain=tone_domain,
                     grammar=grammar,
                     syllabify_fn=mig_syllabify,
                 )
@@ -3863,7 +4174,25 @@ def apply_analogical_leveling(
                         == tuple((m.role, m.etymon_id) for m in new_cell.form.morphs)
                     )
                     if unchanged and old_cell is not None:
-                        final_cells.append(old_cell.model_copy(update={"is_citation": is_cit_flag}))
+                        kept_form = old_cell.form
+                        if grammar is not None and find_phonotactic_violations(
+                            kept_form.slots, kept_form.boundaries, grammar
+                        ):
+                            kept_form = repair_form_phonotactic_violations(
+                                kept_form,
+                                grammar,
+                                available_vowels=available_vowels,
+                                tone_realization_map=tone_realization_map,
+                                tone_targets_map=tone_targets_map,
+                                checked_tone_categories=checked_tone_categories,
+                                tone_domain=tone_domain,
+                                syllabify_fn=mig_syllabify,
+                            )
+                        final_cells.append(
+                            old_cell.model_copy(
+                                update={"is_citation": is_cit_flag, "form": kept_form}
+                            )
+                        )
                         continue
 
                     src_form = old_cell.form if old_cell is not None else old_cit_form
@@ -4571,6 +4900,7 @@ def _mint_affix_spec_for_gain(
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None,
     eff_policy: AffixTonePolicy,
     eff_checked: Sequence[str],
+    eff_domain: ToneDomain | None = None,
     grammar: SyllabificationGrammar | None,
 ) -> tuple[ParadigmAffixSpec, bool, str | None, str | None, str | None]:
     """Mint a ``ParadigmAffixSpec`` for a newly gained cell via donor grammaticalization or phonotactic sampling."""
@@ -4680,6 +5010,7 @@ def _mint_affix_spec_for_gain(
         rng,
         affix_tone_policy=eff_policy,
         checked_tone_categories=eff_checked,
+        tone_domain=eff_domain,
     )
     pv_segs = _build_post_vowel_hiatus_allomorph(
         segs, role=role, consonants=consonants, grammar=grammar
@@ -4719,6 +5050,7 @@ def _apply_compact_class_split(
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None,
     eff_policy: AffixTonePolicy,
     eff_checked: Sequence[str],
+    eff_domain: ToneDomain | None = None,
     grammar: SyllabificationGrammar | None,
     syllabify_fn: SyllabifyFn | None,
     edge_counter_start: int,
@@ -4817,6 +5149,7 @@ def _apply_compact_class_split(
                 rng,
                 affix_tone_policy=eff_policy,
                 checked_tone_categories=eff_checked,
+                tone_domain=eff_domain,
             )
             new_specs.append(
                 base_spec.model_copy(
@@ -4879,6 +5212,7 @@ def _apply_compact_class_split(
             tone_realization_map=eff_tone_map,
             tone_targets_map=tone_targets_map,
             checked_tone_categories=eff_checked,
+            tone_domain=eff_domain,
             grammar=grammar,
             syllabify_fn=split_syllabify,
         )
@@ -4981,11 +5315,13 @@ def apply_paradigm_feature_evolution(
     tone_realization_map: Mapping[str, str] | None = None,
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
     checked_tone_categories: Sequence[str] = (),
+    tone_domain: ToneDomain | None = None,
     inventory: Any | None = None,
     grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
     target_pos: PartOfSpeech | None = None,
     forced_operation: Literal["gain", "loss", "split"] | None = None,
+    active_citation_cell_by_pos: Mapping[PartOfSpeech, str] | None = None,
 ) -> ParadigmFeatureEvolutionResult:
     """Evolve nominal and verbal morphosyntactic feature states with Ackerman–Malouf E–I coupling.
 
@@ -5023,6 +5359,9 @@ def apply_paradigm_feature_evolution(
     eff_checked = tuple(checked_tone_categories)
     if not eff_checked and inventory is not None:
         eff_checked = tuple(getattr(inventory, "checked_tone_categories", ()) or ())
+    eff_domain = tone_domain
+    if eff_domain is None and inventory is not None:
+        eff_domain = getattr(inventory, "tone_domain", None)
 
     safe_branch = sanitize_id_fragment(branch_id)
     updated_lex: dict[str, LexemeEntry] = dict(lexemes)
@@ -5104,9 +5443,21 @@ def apply_paradigm_feature_evolution(
             eligible_gains.append((axis, new_val, next_state, added, weight))
 
         # Filter eligible loss transitions (must drop >= 1 cell while preserving >= 1 surviving cell,
-        # and respect PFE_GAIN->PFE_LOSS cooldown: never drop a cell gained earlier on the SAME branch
-        # or within 1.5 ky!).
+        # respect PFE_GAIN->PFE_LOSS cooldown, and never delete the currently active modal shifted
+        # citation_cell_id during normal simulation — FAM_01 Medium #4!).
         pos_gained_hist = current_templates.gained_cell_history.get(pos, {})
+        protected_cit_cells: set[str] = set()
+        if forced_operation is None:
+            cit_counts = Counter(
+                ent.paradigm.citation_cell_id
+                for ent in updated_lex.values()
+                if ent.pos is pos and ent.paradigm is not None
+            )
+            if cit_counts:
+                modal_cit_id, _ = max(cit_counts.items(), key=lambda kv: (kv[1], kv[0]))
+                protected_cit_cells.add(modal_cit_id)
+            if active_citation_cell_by_pos and pos in active_citation_cell_by_pos:
+                protected_cit_cells.add(active_citation_cell_by_pos[pos])
         eligible_losses: list[tuple[str, str, Any, tuple[str, ...], float]] = []
         if len(current_cell_ids) >= 2:
             for axis, new_val, next_state, h_weight in raw_losses:
@@ -5119,6 +5470,8 @@ def apply_paradigm_feature_evolution(
                     next_set = set(next_cells)
                     removed = tuple(c for c in current_cell_ids if c not in next_set)
                 if not removed or len(removed) >= len(current_cell_ids):
+                    continue
+                if protected_cit_cells and any(rc in protected_cit_cells for rc in removed):
                     continue
                 if any(
                     rc in pos_gained_hist
@@ -5225,6 +5578,7 @@ def apply_paradigm_feature_evolution(
                     tone_targets_map=tone_targets_map,
                     eff_policy=eff_policy,
                     eff_checked=eff_checked,
+                    eff_domain=eff_domain,
                     grammar=grammar,
                 )
                 primary_new_specs.append(spec)
@@ -5275,6 +5629,7 @@ def apply_paradigm_feature_evolution(
                             tone_targets_map=tone_targets_map,
                             eff_policy=eff_policy,
                             eff_checked=eff_checked,
+                            eff_domain=eff_domain,
                             grammar=grammar,
                         )
                         cls_added_specs.append(spec_alt)
@@ -5376,6 +5731,7 @@ def apply_paradigm_feature_evolution(
                         eff_tone_map=eff_tone_map,
                         tone_targets_map=tone_targets_map,
                         eff_checked=eff_checked,
+                        tone_domain=eff_domain,
                         grammar=grammar,
                         syllabify_fn=evol_syllabify,
                     )
@@ -5656,6 +6012,7 @@ def apply_paradigm_feature_evolution(
                 tone_targets_map=tone_targets_map,
                 eff_policy=eff_policy,
                 eff_checked=eff_checked,
+                eff_domain=eff_domain,
                 grammar=grammar,
                 syllabify_fn=evol_syllabify,
                 edge_counter_start=edge_counter,
@@ -5681,6 +6038,7 @@ def synchronize_lexicon_paradigms_to_templates(
     tone_realization_map: Mapping[str, str] | None = None,
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
     checked_tone_categories: Sequence[str] = (),
+    tone_domain: ToneDomain | None = None,
     inventory: Any | None = None,
     grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
@@ -5697,6 +6055,9 @@ def synchronize_lexicon_paradigms_to_templates(
     eff_checked = tuple(checked_tone_categories)
     if not eff_checked and inventory is not None:
         eff_checked = tuple(getattr(inventory, "checked_tone_categories", ()) or ())
+    eff_domain = tone_domain
+    if eff_domain is None and inventory is not None:
+        eff_domain = getattr(inventory, "tone_domain", None)
     eff_vowels = (
         tuple(available_vowels)
         if available_vowels is not None
@@ -5753,6 +6114,7 @@ def synchronize_lexicon_paradigms_to_templates(
                         eff_tone_map=eff_tone_map,
                         tone_targets_map=tone_targets_map,
                         eff_checked=eff_checked,
+                        tone_domain=eff_domain,
                         grammar=grammar,
                         syllabify_fn=sync_syllabify,
                     )
@@ -5808,6 +6170,7 @@ __all__ = [
     "inflect_stem",
     "initialize_paradigms",
     "leveling_resistance_multiplier",
+    "repair_form_phonotactic_violations",
     "resolve_policy_affix_tone",
     "resolve_seam_hiatus",
     "sync_paradigm_templates_to_modal_live_affixes",

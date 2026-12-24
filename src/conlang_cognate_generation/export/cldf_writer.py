@@ -461,6 +461,14 @@ def build_blind_export_maps(
         blind_to_raw_cog[blind_id] = raw_id
 
     # Map every leaf form_id to opaque F_{variety_id}_{concept_id}_{idx:02d}.
+    # Iter-3 RC5: Always place the active paradigm citation cell (`is_citation=True`) /
+    # primary citation form at `_01`, with retained synonyms strictly at `_02+`.
+    primary_cit_fids: set[str] = {
+        cell.form.form_id
+        for p in leaf_paradigms
+        for cell in p.cells
+        if cell.is_citation or cell.cell_id == p.citation_cell_id
+    }
     forms_by_pair: dict[tuple[str, str], list[WordForm]] = {}
     for form in leaf_forms:
         forms_by_pair.setdefault((form.variety_id, form.concept_id), []).append(form)
@@ -468,9 +476,22 @@ def build_blind_export_maps(
     raw_to_blind_form: dict[str, str] = {}
     blind_to_raw_form: dict[str, str] = {}
     for variety_id, concept_id in sorted(forms_by_pair):
+        grp_forms = forms_by_pair[(variety_id, concept_id)]
+        has_par_cit = any(f.form_id in primary_cit_fids for f in grp_forms)
+        first_non_syn_fid = next(
+            (f.form_id for f in grp_forms if "_syn" not in f.form_id),
+            grp_forms[0].form_id,
+        )
         group = sorted(
-            forms_by_pair[(variety_id, concept_id)],
+            grp_forms,
             key=lambda f: (
+                0
+                if (
+                    f.form_id in primary_cit_fids
+                    or (not has_par_cit and f.form_id == first_non_syn_fid)
+                )
+                else 1,
+                1 if "_syn" in f.form_id else 0,
                 hashlib.sha256(f"{family_id}:form:{f.form_id}".encode("utf-8")).hexdigest(),
                 f.form_id,
             ),
@@ -1127,6 +1148,14 @@ def build_blind_solver_export_maps(
         blind_to_raw_cog[blind_id] = raw_id
 
     # Map every leaf form_id using the SHUFFLED solver leaf ID so neither DFS order nor OUT01 leaks.
+    # Iter-3 RC5: Always place the active paradigm citation cell (`is_citation=True`) /
+    # primary citation form at `_01`, with retained synonyms strictly at `_02+`.
+    primary_cit_fids: set[str] = {
+        cell.form.form_id
+        for p in leaf_paradigms
+        for cell in p.cells
+        if cell.is_citation or cell.cell_id == p.citation_cell_id
+    }
     forms_by_pair: dict[tuple[str, str], list[WordForm]] = {}
     for form in leaf_forms:
         blind_lid = raw_to_blind_leaf[form.variety_id]
@@ -1135,9 +1164,22 @@ def build_blind_solver_export_maps(
     raw_to_blind_form: dict[str, str] = {}
     blind_to_raw_form: dict[str, str] = {}
     for blind_lid, concept_id in sorted(forms_by_pair):
+        grp_forms = forms_by_pair[(blind_lid, concept_id)]
+        has_par_cit = any(f.form_id in primary_cit_fids for f in grp_forms)
+        first_non_syn_fid = next(
+            (f.form_id for f in grp_forms if "_syn" not in f.form_id),
+            grp_forms[0].form_id,
+        )
         group = sorted(
-            forms_by_pair[(blind_lid, concept_id)],
+            grp_forms,
             key=lambda f: (
+                0
+                if (
+                    f.form_id in primary_cit_fids
+                    or (not has_par_cit and f.form_id == first_non_syn_fid)
+                )
+                else 1,
+                1 if "_syn" in f.form_id else 0,
                 hashlib.sha256(f"{family_id}:{seed}:form:{f.form_id}".encode("utf-8")).hexdigest(),
                 f.form_id,
             ),

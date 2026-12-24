@@ -40,6 +40,7 @@ from conlang_cognate_generation.phonology.syllable import (
     SyllabificationGrammar,
     find_phonotactic_violations,
     is_skeleton_licit_for_grammar,
+    syllabify_word,
 )
 from conlang_cognate_generation.priors.loader import (
     BundledPriors,
@@ -507,18 +508,68 @@ def _resolve_targets_for_cat(
     return chao_to_targets(chao) if is_chao_tone_token(chao) else ("M",)
 
 
+def _is_privative_tone_system(
+    smooth_cats: Sequence[str],
+    tone_realization_map: Mapping[str, str],
+    tone_domain: ToneDomain | None = None,
+) -> bool:
+    """Return True if the active tone system is privative/culminative (H vs Ø, no declared L)."""
+    if tone_domain in (ToneDomain.SYLLABLE_PRIVATIVE, ToneDomain.WORD_CULMINATIVE):
+        return True
+    if len(smooth_cats) == 1 and smooth_cats[0] == "H":
+        return True
+    return False
+
+
 def _resolve_single_level_tone(
     level_target: ToneLevelVal,
     smooth_cats: Sequence[str],
     tone_realization_map: Mapping[str, str],
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None,
-) -> tuple[tuple[ToneLevelVal, ...], str, str | None]:
-    """Find a level category in ``smooth_cats`` matching ``level_target``, else single-digit Chao."""
+    *,
+    tone_domain: ToneDomain | None = None,
+) -> tuple[tuple[ToneLevelVal, ...] | None, str | None, str | None]:
+    """Resolve a declared category in ``smooth_cats`` for ``level_target``.
+
+    - In privative/culminative systems (``H`` vs ``Ø``), returns ``(None, None, None)``
+      for non-``H`` targets (never fabricating an undeclared ``tone_category=None`` low tone).
+    - In non-privative systems, prefers an exact single-level category and otherwise snaps
+      to the declared category in ``smooth_cats`` closest in mean Chao height (never
+      fabricating an undeclared Chao token).
+    """
+    if _is_privative_tone_system(smooth_cats, tone_realization_map, tone_domain):
+        if level_target != "H":
+            return None, None, None
+        h_cat = _pick_high_tone_category(smooth_cats, tone_realization_map)
+        return (
+            _resolve_targets_for_cat(h_cat, tone_realization_map, tone_targets_map),
+            tone_realization_map[h_cat],
+            h_cat,
+        )
+
     for cat in smooth_cats:
         tgts = _resolve_targets_for_cat(cat, tone_realization_map, tone_targets_map)
         if tgts == (level_target,):
             return tgts, tone_realization_map[cat], cat
-    return (level_target,), _LEVEL_CHAO_BY_TARGET[level_target], None
+
+    if not smooth_cats:
+        return None, None, None
+    desired_pitch = {"H": 5.0, "M": 3.0, "L": 1.0}[level_target]
+    best_cat = min(
+        smooth_cats,
+        key=lambda cat: (
+            abs(_chao_mean_level(tone_realization_map[cat]) - desired_pitch),
+            0 if len(set(parse_chao_tone(tone_realization_map[cat]))) <= 1 else 1
+            if is_chao_tone_token(tone_realization_map[cat])
+            else 1,
+            cat,
+        ),
+    )
+    return (
+        _resolve_targets_for_cat(best_cat, tone_realization_map, tone_targets_map),
+        tone_realization_map[best_cat],
+        best_cat,
+    )
 
 
 def _resolve_root_tone_plan(
@@ -703,6 +754,7 @@ def build_stem_word_form(
     checked_tone_categories: Sequence[str] = (),
     keep_reduced_presyllables_toneless: bool = True,
     inventory: Any | None = None,
+    grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
     stress_system: str | None = None,
 ) -> WordForm:
@@ -744,15 +796,19 @@ def build_stem_word_form(
 
     if not eff_tone_map:
         eff_domain = ToneDomain.NONE
-    elif tone_domain is not None:
+    elif tone_domain is not None and tone_domain is not ToneDomain.NONE:
         eff_domain = tone_domain
     elif inventory is not None:
         inv_dom = getattr(inventory, "tone_domain", ToneDomain.NONE)
         eff_domain = (
-            inv_dom if inv_dom is not ToneDomain.NONE else ToneDomain.OMNISYLLABIC_CONTOUR
+            inv_dom
+            if inv_dom is not ToneDomain.NONE
+            else (ToneDomain.WORD_CULMINATIVE if len(eff_tone_map) <= 2 else ToneDomain.OMNISYLLABIC_CONTOUR)
         )
     else:
-        eff_domain = ToneDomain.OMNISYLLABIC_CONTOUR
+        eff_domain = (
+            ToneDomain.WORD_CULMINATIVE if len(eff_tone_map) <= 2 else ToneDomain.OMNISYLLABIC_CONTOUR
+        )
 
     base_form = WordForm(
         form_id=validate_safe_identifier(form_id, field_name="form_id"),
@@ -775,7 +831,16 @@ def build_stem_word_form(
         lexical_stress_syllable_index=lex_stress_syl_idx,
     )
 
-    syl_base = syllabify_fn(base_form) if syllabify_fn is not None else base_form
+    if syllabify_fn is not None:
+        syl_base = syllabify_fn(base_form)
+    elif grammar is not None:
+        syl_base = syllabify_word(
+            base_form,
+            grammar=grammar,
+            stress_system=(stress_system or "none"),  # type: ignore[arg-type]
+        )
+    else:
+        syl_base = base_form
     if eff_domain is ToneDomain.NONE or not eff_tone_map:
         return syl_base
 
@@ -831,7 +896,7 @@ def build_stem_word_form(
         return syl_base
 
     tone_cats = tuple(sorted(eff_tone_map))
-    checked_set = set(eff_checked) & set(tone_cats)
+    checked_set = (set(eff_checked) | {c for c in tone_cats if c.startswith("D")}) & set(tone_cats)
     smooth_cats = tuple(c for c in tone_cats if c not in checked_set) or tone_cats
     checked_cats = tuple(sorted(checked_set))
     safe_fid = sanitize_id_fragment(form_id)
@@ -878,17 +943,20 @@ def build_stem_word_form(
         tgts = _resolve_targets_for_cat(cat, eff_tone_map, tone_targets_map)
         if len(eligible_indices) >= 2 and len(tgts) >= 2:
             t0, c0, k0 = _resolve_single_level_tone(
-                tgts[0], smooth_cats, eff_tone_map, tone_targets_map
+                tgts[0], smooth_cats, eff_tone_map, tone_targets_map, tone_domain=eff_domain
             )
             t1, c1, k1 = _resolve_single_level_tone(
-                tgts[-1], smooth_cats, eff_tone_map, tone_targets_map
+                tgts[-1], smooth_cats, eff_tone_map, tone_targets_map, tone_domain=eff_domain
             )
-            _emit_tone(0, syl_infos[eligible_indices[0]][0], t0, c0, k0 or cat)
-            _emit_tone(1, syl_infos[eligible_indices[1]][0], t1, c1, k1 or cat)
+            for m_pos, syl_i in enumerate(eligible_indices):
+                use_t, use_c, use_k = (t0, c0, k0) if m_pos == 0 else (t1, c1, k1)
+                if use_t is not None and use_c is not None:
+                    _emit_tone(m_pos, syl_infos[syl_i][0], use_t, use_c, use_k or cat)
+                else:
+                    _emit_tone(m_pos, syl_infos[syl_i][0], tgts, chao, cat)
         else:
-            stressed_elig = [i for i in eligible_indices if syl_infos[i][4]]
-            head_syl = stressed_elig[0] if stressed_elig else eligible_indices[0]
-            _emit_tone(0, syl_infos[head_syl][0], tgts, chao, cat)
+            for m_pos, syl_i in enumerate(eligible_indices):
+                _emit_tone(m_pos, syl_infos[syl_i][0], tgts, chao, cat)
 
     elif eff_domain is ToneDomain.SYLLABLE_PRIVATIVE:
         h_cat = _pick_high_tone_category(smooth_cats, eff_tone_map)
@@ -912,13 +980,11 @@ def build_stem_word_form(
                 prev_had_h = False
 
     else:
-        # ToneDomain.OMNISYLLABIC_CONTOUR
+        # ToneDomain.OMNISYLLABIC_CONTOUR: every syllable carries a declared tone
+        # (never leaving reduced vowels toneless; strictly checked D* <=> checked coda).
         prev_cat: str | None = None
         tone_idx = 0
-        for nuc_id, _, is_checked, is_reduced, _ in syl_infos:
-            if is_reduced:
-                prev_cat = None
-                continue
+        for nuc_id, _, is_checked, _, _ in syl_infos:
             if is_checked and checked_cats:
                 cand_cats = checked_cats
             else:
@@ -940,6 +1006,12 @@ def build_stem_word_form(
     form = base_form.model_copy(update={"tones": tuple(tones)})
     if syllabify_fn is not None:
         return syllabify_fn(form)
+    if grammar is not None:
+        return syllabify_word(
+            form,
+            grammar=grammar,
+            stress_system=(stress_system or "none"),  # type: ignore[arg-type]
+        )
     return form
 
 
@@ -1729,6 +1801,7 @@ def _build_t0_derived_form(
     tone_domain: ToneDomain,
     affix_tone_policy: AffixTonePolicy,
     checked_tone_categories: Sequence[str],
+    available_vowels: Sequence[str] | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> WordForm:
     """Construct a ``t = 0`` derived stem sharing ``base_form``'s root ``etymon_id`` + ``-`` affix."""
@@ -1763,11 +1836,12 @@ def _build_t0_derived_form(
         all_morphs = (deriv_morph,) + cloned_base.morphs
         all_slots = deriv_slots + cloned_base.slots
         shift = len(deriv_slots)
+        seam_idx = shift - 1
         all_boundaries = [
             BoundarySlot(
                 boundary_id=f"B_{safe_fid}_deriv",
                 symbol="-",
-                after_slot_index=shift - 1,
+                after_slot_index=seam_idx,
                 left_morph_id=deriv_mid,
                 right_morph_id=cloned_base.slots[0].morph_id,
             )
@@ -1787,13 +1861,13 @@ def _build_t0_derived_form(
     else:
         all_morphs = cloned_base.morphs + (deriv_morph,)
         all_slots = cloned_base.slots + deriv_slots
-        join_idx = len(cloned_base.slots) - 1
+        seam_idx = len(cloned_base.slots) - 1
         all_boundaries = list(cloned_base.boundaries)
         all_boundaries.append(
             BoundarySlot(
                 boundary_id=f"B_{safe_fid}_deriv",
                 symbol="-",
-                after_slot_index=join_idx,
+                after_slot_index=seam_idx,
                 left_morph_id=cloned_base.slots[-1].morph_id,
                 right_morph_id=deriv_mid,
             )
@@ -1812,11 +1886,58 @@ def _build_t0_derived_form(
         )
         if deriv_vowel is not None:
             all_cats = tuple(sorted(tone_realization_map))
-            checked_set = set(checked_tone_categories) & set(all_cats)
+            checked_set = (
+                set(checked_tone_categories) | {c for c in all_cats if c.startswith("D")}
+            ) & set(all_cats)
             smooth_cats = tuple(c for c in all_cats if c not in checked_set) or all_cats
-            if affix_tone_policy is AffixTonePolicy.DEFAULT_LOW:
+            is_privative = _is_privative_tone_system(
+                smooth_cats, tone_realization_map, tone_domain
+            )
+            tgts: tuple[ToneLevelVal, ...] | None = None
+            chao: str | None = None
+            cat: str | None = None
+            if is_privative:
+                # Privative SYLLABLE_PRIVATIVE (H vs Ø): unaccented derivational affixes emit ZERO
+                # ToneAuto (never tone_category=None / '¹¹').
+                if affix_tone_policy is AffixTonePolicy.DEFAULT_LOW:
+                    tgts, chao, cat = None, None, None
+                else:
+                    edge_is_h = False
+                    if cloned_base.tones:
+                        edge_tone = (
+                            cloned_base.tones[0]
+                            if affix_role is MorphRole.PREFIX
+                            else cloned_base.tones[-1]
+                        )
+                        edge_is_h = bool(
+                            edge_tone.targets
+                            and (
+                                edge_tone.targets[0]
+                                if affix_role is MorphRole.PREFIX
+                                else edge_tone.targets[-1]
+                            )
+                            == "H"
+                        )
+                    want_h = (
+                        (not edge_is_h)
+                        if affix_tone_policy is AffixTonePolicy.POLAR
+                        else edge_is_h
+                    )
+                    if want_h:
+                        tgts, chao, cat = _resolve_single_level_tone(
+                            "H",
+                            smooth_cats,
+                            tone_realization_map,
+                            tone_targets_map,
+                            tone_domain=tone_domain,
+                        )
+            elif affix_tone_policy is AffixTonePolicy.DEFAULT_LOW:
                 tgts, chao, cat = _resolve_single_level_tone(
-                    "L", smooth_cats, tone_realization_map, tone_targets_map
+                    "L",
+                    smooth_cats,
+                    tone_realization_map,
+                    tone_targets_map,
+                    tone_domain=tone_domain,
                 )
             else:
                 # STEM_SPREAD / POLAR fallback: pick low/high relative to adjacent root tone
@@ -1826,40 +1947,61 @@ def _build_t0_derived_form(
                         cloned_base.tones[0] if affix_role is MorphRole.PREFIX else cloned_base.tones[-1]
                     )
                     if edge_tone.targets:
-                        root_lvl = edge_tone.targets[0] if affix_role is MorphRole.PREFIX else edge_tone.targets[-1]
+                        root_lvl = (
+                            edge_tone.targets[0]
+                            if affix_role is MorphRole.PREFIX
+                            else edge_tone.targets[-1]
+                        )
                 want_lvl: ToneLevelVal = (
                     ("L" if root_lvl == "H" else "H")
                     if affix_tone_policy is AffixTonePolicy.POLAR
                     else root_lvl
                 )
                 tgts, chao, cat = _resolve_single_level_tone(
-                    want_lvl, smooth_cats, tone_realization_map, tone_targets_map
+                    want_lvl,
+                    smooth_cats,
+                    tone_realization_map,
+                    tone_targets_map,
+                    tone_domain=tone_domain,
                 )
-            all_tones.append(
-                ToneAuto(
-                    tone_id=f"T_{safe_fid}_deriv",
-                    targets=tgts,
-                    docked_nucleus_slot_id=deriv_vowel.slot_id,
-                    surface_chao=chao,
-                    tone_category=cat,
+            if tgts is not None and chao is not None and cat is not None:
+                all_tones.append(
+                    ToneAuto(
+                        tone_id=f"T_{safe_fid}_deriv",
+                        targets=tgts,
+                        docked_nucleus_slot_id=deriv_vowel.slot_id,
+                        surface_chao=chao,
+                        tone_category=cat,
+                    )
                 )
-            )
+
+    from conlang_cognate_generation.morphology.paradigms import resolve_seam_hiatus
+
+    res_slots, res_bounds, res_morphs, res_tones, res_stress_sid, _ = resolve_seam_hiatus(
+        all_slots,
+        sorted(all_boundaries, key=lambda b: b.after_slot_index),
+        all_morphs,
+        all_tones,
+        cloned_base.lexical_stress_slot_id,
+        available_vowels=available_vowels,
+        seam_indices={seam_idx},
+    )
 
     derived = WordForm(
         form_id=validate_safe_identifier(form_id, field_name="form_id"),
         variety_id=validate_safe_identifier(variety_id, field_name="variety_id"),
         concept_id=validate_safe_identifier(target_concept_id, field_name="concept_id"),
         cell_id=cloned_base.cell_id,
-        slots=tuple(all_slots),
-        boundaries=tuple(sorted(all_boundaries, key=lambda b: b.after_slot_index)),
-        morphs=tuple(all_morphs),
-        tones=tuple(all_tones),
+        slots=res_slots,
+        boundaries=res_bounds,
+        morphs=res_morphs,
+        tones=res_tones,
         syllables=(),
         etymon_id=cloned_base.etymon_id,
         is_loan=False,
         loan_event_id=None,
         has_noise=False,
-        lexical_stress_slot_id=cloned_base.lexical_stress_slot_id,
+        lexical_stress_slot_id=res_stress_sid,
         lexical_stress_syllable_index=cloned_base.lexical_stress_syllable_index,
     )
     if syllabify_fn is not None:
@@ -1958,8 +2100,20 @@ def _apply_initial_clics3_links(
 
             aff_role = MorphRole.SUFFIX if float(rng.random()) < 0.75 else MorphRole.PREFIX
             placed_form: WordForm | None = None
-            for _ in range(16):
-                skel = aff_skels[int(rng.integers(0, len(aff_skels)))]
+            base_edge_is_v = bool(base_form.slots) and (
+                get_feature_vector(
+                    base_form.slots[0].symbol if aff_role is MorphRole.PREFIX else base_form.slots[-1].symbol
+                )["syllabic"]
+                == "+"
+            )
+            c_initial_skels = tuple(s for s in aff_skels if s.startswith("C")) if aff_role is MorphRole.SUFFIX else tuple(s for s in aff_skels if s.endswith("C"))
+            for attempt_d in range(16):
+                eff_skels_d = (
+                    c_initial_skels
+                    if (base_edge_is_v and c_initial_skels and attempt_d < 10)
+                    else aff_skels
+                )
+                skel = eff_skels_d[int(rng.integers(0, len(eff_skels_d)))]
                 segs = generate_phonotactic_segments(
                     skel,
                     clean_c,
@@ -1981,8 +2135,25 @@ def _apply_initial_clics3_links(
                     tone_domain=tone_domain,
                     affix_tone_policy=affix_tone_policy,
                     checked_tone_categories=checked_tone_categories,
+                    available_vowels=clean_v,
                     syllabify_fn=syllabify_fn,
                 )
+                # Reject any residual VVV triphthong or identical V_i V_i hiatus at N00.
+                v_run = 0
+                has_bad_hiatus = False
+                prev_sym_h: str | None = None
+                for sl_h in cand_form.slots:
+                    if get_feature_vector(sl_h.symbol)["syllabic"] == "+":
+                        v_run += 1
+                        if v_run >= 3 or (prev_sym_h is not None and prev_sym_h == sl_h.symbol):
+                            has_bad_hiatus = True
+                            break
+                        prev_sym_h = sl_h.symbol
+                    else:
+                        v_run = 0
+                        prev_sym_h = None
+                if has_bad_hiatus:
+                    continue
                 if grammar is not None and find_phonotactic_violations(
                     cand_form.slots, cand_form.boundaries, grammar
                 ):

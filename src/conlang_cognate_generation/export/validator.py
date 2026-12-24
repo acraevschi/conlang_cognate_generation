@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Sequence
 import csv
 import json
 import logging
@@ -22,8 +23,22 @@ from conlang_cognate_generation.export.cldf_writer import (
     verify_zero_leakage_bundle,
 )
 from conlang_cognate_generation.phonology.features import (
+    canonicalize_bipa_token,
     is_boundary_token,
     is_chao_tone_token,
+    is_known_bipa_segment,
+)
+from conlang_cognate_generation.phonology.syllable import (
+    SyllabificationGrammar,
+    find_phonotactic_violations,
+    syllabify_word,
+)
+from conlang_cognate_generation.schemas.word_state import (
+    BoundarySlot,
+    Morph,
+    MorphRole,
+    SegSlot,
+    WordForm,
 )
 from conlang_cognate_generation.schemas.common import (
     GoldEvidenceKind,
@@ -340,6 +355,314 @@ def _validate_wb_membership(
             )
 
 
+def _tokens_to_minimal_slots_and_boundaries(
+    tokens: Sequence[str],
+) -> tuple[tuple[SegSlot, ...], tuple[BoundarySlot, ...]]:
+    """Build minimal segmental ``SegSlot``s and ``BoundarySlot``s from serialized tokens."""
+    slots: list[SegSlot] = []
+    bounds: list[BoundarySlot] = []
+    m_idx = 0
+    for tok in tokens:
+        tok_nfc = unicodedata.normalize("NFC", tok)
+        if is_boundary_token(tok_nfc):
+            if slots:
+                bounds.append(
+                    BoundarySlot(
+                        boundary_id=f"BV_{len(bounds)}",
+                        symbol="+" if tok_nfc == "+" else "-",
+                        after_slot_index=len(slots) - 1,
+                        left_morph_id=f"MV_{m_idx}",
+                        right_morph_id=f"MV_{m_idx + 1}",
+                    )
+                )
+                m_idx += 1
+            continue
+        stripped = tok_nfc.lstrip("ˈˌ")
+        if not stripped or is_chao_tone_token(stripped):
+            continue
+        canon = canonicalize_bipa_token(stripped) if is_known_bipa_segment(stripped) else stripped
+        slots.append(SegSlot(slot_id=f"SV_{len(slots)}", symbol=canon, morph_id=f"MV_{m_idx}"))
+    valid_bounds = tuple(
+        b.model_copy(
+            update={
+                "left_morph_id": slots[b.after_slot_index].morph_id,
+                "right_morph_id": slots[b.after_slot_index + 1].morph_id,
+            }
+        )
+        for b in bounds
+        if 0 <= b.after_slot_index < len(slots) - 1
+    )
+    return tuple(slots), valid_bounds
+
+
+def _validate_iter3_truth_invariants(
+    *,
+    proto_lex_truth: ProtoLexiconTruthFile | None,
+    paradigms_truth: ParadigmTableTruth | None,
+    events_truth: EventsTruthFile | None,
+    traces_truth: DerivationTracesTruthFile | None,
+    leaf_form_rows: Sequence[tuple[str, str, list[str], bool, bool]],
+    errors: list[str],
+    is_golden_fixture: bool = False,
+) -> None:
+    """Validate Iter-3 phonological, tonal, inventory, and phonotactic truth invariants.
+
+    Asserts:
+    (a) 0 surface Chao tones outside ``node_tone_realizations`` (exempting logged
+        ``"fieldwork"`` tone slips).
+    (b) 0 missing or phantom non-fieldwork segments relative to
+        ``node_inventories U node_marginal_inventories`` (for full simulated bundles).
+    (c) 0 ``max_onset`` / ``max_coda`` phonotactic violations on clean non-noise truth
+        forms and paradigm cells (when ``node_syllable_grammars`` is populated).
+    """
+    if proto_lex_truth is None:
+        return
+
+    # Collect fieldwork form IDs and pre-fieldwork replaced segment sources from truth sidecars.
+    fw_form_ids: set[str] = set()
+    fw_replaced_src_by_node: dict[str, set[str]] = defaultdict(set)
+    blind_to_raw_fid = dict(proto_lex_truth.blind_form_id_map)
+    raw_to_blind_fid = {raw: blind for blind, raw in blind_to_raw_fid.items()}
+
+    def _mark_fw(fid: str) -> None:
+        fw_form_ids.add(fid)
+        if fid in blind_to_raw_fid:
+            fw_form_ids.add(blind_to_raw_fid[fid])
+        if fid in raw_to_blind_fid:
+            fw_form_ids.add(raw_to_blind_fid[fid])
+
+    if events_truth is not None:
+        for ev in events_truth.events:
+            if (
+                ev.event_kind == "noise"
+                and ev.details.get("noise_channel") == "leaf_fieldwork_transcription"
+            ):
+                for afid in ev.affected_form_ids:
+                    _mark_fw(afid)
+
+    if traces_truth is not None:
+        for edge in traces_truth.edges:
+            if edge.note and edge.note.startswith("leaf_transcription:"):
+                _mark_fw(edge.target_form_id)
+                if "miller_nicely:" in edge.note:
+                    tail = edge.note.split("miller_nicely:", 1)[1]
+                    if "->" in tail:
+                        src_s = tail.split("->", 1)[0].strip()
+                        if src_s and is_known_bipa_segment(src_s):
+                            nid_edge = edge.branch_id.split("->")[-1]
+                            fw_replaced_src_by_node[nid_edge].add(canonicalize_bipa_token(src_s))
+
+    if paradigms_truth is not None:
+        for par in paradigms_truth.paradigms:
+            for cell in par.cells:
+                cf = cell.form
+                if "fieldwork" in cf.noise_channels or cf.has_fieldwork_noise:
+                    _mark_fw(cf.form_id)
+
+    for nid, fid, _toks, is_fw, _has_any_noise in leaf_form_rows:
+        if is_fw:
+            _mark_fw(fid)
+
+    # ------------------------------------------------------------------
+    # (a) Closed-inventory tone invariant (0 undeclared surface tones)
+    # ------------------------------------------------------------------
+    check_tones = bool(proto_lex_truth.node_tone_realizations or proto_lex_truth.node_tone_regimes)
+    if check_tones:
+        allowed_tones_by_node: dict[str, set[str]] = {
+            nid: {unicodedata.normalize("NFC", ch) for ch in tmap.values()}
+            for nid, tmap in proto_lex_truth.node_tone_realizations.items()
+        }
+        tone_checked_nodes: set[str] = set(proto_lex_truth.node_tone_realizations.keys()) | set(
+            proto_lex_truth.node_tone_regimes.keys()
+        )
+        undeclared_tone_hits: list[str] = []
+
+        for pf in proto_lex_truth.proto_forms:
+            if pf.node_id not in tone_checked_nodes:
+                continue
+            allowed_t = allowed_tones_by_node.get(pf.node_id, set())
+            for tok in pf.tokens:
+                tok_n = unicodedata.normalize("NFC", tok)
+                if is_chao_tone_token(tok_n) and tok_n not in allowed_t:
+                    undeclared_tone_hits.append(f"{pf.node_id}/{pf.form_id}:{tok_n}")
+
+        if paradigms_truth is not None:
+            for par in paradigms_truth.paradigms:
+                if par.variety_id not in tone_checked_nodes:
+                    continue
+                allowed_t = allowed_tones_by_node.get(par.variety_id, set())
+                for cell in par.cells:
+                    cf = cell.form
+                    if cf.form_id in fw_form_ids or "fieldwork" in cf.noise_channels:
+                        continue
+                    for t in cf.tones:
+                        if t.surface_chao is not None:
+                            ch_n = unicodedata.normalize("NFC", t.surface_chao)
+                            if ch_n not in allowed_t:
+                                undeclared_tone_hits.append(
+                                    f"{par.variety_id}/{cf.form_id}:{ch_n}"
+                                )
+
+        for nid, fid, toks, is_fw, _ in leaf_form_rows:
+            if is_fw or fid in fw_form_ids or nid not in tone_checked_nodes:
+                continue
+            allowed_t = allowed_tones_by_node.get(nid, set())
+            for tok in toks:
+                tok_n = unicodedata.normalize("NFC", tok)
+                if is_chao_tone_token(tok_n) and tok_n not in allowed_t:
+                    undeclared_tone_hits.append(f"{nid}/{fid}:{tok_n}")
+
+        if undeclared_tone_hits:
+            errors.append(
+                f"Found {len(undeclared_tone_hits)} undeclared surface Chao tone(s) outside "
+                f"node_tone_realizations: {undeclared_tone_hits[:8]}"
+            )
+
+    # ------------------------------------------------------------------
+    # (b) Exact pre-fieldwork inventory accounting (0 missing / 0 phantom)
+    # ------------------------------------------------------------------
+    if (
+        not is_golden_fixture
+        and len(proto_lex_truth.node_inventories) >= 2
+        and bool(proto_lex_truth.node_tone_regimes)
+    ):
+        attested_clean_by_node: dict[str, set[str]] = defaultdict(set)
+        attested_all_by_node: dict[str, set[str]] = defaultdict(set)
+        leaf_nodes_seen: set[str] = set()
+        nodes_with_fw: set[str] = set()
+
+        for pf in proto_lex_truth.proto_forms:
+            for tok in pf.tokens:
+                s_tok = unicodedata.normalize("NFC", tok).lstrip("ˈˌ")
+                if not s_tok or is_boundary_token(s_tok) or is_chao_tone_token(s_tok):
+                    continue
+                c_tok = canonicalize_bipa_token(s_tok) if is_known_bipa_segment(s_tok) else s_tok
+                attested_clean_by_node[pf.node_id].add(c_tok)
+                attested_all_by_node[pf.node_id].add(c_tok)
+
+        if paradigms_truth is not None:
+            for par in paradigms_truth.paradigms:
+                for cell in par.cells:
+                    cf = cell.form
+                    is_fw_cell = cf.form_id in fw_form_ids or "fieldwork" in cf.noise_channels
+                    if is_fw_cell:
+                        nodes_with_fw.add(par.variety_id)
+                    for sl in cf.slots:
+                        s_tok = unicodedata.normalize("NFC", sl.symbol).lstrip("ˈˌ")
+                        if not s_tok or is_boundary_token(s_tok) or is_chao_tone_token(s_tok):
+                            continue
+                        c_tok = canonicalize_bipa_token(s_tok) if is_known_bipa_segment(s_tok) else s_tok
+                        attested_all_by_node[par.variety_id].add(c_tok)
+                        if not is_fw_cell:
+                            attested_clean_by_node[par.variety_id].add(c_tok)
+
+        for nid, fid, toks, is_fw, _ in leaf_form_rows:
+            leaf_nodes_seen.add(nid)
+            is_fw_row = is_fw or fid in fw_form_ids
+            if is_fw_row:
+                nodes_with_fw.add(nid)
+            for tok in toks:
+                s_tok = unicodedata.normalize("NFC", tok).lstrip("ˈˌ")
+                if not s_tok or is_boundary_token(s_tok) or is_chao_tone_token(s_tok):
+                    continue
+                c_tok = canonicalize_bipa_token(s_tok) if is_known_bipa_segment(s_tok) else s_tok
+                attested_all_by_node[nid].add(c_tok)
+                if not is_fw_row:
+                    attested_clean_by_node[nid].add(c_tok)
+
+        has_any_retained_synonym = bool(
+            events_truth is not None
+            and any(bool(ev.details.get("retained_synonym")) for ev in events_truth.events)
+        )
+        is_compact_traces = traces_truth is None or not traces_truth.edges
+
+        for nid in sorted(proto_lex_truth.node_inventories):
+            if nid not in attested_all_by_node:
+                continue
+            declared = {
+                canonicalize_bipa_token(s) if is_known_bipa_segment(s) else s
+                for s in proto_lex_truth.node_inventories[nid]
+            } | {
+                canonicalize_bipa_token(s) if is_known_bipa_segment(s) else s
+                for s in proto_lex_truth.node_marginal_inventories.get(nid, ())
+            }
+            missing = sorted(attested_clean_by_node.get(nid, set()) - declared)
+            if missing:
+                errors.append(
+                    f"Node {nid!r} has non-fieldwork attested segment(s) missing from "
+                    f"node_inventories U node_marginal_inventories: {missing}"
+                )
+            extra_expl = fw_replaced_src_by_node.get(nid, set())
+            phantom = sorted(declared - attested_all_by_node.get(nid, set()) - extra_expl)
+            if phantom:
+                is_leaf_n = nid in leaf_nodes_seen
+                if is_leaf_n and not (nid in nodes_with_fw and is_compact_traces):
+                    errors.append(
+                        f"Leaf node {nid!r} declares phantom segment(s) absent from all "
+                        f"non-fieldwork forms & paradigm cells: {phantom}"
+                    )
+                elif (not is_leaf_n) and not has_any_retained_synonym:
+                    errors.append(
+                        f"Internal node {nid!r} declares phantom segment(s) absent from all "
+                        f"proto forms & paradigm cells: {phantom}"
+                    )
+
+    # ------------------------------------------------------------------
+    # (c) Zero max_onset / max_coda violations on clean truth forms/cells
+    # ------------------------------------------------------------------
+    if proto_lex_truth.node_syllable_grammars:
+        gram_by_node: dict[str, SyllabificationGrammar] = {}
+        for nid, gmap in proto_lex_truth.node_syllable_grammars.items():
+            if "max_onset" in gmap and "max_coda" in gmap:
+                gram_by_node[nid] = SyllabificationGrammar(
+                    max_onset=int(gmap["max_onset"]),
+                    max_coda=int(gmap["max_coda"]),
+                    sonority_sequencing=False,
+                )
+
+        phono_viols: list[str] = []
+
+        def _check_clean_slots(
+            nid_chk: str,
+            fid_chk: str,
+            slots_chk: Sequence[SegSlot],
+            bounds_chk: Sequence[BoundarySlot],
+        ) -> None:
+            gram_n = gram_by_node.get(nid_chk)
+            if gram_n is None or not slots_chk:
+                return
+            viols = find_phonotactic_violations(slots_chk, bounds_chk, gram_n)
+            if viols:
+                phono_viols.append(f"{nid_chk}/{fid_chk}:{viols[0]['kind']}")
+
+        for pf in proto_lex_truth.proto_forms:
+            if pf.node_id in gram_by_node:
+                s_pf, b_pf = _tokens_to_minimal_slots_and_boundaries(pf.tokens)
+                _check_clean_slots(pf.node_id, pf.form_id, s_pf, b_pf)
+
+        if paradigms_truth is not None:
+            for par in paradigms_truth.paradigms:
+                if par.variety_id not in gram_by_node:
+                    continue
+                for cell in par.cells:
+                    cf = cell.form
+                    if cf.has_noise or cf.form_id in fw_form_ids:
+                        continue
+                    _check_clean_slots(par.variety_id, cf.form_id, cf.slots, cf.boundaries)
+
+        for nid, fid, toks, is_fw, has_any_noise in leaf_form_rows:
+            if is_fw or has_any_noise or fid in fw_form_ids or nid not in gram_by_node:
+                continue
+            s_lf, b_lf = _tokens_to_minimal_slots_and_boundaries(toks)
+            _check_clean_slots(nid, fid, s_lf, b_lf)
+
+        if phono_viols:
+            errors.append(
+                f"Found {len(phono_viols)} clean truth form/cell phonotactic violation(s) "
+                f"against node_syllable_grammars: {phono_viols[:8]}"
+            )
+
+
 def validate_bundle(
     bundle_dir: Path | str,
     *,
@@ -438,6 +761,7 @@ def validate_bundle(
         blind_paradigms_obj: ParadigmTableTruth | None = None
         blind_traces_obj: DerivationTracesTruthFile | None = None
         blind_proto_obj: ProtoLexiconTruthFile | None = None
+        blind_is_golden = False
         if require_truth:
             if not truth_dir.is_dir():
                 errors.append(f"Missing required truth/ directory in blind leaf bundle: {truth_dir}")
@@ -449,6 +773,7 @@ def validate_bundle(
                         gm = GenerationManifest.model_validate_json(
                             gen_manifest_path.read_text(encoding="utf-8")
                         )
+                        blind_is_golden = str(getattr(gm.preset, "value", gm.preset)) == "golden_fixture"
                         if family_id is not None and gm.family_id != family_id:
                             errors.append(
                                 f"truth/generation_manifest.json family_id {gm.family_id!r} != "
@@ -615,6 +940,35 @@ def validate_bundle(
                                         f"Fieldwork noise event {ev.event_id!r} targets form {afid!r} "
                                         "without matching NOISE derivation edge"
                                     )
+
+                # Iter-3 invariants (a) closed tones, (b) pre-fieldwork inventory exactness,
+                # and (c) clean truth form/cell max_onset/max_coda compliance.
+                blind_leaf_rows: list[tuple[str, str, list[str], bool, bool]] = []
+                fl_path = cldf_truth_dir / "forms_loans.csv"
+                if fl_path.is_file():
+                    with fl_path.open("r", encoding="utf-8", newline="") as fh:
+                        for row in csv.DictReader(fh):
+                            raw_lid = str(row.get("Raw_Language_ID") or "").strip()
+                            raw_fid = str(row.get("Raw_Form_ID") or "").strip()
+                            toks_r = str(row.get("Segments") or "").split()
+                            n_ch = tuple(
+                                c.strip()
+                                for c in str(row.get("Noise_Channels") or "").split(",")
+                                if c.strip()
+                            )
+                            has_n = _is_truthy_loan(row.get("Has_Noise"))
+                            is_fw_row = ("fieldwork" in n_ch) or (has_n and not n_ch)
+                            if raw_lid and raw_fid:
+                                blind_leaf_rows.append((raw_lid, raw_fid, toks_r, is_fw_row, has_n))
+                _validate_iter3_truth_invariants(
+                    proto_lex_truth=blind_proto_obj,
+                    paradigms_truth=blind_paradigms_obj,
+                    events_truth=blind_events_obj,
+                    traces_truth=blind_traces_obj,
+                    leaf_form_rows=blind_leaf_rows,
+                    errors=errors,
+                    is_golden_fixture=blind_is_golden,
+                )
 
         if family_id is not None and root.name != family_id:
             msg = f"Bundle directory name {root.name!r} does not match dataset_id {family_id!r}."
@@ -815,9 +1169,11 @@ def validate_bundle(
 
                 # Read FormTable & validate NFC + token hygiene + blind opacity.
                 form_segments: dict[str, list[str]] = {}
+                form_lang_ids: dict[str, str] = {}
                 try:
                     for row_idx, row in enumerate(dataset["FormTable"], start=2):
                         fid = str(row.get("ID") or "").strip()
+                        lid_row = str(row.get("Language_ID") or "").strip()
                         if is_blind:
                             if _is_truthy_loan(row.get("Loan")):
                                 errors.append(
@@ -858,6 +1214,8 @@ def validate_bundle(
                         form_segments[fid] = segs
                         if fid:
                             cldf_form_ids.add(fid)
+                            if lid_row:
+                                form_lang_ids[fid] = lid_row
                     num_forms = len(form_segments)
                     checked_files.append("cldf/forms.csv")
                 except Exception as exc:
@@ -1618,6 +1976,39 @@ def validate_bundle(
                 f"{truth_rel}/proto_lexicons.json blind_cognateset_map missing workbench cognateset ID(s): "
                 f"{missing_wb_cogs[:5]}"
             )
+
+    # Iter-3 invariants (a) closed tones, (b) pre-fieldwork inventory exactness,
+    # and (c) clean truth form/cell max_onset/max_coda compliance (standard layout).
+    if proto_lex_truth is not None:
+        std_par_meta: dict[str, tuple[bool, bool]] = {}
+        if paradigms_truth is not None:
+            for par in paradigms_truth.paradigms:
+                for cell in par.cells:
+                    cf = cell.form
+                    is_fw_c = ("fieldwork" in cf.noise_channels) or cf.has_fieldwork_noise or (
+                        cf.has_noise and not cf.noise_channels
+                    )
+                    std_par_meta[cf.form_id] = (is_fw_c, bool(cf.has_noise))
+        std_leaf_rows: list[tuple[str, str, list[str], bool, bool]] = []
+        if "form_segments" in locals() and "form_lang_ids" in locals():
+            for fid_s, segs_s in form_segments.items():
+                lid_s = form_lang_ids.get(fid_s, "")
+                raw_fid_s = proto_lex_truth.blind_form_id_map.get(fid_s, fid_s)
+                is_fw_s, has_n_s = std_par_meta.get(raw_fid_s, (False, False))
+                if lid_s and raw_fid_s:
+                    std_leaf_rows.append((lid_s, raw_fid_s, segs_s, is_fw_s, has_n_s))
+        _validate_iter3_truth_invariants(
+            proto_lex_truth=proto_lex_truth,
+            paradigms_truth=paradigms_truth,
+            events_truth=events_truth,
+            traces_truth=traces_truth,
+            leaf_form_rows=std_leaf_rows,
+            errors=errors,
+            is_golden_fixture=(
+                manifest is not None
+                and str(getattr(manifest.preset, "value", manifest.preset)) == "golden_fixture"
+            ),
+        )
 
     return BundleValidationReport(
         bundle_dir=str(root),

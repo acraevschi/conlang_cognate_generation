@@ -804,25 +804,52 @@ def _fast_apply_vowel_harmony(
     form: WordForm,
     compiled: _CompiledRule,
 ) -> tuple[WordForm, bool]:
-    """Zero-DerivationEdge cached fast-path for ``VOWEL_HARMONY`` rules."""
+    """Zero-DerivationEdge cached fast-path for ``VOWEL_HARMONY`` synced 1-to-1 with ``rules.py``."""
+    from conlang_cognate_generation.phonology import rules as _rules_mod
+
     rule = compiled.rule
     slots = form.slots
     n = len(slots)
-    h_feat = rule.harmony_feature or "back"
-    cuts: tuple[int, ...] = (
-        tuple(sorted(b.after_slot_index for b in form.boundaries if b.symbol == "+"))
+    cuts: frozenset[int] = (
+        frozenset(b.after_slot_index for b in form.boundaries if b.symbol == "+")
         if (rule.respect_compound_boundary and form.boundaries)
-        else ()
+        else frozenset()
     )
-    domain_starts = [0] + [c + 1 for c in cuts if c + 1 < n]
-    domain_ends = [c + 1 for c in cuts if c + 1 < n] + [n]
+
+    apply_vh_fn = getattr(_rules_mod, "apply_vowel_harmony_to_symbols", None)
+    if apply_vh_fn is not None:
+        edits = apply_vh_fn([s.symbol for s in slots], rule, cuts=cuts)
+        if not edits:
+            return form, False
+        new_slots = list(slots)
+        need_resyl = False
+        for v_idx, target_sym in edits:
+            old_sym = slots[v_idx].symbol
+            if _fast_fv(old_sym)["long"] != _fast_fv(target_sym)["long"]:
+                need_resyl = True
+            new_slots[v_idx] = _clone_slot_symbol(slots[v_idx], target_sym)
+        return _clone_form(form, slots=tuple(new_slots)), need_resyl
+
+    # Exact unidirectional + transparent-neutral fallback (matches rules.py & ForwardRuleEngine).
+    h_feat = rule.harmony_feature or "back"
+    sorted_cuts = sorted(cuts)
+    domain_starts = [0] + [c + 1 for c in sorted_cuts if c + 1 < n]
+    domain_ends = [c + 1 for c in sorted_cuts if c + 1 < n] + [n]
     t_pred = rule.target_predicate
+    t_syms = frozenset(rule.target_symbols) if rule.target_symbols else None
+    exp_map = rule.explicit_mapping
     allow_fb = bool(rule.allow_nearest_fallback)
     progressive = rule.harmony_direction == "progressive"
+    trig_pred = rule.left_context_predicate if progressive else rule.right_context_predicate
+    explicit_pole: str | None = None
+    if trig_pred and trig_pred.get(h_feat) in ("+", "-"):
+        explicit_pole = str(trig_pred[h_feat])
+    elif rule.feature_delta.get(h_feat) in ("+", "-"):
+        explicit_pole = str(rule.feature_delta[h_feat])
 
     changed = False
     need_resyl = False
-    new_slots: list[SegSlot] | None = None
+    new_slots = None
 
     for d_start, d_end in zip(domain_starts, domain_ends, strict=True):
         vowel_indices = [
@@ -830,31 +857,44 @@ def _fast_apply_vowel_harmony(
         ]
         if len(vowel_indices) < 2:
             continue
-        trigger_idx = vowel_indices[0] if progressive else vowel_indices[-1]
-        trigger_val = _fast_fv(slots[trigger_idx].symbol)[h_feat]
-        if trigger_val not in ("+", "-"):
-            continue
-        for v_idx in vowel_indices:
-            if v_idx == trigger_idx:
-                continue
+        ordered = vowel_indices if progressive else list(reversed(vowel_indices))
+        active_pole: str | None = None
+        for v_idx in ordered:
             slot = slots[v_idx]
             sym = slot.symbol
             old_fv = _fast_fv(sym)
-            if t_pred and not old_fv.matches(t_pred):
+            is_target_candidate = (
+                (not t_pred or old_fv.matches(t_pred))
+                and (t_syms is None or sym in t_syms)
+                and (not exp_map or (sym in exp_map and exp_map[sym] != sym))
+            )
+            if active_pole is None:
+                val = old_fv[h_feat]
+                if explicit_pole is not None:
+                    if val == explicit_pole and not is_target_candidate:
+                        active_pole = explicit_pole
+                elif val in ("+", "-"):
+                    active_pole = val
                 continue
-            if old_fv[h_feat] == trigger_val:
+            if not is_target_candidate:
+                # Transparent neutral vowel (e.g. /a/ in /u-a-i/) passes active_pole unchanged.
                 continue
-            hkey = (sym, h_feat, trigger_val, allow_fb)
-            if hkey in _HARMONY_TARGET_CACHE:
-                target_sym = _HARMONY_TARGET_CACHE[hkey]
+            if old_fv[h_feat] == active_pole:
+                continue
+            if exp_map:
+                target_sym = exp_map.get(sym)
             else:
-                target_sym = resolve_vowel_harmony_target(
-                    sym,
-                    h_feat,
-                    trigger_val,
-                    allow_nearest_fallback=allow_fb,
-                )
-                _HARMONY_TARGET_CACHE[hkey] = target_sym
+                hkey = (sym, h_feat, active_pole, allow_fb)
+                if hkey in _HARMONY_TARGET_CACHE:
+                    target_sym = _HARMONY_TARGET_CACHE[hkey]
+                else:
+                    target_sym = resolve_vowel_harmony_target(
+                        sym,
+                        h_feat,
+                        active_pole,
+                        allow_nearest_fallback=allow_fb,
+                    )
+                    _HARMONY_TARGET_CACHE[hkey] = target_sym
             if target_sym is None or target_sym == sym:
                 continue
             if old_fv["long"] != _fast_fv(target_sym)["long"]:
@@ -1355,6 +1395,8 @@ class _CascadeEngine:
                             for sym in ALL_BIPA_SEGMENTS
                             if BIPA_INVENTORY[sym]["sonorant"] == "-" and BIPA_INVENTORY[sym]["voice"] == "+"
                         )
+                        if st.rule.explicit_mapping:
+                            seg_mut.update(st.rule.explicit_mapping.keys())
                     continue
                 if op is RuleOperation.VOWEL_HARMONY:
                     trig_union = None
@@ -1740,6 +1782,25 @@ class _CascadeEngine:
                     else:
                         syls_dirty = True
                 if changed_step and is_tonal_now and active_inv is not None:
+                    from conlang_cognate_generation.phonology import prosody as _prosody_mod
+
+                    reconcile_fn = getattr(_prosody_mod, "reconcile_checked_tones_on_form", None)
+                    if reconcile_fn is not None and curr.tones:
+                        if syls_dirty or not curr.syllables:
+                            curr = syllabify_word(
+                                curr,
+                                grammar=eff_grammar,
+                                stress_system=eff_prosody_cfg.stress_system,
+                            )
+                            syls_dirty = False
+                        curr = reconcile_fn(
+                            curr,
+                            tone_realization_map=active_inv.tone_realization_map,
+                            checked_tone_categories=active_inv.checked_tone_categories,
+                            checked_opening_map=active_inv.checked_opening_map,
+                            tone_domain=active_inv.tone_domain,
+                            max_targets=eff_prosody_cfg.max_targets_per_tbu,
+                        )
                     curr, _ = apply_intraword_tone_constraints(
                         curr, active_inv, eff_prosody_cfg, grammar=eff_grammar, emit_edges=False
                     )
@@ -1785,6 +1846,24 @@ class _CascadeEngine:
                 _skip_post_syllabify=skip_post,
             )
             if changed_step and is_tonal_now and active_inv is not None:
+                from conlang_cognate_generation.phonology import prosody as _prosody_mod
+
+                reconcile_fn = getattr(_prosody_mod, "reconcile_checked_tones_on_form", None)
+                if reconcile_fn is not None and curr.tones:
+                    if not curr.syllables:
+                        curr = syllabify_word(
+                            curr,
+                            grammar=eff_grammar,
+                            stress_system=eff_prosody_cfg.stress_system,
+                        )
+                    curr = reconcile_fn(
+                        curr,
+                        tone_realization_map=active_inv.tone_realization_map,
+                        checked_tone_categories=active_inv.checked_tone_categories,
+                        checked_opening_map=active_inv.checked_opening_map,
+                        tone_domain=active_inv.tone_domain,
+                        max_targets=eff_prosody_cfg.max_targets_per_tbu,
+                    )
                 curr, _ = apply_intraword_tone_constraints(
                     curr, active_inv, eff_prosody_cfg, grammar=eff_grammar, emit_edges=False
                 )

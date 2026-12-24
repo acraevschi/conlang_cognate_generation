@@ -9,7 +9,8 @@ Supports all three presets in ``NoiseLevel``:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections import Counter
+from collections.abc import Collection, Mapping, Sequence
 import hashlib
 import math
 from typing import Final, Literal
@@ -124,15 +125,50 @@ _CLASSIC_FIELDWORK_MANNER_PAIRS: Final[frozenset[frozenset[str]]] = frozenset(
         frozenset({"p", "ɸ"}),
         frozenset({"ɾ", "d"}),
         frozenset({"ɾ", "r"}),
+        frozenset({"l", "r"}),
+        frozenset({"l", "ɾ"}),
         frozenset({"s", "ts"}),
         frozenset({"z", "dz"}),
         frozenset({"ʃ", "tʃ"}),
         frozenset({"ʒ", "dʒ"}),
+        frozenset({"t", "ts"}),
+        frozenset({"d", "dz"}),
         frozenset({"w", "ʋ"}),
         frozenset({"w", "β"}),
         frozenset({"j", "ʝ"}),
         frozenset({"s", "h"}),
     }
+)
+
+
+_CONSONANT_PLACE_FEATURES: Final[tuple[str, ...]] = (
+    "labial",
+    "labiodental",
+    "coronal",
+    "anterior",
+    "distributed",
+    "dorsal",
+    "pharyngeal",
+    "high",
+    "low",
+    "back",
+    "round",
+)
+_CONSONANT_MANNER_FEATURES: Final[tuple[str, ...]] = (
+    "continuant",
+    "delayed_release",
+    "sonorant",
+    "nasal",
+    "lateral",
+    "vibrant",
+    "strident",
+)
+_VOWEL_QUALITY_FEATURES: Final[tuple[str, ...]] = (
+    "high",
+    "low",
+    "back",
+    "round",
+    "tense",
 )
 
 
@@ -180,7 +216,19 @@ def _consonant_place_rank(sym: str) -> float:
 
 
 def _is_valid_consonant_slip(canon: str, cand: str) -> bool:
-    """Require same major manner class (or classic 1-feature fieldwork pair) AND adjacent place."""
+    """Require strictly single-dimension consonant confusion (at most 1 phonetic axis changed).
+
+    Permits changing AT MOST ONE of:
+    - voicing (``voice``),
+    - aspiration (``spread_glottis``),
+    - airstream / glottalic state (``constricted_glottis``),
+    - consonant length (``long``),
+    - adjacent place (``abs(rank_a - rank_b) <= 1.5``, blocking labial <-> palatal/velar/uvular),
+    - permitted 1-step manner pair (``_CLASSIC_FIELDWORK_MANNER_PAIRS``).
+
+    Explicitly bans multi-axis jumps such as ``tʃ -> d`` (voicing+manner+place),
+    ``ɮ -> ɬʼ`` (voicing+airstream), ``m -> nː`` (place+length), and ``t -> tʃʰ`` (place+manner+asp).
+    """
     if canon == cand:
         return False
     fv_a = get_feature_vector(canon)
@@ -188,25 +236,52 @@ def _is_valid_consonant_slip(canon: str, cand: str) -> bool:
     if fv_a["syllabic"] != "-" or fv_b["syllabic"] != "-":
         return False
 
-    manner_a = _major_manner_class(canon)
-    manner_b = _major_manner_class(cand)
+    voicing_diff = fv_a["voice"] != fv_b["voice"]
+    asp_diff = fv_a["spread_glottis"] != fv_b["spread_glottis"]
+    airstream_diff = (
+        fv_a["constricted_glottis"] != fv_b["constricted_glottis"]
+        or fv_a["airstream"] != fv_b["airstream"]
+        or fv_a["breathy"] != fv_b["breathy"]
+        or fv_a["creaky"] != fv_b["creaky"]
+    )
+    length_diff = fv_a["long"] != fv_b["long"]
+    place_diff = any(fv_a[k] != fv_b[k] for k in _CONSONANT_PLACE_FEATURES)
+    manner_diff = any(fv_a[k] != fv_b[k] for k in _CONSONANT_MANNER_FEATURES)
+
     pair = frozenset((canon, cand))
     is_classic = pair in _CLASSIC_FIELDWORK_MANNER_PAIRS
-    if manner_a != manner_b and not is_classic:
+    if is_classic:
+        return True
+
+    manner_a = _major_manner_class(canon)
+    manner_b = _major_manner_class(cand)
+    if manner_a != manner_b:
         return False
 
-    # Never confuse labial <-> palatal/velar/uvular/laryngeal (explicitly blocks w <-> j, p <-> k, m <-> ŋ).
+    # Strictly 1 phonetic dimension changed!
+    changed_dims = (
+        int(voicing_diff)
+        + int(asp_diff)
+        + int(airstream_diff)
+        + int(length_diff)
+        + int(place_diff)
+        + int(manner_diff)
+    )
+    if changed_dims != 1:
+        return False
+
     rank_a = _consonant_place_rank(canon)
     rank_b = _consonant_place_rank(cand)
-    if not is_classic and abs(rank_a - rank_b) > 1.5 + 1e-9:
-        return False
+    if place_diff:
+        # Never confuse labial <-> palatal/velar/uvular/laryngeal (blocks w <-> j, p <-> k, m <-> ŋ).
+        if abs(rank_a - rank_b) > 1.5 + 1e-9:
+            return False
+        if (rank_a == 0.0 and rank_b >= 2.0) or (rank_b == 0.0 and rank_a >= 2.0):
+            return False
+        if manner_a == "glide" and abs(rank_a - rank_b) > 1.0 + 1e-9:
+            return False
 
-    # Glides must stay strictly within adjacent labial/palatal phonetic neighbors (no w <-> j).
-    if manner_a == "glide" and manner_b == "glide" and abs(rank_a - rank_b) > 1.0 + 1e-9:
-        return False
-
-    # Prenasalized stops / ejectives / implosives / clicks: do not jump manner or cross-airstream wildly.
-    if not is_classic and feature_distance(canon, cand) > 0.36:
+    if feature_distance(canon, cand) > 0.36:
         return False
     return True
 
@@ -219,31 +294,45 @@ _OOV_VOWEL_VARIANT_FEATURES: Final[frozenset[str]] = frozenset(
     {"high", "low", "tense", "long", "back"}
 )
 _OOV_CONSONANT_VARIANT_FEATURES: Final[frozenset[str]] = frozenset(
-    {"spread_glottis", "distributed", "anterior", "tap", "long", "continuant"}
+    {"spread_glottis", "distributed", "anterior", "vibrant", "long", "continuant"}
 )
 
 
 def _is_valid_vowel_slip(canon: str, cand: str) -> bool:
-    """Forbid front<->back / rounding flips on high/mid vowels and 2-step height jumps."""
+    """Require strictly single-dimension vowel slip: AT MOST ONE of {1-step quality, length, nasality}.
+
+    Explicitly bans quality + length (``e -> aː``, ``u -> oː``), quality + nasality (``o -> ũ``),
+    front <-> back or rounding flips on high/mid vowels, and 2-step height jumps (``i <-> a``).
+    """
+    if canon == cand:
+        return False
     fv = get_feature_vector(canon)
     cv = get_feature_vector(cand)
     if fv["syllabic"] != "+" or cv["syllabic"] != "+":
         return False
-    # Forbid 2-step height jumps (high <-> low, e.g. i <-> a, u <-> a)
-    if (fv["high"] == "+" and cv["low"] == "+") or (fv["low"] == "+" and cv["high"] == "+"):
+
+    length_diff = fv["long"] != cv["long"]
+    nasal_diff = fv["nasal"] != cv["nasal"]
+    quality_diff = any(fv[k] != cv[k] for k in _VOWEL_QUALITY_FEATURES)
+    if (int(length_diff) + int(nasal_diff) + int(quality_diff)) != 1:
         return False
-    # High vowels: never change back or round (bans i <-> u, i <-> y, u <-> ɯ, i <-> ɨ)
-    if fv["high"] == "+" or cv["high"] == "+":
-        if fv["back"] != cv["back"] or fv["round"] != cv["round"]:
+
+    if quality_diff:
+        # Forbid 2-step height jumps (high <-> low, e.g. i <-> a, u <-> a)
+        if (fv["high"] == "+" and cv["low"] == "+") or (fv["low"] == "+" and cv["high"] == "+"):
             return False
-    # Mid vowels (non-low): never flip front (-) <-> back (+) or flip round across backness
-    if fv["low"] == "-":
-        if fv["back"] in ("+", "-") and cv["back"] in ("+", "-") and fv["back"] != cv["back"]:
-            return False
-        if fv["round"] != cv["round"] and fv["back"] != cv["back"]:
-            return False
-        if fv["high"] == "-" and cv["high"] == "-" and fv["round"] != cv["round"]:
-            return False
+        # High vowels: never change back or round (bans i <-> u, i <-> y, u <-> ɯ, i <-> ɨ)
+        if fv["high"] == "+" or cv["high"] == "+":
+            if fv["back"] != cv["back"] or fv["round"] != cv["round"]:
+                return False
+        # Mid vowels (non-low): never flip front (-) <-> back (+) or flip round across backness
+        if fv["low"] == "-":
+            if fv["back"] in ("+", "-") and cv["back"] in ("+", "-") and fv["back"] != cv["back"]:
+                return False
+            if fv["round"] != cv["round"] and fv["back"] != cv["back"]:
+                return False
+            if fv["high"] == "-" and cv["high"] == "-" and fv["round"] != cv["round"]:
+                return False
     return True
 
 
@@ -394,26 +483,86 @@ def perturb_chao_tone_slip(
     return format_chao_tone(levels)
 
 
+def _valid_in_inventory_miller_nicely_neighbors(
+    symbol: str,
+    inventory: Sequence[str],
+    *,
+    allowed_targets: Collection[str] | None = None,
+) -> list[str]:
+    """Return strictly single-dimension in-inventory Miller-Nicely neighbors for ``symbol``."""
+    canon = validate_bipa_token(symbol, allow_chao_tone=False)
+    is_vowel = get_feature_vector(canon)["syllabic"] == "+"
+    allowed_set = (
+        {canonicalize_bipa_token(s) for s in allowed_targets if is_known_bipa_segment(s)}
+        if allowed_targets is not None
+        else None
+    )
+
+    def _valid_pair(cand: str) -> bool:
+        if cand == canon or not is_known_bipa_segment(cand):
+            return False
+        if allowed_set is not None and cand not in allowed_set:
+            return False
+        if (get_feature_vector(cand)["syllabic"] == "+") != is_vowel:
+            return False
+        return _is_valid_vowel_slip(canon, cand) if is_vowel else _is_valid_consonant_slip(canon, cand)
+
+    clean_inv = sorted({canonicalize_bipa_token(s) for s in inventory if is_known_bipa_segment(s)})
+    clean_inv_set = set(clean_inv)
+    curated = [
+        canonicalize_bipa_token(c)
+        for c in _MILLER_NICELY_NEIGHBORS.get(canon, ())
+        if canonicalize_bipa_token(c) in clean_inv_set and _valid_pair(canonicalize_bipa_token(c))
+    ]
+    inv_scored = [
+        (feature_distance(canon, cand), cand)
+        for cand in clean_inv
+        if _valid_pair(cand)
+    ]
+    inv_scored.sort(key=lambda item: (item[0], item[1]))
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for cand in curated:
+        if cand not in seen:
+            seen.add(cand)
+            out.append(cand)
+    for _, cand in inv_scored[:4]:
+        if cand not in seen:
+            seen.add(cand)
+            out.append(cand)
+    return out
+
+
 def sample_miller_nicely_confusion(
     symbol: str,
     rng: np.random.Generator,
     *,
     inventory: Sequence[str] | None = None,
     noise_level: NoiseLevel | None = None,
+    allowed_targets: Collection[str] | None = None,
 ) -> str:
-    """Sample a perceptually confusable canonical BIPA segment (place/voicing/vowel/diacritic slip).
+    """Sample a strictly single-dimension perceptually confusable canonical BIPA segment.
 
-    Forbids front<->back and rounding flips on high/mid vowels (e.g. ``i <-> u``), and
-    restricts targets to in-inventory segments (allowing subtle 1-feature OOV transcriptional
-    variants such as ``i/ɪ, e/ɛ, u/ʊ, a/ɑ, w/ʋ`` only under ``NoiseLevel.FIELDWORK_NOISY``).
+    Restricts segmental fieldwork slips strictly to **in-inventory** single-dimension targets
+    whenever ``inventory`` is supplied (and obeys ``allowed_targets`` e.g. licensed codas in
+    ``TONAL_SINOSPHERE``). Only falls back outside ``inventory`` if ``inventory`` is ``None``
+    or contains zero valid single-dimension neighbors for ``symbol``.
     """
+    _ = noise_level
     canon = validate_bipa_token(symbol, allow_chao_tone=False)
     fv = get_feature_vector(canon)
     is_vowel = fv["syllabic"] == "+"
-    allow_oov = noise_level is NoiseLevel.FIELDWORK_NOISY
+    allowed_set = (
+        {canonicalize_bipa_token(s) for s in allowed_targets if is_known_bipa_segment(s)}
+        if allowed_targets is not None
+        else None
+    )
 
     def _valid_pair(cand: str) -> bool:
         if cand == canon or not is_known_bipa_segment(cand):
+            return False
+        if allowed_set is not None and cand not in allowed_set:
             return False
         if (get_feature_vector(cand)["syllabic"] == "+") != is_vowel:
             return False
@@ -421,69 +570,25 @@ def sample_miller_nicely_confusion(
             return _is_valid_vowel_slip(canon, cand)
         return _is_valid_consonant_slip(canon, cand)
 
-    # 1. Curated Miller-Nicely perceptual neighbors passing manner + place / vowel-hygiene checks.
     curated: list[str] = []
     for cand in _MILLER_NICELY_NEIGHBORS.get(canon, ()):
         c_norm = canonicalize_bipa_token(cand)
         if _valid_pair(c_norm):
             curated.append(c_norm)
 
-    # 2. Inventory-internal close neighbors (strictly preferred when inventory is supplied).
-    inv_neighbors: list[tuple[float, str]] = []
-    inv_all_valid: list[tuple[float, str]] = []
-    clean_inv_set: set[str] = set()
-    if inventory is not None:
-        clean_inv = sorted({canonicalize_bipa_token(s) for s in inventory if is_known_bipa_segment(s)})
-        clean_inv_set = set(clean_inv)
-        for cand in clean_inv:
-            if not _valid_pair(cand):
-                continue
-            d = feature_distance(canon, cand)
-            inv_all_valid.append((d, cand))
-            if d <= 0.25:
-                inv_neighbors.append((d, cand))
-        inv_neighbors.sort(key=lambda item: (item[0], item[1]))
-        inv_all_valid.sort(key=lambda item: (item[0], item[1]))
-
     candidates: list[str] = []
-    seen: set[str] = set()
     if inventory is not None:
-        # Prefer curated Miller-Nicely perceptual neighbors in inventory first, then close valid neighbors.
-        for cand in curated:
-            if cand in clean_inv_set and cand not in seen:
-                seen.add(cand)
-                candidates.append(cand)
-        for _, cand in inv_neighbors[:4]:
-            if cand not in seen:
-                seen.add(cand)
-                candidates.append(cand)
-        # In fieldwork_noisy, also allow 1-feature OOV transcriptional variants (e.g. i/ɪ, e/ɛ, u/ʊ, a/ɑ).
-        if allow_oov:
-            for cand in curated:
-                if cand not in seen and _is_allowed_oov_transcriptional_variant(canon, cand):
-                    seen.add(cand)
-                    candidates.append(cand)
-        # Fallback within inventory strictly honoring same-manner + adjacent-place / vowel hygiene.
+        # Iter-3 RC5: Strictly prefer in-inventory single-dimension targets (zero OOV phantom phonemes!).
+        candidates = _valid_in_inventory_miller_nicely_neighbors(
+            canon, inventory, allowed_targets=allowed_targets
+        )
         if not candidates:
-            for _, cand in inv_all_valid[:4]:
-                if cand not in seen:
-                    seen.add(cand)
-                    candidates.append(cand)
-        # If no valid in-inventory neighbor exists (e.g. lone glide 'w' or lone 'nː'),
-        # prefer a curated classic/1-feature neighbor rather than violating manner/place!
-        if not candidates:
-            for cand in curated:
-                if cand not in seen:
-                    seen.add(cand)
-                    candidates.append(cand)
+            # Standalone fallback when caller passes a single isolated symbol with 0 in-inventory neighbors.
+            candidates = list(dict.fromkeys(curated))
     else:
-        for cand in curated:
-            if cand not in seen:
-                seen.add(cand)
-                candidates.append(cand)
+        candidates = list(dict.fromkeys(curated))
 
     if not candidates:
-        # Final fallback: strictly same-manner + adjacent-place (or valid vowel) across BIPA closure.
         oov_scored = [
             (feature_distance(canon, seg), seg)
             for seg in ALL_BIPA_SEGMENTS
@@ -507,9 +612,13 @@ def sample_miller_nicely_confusion(
     # Weight exponentially toward smaller perceptual feature distance (slightly preferring in-inventory).
     dists = np.array([feature_distance(canon, c) for c in candidates], dtype=np.float64)
     weights = np.exp(-8.0 * dists)
-    if inventory is not None and clean_inv_set:
-        inv_bonus = np.array([1.0 if c in clean_inv_set else 0.45 for c in candidates], dtype=np.float64)
-        weights *= inv_bonus
+    if inventory is not None:
+        inv_set_w = {canonicalize_bipa_token(s) for s in inventory if is_known_bipa_segment(s)}
+        if inv_set_w:
+            inv_bonus = np.array(
+                [1.0 if c in inv_set_w else 0.45 for c in candidates], dtype=np.float64
+            )
+            weights *= inv_bonus
     weights /= float(np.sum(weights))
     return candidates[int(rng.choice(len(candidates), p=weights))]
 
@@ -720,7 +829,7 @@ def _mutate_form_sporadically(
                 for cand in (clean_inv if clean_inv else ("l", "r", "ɾ"))
                 if cand != sym and matches_feature_bundle(cand, _LIQUID_BUNDLE)
             ]
-            if not alt_liquids:
+            if not alt_liquids and not clean_inv:
                 alt_liquids = [cand for cand in ("l", "r", "ɾ") if cand != sym]
             for alt_liq in alt_liquids:
                 cand_rep = canonicalize_bipa_token(alt_liq)
@@ -1033,6 +1142,15 @@ def apply_sporadic_branch_mutation(
     )
 
 
+def _coda_slot_ids_for_form(form: WordForm) -> set[str]:
+    """Return slot IDs standing in syllable coda position."""
+    syl_form = form if form.syllables else syllabify_word(form)
+    out: set[str] = set()
+    for syl in syl_form.syllables:
+        out.update(syl.coda_slot_ids)
+    return out
+
+
 def _apply_transcription_slip_to_form(
     form: WordForm,
     *,
@@ -1041,8 +1159,10 @@ def _apply_transcription_slip_to_form(
     rng: np.random.Generator,
     noise_level: NoiseLevel | None = None,
     syllabify_fn: SyllabifyFn | None = None,
+    allowed_codas: Collection[str] | None = None,
+    segment_counts: Mapping[str, int] | None = None,
 ) -> tuple[WordForm, str, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
-    """Apply one fieldwork transcription slip (tone slip or Miller-Nicely segment confusion)."""
+    """Apply one fieldwork transcription slip (tone slip or single-dim in-inventory Miller-Nicely)."""
     safe_fid = sanitize_id_fragment(new_form_id)
     merged_channels = tuple(
         ch for ch in ("diffusion", "sporadic", "fieldwork")
@@ -1085,15 +1205,50 @@ def _apply_transcription_slip_to_form(
             (new_tid,),
         )
 
-    # Segmental Miller-Nicely perceptual confusion (place / voicing / vowel / diacritic slip).
-    slot_idx = int(rng.integers(0, len(form.slots)))
-    old_slot = form.slots[slot_idx]
-    confused_sym = sample_miller_nicely_confusion(
-        old_slot.symbol,
-        rng,
-        inventory=inventory,
-        noise_level=noise_level,
-    )
+    # Segmental Miller-Nicely perceptual confusion: strictly single-dimension, in-inventory,
+    # and licensed in coda position when allowed_codas is active (e.g. TONAL_SINOSPHERE).
+    coda_sids = _coda_slot_ids_for_form(form) if allowed_codas is not None else set()
+    eligible_slots: list[tuple[int, Collection[str] | None, list[str]]] = []
+    if inventory is not None:
+        for idx, sl in enumerate(form.slots):
+            is_coda_c = (
+                sl.slot_id in coda_sids
+                and get_feature_vector(sl.symbol)["syllabic"] == "-"
+            )
+            slot_allowed = allowed_codas if is_coda_c else None
+            neigh = _valid_in_inventory_miller_nicely_neighbors(
+                sl.symbol, inventory, allowed_targets=slot_allowed
+            )
+            if neigh:
+                eligible_slots.append((idx, slot_allowed, neigh))
+
+    if eligible_slots:
+        if segment_counts is not None:
+            non_hapax = [
+                item
+                for item in eligible_slots
+                if segment_counts.get(canonicalize_bipa_token(form.slots[item[0]].symbol), 2) >= 2
+            ]
+            pool_slots = non_hapax or eligible_slots
+        else:
+            pool_slots = eligible_slots
+        slot_idx, _slot_allowed, neigh = pool_slots[int(rng.integers(0, len(pool_slots)))]
+        old_slot = form.slots[slot_idx]
+        confused_sym = neigh[int(rng.integers(0, len(neigh)))]
+    else:
+        slot_idx = int(rng.integers(0, len(form.slots)))
+        old_slot = form.slots[slot_idx]
+        is_coda_c = (
+            old_slot.slot_id in coda_sids
+            and get_feature_vector(old_slot.symbol)["syllabic"] == "-"
+        )
+        confused_sym = sample_miller_nicely_confusion(
+            old_slot.symbol,
+            rng,
+            inventory=inventory,
+            noise_level=noise_level,
+            allowed_targets=(allowed_codas if is_coda_c else None),
+        )
     new_sid = f"S_{safe_fid}_ns_{slot_idx}"
 
     new_slots = list(form.slots)
@@ -1145,6 +1300,7 @@ def apply_leaf_transcription_noise(
     respect_existing_noise: bool = True,
     syllabify_fn: SyllabifyFn | None = None,
     slip_non_citation_paradigm_cells: bool = False,
+    allowed_codas: Collection[str] | None = None,
 ) -> NoiseApplicationResult:
     """Apply leaf-only fieldwork transcription noise calibrated to ``transcription_slip_rate``.
 
@@ -1191,6 +1347,18 @@ def apply_leaf_transcription_noise(
     safe_branch = sanitize_id_fragment(branch_id)
     event_id = f"EVT_LEAFNOISE_{safe_branch}_{step_order}"
 
+    # Pre-count leaf segment attestations so fieldwork slips avoid erasing sole hapax segments.
+    leaf_seg_counts: Counter[str] = Counter()
+    for ent_c in leaf_lexemes.values():
+        for cf_c in ent_c.citation_forms:
+            for sl_c in cf_c.slots:
+                leaf_seg_counts[canonicalize_bipa_token(sl_c.symbol)] += 1
+        if ent_c.paradigm is not None:
+            for pc_c in ent_c.paradigm.cells:
+                if pc_c.cell_id != ent_c.paradigm.citation_cell_id:
+                    for sl_c in pc_c.form.slots:
+                        leaf_seg_counts[canonicalize_bipa_token(sl_c.symbol)] += 1
+
     updated: dict[str, LexemeEntry] = dict(leaf_lexemes)
     edges: list[DerivationEdge] = []
     affected_concepts: list[str] = []
@@ -1219,6 +1387,8 @@ def apply_leaf_transcription_noise(
                 rng=rng,
                 noise_level=noise_config.level,
                 syllabify_fn=syllabify_fn,
+                allowed_codas=allowed_codas,
+                segment_counts=leaf_seg_counts,
             )
             new_cit_forms.append(noisy_form)
             changed_citation = True
@@ -1279,6 +1449,8 @@ def apply_leaf_transcription_noise(
                             rng=rng,
                             noise_level=noise_config.level,
                             syllabify_fn=syllabify_fn,
+                            allowed_codas=allowed_codas,
+                            segment_counts=leaf_seg_counts,
                         )
                         rebuilt_cells.append(c.model_copy(update={"form": noisy_cell_form}))
                         changed_non_cit_cell = True

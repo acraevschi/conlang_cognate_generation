@@ -109,6 +109,7 @@ from conlang_cognate_generation.phonology.inventory import (
     PhonemeInventory,
     sample_proto_inventory,
 )
+from conlang_cognate_generation.phonology import prosody as _prosody_mod
 from conlang_cognate_generation.phonology.prosody import (
     apply_coda_tonogenesis,
     apply_coda_tonogenesis_to_form,
@@ -130,6 +131,7 @@ from conlang_cognate_generation.phonology.prosody import (
 )
 from conlang_cognate_generation.phonology.phonotactics import (
     LARYNGEAL_SYMBOLS,
+    SINOSPHERE_ALLOWED_CODAS,
     DonorEnvelope,
     has_marked_cluster_output,
     select_donor_envelope,
@@ -211,10 +213,100 @@ _CLDF_SAFE_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _TIME_EPS = 1e-9
 _MAX_RULES_PER_BRANCH = 28
 _MAX_MORPH_EVENTS_PER_BRANCH = 8
-_MIN_AREAL_CONTACT_WEIGHT = 0.08
+_MIN_AREAL_CONTACT_WEIGHT = 0.18
 _SLOT_HISTORY_MAX_RULES = 4
 _SLOT_HISTORY_WINDOW_KY = 2.0
 _GLOBAL_SLICE_DT_KY = 0.4
+
+
+def _collect_all_live_forms(core_lexicon: Mapping[str, LexemeEntry]) -> list[WordForm]:
+    """Return every live citation form (primary + synonyms) and non-citation paradigm cell."""
+    forms: list[WordForm] = []
+    for entry in core_lexicon.values():
+        forms.extend(entry.citation_forms)
+        if entry.paradigm is not None:
+            cit_cid = entry.paradigm.citation_cell_id
+            for cell in entry.paradigm.cells:
+                if cell.cell_id != cit_cid:
+                    forms.append(cell.form)
+    return forms
+
+
+def _grammar_lowering_is_violation_free(
+    core_lexicon: Mapping[str, LexemeEntry],
+    cand_grammar: SyllabificationGrammar,
+) -> bool:
+    """Return True iff 0 forms/paradigm cells in ``core_lexicon`` violate ``cand_grammar``."""
+    for form in _collect_all_live_forms(core_lexicon):
+        if find_phonotactic_violations(form.slots, form.boundaries, cand_grammar):
+            return False
+        syl_f = syllabify_word(form, grammar=cand_grammar)
+        for syl in syl_f.syllables:
+            if len(syl.onset_slot_ids) > cand_grammar.max_onset:
+                return False
+            if len(syl.coda_slot_ids) > cand_grammar.max_coda:
+                return False
+    return True
+
+
+def _compute_heavy_syllable_fraction(
+    core_lexicon: Mapping[str, LexemeEntry],
+    grammar: SyllabificationGrammar,
+) -> float:
+    """Return fraction of heavy syllables (coda >= 1 or +long nucleus) across core U paradigm cells."""
+    total_syls = 0
+    heavy_syls = 0
+    for form in _collect_all_live_forms(core_lexicon):
+        syl_f = form if form.syllables else syllabify_word(form, grammar=grammar)
+        slot_by_id = {s.slot_id: s for s in syl_f.slots}
+        for syl in syl_f.syllables:
+            total_syls += 1
+            if syl.coda_slot_ids:
+                heavy_syls += 1
+                continue
+            if any(
+                sid in slot_by_id and _fast_fv(slot_by_id[sid].symbol)["long"] == "+"
+                for sid in syl.nucleus_slot_ids
+            ):
+                heavy_syls += 1
+    if total_syls <= 0:
+        return 0.0
+    return heavy_syls / float(total_syls)
+
+
+def _call_build_registrogenesis_mapping(
+    consonants: Sequence[str],
+    aspirate_devoiced: bool,
+) -> dict[str, str]:
+    """Delegate to ``prosody.build_registrogenesis_onset_mapping`` when available."""
+    fn = getattr(_prosody_mod, "build_registrogenesis_onset_mapping", None)
+    if fn is not None:
+        return dict(fn(consonants, aspirate_devoiced=aspirate_devoiced))
+    return {}
+
+
+def _call_reconcile_checked_tones(
+    form: WordForm,
+    inventory: PhonemeInventory | None,
+    prosody_cfg: ProsodyToneConfig,
+    grammar: SyllabificationGrammar,
+) -> WordForm:
+    """Reconcile checked ``D*`` tones after segmental rules when Slice-A helper is available."""
+    if inventory is None or not inventory.is_tonal or not form.tones:
+        return form
+    fn = getattr(_prosody_mod, "reconcile_checked_tones_on_form", None)
+    if fn is None:
+        return form
+    if not form.syllables:
+        form = syllabify_word(form, grammar=grammar, stress_system=prosody_cfg.stress_system)
+    return fn(
+        form,
+        tone_realization_map=inventory.tone_realization_map,
+        checked_tone_categories=inventory.checked_tone_categories,
+        checked_opening_map=inventory.checked_opening_map,
+        tone_domain=inventory.tone_domain,
+        max_targets=prosody_cfg.max_targets_per_tbu,
+    )
 
 
 def _is_detached_escape_subrule(rule: ExecutableSoundRule) -> bool:
@@ -1971,6 +2063,8 @@ def _apply_rule_to_lexicon(
             ),
         )
 
+    seen_ext_triples: set[tuple[str, str, str]] = set()
+
     def _finalize_changed(
         orig_form: WordForm,
         cand_form: WordForm,
@@ -1981,6 +2075,9 @@ def _apply_rule_to_lexicon(
         nonlocal rule_edge_idx
         new_form = cand_form
         if enforce_post_constraints and active_inventory is not None:
+            new_form = _call_reconcile_checked_tones(
+                new_form, active_inventory, eff_prosody_cfg, grammar
+            )
             new_form, _ = apply_intraword_tone_constraints(
                 new_form,
                 active_inventory,
@@ -1996,8 +2093,10 @@ def _apply_rule_to_lexicon(
             triples = _extract_form_rule_extension_triples(
                 record_extension_cid, rule, orig_form, new_form, edges
             )
-            if triples:
-                extension_triples_out.extend(triples)
+            fresh_triples = [t for t in triples if t not in seen_ext_triples]
+            if fresh_triples:
+                seen_ext_triples.update(fresh_triples)
+                extension_triples_out.extend(fresh_triples)
                 if extension_cids_out is not None:
                     extension_cids_out.append(record_extension_cid)
         if record_edges and edges:
@@ -2127,7 +2226,7 @@ def _apply_rule_to_lexicon(
                             cell.form,
                             cf,
                             ce,
-                            record_extension_cid=(cid if is_cit else None),
+                            record_extension_cid=cid,
                         )
                         new_cells_list.append(cell.model_copy(update={"form": cform}))
                         entry_changed = True
@@ -2142,7 +2241,7 @@ def _apply_rule_to_lexicon(
                 new_syns: list[WordForm] = []
                 for syn, (sf, se, sc) in zip(entry.citation_forms[1:], syn_results, strict=True):
                     if sc:
-                        sform = _finalize_changed(syn, sf, se)
+                        sform = _finalize_changed(syn, sf, se, record_extension_cid=cid)
                         new_syns.append(sform)
                         entry_changed = True
                         affected_fids.append(sform.form_id)
@@ -2192,7 +2291,7 @@ def _apply_rule_to_lexicon(
                             form,
                             cf,
                             ce,
-                            record_extension_cid=(cid if f_idx == 0 else None),
+                            record_extension_cid=cid,
                         )
                         new_cits.append(nform)
                         entry_changed = True
@@ -2520,6 +2619,7 @@ def _apply_analogical_leveling_isolated(
     tone_realization_map: Mapping[str, str] | None = None,
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
     checked_tone_categories: Sequence[str] = (),
+    tone_domain: ToneDomain | None = None,
     grammar: SyllabificationGrammar | None = None,
     cell_count_analogy_exponent: float = 0.0,
     e_i_coupling_strength: float = 0.0,
@@ -2554,6 +2654,7 @@ def _apply_analogical_leveling_isolated(
         tone_realization_map=tone_realization_map,
         tone_targets_map=tone_targets_map,
         checked_tone_categories=checked_tone_categories,
+        tone_domain=tone_domain,
         grammar=grammar,
         syllabify_fn=syllabify_fn,
         concept_rng_factory=lambda op_tag, cid: seeds.derive(
@@ -2711,6 +2812,7 @@ def _replay_paradigm_feature_shift_on_lexicon(
                         eff_tone_map=eff_tone_map,
                         tone_targets_map=tone_targets_map,
                         eff_checked=eff_checked,
+                        tone_domain=inventory.tone_domain,
                         grammar=grammar,
                         syllabify_fn=syllabify_fn,
                     )
@@ -2913,6 +3015,7 @@ def _replay_paradigm_feature_shift_on_lexicon(
                     tone_realization_map=eff_tone_map,
                     tone_targets_map=tone_targets_map,
                     checked_tone_categories=eff_checked,
+                    tone_domain=inventory.tone_domain,
                     grammar=grammar,
                     syllabify_fn=syllabify_fn,
                 )
@@ -3146,12 +3249,15 @@ def _run_track_a_vertical_spine(
             seq_tie = 0
 
             # Sound-change rule slots (heterotachous family_rule_rate_per_ky, cap 28).
+            # Anti-starvation: internal branches with effective_phon_length_ky >= 0.50 ky draw >= 1 attempt.
             lam_rules = max(0.0, eff_family_rule_rate * dt_phon)
             n_rules = (
                 min(_MAX_RULES_PER_BRANCH, int(rng_sc.poisson(lam_rules)))
                 if lam_rules > 0.0
                 else 0
             )
+            if not edge.is_terminal and dt_phon >= 0.50 and lam_rules > 0.0 and n_rules == 0:
+                n_rules = 1
             if n_rules > 0:
                 r_times = sorted(
                     float(x) for x in rng_sc.uniform(edge.t_start_ky, edge.t_end_ky, size=n_rules)
@@ -3604,12 +3710,18 @@ def _run_track_a_vertical_spine(
             )
             if is_coda_del or targets_vowel:
                 old_g = st.grammar
+                all_live_g = _collect_all_live_forms(st.core_lexicon)
                 new_g = evaluate_syllable_grammar_drift(
-                    [entry.citation_forms[0] for entry in st.core_lexicon.values()],
+                    all_live_g,
                     old_g,
                     recent_coda_deletion=is_coda_del,
                     recent_vowel_syncope=targets_vowel,
                 )
+                # Iter-3 RC4: never lower max_coda or max_onset if ANY form/paradigm cell violates new_g.
+                if (new_g.max_coda < old_g.max_coda or new_g.max_onset < old_g.max_onset) and not _grammar_lowering_is_violation_free(
+                    st.core_lexicon, new_g
+                ):
+                    new_g = old_g
                 if (new_g.max_onset, new_g.max_coda) != (old_g.max_onset, old_g.max_coda):
                     st.grammar = new_g
                     st.core_lexicon, g_aff_cids, g_aff_fids = _resyllabify_lexicon(
@@ -4095,17 +4207,8 @@ def _run_track_a_vertical_spine(
                         new_cod = max(0, min(3, new_cod))
                         if (new_ons < old_g.max_onset or new_cod < old_g.max_coda) and st.core_lexicon:
                             cand_g = old_g.with_limits(max_onset=new_ons, max_coda=new_cod)
-                            n_viol_ag = sum(
-                                1
-                                for ent_ag in st.core_lexicon.values()
-                                if find_phonotactic_violations(
-                                    ent_ag.citation_forms[0].slots,
-                                    ent_ag.citation_forms[0].boundaries,
-                                    cand_g,
-                                )
-                            )
-                            max_allowed_viol_frac = 0.0 if (new_cod == 0 and old_g.max_coda > 0) else 0.05
-                            if (n_viol_ag / float(len(st.core_lexicon))) > max_allowed_viol_frac:
+                            # Iter-3 RC4: require strictly 0 violations across core_lexicon U all live paradigm cells.
+                            if not _grammar_lowering_is_violation_free(st.core_lexicon, cand_g):
                                 if new_ons < old_g.max_onset:
                                     new_ons = old_g.max_onset
                                 if new_cod < old_g.max_coda:
@@ -4161,10 +4264,21 @@ def _run_track_a_vertical_spine(
             sample_extra_kwargs: dict[str, Any] = {}
             if "slot_recent_history" in sample_params:
                 sample_extra_kwargs["slot_recent_history"] = pruned_slot_hist
+            if "max_attempts" in sample_params:
+                sample_extra_kwargs["max_attempts"] = 60
 
-            # Bounded resample budget (X3) when stricter floors/cycle/observability guards reject a draw.
+            # Bounded resample budget (X3 + Iter-3 internal-branch anti-starvation).
+            max_retries = (
+                8
+                if (
+                    not st.edge.is_terminal
+                    and float(geo_b.effective_phon_length_ky) >= 0.45
+                    and len(st.exec_rules) == 0
+                )
+                else 4
+            )
             chosen_rules: list[ExecutableSoundRule] = []
-            for retry_idx in range(4):
+            for retry_idx in range(max_retries):
                 subkey_sc = (
                     f"rule_step_{st.rule_counter}"
                     if retry_idx == 0
@@ -4270,6 +4384,9 @@ def _run_track_a_vertical_spine(
                             branch_id=bid,
                         )
                         if len(plan.inventory.tone_categories) > len(st.inventory.tone_categories):
+                            reg_exp_map = _call_build_registrogenesis_mapping(
+                                st.inventory.consonants, asp_flag
+                            )
                             reg_rule = ExecutableSoundRule(
                                 rule_id=f"R_{safe_bid}_{st.rule_counter:04d}_reg",
                                 rule_family=RuleFamily.PROSODY_TONOGENESIS,
@@ -4284,6 +4401,7 @@ def _run_track_a_vertical_spine(
                                     if asp_flag
                                     else {"voice": "-"}
                                 ),
+                                explicit_mapping=reg_exp_map,
                                 syllable_position="onset",
                                 aspirate_devoiced=asp_flag,
                                 description="Onset-devoicing coupled registrogenesis register split",
@@ -4317,6 +4435,17 @@ def _run_track_a_vertical_spine(
             rng_ps = seeds.branch_generator("prosody_shift", bid, subkey=f"shift_{idx_ps}")
             old_s = st.prosody_cfg.stress_system
             new_s = sample_standalone_stress_shift(old_s, st.inventory, rng_ps)
+            # Iter-3 RC4: guard weight_sensitive stress shift on >= 5% heavy syllables
+            # across core_lexicon U live paradigm cells (fixes FAM_03 H4!).
+            if new_s == "weight_sensitive" and _compute_heavy_syllable_fraction(
+                st.core_lexicon, st.grammar
+            ) < 0.05:
+                new_s = None
+                for _ in range(4):
+                    alt_s = sample_standalone_stress_shift(old_s, st.inventory, rng_ps)
+                    if alt_s is not None and alt_s != old_s and alt_s != "weight_sensitive":
+                        new_s = alt_s
+                        break
             if new_s is not None and new_s != old_s:
                 t_ev = _next_monotonic_time(st, t_ev)
                 st.prosody_cfg = st.prosody_cfg.model_copy(update={"stress_system": new_s})
@@ -4558,6 +4687,7 @@ def _run_track_a_vertical_spine(
                 tone_realization_map=st.inventory.tone_realization_map or None,
                 tone_targets_map=t_targets,
                 checked_tone_categories=st.inventory.checked_tone_categories,
+                tone_domain=st.inventory.tone_domain,
                 grammar=st.grammar,
                 cell_count_analogy_exponent=float(config.morphology.cell_count_analogy_exponent),
                 e_i_coupling_strength=float(config.morphology.e_i_coupling_strength),
@@ -4669,9 +4799,11 @@ def _run_track_a_vertical_spine(
                 tone_realization_map=st.inventory.tone_realization_map or None,
                 tone_targets_map=t_targets,
                 checked_tone_categories=st.inventory.checked_tone_categories,
+                tone_domain=st.inventory.tone_domain,
                 inventory=st.inventory,
                 grammar=st.grammar,
                 syllabify_fn=syllabify_fn,
+                active_citation_cell_by_pos=st.active_citation_cell_by_pos or None,
             )
             if res.templates != st.templates or res.events:
                 t_ev = _next_monotonic_time(st, t_m_ev)
@@ -4757,6 +4889,7 @@ def _run_track_a_vertical_spine(
                         tone_realization_map=st.inventory.tone_realization_map or None,
                         tone_targets_map=t_targets,
                         checked_tone_categories=st.inventory.checked_tone_categories,
+                        tone_domain=st.inventory.tone_domain,
                         grammar=st.grammar,
                         cell_count_analogy_exponent=float(
                             config.morphology.cell_count_analogy_exponent
@@ -4872,6 +5005,8 @@ def _run_track_a_vertical_spine(
                 jitter_seed=config.seed,
                 active_citation_cell_by_pos=st.active_citation_cell_by_pos or None,
                 used_compound_pairs=st.used_compound_pairs,
+                preset=config.preset,
+                is_isolating=(config.morphology.profile is MorphologyProfile.ISOLATING),
             )
             st.core_lexicon = _apply_intraword_constraints_to_lexicon_subset(
                 dict(lr_res.core_lexicon),
@@ -4985,12 +5120,14 @@ def _run_track_a_vertical_spine(
                 target_regime=target_reg,
                 branch_id=bid,
             )
+            reg_exp_map2 = _call_build_registrogenesis_mapping(st.inventory.consonants, asp)
             rule = ExecutableSoundRule(
                 rule_id=f"R_{safe_bid}_{st.rule_counter:04d}_reg",
                 rule_family=RuleFamily.PROSODY_TONOGENESIS,
                 operation=RuleOperation.REGISTROGENESIS_ONSET,
                 target_predicate={"syllabic": "-", "sonorant": "-", "voice": "+"},
                 feature_delta={"voice": "-", "spread_glottis": "+"} if asp else {"voice": "-"},
+                explicit_mapping=reg_exp_map2,
                 syllable_position="onset",
                 aspirate_devoiced=asp,
                 description=(
@@ -5268,6 +5405,8 @@ def _replay_chronological(
     clean_node_inv: Mapping[str, PhonemeInventory] | None = None,
     record_truth: bool = True,
     rule_extensions_out: list[RuleExtensionRecord] | None = None,
+    pre_fieldwork_node_core_out: dict[str, dict[str, LexemeEntry]] | None = None,
+    realized_node_grammar_out: dict[str, SyllabificationGrammar] | None = None,
 ) -> tuple[
     dict[str, dict[str, LexemeEntry]],
     dict[str, PhonemeInventory],
@@ -5298,7 +5437,12 @@ def _replay_chronological(
     diffusion_rate_scale = min(1.0, 1.0 / expected_rules_per_path)
 
     node_core: dict[str, dict[str, LexemeEntry]] = {phylogeny.root_id: root_core}
+    if pre_fieldwork_node_core_out is not None:
+        pre_fieldwork_node_core_out[phylogeny.root_id] = root_core
+    if realized_node_grammar_out is not None:
+        realized_node_grammar_out[phylogeny.root_id] = grammar
     node_inv: dict[str, PhonemeInventory] = {phylogeny.root_id: root_inventory}
+    branch_last_event_time: dict[str, float] = {}
     node_templates: dict[str, ParadigmTemplateSet] = {phylogeny.root_id: root_templates}
     node_prosody_cfg: dict[str, ProsodyToneConfig] = {phylogeny.root_id: config.prosody_tone}
     node_grammar: dict[str, SyllabificationGrammar] = {phylogeny.root_id: grammar}
@@ -5354,12 +5498,13 @@ def _replay_chronological(
         t_end = float(time_grid[slice_idx + 1])
 
         # 1. Advance each active branch through Track-A vertical actions in [t_start, t_end].
-        slice_max_vert_t: dict[str, float] = {}
         for bid in sorted(active):
             st = active[bid]
             rec = branch_records[bid]
             is_final_slice = st.edge.t_end_ky <= t_end + _TIME_EPS
             safe_bid = _cldf_frag(bid)
+            if bid not in branch_last_event_time:
+                branch_last_event_time[bid] = float(st.edge.t_start_ky)
 
             def _branch_syllabify(form: WordForm, _st: _ActiveBranchState = st) -> WordForm:
                 return syllabify_word(
@@ -5371,9 +5516,9 @@ def _replay_chronological(
                 if (not is_final_slice) and act.time_ky >= t_end - _TIME_EPS:
                     break
                 st.action_cursor += 1
-                prev_mt = slice_max_vert_t.get(bid)
-                if prev_mt is None or act.time_ky > prev_mt:
-                    slice_max_vert_t[bid] = act.time_ky
+                prev_mt = branch_last_event_time.get(bid, float(st.edge.t_start_ky))
+                if act.time_ky > prev_mt:
+                    branch_last_event_time[bid] = float(act.time_ky)
 
                 if (
                     act.active_stress_system is not None
@@ -5644,13 +5789,15 @@ def _replay_chronological(
 
                 elif act.kind == "prosody_shift":
                     ev_id = f"EVT_PROSODY_{safe_bid}_{act.step_order:04d}"
-                    details = act.prosody_shift_details or {}
+                    details = dict(act.prosody_shift_details or {})
                     new_onset = details.get("max_onset")
                     new_coda = details.get("max_coda")
+                    old_g_rep = st.grammar
+                    cand_g_rep = old_g_rep
                     if (isinstance(new_onset, int) and not isinstance(new_onset, bool)) or (
                         isinstance(new_coda, int) and not isinstance(new_coda, bool)
                     ):
-                        st.grammar = st.grammar.with_limits(
+                        cand_g_rep = old_g_rep.with_limits(
                             max_onset=(
                                 new_onset
                                 if (isinstance(new_onset, int) and not isinstance(new_onset, bool))
@@ -5662,27 +5809,48 @@ def _replay_chronological(
                                 else None
                             ),
                         )
+                    # Iter-3 RC4: on Track-C replay with borrowing, never lower max_coda or
+                    # max_onset if an earlier loan/form on this branch violates cand_g_rep.
+                    blocked_lowering_rep = False
+                    if (
+                        cand_g_rep.max_coda < old_g_rep.max_coda
+                        or cand_g_rep.max_onset < old_g_rep.max_onset
+                    ) and not _grammar_lowering_is_violation_free(st.core_lexicon, cand_g_rep):
+                        blocked_lowering_rep = True
+                        cand_g_rep = old_g_rep
+                        details["max_onset"] = old_g_rep.max_onset
+                        details["max_coda"] = old_g_rep.max_coda
+                    grammar_changed_rep = (
+                        cand_g_rep.max_onset,
+                        cand_g_rep.max_coda,
+                    ) != (old_g_rep.max_onset, old_g_rep.max_coda)
+                    if grammar_changed_rep:
+                        st.grammar = cand_g_rep
                     re_s = details.get("reanalyzed_stress_system")
-                    if isinstance(re_s, str) and re_s and re_s != st.prosody_cfg.stress_system:
+                    stress_changed_rep = bool(
+                        isinstance(re_s, str) and re_s and re_s != st.prosody_cfg.stress_system
+                    )
+                    if stress_changed_rep:
                         st.prosody_cfg = st.prosody_cfg.model_copy(
                             update={"stress_system": re_s}
                         )
-                    st.core_lexicon, aff_cids, aff_fids = _resyllabify_lexicon(
-                        st.core_lexicon, st.grammar, st.prosody_cfg.stress_system
-                    )
-                    if record_truth:
-                        all_events.append(
-                            SimulationEventTruth(
-                                event_id=ev_id,
-                                branch_id=bid,
-                                step_order=act.step_order,
-                                time_from_root_ky=act.time_ky,
-                                event_kind="prosody_shift",
-                                affected_concept_ids=tuple(aff_cids),
-                                affected_form_ids=tuple(aff_fids),
-                                details=dict(details),
-                            )
+                    if not blocked_lowering_rep or stress_changed_rep:
+                        st.core_lexicon, aff_cids, aff_fids = _resyllabify_lexicon(
+                            st.core_lexicon, st.grammar, st.prosody_cfg.stress_system
                         )
+                        if record_truth:
+                            all_events.append(
+                                SimulationEventTruth(
+                                    event_id=ev_id,
+                                    branch_id=bid,
+                                    step_order=act.step_order,
+                                    time_from_root_ky=act.time_ky,
+                                    event_kind="prosody_shift",
+                                    affected_concept_ids=tuple(aff_cids),
+                                    affected_form_ids=tuple(aff_fids),
+                                    details=details,
+                                )
+                            )
 
                 elif act.kind == "clade_affixation":
                     assert act.morph_subkey is not None
@@ -5863,6 +6031,7 @@ def _replay_chronological(
                         tone_realization_map=st.inventory.tone_realization_map or None,
                         tone_targets_map=t_targets,
                         checked_tone_categories=st.inventory.checked_tone_categories,
+                        tone_domain=st.inventory.tone_domain,
                         grammar=st.grammar,
                         cell_count_analogy_exponent=float(
                             config.morphology.cell_count_analogy_exponent
@@ -6167,7 +6336,7 @@ def _replay_chronological(
                     peer_inventories_by_branch=peer_invs,
                     peer_syllabify_fns_by_branch=peer_syls,
                     peer_step_cursors=peer_steps,
-                    min_t_by_branch=slice_max_vert_t,
+                    min_t_by_branch=branch_last_event_time,
                     min_t_by_branch_concept=slice_min_t_by_bc,
                     lineage_loan_history_by_branch=peer_loan_hist,
                     concept_loan_counts_by_branch=peer_loan_cnts,
@@ -6226,6 +6395,9 @@ def _replay_chronological(
                         all_events.extend(b_res.events)
                     st.step_cursor += len(b_res.loan_records)
                     for bev in b_res.events:
+                        prev_bt = branch_last_event_time.get(bid, 0.0)
+                        if bev.time_from_root_ky > prev_bt:
+                            branch_last_event_time[bid] = float(bev.time_from_root_ky)
                         for bcid in bev.affected_concept_ids:
                             prev_t = slice_min_t_by_bc.get((bid, bcid))
                             if prev_t is None or bev.time_from_root_ky > prev_t:
@@ -6285,6 +6457,9 @@ def _replay_chronological(
                                 peer_invs[rel_bid] = rel_st.inventory
                 if b_res.relayed_events:
                     for rev in b_res.relayed_events:
+                        prev_rt = branch_last_event_time.get(rev.branch_id, 0.0)
+                        if rev.time_from_root_ky > prev_rt:
+                            branch_last_event_time[rev.branch_id] = float(rev.time_from_root_ky)
                         for rbcid in rev.affected_concept_ids:
                             prev_t = slice_min_t_by_bc.get((rev.branch_id, rbcid))
                             if prev_t is None or rev.time_from_root_ky > prev_t:
@@ -6453,6 +6628,12 @@ def _replay_chronological(
                         all_events.extend(sp_res.events)
                     st.step_cursor += 1
 
+            # Iter-3 RC5: Snapshot pre-fieldwork lexicon (including diffusion & sporadic survivors,
+            # strictly BEFORE leaf fieldwork transcription noise) for exact inventory accounting.
+            if pre_fieldwork_node_core_out is not None:
+                pre_fieldwork_node_core_out[child_id] = dict(st.core_lexicon)
+
+            if enable_noise and config.noise.level is not NoiseLevel.STERILE:
                 ln_events_to_sync: list[SimulationEventTruth] = []
                 ln_edges_to_sync: list[DerivationEdge] = []
                 if st.edge.is_terminal:
@@ -6468,6 +6649,11 @@ def _replay_chronological(
                         respect_existing_noise=True,
                         syllabify_fn=_end_syllabify,
                         slip_non_citation_paradigm_cells=bool(config.morphology.export_paradigms),
+                        allowed_codas=(
+                            SINOSPHERE_ALLOWED_CODAS
+                            if config.preset is PresetName.TONAL_SINOSPHERE
+                            else None
+                        ),
                     )
                     if ln_res.affected_concept_ids:
                         st.core_lexicon = dict(ln_res.lexemes)
@@ -6509,6 +6695,8 @@ def _replay_chronological(
             node_templates[child_id] = st.templates
             node_prosody_cfg[child_id] = st.prosody_cfg
             node_grammar[child_id] = st.grammar
+            if realized_node_grammar_out is not None:
+                realized_node_grammar_out[child_id] = st.grammar
             node_promoted_core[child_id] = set(st.promoted_core_segments)
             node_borrowed_concepts[child_id] = set(st.borrowed_concepts)
             node_loan_history[child_id] = {
@@ -6550,10 +6738,11 @@ def _replay_chronological(
                         form.morphs[0],
                     )
                     others = [e for e in alt_pool if e != root_morph.etymon_id]
-                    if others:
-                        chosen_etymon = others[int(rng_lump.integers(0, len(others)))]
-                    else:
-                        chosen_etymon = f"ETY_LUMPERR_{_cldf_frag(form.form_id)}"
+                    # Iter-3 RC6: Do not emit no-op cognate lumping errors when all leaves in a
+                    # concept share a single cognate set (FAM_03 Medium #2).
+                    if not others:
+                        continue
+                    chosen_etymon = others[int(rng_lump.integers(0, len(others)))]
                     cognate_overrides[(form.form_id, root_morph.morph_id)] = (
                         _cldf_frag(chosen_etymon),
                         False,
@@ -6799,12 +6988,15 @@ def simulate_family(
     loan_free_leaf_forms: tuple[WordForm, ...]
     clean_export_node_core: dict[str, dict[str, LexemeEntry]]
     clean_export_node_inv: dict[str, PhonemeInventory]
+    pre_fieldwork_node_core: dict[str, dict[str, LexemeEntry]] = {}
+    realized_node_grammar: dict[str, SyllabificationGrammar] = dict(track_a_node_grammar)
 
     if not is_borrowing and not is_noisy:
         realized_node_core = track_a_node_core
         realized_node_inv = track_a_node_inv
         clean_export_node_core = track_a_node_core
         clean_export_node_inv = track_a_node_inv
+        pre_fieldwork_node_core = track_a_node_core
         realized_edges: list[DerivationEdge] = [
             e for edge in phylogeny.preorder_edges() for e in branch_records[edge.branch_id].edges
         ]
@@ -6845,6 +7037,8 @@ def simulate_family(
             enable_borrowing=True,
             enable_noise=False,
             rule_extensions_out=realized_rule_extensions,
+            pre_fieldwork_node_core_out=pre_fieldwork_node_core,
+            realized_node_grammar_out=realized_node_grammar,
         )
         clean_export_node_core = realized_node_core
         clean_export_node_inv = realized_node_inv
@@ -6877,6 +7071,8 @@ def simulate_family(
             enable_borrowing=False,
             enable_noise=True,
             rule_extensions_out=realized_rule_extensions,
+            pre_fieldwork_node_core_out=pre_fieldwork_node_core,
+            realized_node_grammar_out=realized_node_grammar,
         )
         clean_export_node_core = track_a_node_core
         clean_export_node_inv = track_a_node_inv
@@ -6885,9 +7081,6 @@ def simulate_family(
     else:
         # Both borrowing and noise enabled: run Track B (noise-free), Track C (realized),
         # and loan-free counterfactual (for Level II loan ablation).
-        # Track B also supplies the exact clean pre-noise node_inventories (incl. marginal loan
-        # phonemes, K-threshold promotions, and native shifts on loans) so
-        # STERILE == LIGHT_DEFAULT == FIELDWORK_NOISY (B4/M6).
         nf_node_core, nf_node_inv, _, _, _ = _replay_chronological(
             config=config,
             priors=resolved_priors,
@@ -6938,6 +7131,8 @@ def simulate_family(
             enable_noise=True,
             record_truth=True,
             rule_extensions_out=realized_rule_extensions,
+            pre_fieldwork_node_core_out=pre_fieldwork_node_core,
+            realized_node_grammar_out=realized_node_grammar,
         )
         if config.oracle.enabled and config.oracle.compute_level_ii:
             lf_node_core, _, _, _, _ = _replay_chronological(
@@ -6963,9 +7158,10 @@ def simulate_family(
         else:
             loan_free_leaf_forms = track_a_leaf_forms
 
-    # Compute exported node inventories strictly from clean core_lexicon U live paradigm cells
-    # (excluding fieldwork noise tokens; count >= 2 -> core, count == 1 or loan-only -> marginal,
-    # pool-only count == 0 omitted completely so 0 phantom phonemes exist while preserving B4!).
+    # Iter-3 RC5: Compute exported node inventories strictly from pre-fieldwork realized
+    # core_lexicon U live paradigm cells (INCLUDING "diffusion" and "sporadic" survivors,
+    # excluding ONLY "fieldwork" slips!). count >= 2 -> core, count == 1 or loan-only -> marginal,
+    # count == 0 omitted completely (0 phantom phonemes and 0 missing diffusion/sporadic segments!).
     k_thresh_export = int(config.borrowing.marginal_phonologization_threshold)
     borrowing_branches = {
         ev.branch_id for ev in realized_events if ev.event_kind == "borrowing"
@@ -6988,12 +7184,10 @@ def simulate_family(
                 )
                 or (inc_edge.branch_id in borrowing_branches)
             )
-            if not had_mut:
-                exported_node_inv[nid] = exported_node_inv[inc_edge.parent_id]
-                continue
+        inv_lex_for_node = pre_fieldwork_node_core.get(nid, clean_export_node_core[nid])
         exported_node_inv[nid] = _build_exported_node_inventory(
-            clean_export_node_inv[nid],
-            clean_export_node_core[nid],
+            realized_node_inv[nid],
+            inv_lex_for_node,
             k_thresh=k_thresh_export,
             had_phonological_mutation=had_mut,
             parent_exported_core=parent_core_segs,
@@ -7087,10 +7281,10 @@ def simulate_family(
         },
         node_syllable_grammars={
             nid: {
-                "max_onset": track_a_node_grammar[nid].max_onset,
-                "max_coda": track_a_node_grammar[nid].max_coda,
+                "max_onset": realized_node_grammar[nid].max_onset,
+                "max_coda": realized_node_grammar[nid].max_coda,
             }
-            for nid in sorted(track_a_node_grammar)
+            for nid in sorted(realized_node_grammar)
         },
         node_marginal_inventories={
             nid: realized_node_inv[nid].marginal_segments
