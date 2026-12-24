@@ -739,7 +739,7 @@ def _build_base_phonemes() -> dict[str, FeatureVector]:
     add_v("æ", high="-", low="+", back="-", round_="-", tense="-")
     add_v("ɐ", high="-", low="+", back="0", round_="-", tense="-")
     # Low
-    add_v("a", high="-", low="+", back="-", round_="-", tense="0")
+    add_v("a", high="-", low="+", back="0", round_="-", tense="0")
     add_v("ɶ", high="-", low="+", back="-", round_="+", tense="0")
     add_v("ɑ", high="-", low="+", back="+", round_="-", tense="0")
     add_v("ɒ", high="-", low="+", back="+", round_="+", tense="0")

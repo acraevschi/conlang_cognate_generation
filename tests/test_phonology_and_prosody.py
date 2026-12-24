@@ -1751,7 +1751,7 @@ def test_v02_s1_s2_s3_s4_s5_s6_m2_prosody_and_tone_invariants() -> None:
     out_ld_a, _ = apply_intraword_tone_constraints(w_s3, inv_ld, p_cfg)
     out_ld_b, _ = apply_intraword_tone_constraints(out_ld_a, inv_ld, p_cfg)
     assert out_ld_a == out_ld_b
-    assert [t.surface_chao for t in out_ld_a.tones] == ["³⁵", "⁵"]
+    assert [t.surface_chao for t in out_ld_a.tones] == ["³⁵", "⁵⁵"]
 
     # Combinatorial idempotence across all ToneDomain x AffixTonePolicy x SandhiRegime
     for domain in (
@@ -2153,13 +2153,21 @@ def test_v03_syllable_grammar_limits_violations_stress_shift_and_drift() -> None
     )
     assert drifted_21 == SyllabificationGrammar(max_onset=2, max_coda=1)
 
-    # With 40 open CV syllables + 1 CVC syllable (1/41 < 0.03), max_coda=1 drifts to 0.
+    # With 1 remaining CVC syllable (closed_syls > 0), max_coda=1 stays 1; only 0 closed syllables drifts to 0.
     mostly_open = [
         syllabify_word(_make_word(("p", "a"), form_id=f"CV{i}"), grammar=drifted_21)
         for i in range(40)
     ] + [syllabify_word(_make_word(("p", "a", "t"), form_id="ONE_CVC"), grammar=drifted_21)]
+    assert (
+        evaluate_syllable_grammar_drift(mostly_open, drifted_21, recent_coda_deletion=True)
+        == drifted_21
+    )
+    all_open = [
+        syllabify_word(_make_word(("p", "a"), form_id=f"CV{i}"), grammar=drifted_21)
+        for i in range(40)
+    ]
     drifted_10 = evaluate_syllable_grammar_drift(
-        mostly_open, drifted_21, recent_coda_deletion=True
+        all_open, drifted_21, recent_coda_deletion=True
     )
     assert drifted_10 == SyllabificationGrammar(max_onset=2, max_coda=0)
 

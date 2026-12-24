@@ -34,10 +34,12 @@ from conlang_cognate_generation.phonology.features import (
     is_known_bipa_segment,
 )
 from conlang_cognate_generation.phonology.syllable import (
+    DEFAULT_MEDIAL_GLIDES,
     SyllabificationGrammar,
     find_phonotactic_violations,
     is_skeleton_licit_for_grammar,
     sonority_rank,
+    syllabify_word,
 )
 from conlang_cognate_generation.schemas.common import PresetName
 from conlang_cognate_generation.schemas.config import SimulationConfig
@@ -53,6 +55,9 @@ PHONOTACTIC_CONTEXTS: Final[tuple[str, ...]] = (
 )
 
 LARYNGEAL_SYMBOLS: Final[frozenset[str]] = frozenset({"h", "ɦ", "ʔ"})
+SINOSPHERE_ALLOWED_CODAS: Final[frozenset[str]] = frozenset(
+    {"m", "n", "ŋ", "p", "t", "k", "ʔ", "j", "w"}
+)
 
 # Split prenasalized and voiceless-sonorant onset digraphs that are transcription artifacts
 # of single-token BIPA segments (ᵐb, ⁿd, ᵑg, m̥, n̥, l̥, r̥, etc.) in raw Lexibank wordlists.
@@ -583,11 +588,29 @@ def classify_coda_cc(x: int, y: int, props: Mapping[str, Any]) -> str:
     return "other_coda_cc"
 
 
-def is_coda_consonant_licensed(sym_idx: int, coda_classes: Sequence[str], props: Mapping[str, Any]) -> bool:
+def is_coda_consonant_licensed(
+    sym_idx: int,
+    coda_classes: Sequence[str],
+    props: Mapping[str, Any],
+    *,
+    sym_list: Sequence[str] | None = None,
+) -> bool:
     """Return True iff consonant ``sym_idx`` is licensed as a single coda under ``coda_classes``."""
     if not coda_classes or "single_c" in coda_classes:
         return True
     if "open_only" in coda_classes and len(coda_classes) == 1:
+        return False
+    if "sinosphere_coda" in coda_classes:
+        if sym_list is not None:
+            sym = sym_list[sym_idx]
+            if sym in SINOSPHERE_ALLOWED_CODAS:
+                return True
+            return False
+        m = props["manner"][sym_idx]
+        if m in ("N", "G"):
+            return True
+        if m == "P" and props["voice"][sym_idx] == -1 and props["spread"][sym_idx] == 0:
+            return True
         return False
     m = props["manner"][sym_idx]
     if "sonorant_only" in coda_classes and m in ("N", "L", "G"):
@@ -597,7 +620,11 @@ def is_coda_consonant_licensed(sym_idx: int, coda_classes: Sequence[str], props:
     if "nasal_or_voiceless_stop" in coda_classes:
         if m == "N":
             return True
-        if m == "P" and props["voice"][sym_idx] == -1:
+        if m == "P" and props["voice"][sym_idx] == -1 and props["spread"][sym_idx] == 0:
+            if sym_list is not None:
+                fv = BIPA_INVENTORY.get(sym_list[sym_idx])
+                if fv is not None and (fv["constricted_glottis"] == "+" or fv["breathy"] == "+" or fv["creaky"] == "+"):
+                    return False
             return True
         if m == "H":
             return True
@@ -837,13 +864,19 @@ def select_donor_envelope(
     req_ons = config.phonology.initial_max_onset
     req_cod = config.phonology.initial_max_coda
 
+    def _env_mean_vowels(env: DonorEnvelope) -> float:
+        tot = sum(env.cv_template_probs.values())
+        if tot <= 0.0:
+            return 2.0
+        return sum(sk.count("V") * p for sk, p in env.cv_template_probs.items()) / tot
+
     def _matches_preset(env: DonorEnvelope) -> bool:
         if preset is PresetName.TONAL_SINOSPHERE:
             coda_ok = any(
                 c in env.licensed_coda_classes
-                for c in ("open_only", "nasal_only", "nasal_or_voiceless_stop", "sonorant_only")
+                for c in ("nasal_or_voiceless_stop", "nasal_only", "sonorant_only")
             )
-            return env.max_onset <= 1 and env.max_coda <= 1 and coda_ok
+            return env.max_onset <= 2 and env.max_coda == 1 and coda_ok and _env_mean_vowels(env) <= 1.85
         if preset in (PresetName.ICELANDIC_ISOLATE, PresetName.FUSIONAL_PARADIGMATIC):
             return env.max_onset >= 2 and env.max_coda >= 1
         if preset in (PresetName.STANDARD, PresetName.HIGH_CONTACT_SPRACHBUND):
@@ -852,6 +885,17 @@ def select_donor_envelope(
         return True
 
     pool = [e for e in all_envs if _matches_preset(e)]
+    if not pool and preset is PresetName.TONAL_SINOSPHERE:
+        pool = [
+            e
+            for e in all_envs
+            if e.max_onset <= 2
+            and e.max_coda == 1
+            and any(
+                c in e.licensed_coda_classes
+                for c in ("nasal_or_voiceless_stop", "nasal_only", "sonorant_only")
+            )
+        ]
     if not pool:
         pool = all_envs
 
@@ -887,16 +931,68 @@ def select_donor_envelope(
     # Mild continuous jitter on non-local weights only (categorical licensing stays exact).
     ocp_j = float(np.clip(chosen.ocp_place_weight * math.exp(float(rng.normal(0.0, 0.12))), 0.0, 1.8))
     vh_j = float(np.clip(chosen.vowel_harmony_weight * math.exp(float(rng.normal(0.0, 0.12))), 0.0, 1.8))
+
+    out_max_onset = chosen.max_onset
+    out_max_medial = chosen.max_medial
+    out_max_coda = chosen.max_coda
+    out_onset_classes = chosen.licensed_onset_classes
+    out_coda_classes = chosen.licensed_coda_classes
+    out_cv_probs = chosen.cv_template_probs
+
+    if preset is PresetName.TONAL_SINOSPHERE:
+        # Sinosphere canon: max_coda==1 with {m,n,ŋ,p,t,k,ʔ,j,w} codas, CGV medial glides
+        # (max_onset=2 restricted strictly to C+glide), and 1-2 syllable skeletons (len <= 5).
+        out_max_onset = 2
+        out_max_medial = 1
+        out_max_coda = 1
+        out_onset_classes = ("obstruent_glide", "medial_glide_only")
+        out_coda_classes = ("sinosphere_coda", "nasal_or_voiceless_stop")
+        sino_canon_probs: dict[str, float] = {}
+        for sk, p in chosen.cv_template_probs.items():
+            n_v = sk.count("V")
+            if (
+                1 <= n_v <= 2
+                and len(sk) <= 5
+                and "C" in sk
+                and "VVV" not in sk
+                and not sk.startswith("CCC")
+                and not sk.endswith("CC")
+            ):
+                # Mildly favor monosyllabic CV/CVC/CGV/CGVC over longer 2-syllable roots.
+                w_mult = 1.35 if n_v == 1 else 0.70
+                sino_canon_probs[sk] = float(p) * w_mult
+        # Ensure canonical Sinosphere CGV / CGVC / CV / CVC templates always have healthy support.
+        canon_floor: dict[str, float] = {
+            "CVC": 0.34,
+            "CV": 0.24,
+            "CCV": 0.13,
+            "CCVC": 0.12,
+            "CVCV": 0.10,
+            "CVCVC": 0.07,
+        }
+        if not sino_canon_probs:
+            sino_canon_probs = dict(canon_floor)
+        else:
+            tot_d = sum(sino_canon_probs.values())
+            blended: dict[str, float] = {
+                sk: 0.65 * (val / tot_d) for sk, val in sino_canon_probs.items()
+            }
+            for sk, fl in canon_floor.items():
+                blended[sk] = blended.get(sk, 0.0) + 0.35 * fl
+            sino_canon_probs = blended
+        tot_s = sum(sino_canon_probs.values())
+        out_cv_probs = {sk: round(val / tot_s, 6) for sk, val in sino_canon_probs.items()}
+
     return DonorEnvelope(
         donor_id=chosen.donor_id,
         family_root=chosen.family_root,
         n_words=chosen.n_words,
-        max_onset=chosen.max_onset,
-        max_medial=chosen.max_medial,
-        max_coda=chosen.max_coda,
-        cv_template_probs=chosen.cv_template_probs,
-        licensed_onset_classes=chosen.licensed_onset_classes,
-        licensed_coda_classes=chosen.licensed_coda_classes,
+        max_onset=out_max_onset,
+        max_medial=out_max_medial,
+        max_coda=out_max_coda,
+        cv_template_probs=out_cv_probs,
+        licensed_onset_classes=out_onset_classes,
+        licensed_coda_classes=out_coda_classes,
         ocp_place_weight=round(ocp_j, 4),
         vowel_harmony_weight=round(vh_j, 4),
         heterorganic_nc_rate=chosen.heterorganic_nc_rate,
@@ -948,11 +1044,29 @@ class PhonotacticSampler:
         self._s_max = float(model_blob.get("s_max", 2.8)) if isinstance(model_blob, Mapping) else 2.8
 
         # 1. Positional unigram marginals (with coda licensing mask & onset/coda cluster slot marginals).
+        self._strict_sinosphere_coda = bool(
+            self.donor is not None and "sinosphere_coda" in self.donor.licensed_coda_classes
+        )
+        self._medial_glide_only = bool(
+            self.donor is not None and "medial_glide_only" in self.donor.licensed_onset_classes
+        )
+        self._sinosphere_coda_set: frozenset[str] = frozenset(
+            c for c in self.consonants if c in SINOSPHERE_ALLOWED_CODAS
+        )
         self._u_init_c = self._build_unigram(self.consonants, is_vowel=False, pos_key="initial")
         self._u_med_c = self._build_unigram(self.consonants, is_vowel=False, pos_key="medial")
         self._u_final_c = self._build_unigram(self.consonants, is_vowel=False, pos_key="final", coda_mask=True)
         self._u_onset_c1 = self._build_slot_marginal(self.consonants, "onset_c1", fallback=self._u_init_c)
         self._u_onset_c2 = self._build_slot_marginal(self.consonants, "onset_c2", fallback=self._u_med_c)
+        if self._medial_glide_only:
+            glide_mask = np.array(
+                [1.0 if sym in DEFAULT_MEDIAL_GLIDES else 0.0 for sym in self.consonants],
+                dtype=np.float64,
+            )
+            if float(np.sum(glide_mask)) > 0.0:
+                g_u = self._u_onset_c2 * glide_mask
+                g_sum = float(np.sum(g_u))
+                self._u_onset_c2 = (g_u / g_sum) if g_sum > 0.0 else (glide_mask / float(np.sum(glide_mask)))
         self._u_coda_c1 = self._build_slot_marginal(self.consonants, "coda_c1", fallback=self._u_final_c, coda_mask=True)
         self._u_coda_c2 = self._build_slot_marginal(self.consonants, "coda_c2", fallback=self._u_final_c, coda_mask=True)
 
@@ -1023,9 +1137,14 @@ class PhonotacticSampler:
                 else:
                     arr[i] = floor
         if coda_mask and not is_vowel and self.donor is not None and self.donor.licensed_coda_classes:
+            unlicensed_floor = 0.0 if self._strict_sinosphere_coda else 0.015
             licensed = np.array(
                 [
-                    1.0 if is_coda_consonant_licensed(i, self.donor.licensed_coda_classes, self._props) else 0.015
+                    1.0
+                    if is_coda_consonant_licensed(
+                        i, self.donor.licensed_coda_classes, self._props, sym_list=self.consonants
+                    )
+                    else unlicensed_floor
                     for i in range(n)
                 ],
                 dtype=np.float64,
@@ -1056,9 +1175,14 @@ class PhonotacticSampler:
             w = float(smap.get(sym, 0.0))
             arr[i] = (0.80 * w + 0.20 * float(fallback[i])) if w > 0.0 else (0.15 * float(fallback[i]) + floor)
         if coda_mask and self.donor is not None and self.donor.licensed_coda_classes:
+            unlicensed_floor = 0.0 if self._strict_sinosphere_coda else 0.015
             licensed = np.array(
                 [
-                    1.0 if is_coda_consonant_licensed(i, self.donor.licensed_coda_classes, self._props) else 0.015
+                    1.0
+                    if is_coda_consonant_licensed(
+                        i, self.donor.licensed_coda_classes, self._props, sym_list=self.consonants
+                    )
+                    else unlicensed_floor
                     for i in range(n)
                 ],
                 dtype=np.float64,
@@ -1115,9 +1239,17 @@ class PhonotacticSampler:
                             if dv is not None:
                                 s_mat[i_r, j_c] += float(dv)
 
-            # Apply donor structural licensing masks on CC matrices (keeping rare tail >= s_min).
+            # Apply donor structural licensing masks on CC & VV matrices.
             hard_zero_mask = np.zeros((nr, nc), dtype=bool)
-            if ctx in ("onset_CC", "medial_CC", "coda_CC"):
+            if ctx == "VV":
+                # Ban identical root hiatus (V_i V_i) across all presets when >= 2 vowels exist.
+                if nr > 1 and nc > 1:
+                    for i_r, sr in enumerate(row_syms):
+                        for j_c, sc in enumerate(col_syms):
+                            if sr == sc:
+                                hard_zero_mask[i_r, j_c] = True
+            elif ctx in ("onset_CC", "medial_CC", "coda_CC"):
+                has_glides = any(s in DEFAULT_MEDIAL_GLIDES for s in col_syms)
                 for i_r, sr in enumerate(row_syms):
                     for j_c, sc in enumerate(col_syms):
                         if sr == sc:
@@ -1127,6 +1259,11 @@ class PhonotacticSampler:
                             hard_zero_mask[i_r, j_c] = True
                             continue
                         if self.donor is not None:
+                            if ctx == "onset_CC" and self._medial_glide_only and has_glides:
+                                # Strict CGV medial glide licensing (pj, kw, lj, ...; no pr/pl/st/pt).
+                                if sc not in DEFAULT_MEDIAL_GLIDES or sr in DEFAULT_MEDIAL_GLIDES or sr in LARYNGEAL_SYMBOLS:
+                                    hard_zero_mask[i_r, j_c] = True
+                                    continue
                             if ctx == "onset_CC" and self.donor.licensed_onset_classes:
                                 cls = classify_onset_cc(int(row_idx[i_r]), int(col_idx[j_c]), self._props)
                                 if cls not in self.donor.licensed_onset_classes:
@@ -1207,6 +1344,33 @@ class PhonotacticSampler:
         tot += self._nonlocal_score(skel, global_ids, first_v, last_v)
         return tot
 
+    @staticmethod
+    def _cap_consonantless_mass(
+        eligible: list[tuple[str, float]],
+        *,
+        max_cless_share: float = 0.02,
+    ) -> list[tuple[str, float]]:
+        """Ban VVV+ skeletons and cap consonantless (0-C, e.g. VV) root mass at <= 2%."""
+        cleaned = [(sk, max(1e-8, float(p))) for sk, p in eligible if "VVV" not in sk]
+        if not cleaned:
+            return []
+        has_c = [(sk, p) for sk, p in cleaned if "C" in sk]
+        no_c = [(sk, p) for sk, p in cleaned if "C" not in sk and len(sk) <= 2]
+        if not has_c:
+            return cleaned
+        if not no_c:
+            return has_c
+        tot_c = sum(p for _, p in has_c)
+        tot_nc = sum(p for _, p in no_c)
+        tot = tot_c + tot_nc
+        if tot <= 0.0:
+            return has_c
+        nc_share = tot_nc / tot
+        if nc_share <= max_cless_share:
+            return has_c + no_c
+        scale_nc = (max_cless_share / nc_share) * (tot_c / max(1e-12, (1.0 - max_cless_share) * tot))
+        return has_c + [(sk, p * scale_nc) for sk, p in no_c]
+
     def sample_skeleton(
         self,
         rng: np.random.Generator,
@@ -1217,20 +1381,34 @@ class PhonotacticSampler:
     ) -> str:
         """Sample a licit CV skeleton from the donor envelope's template distribution."""
         gram = grammar if grammar is not None else self.grammar
+        eff_max_len = min(max_length, 5) if self._strict_sinosphere_coda else max_length
+        has_glides = any(s in DEFAULT_MEDIAL_GLIDES for s in self.consonants)
+
+        def _sino_onset_ok(sk: str) -> bool:
+            if self._medial_glide_only and not has_glides and sk.startswith("CC"):
+                return False
+            return True
+
         if self.donor is not None and self.donor.cv_template_probs:
             eligible = [
                 (sk, p)
                 for sk, p in self.donor.cv_template_probs.items()
                 if "V" in sk
-                and min_length <= len(sk) <= max_length
+                and "VVV" not in sk
+                and min_length <= len(sk) <= eff_max_len
                 and is_skeleton_licit_for_grammar(sk, gram)
+                and _sino_onset_ok(sk)
             ]
             if not eligible:
                 eligible = [
                     (sk, p)
                     for sk, p in self.donor.cv_template_probs.items()
-                    if "V" in sk and is_skeleton_licit_for_grammar(sk, gram)
+                    if "V" in sk
+                    and "VVV" not in sk
+                    and is_skeleton_licit_for_grammar(sk, gram)
+                    and _sino_onset_ok(sk)
                 ]
+            eligible = self._cap_consonantless_mass(eligible, max_cless_share=0.02)
             if eligible:
                 # If this donor empirically allows coda CC clusters (max_coda >= 2, coda_cc_rate >= 0.02)
                 # but top-K template truncation omitted individual ...CC skeletons, restore donor-empirical
@@ -1244,7 +1422,7 @@ class PhonotacticSampler:
                     cc_mass = min(0.25, float(self.donor.coda_cc_rate))
                     extra_cc: list[tuple[str, float]] = []
                     for cand_cc, share in (("CVCC", 0.60), ("CVCVCC", 0.40)):
-                        if min_length <= len(cand_cc) <= max_length and is_skeleton_licit_for_grammar(
+                        if min_length <= len(cand_cc) <= eff_max_len and is_skeleton_licit_for_grammar(
                             cand_cc, gram
                         ):
                             extra_cc.append((cand_cc, cc_mass * share))
@@ -1258,21 +1436,24 @@ class PhonotacticSampler:
 
         if self.phonotactic_priors is not None and getattr(self.phonotactic_priors, "morpheme_cv_templates", ()):
             eligible_t = [
-                t
+                (t.skeleton, float(t.prob))
                 for t in self.phonotactic_priors.morpheme_cv_templates
                 if "V" in t.skeleton
-                and min_length <= len(t.skeleton) <= max_length
+                and "VVV" not in t.skeleton
+                and min_length <= len(t.skeleton) <= eff_max_len
                 and is_skeleton_licit_for_grammar(t.skeleton, gram)
+                and _sino_onset_ok(t.skeleton)
             ]
+            eligible_t = self._cap_consonantless_mass(eligible_t, max_cless_share=0.02)
             if eligible_t:
-                probs = np.array([float(t.prob) for t in eligible_t], dtype=np.float64)
+                probs = np.array([p for _, p in eligible_t], dtype=np.float64)
                 probs /= float(np.sum(probs))
-                return eligible_t[int(rng.choice(len(eligible_t), p=probs))].skeleton
+                return eligible_t[int(rng.choice(len(eligible_t), p=probs))][0]
 
         fallback = ("CV", "CVCV", "CVC", "VCV")
-        ok = [s for s in fallback if min_length <= len(s) <= max_length and is_skeleton_licit_for_grammar(s, gram)]
+        ok = [s for s in fallback if min_length <= len(s) <= eff_max_len and is_skeleton_licit_for_grammar(s, gram)]
         if not ok:
-            ok = ["CV"] if max_length < 4 else ["CV", "CVCV"]
+            ok = ["CV"] if eff_max_len < 4 else ["CV", "CVCV"]
         return ok[int(rng.integers(0, len(ok)))]
 
     def _unary_for_pos(self, skel: str, t: int, first_v: int, last_v: int) -> np.ndarray:
@@ -1294,6 +1475,8 @@ class PhonotacticSampler:
         if t == 0:
             return self._u_init_c
         if t == L - 1:
+            return self._u_final_c
+        if self._strict_sinosphere_coda and t + 1 < L and skel[t + 1] == "C":
             return self._u_final_c
         return self._u_med_c
 
@@ -1477,17 +1660,54 @@ class PhonotacticSampler:
         grammar: SyllabificationGrammar,
     ) -> bool:
         n = len(segs)
-        for i in range(n - 1):
-            a, b = segs[i], segs[i + 1]
-            if a == b and not bool(self._props["is_vowel"][self._syms.index(a)]):
-                return True
-            if a in LARYNGEAL_SYMBOLS and b in LARYNGEAL_SYMBOLS:
-                return True
+        v_run = 0
+        for i in range(n):
+            is_v = (BIPA_INVENTORY.get(segs[i]) or get_feature_vector(segs[i]))["syllabic"] == "+"
+            if is_v:
+                v_run += 1
+                if v_run >= 3:
+                    return True
+            else:
+                v_run = 0
+            if i + 1 < n:
+                a, b = segs[i], segs[i + 1]
+                if a == b:
+                    # Ban adjacent identical consonants AND identical root hiatus V_i V_i (when >= 2 vowels).
+                    if not is_v or self.n_v >= 2:
+                        return True
+                if a in LARYNGEAL_SYMBOLS and b in LARYNGEAL_SYMBOLS:
+                    return True
         tmp_slots = [
             SegSlot.model_construct(slot_id=f"s{i}", symbol=sym, morph_id="m0")
             for i, sym in enumerate(segs)
         ]
-        return bool(find_phonotactic_violations(tmp_slots, (), grammar))
+        if find_phonotactic_violations(tmp_slots, (), grammar):
+            return True
+        if (self._strict_sinosphere_coda and self._sinosphere_coda_set) or self._medial_glide_only:
+            tmp_form = WordForm.model_construct(
+                form_id="F_CHK",
+                variety_id="N00",
+                concept_id="C0",
+                slots=tuple(tmp_slots),
+                boundaries=(),
+                morphs=(),
+                tones=(),
+                syllables=(),
+                etymon_id="E0",
+            )
+            syl_form = syllabify_word(tmp_form, grammar=grammar, stress_system="none")
+            slot_by_id = {s.slot_id: s.symbol for s in syl_form.slots}
+            for syl in syl_form.syllables:
+                if self._strict_sinosphere_coda and self._sinosphere_coda_set:
+                    for cid in syl.coda_slot_ids:
+                        if slot_by_id[cid] not in self._sinosphere_coda_set:
+                            return True
+                if self._medial_glide_only:
+                    pre = syl.onset_slot_ids + syl.medial_slot_ids
+                    if len(pre) >= 2:
+                        if len(pre) > 2 or slot_by_id[pre[1]] not in DEFAULT_MEDIAL_GLIDES:
+                            return True
+        return False
 
     def sample_segments(
         self,
@@ -1768,6 +1988,7 @@ __all__ = [
     "LARYNGEAL_SYMBOLS",
     "ONSET_CLUSTER_CLASSES",
     "PHONOTACTIC_CONTEXTS",
+    "SINOSPHERE_ALLOWED_CODAS",
     "SPLIT_ONSET_DIGRAPH_ARTIFACTS",
     "VV_REL_NAMES",
     "DonorEnvelope",

@@ -190,6 +190,22 @@ def chao_to_targets(chao: str, *, max_targets: int = 3) -> tuple[ToneLevel, ...]
     return normalize_tone_targets(tuple(raw), max_targets=max_targets)
 
 
+def _canonical_level_chao(level: int | ToneLevel, *, max_targets: int) -> str:
+    """Format a level pitch as canonical 2-digit Chao ('⁵⁵', '³³', '¹¹') whenever max_targets >= 2."""
+    if isinstance(level, str):
+        lvl = {"H": 5, "M": 3, "L": 1}[level]
+    else:
+        lvl = int(level)
+    return format_chao_tone((lvl,)) if max_targets == 1 else format_chao_tone((lvl, lvl))
+
+
+def _ensure_canonical_chao(chao: str, *, max_targets: int) -> str:
+    """Upgrade any 1-digit Chao token to canonical 2-digit level notation when max_targets >= 2."""
+    if max_targets >= 2 and len(chao) == 1 and is_chao_tone_token(chao):
+        return chao + chao
+    return chao
+
+
 def _targets_for_category(
     category: str,
     tone_map: Mapping[str, str],
@@ -457,6 +473,10 @@ def compute_prosody_ctmc_hazards(
             # 1.2 * 0.075 == 0.090 per spec §3.2C for S2 -> S2 Gedney register split.
             s2_split_base = 1.2 * float(prosody_cfg.base_secondary_split_rate_per_ky)
             hazards["secondary_split"] = s2_split_base * g_ons * rate
+        elif n_tones <= 6:
+            # Partial subset register split (e.g. A -> A1/A2 up to 6-8 categories) in Sinosphere/COMPLEX.
+            s2_split_base = 0.6 * float(prosody_cfg.base_secondary_split_rate_per_ky)
+            hazards["secondary_split"] = s2_split_base * g_ons * rate
         hazards["tone_drift"] = float(prosody_cfg.base_tone_drift_rate_per_ky) * rate
         if n_tones >= 3:
             hazards["tone_merger"] = (
@@ -577,7 +597,7 @@ def _lowest_level_category_and_chao(
     inventory: PhonemeInventory,
     max_targets: int,
 ) -> tuple[str, str]:
-    """Pick the lowest-pitch smooth level category in ``inventory`` (fallback ``('L', '¹')``)."""
+    """Pick the lowest-pitch smooth level category in ``inventory`` (canonical 2-digit when ``max_targets >= 2``)."""
     checked_set = set(inventory.checked_tone_categories)
     candidates: list[tuple[int, float, int, str, str]] = []
     for cat, chao in inventory.tone_realization_map.items():
@@ -592,12 +612,10 @@ def _lowest_level_category_and_chao(
         candidates.sort()
         _, _, _, cat, chao = candidates[0]
         lvls = parse_chao_tone(chao)
-        # Prefer a short level/low contour (1-digit or flat level, or low ²¹) for DEFAULT_LOW.
         if len(set(lvls)) == 1 or (len(lvls) == 2 and max(lvls) <= 2):
-            return cat, chao
-        low_digit = format_chao_tone((min(lvls),))
-        return cat, low_digit
-    return "L", "¹"
+            return cat, _ensure_canonical_chao(chao, max_targets=max_targets)
+        return cat, _canonical_level_chao(min(lvls), max_targets=max_targets)
+    return "L", _canonical_level_chao("L", max_targets=max_targets)
 
 
 def _match_level_category(
@@ -671,20 +689,21 @@ def resolve_affix_tone(
     if not toned_seq:
         return None
 
+    max_t = int(prosody_cfg.max_targets_per_tbu)
     if policy is AffixTonePolicy.DEFAULT_LOW:
-        return _lowest_level_category_and_chao(inventory, prosody_cfg.max_targets_per_tbu)
+        return _lowest_level_category_and_chao(inventory, max_t)
 
     adj_tone = toned_seq[0] if affix_role is MorphRole.PREFIX else toned_seq[-1]
     edge_target: ToneLevel = adj_tone.targets[0] if affix_role is MorphRole.PREFIX else adj_tone.targets[-1]
 
     if policy is AffixTonePolicy.STEM_SPREAD:
-        chao = {"H": "⁵", "M": "³", "L": "¹"}[edge_target]
+        chao = _canonical_level_chao(edge_target, max_targets=max_t)
         cat = _match_level_category(inventory, edge_target)
         return cat, chao
 
     # AffixTonePolicy.POLAR: H after L/M, L after H.
     polar_target: ToneLevel = "L" if edge_target == "H" else "H"
-    chao = "¹" if polar_target == "L" else "⁵"
+    chao = _canonical_level_chao(polar_target, max_targets=max_t)
     cat = _match_level_category(inventory, polar_target)
     return cat, chao
 
@@ -696,27 +715,26 @@ def _right_dominant_dissimilate(
     max_targets: int,
     *,
     is_checked: bool = False,
+    min_chao_digits: int = 2,
 ) -> str:
     """Deterministically dissimilate the left contour of an identical non-level pair.
 
-    Guarantees the returned Chao contour respects ``max_targets`` (target count ``<= eff_cap``)
-    and checked-syllable level/1-step licensing when ``is_checked=True``.
+    Guarantees the returned Chao contour respects ``max_targets`` (target count ``<= eff_cap``),
+    checked-syllable level/1-step licensing when ``is_checked=True``, and canonical 2-digit
+    level formatting whenever ``min_chao_digits >= 2``.
     """
+    level_fmt_cap = max(max_targets, min_chao_digits)
     if is_checked:
-        return (
-            format_chao_tone((levels[0],))
-            if max_targets == 1
-            else format_chao_tone((levels[0], levels[0]))
-        )
+        return _canonical_level_chao(levels[0], max_targets=level_fmt_cap)
 
     # 1. Dipping / concave contour (e.g., 214 + 214 -> 35 + 214; 213 + 213 -> 35 + 213)
     if len(levels) == 3 and levels[1] < levels[0] and levels[1] < levels[2]:
-        return "⁵" if max_targets == 1 else "³⁵"
+        return _canonical_level_chao(5, max_targets=level_fmt_cap) if max_targets == 1 else "³⁵"
 
     # 2. Falling contour (e.g., 53+53 -> 55+53; 31+31 -> 33+31; 21+21 -> 24+21)
     if levels[0] > levels[-1]:
         if max_targets == 1:
-            return format_chao_tone((levels[0],))
+            return _canonical_level_chao(levels[0], max_targets=level_fmt_cap)
         if levels[0] >= 5:
             return "⁵⁵"
         if levels[0] == 3:
@@ -728,7 +746,7 @@ def _right_dominant_dissimilate(
     # 3. Rising contour (e.g., 35+35 -> 33+35; 13+13 -> 11+13)
     if levels[0] < levels[-1]:
         if max_targets == 1:
-            return format_chao_tone((levels[0],))
+            return _canonical_level_chao(levels[0], max_targets=level_fmt_cap)
         if levels[0] <= 1:
             return "¹¹"
         if chao == "³⁵":
@@ -741,6 +759,8 @@ def _right_dominant_dissimilate(
     best: tuple[float, str] | None = None
     for cand in sorted(set(inventory.tone_realization_map.values())):
         if cand == chao or not is_chao_tone_token(cand) or len(cand) > max_targets:
+            continue
+        if min_chao_digits >= 2 and len(cand) < 2:
             continue
         c_lvls = parse_chao_tone(cand)
         if len(chao_to_targets(cand, max_targets=3)) > max_targets:
@@ -755,7 +775,7 @@ def _right_dominant_dissimilate(
             best = (dist, cand)
     if best is not None:
         return best[1]
-    return format_chao_tone((levels[0],)) if max_targets == 1 else format_chao_tone((levels[0], levels[0]))
+    return _canonical_level_chao(levels[0], max_targets=level_fmt_cap)
 
 
 def _is_privative_simple_system(inventory: PhonemeInventory) -> bool:
@@ -890,9 +910,12 @@ def apply_intraword_tone_constraints(
                         new_cat = inventory.checked_opening_map.get(
                             tone.tone_category, fallback_smooth_cat
                         )
-                        new_chao = inventory.tone_realization_map.get(
-                            new_cat,
-                            "³" if max_t == 1 else "³³",
+                        new_chao = _ensure_canonical_chao(
+                            inventory.tone_realization_map.get(
+                                new_cat,
+                                _canonical_level_chao("M", max_targets=max_t),
+                            ),
+                            max_targets=max_t,
                         )
                         new_targets = chao_to_targets(new_chao, max_targets=max_t)
                         tone = tone.model_copy(
@@ -904,18 +927,22 @@ def apply_intraword_tone_constraints(
                         )
                         tone_by_nuc[nuc_id] = tone
 
-                    # Checked contour cap: obstruent-closed syllable restricted to short level or 1-step.
+                    # Checked contour cap: obstruent-closed syllable restricted to short level or 1-step
+                    # (always canonical 2-digit Chao when max_t >= 2).
                     if checked and tone.surface_chao is not None:
                         lvls = parse_chao_tone(tone.surface_chao)
                         span = max(lvls) - min(lvls)
-                        if len(lvls) > 2 or span > 1:
+                        if len(lvls) > 2 or span > 1 or (max_t >= 2 and len(lvls) == 1):
                             if len(lvls) == 3 and abs(lvls[0] - lvls[1]) <= 1:
                                 capped_lvls: tuple[int, ...] = (lvls[0], lvls[1])
                             else:
-                                capped_lvls = (lvls[0],)
+                                capped_lvls = (
+                                    (lvls[0],) if max_t == 1 else (lvls[0], lvls[0])
+                                )
                             new_chao = format_chao_tone(capped_lvls)
                             new_targets = chao_to_targets(
-                                new_chao, max_targets=min(max_t, len(capped_lvls))
+                                new_chao,
+                                max_targets=min(max_t, 1 if len(set(capped_lvls)) == 1 else len(capped_lvls)),
                             )
                             tone_by_nuc[nuc_id] = tone.model_copy(
                                 update={"surface_chao": new_chao, "targets": new_targets}
@@ -991,7 +1018,7 @@ def apply_intraword_tone_constraints(
                         tgt_lvl = edge_tgt
                     else:
                         tgt_lvl = "L" if edge_tgt == "H" else "H"
-                    aff_chao = {"H": "⁵", "M": "³", "L": "¹"}[tgt_lvl]
+                    aff_chao = _canonical_level_chao(tgt_lvl, max_targets=max_t)
                     aff_cat = _match_level_category(inventory, tgt_lvl)
                     aff_targets = (tgt_lvl,)
 
@@ -1029,7 +1056,9 @@ def apply_intraword_tone_constraints(
                     if len(lvls) == 3 and eff_cap <= 2:
                         new_lvls: tuple[int, ...] = lvls[:2]
                         if eff_cap == 1 and abs(new_lvls[0] - new_lvls[-1]) >= 2:
-                            new_lvls = (new_lvls[0],)
+                            new_lvls = (
+                                (new_lvls[0],) if max_t == 1 else (new_lvls[0], new_lvls[0])
+                            )
                         new_chao = format_chao_tone(new_lvls)
                         tone_by_nuc[nuc_id] = tone.model_copy(
                             update={
@@ -1038,11 +1067,19 @@ def apply_intraword_tone_constraints(
                             }
                         )
                     elif len(lvls) >= 2 and eff_cap == 1 and abs(lvls[0] - lvls[-1]) >= 2:
-                        new_chao = format_chao_tone((lvls[0],))
+                        new_chao = _canonical_level_chao(lvls[0], max_targets=max_t)
                         tone_by_nuc[nuc_id] = tone.model_copy(
                             update={
                                 "surface_chao": new_chao,
                                 "targets": chao_to_targets(new_chao, max_targets=1),
+                            }
+                        )
+                    elif max_t >= 2 and len(lvls) == 1:
+                        new_chao = format_chao_tone((lvls[0], lvls[0]))
+                        tone_by_nuc[nuc_id] = tone.model_copy(
+                            update={
+                                "surface_chao": new_chao,
+                                "targets": chao_to_targets(new_chao, max_targets=eff_cap),
                             }
                         )
 
@@ -1154,6 +1191,7 @@ def apply_intraword_tone_constraints(
                                     inventory,
                                     eff_cap_l,
                                     is_checked=checked_l,
+                                    min_chao_digits=(1 if max_t == 1 else 2),
                                 )
                                 tone_by_nuc[n_l] = t_l.model_copy(
                                     update={
@@ -1187,11 +1225,12 @@ def apply_intraword_tone_constraints(
                         t_head = tone_by_nuc[dom_syls[head_idx].nucleus_slot_ids[0]]
                         assert t_head.surface_chao is not None
                         lvls_head = parse_chao_tone(t_head.surface_chao)
-                        # Preserve head syllable's citation contour; extend terminal digit onto
-                        # dom_syls[head_idx + 1], neutralize dom_syls[head_idx + 2:] to low level '¹'.
+                        # Preserve head syllable's citation contour; extend terminal digit as a
+                        # canonical 2-digit level onto dom_syls[head_idx + 1] (when max_t >= 2),
+                        # neutralize dom_syls[head_idx + 2:] to low level ('¹¹' when max_t >= 2).
                         n_next = dom_syls[head_idx + 1].nucleus_slot_ids[0]
                         if n_next in tone_by_nuc:
-                            ext_chao = format_chao_tone((lvls_head[-1],))
+                            ext_chao = _canonical_level_chao(lvls_head[-1], max_targets=max_t)
                             t_next = tone_by_nuc[n_next]
                             tone_by_nuc[n_next] = t_next.model_copy(
                                 update={
@@ -1199,12 +1238,13 @@ def apply_intraword_tone_constraints(
                                     "targets": chao_to_targets(ext_chao, max_targets=1),
                                 }
                             )
+                        low_neutral_chao = _canonical_level_chao("L", max_targets=max_t)
                         for i in range(head_idx + 2, domain_len):
                             n_i = dom_syls[i].nucleus_slot_ids[0]
                             if n_i in tone_by_nuc:
                                 t_i = tone_by_nuc[n_i]
                                 tone_by_nuc[n_i] = t_i.model_copy(
-                                    update={"surface_chao": "¹", "targets": ("L",)}
+                                    update={"surface_chao": low_neutral_chao, "targets": ("L",)}
                                 )
 
             dom_after = tuple(tone_by_nuc.get(nid) for nid in dom_nucs)
@@ -1335,7 +1375,10 @@ def enforce_tone_domain_invariants(
         else:
             smooth_only = [c for c in tone_map if c not in checked_cats]
             default_smooth_cat = smooth_only[0] if smooth_only else next(iter(tone_map))
-    default_smooth_chao = tone_map.get(default_smooth_cat, "³" if max_t == 1 else "³³")
+    default_smooth_chao = _ensure_canonical_chao(
+        tone_map.get(default_smooth_cat, _canonical_level_chao("M", max_targets=max_t)),
+        max_targets=max_t,
+    )
     default_checked_cat = inventory.checked_tone_categories[0] if inventory.checked_tone_categories else None
 
     domains = _group_syllables_by_compound_domain(syllabified)
@@ -1356,7 +1399,10 @@ def enforce_tone_domain_invariants(
                     continue
                 if default_checked_cat is not None and is_checked_syllable(syl, slot_by_id):
                     cat = default_checked_cat
-                    chao = tone_map.get(cat, "⁴" if max_t == 1 else "⁴⁴")
+                    chao = _ensure_canonical_chao(
+                        tone_map.get(cat, _canonical_level_chao(4, max_targets=max_t)),
+                        max_targets=max_t,
+                    )
                 else:
                     cat = default_smooth_cat
                     chao = default_smooth_chao
@@ -1381,7 +1427,10 @@ def enforce_tone_domain_invariants(
                         chosen = major_root_syls[int(rng.integers(0, len(major_root_syls)))][1]
                     nuc_id = chosen.nucleus_slot_ids[0]
                     h_cat = "H" if "H" in tone_map else _match_level_category(inventory, "H")
-                    h_chao = tone_map.get(h_cat, "⁵")
+                    h_chao = _ensure_canonical_chao(
+                        tone_map.get(h_cat, _canonical_level_chao("H", max_targets=max_t)),
+                        max_targets=max_t,
+                    )
                     tid = _allocate_tone_id(nuc_id, used_tone_ids)
                     tone_by_nuc[nuc_id] = ToneAuto(
                         tone_id=tid,
@@ -1399,13 +1448,16 @@ def enforce_tone_domain_invariants(
                     mel_cat = mel_cats[int(rng.integers(0, len(mel_cats)))]
                 else:
                     mel_cat = mel_cats[0]
-                mel_chao = tone_map.get(mel_cat, "⁵⁵" if max_t >= 2 else "⁵")
+                mel_chao = _ensure_canonical_chao(
+                    tone_map.get(mel_cat, _canonical_level_chao("H", max_targets=max_t)),
+                    max_targets=max_t,
+                )
                 mel_targets = chao_to_targets(mel_chao, max_targets=max_t)
                 if len(major_root_syls) >= 2 and len(mel_targets) == 2:
                     # Split HL -> H.L or LH -> L.H across first two major root syllables.
                     for idx_m, tgt_m in enumerate(mel_targets):
                         nuc_m = major_root_syls[idx_m][1].nucleus_slot_ids[0]
-                        chao_m = {"H": "⁵", "M": "³", "L": "¹"}[tgt_m]
+                        chao_m = _canonical_level_chao(tgt_m, max_targets=max_t)
                         tid = _allocate_tone_id(nuc_m, used_tone_ids)
                         tone_by_nuc[nuc_m] = ToneAuto(
                             tone_id=tid,
@@ -1432,7 +1484,10 @@ def enforce_tone_domain_invariants(
         elif inventory.tone_domain is ToneDomain.SYLLABLE_PRIVATIVE:
             if rng is not None:
                 h_cat = "H" if "H" in tone_map else _match_level_category(inventory, "H")
-                h_chao = tone_map.get(h_cat, "⁵")
+                h_chao = _ensure_canonical_chao(
+                    tone_map.get(h_cat, _canonical_level_chao("H", max_targets=max_t)),
+                    max_targets=max_t,
+                )
                 for _pos, syl in major_root_syls:
                     nuc_id = syl.nucleus_slot_ids[0]
                     if nuc_id in tone_by_nuc:
@@ -1594,11 +1649,11 @@ def build_stage1_tone_map(
     used.add(chao_b)
     chao_c = _sample_chao_for_role("falling", priors, rng, max_targets=max_t, exclude=used)
     used.add(chao_c)
-    # Checked category D prefers a short level tone ("⁴⁴", "⁵⁵", "⁴", "⁵").
-    checked_pool = ("⁴", "⁵", "³", "²", "¹") if max_t == 1 else ("⁴⁴", "⁵⁵", "²²", "¹¹", "⁴", "⁵")
+    # Checked category D prefers a canonical 2-digit short level tone ("⁴⁴", "⁵⁵", "²²", "¹¹").
+    checked_pool = ("⁴", "⁵", "³", "²", "¹") if max_t == 1 else ("⁴⁴", "⁵⁵", "²²", "¹¹", "³³")
     chao_d = next((c for c in checked_pool if len(c) <= max_t and c not in used), None)
     if chao_d is None:
-        chao_d = _sample_chao_for_role("high", priors, rng, max_targets=max_t, exclude=used)
+        chao_d = checked_pool[0] if max_t >= 2 else _sample_chao_for_role("high", priors, rng, max_targets=max_t, exclude=used)
     return {"A": chao_a, "B": chao_b, "C": chao_c, "D": chao_d}
 
 
@@ -1636,16 +1691,16 @@ def build_stage2_tone_map(
                 default_v2 = default_v2[0]
 
             if is_checked_base:
-                hi_pool = ("⁴", "⁵") if max_t == 1 else ("⁴⁴", "⁵⁵", "⁴", "⁵")
-                lo_pool = ("²", "¹") if max_t == 1 else ("²²", "¹¹", "²", "¹")
+                hi_pool = ("⁴", "⁵") if max_t == 1 else ("⁴⁴", "⁵⁵", "³³")
+                lo_pool = ("²", "¹") if max_t == 1 else ("²²", "¹¹", "³³")
                 v1 = next(
                     (c for c in hi_pool if len(c) <= max_t and c not in used),
-                    _sample_chao_for_role("high", priors, rng, max_targets=max_t, exclude=used),
+                    hi_pool[0] if max_t >= 2 else _sample_chao_for_role("high", priors, rng, max_targets=max_t, exclude=used),
                 )
                 used.add(v1)
                 v2 = next(
                     (c for c in lo_pool if len(c) <= max_t and c not in used),
-                    _sample_chao_for_role("low", priors, rng, max_targets=max_t, exclude=used),
+                    lo_pool[0] if max_t >= 2 else _sample_chao_for_role("low", priors, rng, max_targets=max_t, exclude=used),
                 )
                 used.add(v2)
             else:
@@ -1905,11 +1960,14 @@ def apply_coda_tonogenesis_to_form(
             existing = existing_by_nuc.get(nuc_id)
 
             if target_regime is ToneRegime.SIMPLE:
-                # Privative H/Ø: glottal/laryngeal coda -> H ('⁵'), unmarked stays Ø.
+                # Privative H/Ø: glottal/laryngeal coda -> H ('⁵⁵' when max_t >= 2), unmarked stays Ø.
                 if trigger_slot is None:
                     continue
                 simple_cat = "H" if "H" in tone_map else next(iter(tone_map), "H")
-                simple_chao = tone_map.get(simple_cat, "⁵")
+                simple_chao = _ensure_canonical_chao(
+                    tone_map.get(simple_cat, _canonical_level_chao("H", max_targets=prosody_cfg.max_targets_per_tbu)),
+                    max_targets=prosody_cfg.max_targets_per_tbu,
+                )
                 simple_targets = chao_to_targets(simple_chao, max_targets=1)
                 tone_id = existing.tone_id if existing is not None else _allocate_tone_id(nuc_id, used_tone_ids)
                 tone_auto = ToneAuto(
@@ -2068,11 +2126,12 @@ def apply_coda_tonogenesis_to_form(
     updated = syllabify_word(updated, grammar=grammar, stress_system=prosody_cfg.stress_system)
 
     # Run deterministic intra-word tone constraints (resolving affix policy, culminativity, sandhi).
+    default_simple_h = _canonical_level_chao("H", max_targets=prosody_cfg.max_targets_per_tbu)
     if inventory is not None:
         constraint_inv = inventory.with_tonal_state(
             is_tonal=True,
             tone_categories=tuple(tone_map.keys()) if tone_map else (("H",) if target_regime is ToneRegime.SIMPLE else ("A", "B", "C", "D")),
-            tone_realization_map=dict(tone_map) if tone_map else ({"H": "⁵"} if target_regime is ToneRegime.SIMPLE else dict(DEFAULT_STAGE1_CHAO)),
+            tone_realization_map=dict(tone_map) if tone_map else ({"H": default_simple_h} if target_regime is ToneRegime.SIMPLE else dict(DEFAULT_STAGE1_CHAO)),
             tone_regime=target_regime,
             tone_domain=eff_domain,
             affix_tone_policy=eff_affix_policy,
@@ -2104,7 +2163,7 @@ def apply_coda_tonogenesis_to_form(
             vowels=vows_present,
             is_tonal=True,
             tone_categories=tuple(tone_map.keys()) if tone_map else (("H",) if target_regime is ToneRegime.SIMPLE else ("A", "B", "C", "D")),
-            tone_realization_map=dict(tone_map) if tone_map else ({"H": "⁵"} if target_regime is ToneRegime.SIMPLE else dict(DEFAULT_STAGE1_CHAO)),
+            tone_realization_map=dict(tone_map) if tone_map else ({"H": default_simple_h} if target_regime is ToneRegime.SIMPLE else dict(DEFAULT_STAGE1_CHAO)),
             tone_regime=target_regime,
             tone_domain=eff_domain,
             affix_tone_policy=eff_affix_policy,
@@ -2152,7 +2211,7 @@ def apply_coda_tonogenesis(
     eff_regime = target_regime if target_regime is not None else ToneRegime.COMPLEX
 
     if eff_regime is ToneRegime.SIMPLE:
-        tone_map = {"H": "⁵"}
+        tone_map = {"H": _canonical_level_chao("H", max_targets=prosody_cfg.max_targets_per_tbu)}
         new_cats: tuple[str, ...] = ("H",)
         if tone_domain is not None and tone_domain is not ToneDomain.NONE:
             eff_domain = tone_domain
@@ -2409,7 +2468,10 @@ def apply_onset_registrogenesis_to_form(
             # Helper to devoice voiced obstruent onset (runs even on minor/affix syllables!).
             def _compute_devoiced(slot: SegSlot) -> str | None:
                 delta: dict[str, Literal["+", "-", "0"]] = {"voice": "-"}
-                if aspirate_devoiced:
+                fv_on = get_feature_vector(slot.symbol)
+                # Aspirate only stops & affricates (continuant == "-"); never synthesize
+                # aspirated non-sibilant fricatives (e.g. ɣ -> xʰ).
+                if aspirate_devoiced and fv_on["continuant"] == "-":
                     delta["spread_glottis"] = "+"
                 dev = apply_feature_delta(slot.symbol, delta, allow_nearest_fallback=False)
                 if dev is None:
@@ -2464,12 +2526,15 @@ def apply_onset_registrogenesis_to_form(
                     new_cat = "H"
                 else:
                     new_cat = "L" if is_low_register else "H"
-                chao = tone_map.get(new_cat, "¹" if is_low_register else "⁵")
-                if len(chao) > 1:
+                cfg_max_t = int(prosody_cfg.max_targets_per_tbu)
+                default_reg_chao = _canonical_level_chao("L" if is_low_register else "H", max_targets=cfg_max_t)
+                chao = _ensure_canonical_chao(tone_map.get(new_cat, default_reg_chao), max_targets=cfg_max_t)
+                if cfg_max_t == 1 and len(chao) > 1:
                     chao = chao[0]
                 targets = chao_to_targets(chao, max_targets=1)
             else:
-                # Secondary split (S1 -> S2 or S2 -> S2): split base category X into X1 / X2.
+                # Secondary split (S1 -> S2 or S2 -> S2): split base category X into X1 / X2,
+                # or preserve unsplit category when performing a subset split (5-7 -> <= 8 tones).
                 if existing is not None and existing.tone_category:
                     base_cat = existing.tone_category
                 elif "L1" in tone_map or "L2" in tone_map:
@@ -2483,11 +2548,21 @@ def apply_onset_registrogenesis_to_form(
                     else base_cat
                 )
                 reg_suffix = "2" if is_low_register else "1"
-                new_cat = f"{clean_base}{reg_suffix}"
-                chao = tone_map.get(new_cat)
-                if chao is None:
-                    fallback = DEFAULT_STAGE2_CHAO.get(new_cat, "²¹" if is_low_register else "⁵⁵")
-                    chao = fallback[0] if eff_max_t == 1 else fallback
+                cand_split_cat = f"{clean_base}{reg_suffix}"
+                if (
+                    cand_split_cat not in tone_map
+                    and existing is not None
+                    and existing.tone_category in tone_map
+                ):
+                    new_cat = existing.tone_category
+                    chao = _ensure_canonical_chao(tone_map[new_cat], max_targets=eff_max_t)
+                else:
+                    new_cat = cand_split_cat
+                    chao = tone_map.get(new_cat)
+                    if chao is None:
+                        fallback = DEFAULT_STAGE2_CHAO.get(new_cat, "²¹" if is_low_register else "⁵⁵")
+                        chao = fallback[0] if eff_max_t == 1 else fallback
+                    chao = _ensure_canonical_chao(chao, max_targets=eff_max_t)
                 targets = _targets_for_category(new_cat, tone_map, max_targets=eff_max_t)
 
             if existing is not None:
@@ -2687,7 +2762,11 @@ def apply_onset_registrogenesis(
         eff_regime = ToneRegime.COMPLEX
 
     if eff_regime is ToneRegime.SIMPLE:
-        tone_map: dict[str, str] = {"H": "⁵", "L": "¹"}
+        cfg_max_t = int(prosody_cfg.max_targets_per_tbu)
+        tone_map: dict[str, str] = {
+            "H": _canonical_level_chao("H", max_targets=cfg_max_t),
+            "L": _canonical_level_chao("L", max_targets=cfg_max_t),
+        }
         split_cats: tuple[str, ...] = ("H", "L")
         if tone_domain is not None and tone_domain is not ToneDomain.NONE:
             eff_domain = tone_domain
@@ -2731,10 +2810,33 @@ def apply_onset_registrogenesis(
                     if clean not in base_cats:
                         base_cats.append(clean)
         else:
-            for cat in inventory.tone_categories:
-                clean = cat[:-1] if (len(cat) >= 2 and cat[-1] in ("1", "2")) else cat
-                if clean not in base_cats:
-                    base_cats.append(clean)
+            existing_cats = list(inventory.tone_categories)
+            # Support full split (<=4 -> <=8) AND subset split (5..7 -> <=8, e.g. A -> A1/A2).
+            if len(existing_cats) <= 4:
+                for cat in existing_cats:
+                    clean = cat[:-1] if (len(cat) >= 2 and cat[-1] in ("1", "2")) else cat
+                    if clean not in base_cats:
+                        base_cats.append(clean)
+                preserved_map: dict[str, str] = {}
+            else:
+                # Subset split: pick up to (8 - len(existing_cats)) unsplit categories to split into X1/X2.
+                room = max(1, 8 - len(existing_cats))
+                unsplit = [c for c in existing_cats if not (len(c) >= 2 and c[-1] in ("1", "2"))]
+                to_split = unsplit[:room] if unsplit else existing_cats[:room]
+                base_cats = [
+                    (c[:-1] if (len(c) >= 2 and c[-1] in ("1", "2")) else c)
+                    for c in to_split
+                ]
+                base_cats = list(dict.fromkeys(base_cats))
+                split_src_set = set(to_split)
+                preserved_map = {
+                    c: _ensure_canonical_chao(
+                        inventory.tone_realization_map.get(c, _canonical_level_chao("M", max_targets=prosody_cfg.max_targets_per_tbu)),
+                        max_targets=prosody_cfg.max_targets_per_tbu,
+                    )
+                    for c in existing_cats
+                    if c not in split_src_set
+                }
         if not base_cats:
             base_cats = ["A"]
         # Cap at 4 base categories so split never exceeds 8 total categories.
@@ -2742,7 +2844,11 @@ def apply_onset_registrogenesis(
 
         split_map = build_stage2_tone_map(base_cats, prosody_cfg, priors=priors, rng=rng)
         tone_map = dict(split_map)
-        split_cats = tuple(dict.fromkeys(k for k in split_map))
+        if inventory.tone_regime is not ToneRegime.SIMPLE:
+            for pk, pv in preserved_map.items():
+                if pk not in tone_map and len(tone_map) < 8:
+                    tone_map[pk] = pv
+        split_cats = tuple(dict.fromkeys(k for k in tone_map))
         eff_domain = (
             tone_domain
             if (tone_domain is not None and tone_domain is not ToneDomain.NONE)
@@ -3047,14 +3153,16 @@ def apply_tone_merger(
 
     demoted_to_simple = len(remaining_cats) == 2
     if demoted_to_simple:
-        # Cleanly demote 3 -> 2 COMPLEX to SIMPLE with 1-digit level H/L contours!
+        # Cleanly demote 3 -> 2 COMPLEX to SIMPLE with canonical level H/L contours (2-digit when max_t >= 2).
         c0, c1 = remaining_cats[0], remaining_cats[1]
-        p0 = sum(parse_chao_tone(tone_map.get(c0, "⁵"))) / len(parse_chao_tone(tone_map.get(c0, "⁵")))
-        p1 = sum(parse_chao_tone(tone_map.get(c1, "¹"))) / len(parse_chao_tone(tone_map.get(c1, "¹")))
+        hi_c = _canonical_level_chao("H", max_targets=max_t)
+        lo_c = _canonical_level_chao("L", max_targets=max_t)
+        p0 = sum(parse_chao_tone(tone_map.get(c0, hi_c))) / len(parse_chao_tone(tone_map.get(c0, hi_c)))
+        p1 = sum(parse_chao_tone(tone_map.get(c1, lo_c))) / len(parse_chao_tone(tone_map.get(c1, lo_c)))
         if p0 >= p1:
-            tone_map = {c0: "⁵", c1: "¹"}
+            tone_map = {c0: hi_c, c1: lo_c}
         else:
-            tone_map = {c0: "¹", c1: "⁵"}
+            tone_map = {c0: lo_c, c1: hi_c}
         dst_chao = tone_map[dst_cat]
         new_regime = ToneRegime.SIMPLE
         new_domain = ToneDomain.SYLLABLE_PRIVATIVE
@@ -3262,18 +3370,23 @@ def apply_tone_contour_drift(
         candidate_chaos: list[tuple[str, float]] = []
 
         if is_checked_cat:
-            # Checked categories only drift among short level or 1-step tones (len <= 2, span <= 1).
+            # Checked categories only drift among short level or 1-step tones (2-digit when max_t >= 2).
             checked_pool = (
                 ("⁵", "⁴", "³", "²", "¹")
                 if max_t == 1
-                else ("⁵⁵", "⁴⁴", "³³", "²²", "¹¹", "⁵", "⁴", "³", "²", "¹", "²¹", "⁴⁵", "³⁴")
+                else ("⁵⁵", "⁴⁴", "³³", "²²", "¹¹", "²¹", "⁴⁵", "³⁴")
             )
             for chao in checked_pool:
                 if len(chao) <= max_t and chao not in used_chaos:
                     candidate_chaos.append((chao, 1.0))
         elif priors is not None:
             for chao, prob in sorted(priors.tonogenesis.chao_tone_probs.items()):
-                if is_chao_tone_token(chao) and len(chao) <= max_t and chao not in used_chaos:
+                if (
+                    is_chao_tone_token(chao)
+                    and len(chao) <= max_t
+                    and (max_t == 1 or len(chao) >= 2)
+                    and chao not in used_chaos
+                ):
                     candidate_chaos.append((chao, float(prob)))
 
         if candidate_chaos:
@@ -3505,9 +3618,16 @@ def resolve_floating_tones_on_deletion(
 
     def realize_targets(targets: tuple[ToneLevel, ...], cap: int) -> str:
         seq_key = "".join(targets)
-        if seq_key in tmap and is_chao_tone_token(tmap[seq_key]) and len(tmap[seq_key]) <= cap:
-            return tmap[seq_key]
-        return realize_tone_autosegment(targets, max_targets=cap)
+        if seq_key in tmap and is_chao_tone_token(tmap[seq_key]):
+            cand = _ensure_canonical_chao(tmap[seq_key], max_targets=max_t)
+            if len(cand) <= max_t and (cap > 1 or len(set(cand)) == 1):
+                return cand
+        if len(targets) == 1:
+            return _canonical_level_chao(targets[0], max_targets=max_t)
+        return _ensure_canonical_chao(
+            realize_tone_autosegment(targets, max_targets=max(2 if max_t >= 2 else 1, cap)),
+            max_targets=max_t,
+        )
 
     assignments_by_host: dict[str, tuple[int, list[tuple[int, ToneAuto]]]] = {}
     for del_idx, fl_tone in floating:
@@ -3581,12 +3701,17 @@ def resolve_floating_tones_on_deletion(
             target_tone_id = existing_host_tone.tone_id
         else:
             primary_fl = assigned_floats[0][1]
-            if (
+            can_reuse_primary = (
                 len(assigned_floats) == 1
                 and primary_fl.surface_chao is not None
-                and len(primary_fl.surface_chao) <= host_cap
-            ):
-                chao_out = primary_fl.surface_chao
+                and len(primary_fl.surface_chao) <= max_t
+                and (
+                    host_cap > 1
+                    or len(set(parse_chao_tone(primary_fl.surface_chao))) == 1
+                )
+            )
+            if can_reuse_primary and primary_fl.surface_chao is not None:
+                chao_out = _ensure_canonical_chao(primary_fl.surface_chao, max_targets=max_t)
                 cat_out = primary_fl.tone_category
             else:
                 chao_out = new_chao
@@ -3687,10 +3812,9 @@ def evaluate_syllable_grammar_drift(
                 if coda_len >= 2:
                     complex_coda_syls += 1
         if total_syls > 0:
-            closed_frac = closed_syls / total_syls
             if current_grammar.max_coda >= 2 and complex_coda_syls == 0:
                 new_max_coda = 1
-            elif current_grammar.max_coda == 1 and closed_frac < 0.03:
+            elif current_grammar.max_coda == 1 and closed_syls == 0:
                 new_max_coda = 0
 
     if recent_vowel_syncope:

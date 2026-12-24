@@ -13,6 +13,7 @@ import numpy as np
 from conlang_cognate_generation.phonology.features import (
     ALL_BIPA_SEGMENTS,
     BIPA_INVENTORY,
+    apply_feature_delta,
     canonicalize_bipa_token,
     get_feature_vector,
     is_boundary_token,
@@ -20,9 +21,11 @@ from conlang_cognate_generation.phonology.features import (
     is_known_bipa_segment,
     validate_bipa_token,
 )
+from conlang_cognate_generation.phonology.syllable import SyllabificationGrammar
 from conlang_cognate_generation.priors.loader import BundledPriors, InventoryQuantiles
 from conlang_cognate_generation.schemas.common import (
     AffixTonePolicy,
+    PresetName,
     SandhiRegime,
     ToneDomain,
     ToneRegime,
@@ -117,6 +120,8 @@ _COMPLEX_SANDHI_PROBS: Final[tuple[float, ...]] = (0.65, 0.25, 0.10)
 _LEVEL_CHAO_2DIGIT: Final[tuple[str, ...]] = ("³³", "⁵⁵", "⁴⁴", "²²", "¹¹")
 _CHECKED_PREFERRED_CHAO_2DIGIT: Final[tuple[str, ...]] = ("⁴⁴", "⁵⁵", "³³", "²²", "¹¹")
 _CHECKED_PREFERRED_CHAO_1DIGIT: Final[tuple[str, ...]] = ("⁴", "⁵", "³", "²", "¹")
+_SINOSPHERE_AFFRICATES: Final[tuple[str, ...]] = ("ts", "tɕ", "tʃ")
+_SINOSPHERE_IMPLOSIVES: Final[frozenset[str]] = frozenset({"ɓ", "ɗ"})
 
 
 def _validate_segments(
@@ -219,7 +224,10 @@ class PhonemeInventory:
             if regime is ToneRegime.ATONAL:
                 n_cats = len(norm_cats) if norm_cats else len(norm_tone_map)
                 max_chao_len = max((len(v) for v in norm_tone_map.values()), default=1)
-                if n_cats <= 2 and max_chao_len == 1:
+                all_level = bool(norm_tone_map) and all(
+                    len(set(v)) == 1 for v in norm_tone_map.values()
+                )
+                if n_cats <= 2 and (max_chao_len == 1 or all_level):
                     regime = ToneRegime.SIMPLE
                 else:
                     regime = ToneRegime.COMPLEX
@@ -614,6 +622,9 @@ def _sample_distinct_chao_contours(
     for chao, prob in sorted(raw_weights.items()):
         if not is_chao_tone_token(chao) or len(chao) > max_t:
             continue
+        # Never emit 1-digit Chao tokens when max_t >= 2 (canonical 2-digit level notation).
+        if max_t >= 2 and len(chao) < 2:
+            continue
         w = float(prob)
         if w <= 0.0:
             continue
@@ -676,7 +687,12 @@ def _sample_distinct_chao_contours(
 
     # 3. Deterministic fallback pool respecting max_t and <= 1 three-digit cap.
     three_digit_count = sum(1 for c in sampled if len(c) == 3)
-    for fallback in _FALLBACK_CHAO_CONTOURS:
+    fallback_pool = (
+        _FALLBACK_LEVEL_CHAO_TONES
+        if max_t == 1
+        else tuple(c for c in (*_FALLBACK_CHAO_CONTOURS, *_LEVEL_CHAO_2DIGIT) if len(c) >= 2)
+    )
+    for fallback in fallback_pool:
         if len(sampled) >= k_tones:
             break
         if fallback in sampled or len(fallback) > max_t:
@@ -694,10 +710,169 @@ def _sample_distinct_chao_contours(
     return sampled
 
 
+def _is_ejective_segment(sym: str) -> bool:
+    fv = get_feature_vector(sym)
+    return fv["constricted_glottis"] == "+" and fv["airstream"] == "+" and fv["voice"] == "-"
+
+
+def _short_counterpart(sym: str) -> str | None:
+    fv = get_feature_vector(sym)
+    if fv["long"] != "+":
+        return None
+    return apply_feature_delta(sym, {"long": "-"}, allow_nearest_fallback=False)
+
+
+def _long_counterpart(sym: str) -> str | None:
+    fv = get_feature_vector(sym)
+    if fv["long"] == "+":
+        return None
+    return apply_feature_delta(sym, {"long": "+"}, allow_nearest_fallback=False)
+
+
+def _enforce_paired_length_segments(
+    selected: set[str],
+    protected: set[str],
+    weights: Mapping[str, float],
+    target_count: int,
+    *,
+    is_vowel: bool,
+    exclude_ejectives: bool = False,
+) -> None:
+    """Guarantee long vowels / geminate consonants occur only in coherent pairs (>= 2) with short counterparts."""
+    expected_syl = "+" if is_vowel else "-"
+
+    def _is_allowed_short_filler(sym: str) -> bool:
+        fv = BIPA_INVENTORY[sym]
+        if fv["syllabic"] != expected_syl or fv["long"] == "+":
+            return False
+        if exclude_ejectives and _is_ejective_segment(sym):
+            return False
+        return True
+
+    # 1. Remove any long segment whose short counterpart is missing from `selected`.
+    for sym in list(selected):
+        if get_feature_vector(sym)["long"] == "+":
+            short_c = _short_counterpart(sym)
+            if short_c is None or short_c not in selected:
+                selected.discard(sym)
+                if short_c is not None and short_c not in selected and _is_allowed_short_filler(short_c):
+                    selected.add(short_c)
+
+    # 2. Never leave a single orphan long vowel or geminate consonant (must be 0 or >= 2).
+    long_segs = sorted(s for s in selected if get_feature_vector(s)["long"] == "+")
+    if len(long_segs) == 1:
+        orphan = long_segs[0]
+        orphan_fv = get_feature_vector(orphan)
+        # Prefer pairing with a coherent counterpart from existing short segments if inventory has room.
+        partner: str | None = None
+        min_pair_size = 6 if is_vowel else 14
+        if target_count >= min_pair_size:
+            short_bases = [
+                s
+                for s in sorted(selected)
+                if get_feature_vector(s)["long"] == "-"
+                and _long_counterpart(s) is not None
+                and _long_counterpart(s) not in selected
+                and not (exclude_ejectives and _is_ejective_segment(s))
+            ]
+            # Sort candidates: prefer canonical vowel bases or same manner/voicing for consonants.
+            if is_vowel:
+                v_order = {"a": 0, "i": 1, "u": 2, "e": 3, "o": 4}
+                short_bases.sort(key=lambda s: (v_order.get(s, 10), -weights.get(s + "ː", 0.0), s))
+            else:
+                def _c_pair_key(s: str) -> tuple[int, int, float, str]:
+                    fv = get_feature_vector(s)
+                    same_manner = 0 if (
+                        fv["sonorant"] == orphan_fv["sonorant"]
+                        and fv["continuant"] == orphan_fv["continuant"]
+                        and fv["nasal"] == orphan_fv["nasal"]
+                    ) else 1
+                    same_voice = 0 if fv["voice"] == orphan_fv["voice"] else 1
+                    return (same_manner, same_voice, -weights.get(s + "ː", 0.0), s)
+                short_bases.sort(key=_c_pair_key)
+            if short_bases:
+                partner = _long_counterpart(short_bases[0])
+
+        droppable_short = sorted(
+            (
+                s
+                for s in selected
+                if s not in protected
+                and get_feature_vector(s)["long"] == "-"
+                and _long_counterpart(s) not in selected
+                and (partner is None or _long_counterpart(s) != partner)
+            ),
+            key=lambda s: (weights.get(s, 0.01), s),
+        )
+        if partner is not None and (len(selected) < target_count or droppable_short):
+            if len(selected) >= target_count:
+                selected.discard(droppable_short[0])
+            selected.add(partner)
+        else:
+            selected.discard(orphan)
+
+    # 3. Restore exact target_count using non-long segments only (never introducing a new orphan).
+    if len(selected) < target_count:
+        short_pool = [
+            (sym, w)
+            for sym, w in sorted(weights.items(), key=lambda kv: (-kv[1], kv[0]))
+            if sym not in selected and sym in BIPA_INVENTORY and _is_allowed_short_filler(sym)
+        ]
+        for sym, _ in short_pool:
+            if len(selected) >= target_count:
+                break
+            selected.add(sym)
+        if len(selected) < target_count:
+            for sym in ALL_BIPA_SEGMENTS:
+                if len(selected) >= target_count:
+                    break
+                if sym not in selected and _is_allowed_short_filler(sym):
+                    selected.add(sym)
+    elif len(selected) > target_count:
+        # Trim non-protected non-long segments first (so we don't break a long pair into 1 orphan).
+        rem_short = sorted(
+            (
+                s
+                for s in selected
+                if s not in protected
+                and get_feature_vector(s)["long"] == "-"
+                and _long_counterpart(s) not in selected
+            ),
+            key=lambda s: (weights.get(s, 0.01), s),
+        )
+        for sym in rem_short:
+            if len(selected) <= target_count:
+                break
+            selected.discard(sym)
+        # If still over target_count, drop long segments in pairs or all remaining long segments.
+        while len(selected) > target_count:
+            cur_longs = sorted(
+                (s for s in selected if get_feature_vector(s)["long"] == "+"),
+                key=lambda s: (weights.get(s, 0.01), s),
+            )
+            if cur_longs and len(cur_longs) == 2 and len(selected) - 1 == target_count:
+                # Dropping 1 of 2 would create an orphan; drop both and add 1 short filler if available.
+                selected.discard(cur_longs[0])
+                selected.discard(cur_longs[1])
+                for sym, _ in sorted(weights.items(), key=lambda kv: (-kv[1], kv[0])):
+                    if sym not in selected and sym in BIPA_INVENTORY and _is_allowed_short_filler(sym):
+                        selected.add(sym)
+                        break
+                break
+            if cur_longs:
+                selected.discard(cur_longs[0])
+            else:
+                rem_any = sorted(selected, key=lambda s: (weights.get(s, 0.01), s))
+                selected.discard(rem_any[0])
+
+
 def sample_proto_inventory(
     config: SimulationConfig,
     priors: BundledPriors,
     rng: np.random.Generator,
+    *,
+    preset: PresetName | None = None,
+    grammar: SyllabificationGrammar | None = None,
 ) -> PhonemeInventory:
     """Sample a typologically realistic proto-inventory calibrated to BDPROTO + PHOIBLE priors.
 
@@ -706,10 +881,16 @@ def sample_proto_inventory(
     - Selects universal core anchors + implicational series (voiced stops, aspirated stops,
       ejectives, uvulars, affricates, palatals, retroflexes, labiovelars, front rounded
       vowels, long vowels, nasal vowels) strictly from empirical priors without artificial
-      segment boosting.
+      segment boosting, adding long vowels and geminates only in coherent pairs (>= 2).
+    - Honors ``preset`` (defaulting to ``config.preset``) and ``grammar`` for specialized
+      typological canons (e.g., ``TONAL_SINOSPHERE`` affricate guarantee, ejective exclusion,
+      low-weight ``ɓ/ɗ`` implosives, and checked-``D`` coda guard).
     - Initializes root tonal regime (WALS 13A ``prior`` or explicit ``atonal`` / ``simple`` /
-      ``complex``), ``ToneDomain``, ``AffixTonePolicy``, ``SandhiRegime``, and Chao realizations.
+      ``complex``), ``ToneDomain``, ``AffixTonePolicy``, ``SandhiRegime``, and canonical
+      2-digit Chao realizations (for ``max_targets_per_tbu >= 2``).
     """
+    eff_preset = preset if preset is not None else config.preset
+    is_sinosphere = eff_preset is PresetName.TONAL_SINOSPHERE
     p_cfg = config.phonology
     t_cfg = config.prosody_tone
     bd = priors.inventory.bdproto
@@ -727,11 +908,17 @@ def sample_proto_inventory(
         rng,
     )
 
-    c_weights = {
-        canonicalize_bipa_token(k): float(v)
-        for k, v in priors.inventory.blended_anchor_weights.get("consonants", {}).items()
-        if is_known_bipa_segment(k) and get_feature_vector(k)["syllabic"] == "-"
-    }
+    c_weights: dict[str, float] = {}
+    for k, v in priors.inventory.blended_anchor_weights.get("consonants", {}).items():
+        if not is_known_bipa_segment(k) or get_feature_vector(k)["syllabic"] != "-":
+            continue
+        ck = canonicalize_bipa_token(k)
+        if is_sinosphere and _is_ejective_segment(ck):
+            continue
+        w_val = float(v)
+        if is_sinosphere and ck in _SINOSPHERE_IMPLOSIVES:
+            w_val *= 0.35
+        c_weights[ck] = w_val
     v_weights = {
         canonicalize_bipa_token(k): float(v)
         for k, v in priors.inventory.blended_anchor_weights.get("vowels", {}).items()
@@ -766,9 +953,9 @@ def sample_proto_inventory(
     if target_c >= 16 and rng.random() < asp_rate:
         selected_c.update(("pʰ", "tʰ", "kʰ"))
 
-    # Ejectives (pʼ, tʼ, kʼ) — implicational on voiceless stops
+    # Ejectives (pʼ, tʼ, kʼ) — implicational on voiceless stops (excluded in TONAL_SINOSPHERE)
     ej_rate = _series_rate(priors, "ejective", 0.15)
-    if target_c >= 18 and rng.random() < ej_rate:
+    if not is_sinosphere and target_c >= 18 and rng.random() < ej_rate:
         selected_c.update(("pʼ", "tʼ", "kʼ"))
 
     # Uvulars (q, χ; plus ɢ if voiced stops)
@@ -778,9 +965,24 @@ def sample_proto_inventory(
         if has_voiced_stops and rng.random() < 0.4:
             selected_c.add("ɢ")
 
-    # Affricates (ts, tʃ; plus dz, dʒ if voiced stops)
+    # Affricates (ts, tʃ, tɕ; plus dz, dʒ if voiced stops)
     aff_rate = max(c_weights.get("ts", 0.27), c_weights.get("tʃ", 0.29))
-    if target_c >= 15 and rng.random() < aff_rate:
+    if is_sinosphere:
+        # Guarantee >= 1 sibilant/alveolopalatal affricate (ts / tɕ / tʃ) in TONAL_SINOSPHERE.
+        sino_aff_w = np.array(
+            [max(0.05, c_weights.get(a, 0.15)) for a in _SINOSPHERE_AFFRICATES],
+            dtype=float,
+        )
+        sino_aff_w /= sino_aff_w.sum()
+        primary_aff = _SINOSPHERE_AFFRICATES[int(rng.choice(len(_SINOSPHERE_AFFRICATES), p=sino_aff_w))]
+        selected_c.add(primary_aff)
+        protected_c.add(primary_aff)
+        if target_c >= 16 and rng.random() < 0.55:
+            other_affs = [a for a in _SINOSPHERE_AFFRICATES if a != primary_aff]
+            selected_c.add(other_affs[int(rng.integers(0, len(other_affs)))])
+        if has_voiced_stops and rng.random() < 0.40:
+            selected_c.add("dz" if primary_aff == "ts" else ("dʑ" if primary_aff == "tɕ" else "dʒ"))
+    elif target_c >= 15 and rng.random() < aff_rate:
         selected_c.update(("ts", "tʃ"))
         if has_voiced_stops and rng.random() < 0.45:
             selected_c.update(("dz", "dʒ"))
@@ -806,13 +1008,26 @@ def sample_proto_inventory(
     # Fill or trim consonants to exact `target_c`.
     if len(selected_c) < target_c:
         needed = target_c - len(selected_c)
-        pool = [(sym, w) for sym, w in sorted(c_weights.items()) if sym not in selected_c]
+        pool = [
+            (sym, w)
+            for sym, w in sorted(c_weights.items())
+            if sym not in selected_c
+            and not (is_sinosphere and _is_ejective_segment(sym))
+            # Avoid drawing a lone geminate when only 1 slot remains or short counterpart missing.
+            and (
+                get_feature_vector(sym)["long"] != "+"
+                or (needed >= 2 and (_short_counterpart(sym) in selected_c))
+            )
+        ]
         selected_c.update(_weighted_sample_without_replacement(pool, needed, rng))
         if len(selected_c) < target_c:
             extra_pool = [
                 sym
                 for sym in ALL_BIPA_SEGMENTS
-                if sym not in selected_c and BIPA_INVENTORY[sym]["syllabic"] == "-"
+                if sym not in selected_c
+                and BIPA_INVENTORY[sym]["syllabic"] == "-"
+                and BIPA_INVENTORY[sym]["long"] != "+"
+                and not (is_sinosphere and _is_ejective_segment(sym))
             ]
             rng.shuffle(extra_pool)
             selected_c.update(extra_pool[: target_c - len(selected_c)])
@@ -827,6 +1042,15 @@ def sample_proto_inventory(
             rem_all = sorted(selected_c, key=lambda s: (c_weights.get(s, 0.01), s))
             for sym in rem_all[: len(selected_c) - target_c]:
                 selected_c.discard(sym)
+
+    _enforce_paired_length_segments(
+        selected_c,
+        protected_c,
+        c_weights,
+        target_c,
+        is_vowel=False,
+        exclude_ejectives=is_sinosphere,
+    )
 
     # --- 2. Vowels: Core universal triangle + mid vowels + implicational series ---
     protected_v: set[str] = set(_CORE_UNIVERSAL_VOWELS)
@@ -844,12 +1068,17 @@ def sample_proto_inventory(
         if "e" in selected_v and target_v >= 7:
             selected_v.add("ø")
 
-    # Long vowels (aː, iː, uː, eː, oː) — implicational on corresponding short vowels
+    # Long vowels (aː, iː, uː, eː, oː) — implicational on corresponding short vowels, added only in pairs (>= 2).
     lv_rate = _series_rate(priors, "long_vowel", 0.41)
-    if target_v >= 7 and rng.random() < lv_rate:
-        for base_v in ("a", "i", "u", "e", "o"):
-            long_v = canonicalize_bipa_token(base_v + "ː")
-            if base_v in selected_v and is_known_bipa_segment(long_v) and len(selected_v) < target_v:
+    if target_v >= 7 and (target_v - len(selected_v)) >= 2 and rng.random() < lv_rate:
+        cand_longs = [
+            canonicalize_bipa_token(base_v + "ː")
+            for base_v in ("a", "i", "u", "e", "o")
+            if base_v in selected_v and is_known_bipa_segment(canonicalize_bipa_token(base_v + "ː"))
+        ]
+        avail_slots = target_v - len(selected_v)
+        if len(cand_longs) >= 2 and avail_slots >= 2:
+            for long_v in cand_longs[:avail_slots]:
                 selected_v.add(long_v)
 
     # Nasal vowels (ã, ĩ, ũ) — implicational on nasal consonants & oral vowels
@@ -863,13 +1092,27 @@ def sample_proto_inventory(
     # Fill or trim vowels to exact `target_v`.
     if len(selected_v) < target_v:
         needed = target_v - len(selected_v)
-        pool = [(sym, w) for sym, w in sorted(v_weights.items()) if sym not in selected_v]
+        has_long_already = any(get_feature_vector(v)["long"] == "+" for v in selected_v)
+        pool = [
+            (sym, w)
+            for sym, w in sorted(v_weights.items())
+            if sym not in selected_v
+            and (
+                get_feature_vector(sym)["long"] != "+"
+                or (
+                    (_short_counterpart(sym) in selected_v)
+                    and (has_long_already or needed >= 2)
+                )
+            )
+        ]
         selected_v.update(_weighted_sample_without_replacement(pool, needed, rng))
         if len(selected_v) < target_v:
             extra_v = [
                 sym
                 for sym in ALL_BIPA_SEGMENTS
-                if sym not in selected_v and BIPA_INVENTORY[sym]["syllabic"] == "+"
+                if sym not in selected_v
+                and BIPA_INVENTORY[sym]["syllabic"] == "+"
+                and BIPA_INVENTORY[sym]["long"] != "+"
             ]
             rng.shuffle(extra_v)
             selected_v.update(extra_v[: target_v - len(selected_v)])
@@ -882,6 +1125,14 @@ def sample_proto_inventory(
             rem_all_v = sorted(selected_v, key=lambda s: (v_weights.get(s, 0.01), s))
             for sym in rem_all_v[: len(selected_v) - target_v]:
                 selected_v.discard(sym)
+
+    _enforce_paired_length_segments(
+        selected_v,
+        protected_v,
+        v_weights,
+        target_v,
+        is_vowel=True,
+    )
 
     # --- 3. Initial Tonal State (WALS 13A prior / explicit atonal, simple, complex) ---
     mode = t_cfg.initial_tone_mode
@@ -930,10 +1181,12 @@ def sample_proto_inventory(
                 int(rng.choice(len(_SIMPLE_SANDHI_CHOICES), p=_SIMPLE_SANDHI_PROBS))
             ]
 
+        high_chao = "⁵" if max_t == 1 else "⁵⁵"
+        low_chao = "¹" if max_t == 1 else "¹¹"
         if explicit_count is not None:
             if explicit_count == 2:
                 tone_categories = ("H", "L")
-                tone_realization_map = {"H": "⁵", "L": "¹"}
+                tone_realization_map = {"H": high_chao, "L": low_chao}
             else:
                 labels = tuple(
                     _DEFAULT_INITIAL_TONE_LABELS[i]
@@ -957,10 +1210,10 @@ def sample_proto_inventory(
             # Privative H/Ø (70%) or equipollent H/L (30%) for WORD_CULMINATIVE / SYLLABLE_PRIVATIVE.
             if float(rng.random()) < 0.70:
                 tone_categories = ("H",)
-                tone_realization_map = {"H": "⁵"}
+                tone_realization_map = {"H": high_chao}
             else:
                 tone_categories = ("H", "L")
-                tone_realization_map = {"H": "⁵", "L": "¹"}
+                tone_realization_map = {"H": high_chao, "L": low_chao}
 
     elif tone_regime is ToneRegime.COMPLEX:
         if t_cfg.initial_tone_domain is not None and t_cfg.initial_tone_domain is not ToneDomain.NONE:
@@ -1005,25 +1258,37 @@ def sample_proto_inventory(
         tone_categories = labels
         tone_realization_map = {cat: sampled_chaos[idx] for idx, cat in enumerate(labels)}
 
-        # If obstruent stops exist in the consonant inventory and category "D" is present, reserve
-        # "D" for checked syllables with a short/level Chao tone and deterministic opening target.
+        # If obstruent stops exist in the consonant inventory, grammar allows codas
+        # (grammar is None or grammar.max_coda >= 1), and category "D" is present, reserve
+        # "D" for checked syllables with a short/level 2-digit Chao tone (may share pitch
+        # numerals like '⁵⁵' with smooth categories since the stop coda distinguishes them).
         has_obstruent_stops = any(
             get_feature_vector(c)["sonorant"] == "-" and get_feature_vector(c)["continuant"] == "-"
             for c in selected_c
         )
-        if has_obstruent_stops and "D" in tone_realization_map:
+        allows_codas = grammar is None or grammar.max_coda >= 1
+        if has_obstruent_stops and allows_codas and "D" in tone_realization_map:
             cur_d = tone_realization_map["D"]
-            if len(set(cur_d)) > 1 or len(cur_d) > 2:
+            needs_level_fix = (
+                len(set(cur_d)) > 1
+                or len(cur_d) > 2
+                or (max_t >= 2 and len(cur_d) < 2)
+            )
+            if needs_level_fix:
                 used_other = {v for k, v in tone_realization_map.items() if k != "D"}
                 level_pool = (
                     _CHECKED_PREFERRED_CHAO_1DIGIT
                     if max_t == 1
-                    else _CHECKED_PREFERRED_CHAO_2DIGIT + _CHECKED_PREFERRED_CHAO_1DIGIT
+                    else _CHECKED_PREFERRED_CHAO_2DIGIT
                 )
-                for cand in level_pool:
-                    if len(cand) <= max_t and cand not in used_other:
-                        tone_realization_map["D"] = cand
-                        break
+                picked_d = next(
+                    (cand for cand in level_pool if len(cand) <= max_t and cand not in used_other),
+                    None,
+                )
+                if picked_d is None:
+                    # Checked tones may share level pitch numerals with smooth tones (e.g. Cantonese ⁵⁵).
+                    picked_d = next((cand for cand in level_pool if len(cand) <= max_t), level_pool[0])
+                tone_realization_map["D"] = picked_d
             checked_tone_categories = ("D",)
             smooth_target = next((c for c in labels if c != "D"), "A")
             checked_opening_map = {"D": smooth_target}

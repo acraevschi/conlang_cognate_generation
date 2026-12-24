@@ -162,6 +162,13 @@ def _is_licit_onset_cluster(
     k = len(cluster)
     if k == 0:
         return True
+    # Allow 2-slot C + medial glide (CGV: pj, kw, lj) when allow_medial_glide is enabled,
+    # even when max_onset == 1 (e.g. Sinosphere O + M syllable templates).
+    if k == 2 and grammar.max_onset == 1 and grammar.allow_medial_glide:
+        r0 = sonority_rank(cluster[0].symbol)
+        r1 = sonority_rank(cluster[1].symbol)
+        if r0 <= 5 and r1 == 6 and grammar.is_medial_segment(cluster[1].symbol):
+            return True
     if k > grammar.max_onset:
         return False
     if k == 1:
@@ -348,6 +355,7 @@ def _syllabify_domain(
 
     # Partition each intervocalic consonant cluster using Maximal Onset Principle (MOP).
     max_onset = grammar.max_onset
+    eff_max_onset = max_onset + (1 if (max_onset == 1 and grammar.allow_medial_glide) else 0)
     for k in range(num_syls - 1):
         left_nuc = nucleus_positions[k]
         right_nuc = nucleus_positions[k + 1]
@@ -362,9 +370,9 @@ def _syllabify_domain(
                 codas[k] = cluster
             continue
 
-        # Maximize onset length <= min(m, grammar.max_onset) subject to licit onset & coda bounds.
+        # Maximize onset length <= min(m, eff_max_onset) subject to licit onset & coda bounds.
         best_onset_len = 0
-        max_try = m if m < max_onset else max_onset
+        max_try = m if m < eff_max_onset else eff_max_onset
         for cand_len in range(max_try, 0, -1):
             if cand_len == 1 or _is_licit_onset_cluster(cluster[m - cand_len :], grammar):
                 best_onset_len = cand_len
@@ -585,6 +593,9 @@ def is_skeleton_licit_for_grammar(
     """Return True iff CV ``skeleton`` respects ``grammar`` onset, medial, and coda bounds."""
     if not skeleton or "V" not in skeleton or any(ch not in {"C", "V"} for ch in skeleton):
         return False
+    # Ban 3+ consecutive vowel hiatus runs (VVV+) in root/coinage skeletons across all presets.
+    if "VVV" in skeleton:
+        return False
     max_ons = max(1, int(grammar.max_onset))
     max_cod = max(0, int(grammar.max_coda))
 
@@ -618,6 +629,10 @@ def find_phonotactic_violations(
 
     violations: list[dict[str, Any]] = []
     med_limit = grammar.max_onset + grammar.max_coda
+    eff_max_onset = grammar.max_onset + (
+        1 if (grammar.max_onset == 1 and grammar.allow_medial_glide) else 0
+    )
+    eff_med_limit = eff_max_onset + grammar.max_coda
 
     for start, end in _domain_spans_from_parts(len(slots), boundaries, grammar):
         nuc_indices = [
@@ -638,20 +653,27 @@ def find_phonotactic_violations(
         onset_indices = tuple(range(start, nuc_indices[0]))
         if onset_indices:
             onset_slots = [slots[i] for i in onset_indices]
-            len_excess = len(onset_slots) - grammar.max_onset
-            sonority_bad = (
-                grammar.sonority_sequencing
-                and len(onset_slots) >= 2
-                and not _is_licit_onset_cluster(onset_slots, grammar, allow_s_appendix=True)
+            licit_cgv = (
+                len(onset_slots) == 2
+                and grammar.max_onset == 1
+                and grammar.allow_medial_glide
+                and _is_licit_onset_cluster(onset_slots, grammar, allow_s_appendix=True)
             )
-            if len_excess > 0 or sonority_bad:
-                violations.append(
-                    {
-                        "kind": "onset_cluster",
-                        "slot_indices": onset_indices,
-                        "excess_count": max(1, len_excess),
-                    }
+            if not licit_cgv:
+                len_excess = len(onset_slots) - grammar.max_onset
+                sonority_bad = (
+                    grammar.sonority_sequencing
+                    and len(onset_slots) >= 2
+                    and not _is_licit_onset_cluster(onset_slots, grammar, allow_s_appendix=True)
                 )
+                if len_excess > 0 or sonority_bad:
+                    violations.append(
+                        {
+                            "kind": "onset_cluster",
+                            "slot_indices": onset_indices,
+                            "excess_count": max(1, len_excess),
+                        }
+                    )
 
         for idx in range(len(nuc_indices) - 1):
             med_indices = tuple(range(nuc_indices[idx] + 1, nuc_indices[idx + 1]))
@@ -660,9 +682,9 @@ def find_phonotactic_violations(
             med_slots = [slots[i] for i in med_indices]
             len_excess = len(med_slots) - med_limit
             has_licit_split = False
-            if len_excess <= 0:
+            if len(med_slots) <= eff_med_limit:
                 max_k = min(len(med_slots), grammar.max_coda)
-                min_k = max(0, len(med_slots) - grammar.max_onset)
+                min_k = max(0, len(med_slots) - eff_max_onset)
                 for k in range(min_k, max_k + 1):
                     if _is_licit_coda_cluster(
                         med_slots[:k], grammar
@@ -671,7 +693,7 @@ def find_phonotactic_violations(
                     ):
                         has_licit_split = True
                         break
-            if len_excess > 0 or not has_licit_split:
+            if not has_licit_split:
                 violations.append(
                     {
                         "kind": "medial_cluster",
