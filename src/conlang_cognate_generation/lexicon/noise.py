@@ -46,6 +46,7 @@ from conlang_cognate_generation.schemas.common import (
     NonEmptyStr,
     RuleFamily,
     SynthPhyloModel,
+    ToneDomain,
     validate_safe_identifier,
 )
 from conlang_cognate_generation.schemas.config import NoiseConfig
@@ -98,22 +99,22 @@ _MILLER_NICELY_NEIGHBORS: Final[dict[str, tuple[str, ...]]] = {
     # Glides (adjacent-place only; strictly bans w <-> j)
     "w": ("ʋ", "β"),
     "j": ("ʝ",),
-    # Vowels (strictly height / tenseness / length slips; no front<->back or high-vowel rounding flips)
-    "i": ("ɪ", "e", "iː"),
-    "ɪ": ("i", "e", "ɛ"),
-    "e": ("ɛ", "i", "ɪ", "eː"),
-    "ɛ": ("e", "æ", "a", "ə"),
-    "æ": ("ɛ", "a", "ɑ"),
-    "a": ("ɑ", "ɐ", "ɛ", "aː", "a\u0303"),
-    "ɑ": ("a", "ɒ", "ɔ", "ɑː"),
-    "ɔ": ("o", "ɑ", "ʌ", "ɔː"),
-    "o": ("ɔ", "u", "ʊ", "oː"),
-    "ʊ": ("u", "o", "ɔ"),
-    "u": ("ʊ", "o", "uː"),
+    # Vowels (strictly 1-step adjacent height/low-zone/centralization, length, or nasality slips)
+    "i": ("ɪ", "e", "ɨ", "iː", "i\u0303"),
+    "ɪ": ("i", "e", "ɪː"),
+    "e": ("ɛ", "i", "ɪ", "ə", "eː", "e\u0303"),
+    "ɛ": ("e", "æ", "ə", "ɛː"),
+    "æ": ("a", "ɛ", "ɐ", "æː"),
+    "a": ("ɑ", "æ", "ɐ", "aː", "a\u0303"),
+    "ɑ": ("a", "ɒ", "ɑː"),
+    "ɔ": ("o", "ɒ", "ɔː"),
+    "o": ("ɔ", "u", "ʊ", "oː", "o\u0303"),
+    "ʊ": ("u", "o", "ʊː"),
+    "u": ("ʊ", "o", "uː", "u\u0303"),
     "y": ("ʏ", "ø", "yː"),
     "ø": ("œ", "y", "øː"),
-    "ə": ("ɐ", "ɛ", "ʌ", "ɨ"),
-    "ɨ": ("ə", "ɨː"),
+    "ə": ("ɐ", "e", "ɛ", "ɘ", "ɜ"),
+    "ɨ": ("i", "ɨː"),
     "ɯ": ("ɤ", "ɯː"),
 }
 
@@ -298,11 +299,32 @@ _OOV_CONSONANT_VARIANT_FEATURES: Final[frozenset[str]] = frozenset(
 )
 
 
-def _is_valid_vowel_slip(canon: str, cand: str) -> bool:
-    """Require strictly single-dimension vowel slip: AT MOST ONE of {1-step quality, length, nasality}.
+def _vowel_height_rank(fv: Mapping[str, str]) -> float:
+    """Return continuous IPA vowel height rank from open (1.0) to close (4.0)."""
+    if fv["high"] == "+":
+        return 4.0 if fv["tense"] == "+" else 3.5
+    if fv["low"] == "+":
+        return 1.5 if fv["tense"] == "-" else 1.0
+    if fv["tense"] == "+":
+        return 3.0
+    if fv["tense"] == "0":
+        return 2.5
+    return 2.0
 
-    Explicitly bans quality + length (``e -> aː``, ``u -> oː``), quality + nasality (``o -> ũ``),
-    front <-> back or rounding flips on high/mid vowels, and 2-step height jumps (``i <-> a``).
+
+def _vowel_back_rank(fv: Mapping[str, str]) -> int:
+    """Return vowel backness rank: front (-1), central (0), back (+1)."""
+    return {"-": -1, "0": 0, "+": 1}.get(fv["back"], 0)
+
+
+def _is_valid_vowel_slip(canon: str, cand: str) -> bool:
+    """Require strictly 1-step single-dimension vowel slip: AT MOST ONE of {1-step quality, length, nasality}.
+
+    Explicitly bans:
+    - multi-axis edits (quality + length like ``e -> aː`` / ``u -> oː``, quality + nasality ``o -> ũ``),
+    - skipping mid vowels (``i -> ɛ``, ``iː -> ɛː``, ``u -> ɔ``),
+    - multi-axis low/mid jumps (``a -> e``, ``a -> o``, ``a -> ø``, ``æ -> ɘ``, ``a -> ɛ``),
+    - rounding flips or front <-> back jumps.
     """
     if canon == cand:
         return False
@@ -310,30 +332,53 @@ def _is_valid_vowel_slip(canon: str, cand: str) -> bool:
     cv = get_feature_vector(cand)
     if fv["syllabic"] != "+" or cv["syllabic"] != "+":
         return False
+    if fv["breathy"] != cv["breathy"] or fv["creaky"] != cv["creaky"]:
+        return False
 
     length_diff = fv["long"] != cv["long"]
     nasal_diff = fv["nasal"] != cv["nasal"]
     quality_diff = any(fv[k] != cv[k] for k in _VOWEL_QUALITY_FEATURES)
     if (int(length_diff) + int(nasal_diff) + int(quality_diff)) != 1:
         return False
+    if not quality_diff:
+        return True
 
-    if quality_diff:
-        # Forbid 2-step height jumps (high <-> low, e.g. i <-> a, u <-> a)
-        if (fv["high"] == "+" and cv["low"] == "+") or (fv["low"] == "+" and cv["high"] == "+"):
-            return False
-        # High vowels: never change back or round (bans i <-> u, i <-> y, u <-> ɯ, i <-> ɨ)
-        if fv["high"] == "+" or cv["high"] == "+":
-            if fv["back"] != cv["back"] or fv["round"] != cv["round"]:
-                return False
-        # Mid vowels (non-low): never flip front (-) <-> back (+) or flip round across backness
-        if fv["low"] == "-":
-            if fv["back"] in ("+", "-") and cv["back"] in ("+", "-") and fv["back"] != cv["back"]:
-                return False
-            if fv["round"] != cv["round"] and fv["back"] != cv["back"]:
-                return False
-            if fv["high"] == "-" and cv["high"] == "-" and fv["round"] != cv["round"]:
-                return False
-    return True
+    # Preserve rounding strictly across all quality slips.
+    if fv["round"] != cv["round"]:
+        return False
+
+    ha = _vowel_height_rank(fv)
+    hb = _vowel_height_rank(cv)
+    ba = _vowel_back_rank(fv)
+    bb = _vowel_back_rank(cv)
+    dh = abs(ha - hb)
+    db = abs(ba - bb)
+
+    # Central open 'a' (low=+, back=0, tense=0): strictly low-zone slips ({ɑ, æ, ɐ}).
+    a_open_central = fv["low"] == "+" and ba == 0 and fv["tense"] == "0"
+    b_open_central = cv["low"] == "+" and bb == 0 and cv["tense"] == "0"
+    if a_open_central or b_open_central:
+        return fv["low"] == "+" and cv["low"] == "+" and db <= 1 and dh <= 0.5
+
+    # 1 adjacent height step at identical backness and rounding (bans iː -> ɛː, u -> ɔ, etc.).
+    if db == 0 and 0.0 < dh <= 1.0:
+        return True
+
+    # Low-zone front/back adjacency at identical rounding (æ <-> ɐ, etc.).
+    if fv["low"] == "+" and cv["low"] == "+" and db == 1 and dh <= 0.5:
+        return True
+
+    # Mild centralization to/from mid-central schwa ə (e/ɛ/ɤ/ʌ <-> ə).
+    if (ha == 2.5 and ba == 0) or (hb == 2.5 and bb == 0):
+        if db == 1 and dh <= 0.5:
+            return True
+
+    # High vowel centralization at identical tenseness and rounding (i <-> ɨ, y <-> ʉ).
+    if fv["high"] == "+" and cv["high"] == "+" and fv["tense"] == cv["tense"] and db == 1:
+        if (ba == -1 and bb == 0) or (ba == 0 and bb == -1):
+            return True
+
+    return False
 
 
 def _is_allowed_oov_transcriptional_variant(canon: str, cand: str) -> bool:
@@ -1161,6 +1206,8 @@ def _apply_transcription_slip_to_form(
     syllabify_fn: SyllabifyFn | None = None,
     allowed_codas: Collection[str] | None = None,
     segment_counts: Mapping[str, int] | None = None,
+    tone_domain: ToneDomain | None = None,
+    tone_realization_map: Mapping[str, str] | None = None,
 ) -> tuple[WordForm, str, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     """Apply one fieldwork transcription slip (tone slip or single-dim in-inventory Miller-Nicely)."""
     safe_fid = sanitize_id_fragment(new_form_id)
@@ -1169,9 +1216,20 @@ def _apply_transcription_slip_to_form(
         if ch == "fieldwork" or ch in form.noise_channels
     )
 
+    # Privative H-only systems (e.g. SYLLABLE_PRIVATIVE {"H": "⁵⁵"}) do not have contour tones;
+    # suppress Chao contour pitch-slips (⁵⁵ -> ⁴⁵) and apply segmental slips instead (Iter-4 B5.3).
+    is_privative_tone = (
+        tone_domain in (ToneDomain.SYLLABLE_PRIVATIVE, ToneDomain.WORD_CULMINATIVE)
+        or (
+            tone_realization_map is not None
+            and len(tone_realization_map) == 1
+            and "H" in tone_realization_map
+        )
+    )
+
     # 25% chance of a tone transcription slip when the form carries surface Chao tones.
     chao_tone_indices = [idx for idx, t in enumerate(form.tones) if t.surface_chao is not None]
-    if chao_tone_indices and float(rng.random()) < 0.25:
+    if not is_privative_tone and chao_tone_indices and float(rng.random()) < 0.25:
         t_idx = chao_tone_indices[int(rng.integers(0, len(chao_tone_indices)))]
         old_tone = form.tones[t_idx]
         assert old_tone.surface_chao is not None
@@ -1301,6 +1359,8 @@ def apply_leaf_transcription_noise(
     syllabify_fn: SyllabifyFn | None = None,
     slip_non_citation_paradigm_cells: bool = False,
     allowed_codas: Collection[str] | None = None,
+    tone_domain: ToneDomain | None = None,
+    tone_realization_map: Mapping[str, str] | None = None,
 ) -> NoiseApplicationResult:
     """Apply leaf-only fieldwork transcription noise calibrated to ``transcription_slip_rate``.
 
@@ -1389,6 +1449,8 @@ def apply_leaf_transcription_noise(
                 syllabify_fn=syllabify_fn,
                 allowed_codas=allowed_codas,
                 segment_counts=leaf_seg_counts,
+                tone_domain=tone_domain,
+                tone_realization_map=tone_realization_map,
             )
             new_cit_forms.append(noisy_form)
             changed_citation = True
@@ -1451,6 +1513,8 @@ def apply_leaf_transcription_noise(
                             syllabify_fn=syllabify_fn,
                             allowed_codas=allowed_codas,
                             segment_counts=leaf_seg_counts,
+                            tone_domain=tone_domain,
+                            tone_realization_map=tone_realization_map,
                         )
                         rebuilt_cells.append(c.model_copy(update={"form": noisy_cell_form}))
                         changed_non_cit_cell = True

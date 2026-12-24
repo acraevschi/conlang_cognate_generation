@@ -317,6 +317,7 @@ def _attach_affix_to_word_form(
     checked_tone_categories: Sequence[str] = (),
     rng: np.random.Generator | None = None,
     available_vowels: Sequence[str] | None = None,
+    available_consonants: Sequence[str] | None = None,
     syllabify_fn: SyllabifyFn | None = None,
     grammar: SyllabificationGrammar | None = None,
 ) -> tuple[WordForm, tuple[str, ...]]:
@@ -502,8 +503,35 @@ def _attach_affix_to_word_form(
             new_tones,
             new_stress_sid,
             available_vowels=available_vowels,
+            available_consonants=available_consonants,
             seam_indices=affix_seams,
         )
+
+    # Iter-4 B4.3: 3-pass post-hiatus phonotactic seam repair across every clade-affixed form
+    # (citation and all paradigm cells) so affixation + hiatus resolution NEVER leave #CC/coda violations.
+    # Pass prefer_morph_id=None so stem-coda epenthesis attaches to the stem without mutating affix slots.
+    if grammar is not None and find_phonotactic_violations(new_slots, new_boundaries, grammar):
+        post_hiatus_sids = {s.slot_id for s in new_slots}
+        new_slots, new_boundaries = _repair_seam_violations_preserving_morphs(
+            new_slots,
+            new_boundaries,
+            grammar,
+            available_vowels=available_vowels,
+            form_id_fragment=f"{safe_fid}_post",
+            prefer_morph_id=None,
+            max_passes=3,
+        )
+        if len(new_slots) > len(post_hiatus_sids):
+            new_tones = _dock_default_tones_on_inserted_vowels(
+                new_slots,
+                new_tones,
+                pre_slot_ids=post_hiatus_sids,
+                form_id_fragment=f"{safe_fid}_post",
+                tone_realization_map=tone_realization_map,
+                tone_targets_map=tone_targets_map,
+                tone_domain=tone_domain,
+                checked_tone_categories=checked_tone_categories,
+            )
 
     new_form = WordForm(
         form_id=validate_safe_identifier(new_form_id, field_name="form_id"),
@@ -873,6 +901,7 @@ def apply_clade_affixation(
                     checked_tone_categories=eff_checked,
                     rng=None,
                     available_vowels=vowels,
+                    available_consonants=consonants,
                     syllabify_fn=syllabify_fn,
                     grammar=grammar,
                 )
@@ -918,6 +947,8 @@ def apply_clade_affixation(
                 affix_tone_policy=eff_policy,
                 checked_tone_categories=eff_checked,
                 rng=None,
+                available_vowels=vowels,
+                available_consonants=consonants,
                 syllabify_fn=syllabify_fn,
                 grammar=grammar,
             )
@@ -1401,6 +1432,11 @@ def _fuse_word_form_boundaries_with_notes(
     fused_stress_sid = form.lexical_stress_slot_id
     hiatus_notes: tuple[str, ...] = ()
     if fused_seams:
+        avail_c_fuse = (
+            tuple(getattr(inventory, "consonants", ()))
+            if inventory is not None
+            else None
+        )
         (
             fused_slots,
             fused_boundaries,
@@ -1415,8 +1451,35 @@ def _fuse_word_form_boundaries_with_notes(
             fused_tones,
             fused_stress_sid,
             available_vowels=available_vowels,
+            available_consonants=avail_c_fuse,
             seam_indices=fused_seams,
         )
+    if (
+        grammar is not None
+        and (bool(hiatus_notes) or any(b.symbol == "+" for b in removed))
+        and find_phonotactic_violations(fused_slots, fused_boundaries, grammar)
+    ):
+        pre_post_sids = {s.slot_id for s in fused_slots}
+        fused_slots, fused_boundaries = _repair_seam_violations_preserving_morphs(
+            fused_slots,
+            fused_boundaries,
+            grammar,
+            available_vowels=available_vowels,
+            form_id_fragment=f"{safe_fid}_pf",
+            max_passes=3,
+        )
+        if len(fused_slots) > len(pre_post_sids):
+            fused_tones = _dock_default_tones_on_inserted_vowels(
+                fused_slots,
+                fused_tones,
+                pre_slot_ids=pre_post_sids,
+                form_id_fragment=f"{safe_fid}_pf",
+                tone_realization_map=tone_realization_map,
+                tone_targets_map=tone_targets_map,
+                tone_domain=tone_domain,
+                checked_tone_categories=checked_tone_categories,
+                inventory=inventory,
+            )
 
     fused = WordForm(
         form_id=validate_safe_identifier(new_form_id, field_name="form_id"),

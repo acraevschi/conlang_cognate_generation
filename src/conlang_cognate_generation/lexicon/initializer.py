@@ -9,7 +9,7 @@ root stems enforcing strict surface non-homophony at ``t = 0``.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 import math
 import re
 from typing import Any, Final
@@ -31,6 +31,7 @@ from conlang_cognate_generation.phonology.features import (
 )
 from conlang_cognate_generation.phonology.phonotactics import (
     LARYNGEAL_SYMBOLS,
+    SINOSPHERE_ALLOWED_CODAS,
     DonorEnvelope,
     PhonotacticSampler,
     is_coda_consonant_licensed,
@@ -82,8 +83,10 @@ SyllabifyFn = Callable[[WordForm], WordForm]
 
 _SAFE_FRAG_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9_.-]+")
 
-# Unstressed reduced vowels kept toneless (Ø) in non-final open minor presyllables.
-_REDUCED_PRESYLLABLE_VOWELS: Final[frozenset[str]] = frozenset({"ə", "ɨ", "ɐ", "ɘ", "ɜ"})
+# Unstressed reduced vowels kept toneless (Ø) in non-final open minor presyllables (synced with B4.1).
+_REDUCED_PRESYLLABLE_VOWELS: Final[frozenset[str]] = frozenset({"ə", "ɨ"})
+# Core structural anchor segments ensured >= 2 tokens at N00 (B3.2).
+_CORE_ANCHOR_SEGMENTS: Final[frozenset[str]] = frozenset({"p", "t", "k", "m", "n", "a", "i", "u"})
 _LEVEL_CHAO_BY_TARGET: Final[dict[ToneLevelVal, str]] = {"H": "⁵", "M": "³", "L": "¹"}
 
 # Canonical ordered initial tone prototypes (targets up to 3 H/M/L levels).
@@ -1369,13 +1372,23 @@ def ensure_inventory_coverage(
     checked_tone_categories: Sequence[str] = (),
     keep_reduced_presyllables_toneless: bool = True,
     syllabify_fn: SyllabifyFn | None = None,
+    anchors_only: bool = False,
+    min_anchor_count: int = 2,
+    allowed_codas: Collection[str] | None = None,
+    shuffle_rng: np.random.Generator | None = None,
 ) -> tuple[str, ...]:
-    """Deterministically seed any unattested root inventory segments into ``core_lexicon`` first.
+    """Seed required root inventory segments across randomized concept indices without front-loading.
 
-    Guarantees every legally placeable consonant and vowel in ``(consonants, vowels)`` appears
-    ``>= 1`` time in ``core_lexicon`` itself at ``t = 0`` without introducing homophony,
-    phonotactic grammar violations, ``VVV+``/identical ``V_i V_i`` hiatus, or un-attesting
-    any already-attested ``core_lexicon`` segment. Returns the tuple of segments that were seeded.
+    - When ``anchors_only=True`` (used by ``initialize_proto_lexicon`` under Iter-4 B3.2),
+      ONLY ensures core structural anchor segments (``{p, t, k, m, n, a, i, u}`` intersected
+      with ``(consonants, vowels)``) reach ``>= min_anchor_count`` (default 2) tokens in
+      ``core_lexicon`` at randomly shuffled concept indices, strictly obeying onset/geminate
+      and coda licensing (zero ``#Cː-`` word-initial geminates, zero unlicensed codas).
+      Non-anchor secondary phonemes are left organic (never stuffed into ``CONCEPT_001..010``!).
+    - When ``anchors_only=False`` (direct legacy callers), ensures every legally placeable
+      segment appears ``>= 1`` time using the same randomized concept ordering and strict
+      onset/geminate/coda licensing.
+    Returns the tuple of segments that were seeded.
     """
     core_counts: Counter[str] = Counter()
     for ent in core_lexicon.values():
@@ -1387,11 +1400,26 @@ def ensure_inventory_coverage(
         for slot in ent.citation_forms[0].slots:
             total_counts[slot.symbol] += 1
 
-    missing_core: list[str] = [c for c in consonants if core_counts[c] == 0] + [
-        v for v in vowels if core_counts[v] == 0
-    ]
+    target_min_count = max(1, int(min_anchor_count)) if anchors_only else 1
+    if anchors_only:
+        missing_core: list[str] = [
+            c for c in consonants if c in _CORE_ANCHOR_SEGMENTS and core_counts[c] < target_min_count
+        ] + [
+            v for v in vowels if v in _CORE_ANCHOR_SEGMENTS and core_counts[v] < target_min_count
+        ]
+    else:
+        missing_core = [c for c in consonants if core_counts[c] == 0] + [
+            v for v in vowels if core_counts[v] == 0
+        ]
     if not missing_core:
         return ()
+
+    if shuffle_rng is not None:
+        order_rng = shuffle_rng
+    elif rng is not None:
+        order_rng = np.random.default_rng(int(rng.integers(0, 2**63 - 1)))
+    else:
+        order_rng = np.random.default_rng(0)
 
     seeded: list[str] = []
     pool_keys = sorted(latent_pool)
@@ -1403,12 +1431,45 @@ def ensure_inventory_coverage(
         else ()
     )
     sampler_c_index = {c: i for i, c in enumerate(sampler.consonants)} if sampler is not None else {}
+    allowed_coda_set: frozenset[str] | None = (
+        frozenset(canonicalize_bipa_token(c) for c in allowed_codas)
+        if allowed_codas is not None
+        else None
+    )
+
+    def _shuffled_keys(keys: list[str]) -> list[str]:
+        if len(keys) <= 1:
+            return list(keys)
+        perm = order_rng.permutation(len(keys))
+        return [keys[int(i)] for i in perm]
 
     def _is_singleton_c_slot(slots_seq: Sequence[SegSlot], idx: int) -> bool:
         n_s = len(slots_seq)
         left_c = idx > 0 and get_feature_vector(slots_seq[idx - 1].symbol)["syllabic"] == "-"
         right_c = idx + 1 < n_s and get_feature_vector(slots_seq[idx + 1].symbol)["syllabic"] == "-"
         return not left_c and not right_c
+
+    def _codas_licit_for_form(form_cand: WordForm, *, respect_donor_coda: bool) -> bool:
+        if allowed_coda_set is None and not (respect_donor_coda and donor_coda_classes):
+            return True
+        syl_f = form_cand if form_cand.syllables else syllabify_word(form_cand, grammar=grammar)
+        slot_by_id = {s.slot_id: s.symbol for s in syl_f.slots}
+        for syl in syl_f.syllables:
+            for cid_s in syl.coda_slot_ids:
+                csym = canonicalize_bipa_token(slot_by_id[cid_s])
+                if allowed_coda_set is not None and csym not in allowed_coda_set:
+                    return False
+                if (
+                    respect_donor_coda
+                    and donor_coda_classes
+                    and sampler is not None
+                    and csym in sampler_c_index
+                    and not is_coda_consonant_licensed(
+                        sampler_c_index[csym], donor_coda_classes, sampler._props
+                    )
+                ):
+                    return False
+        return True
 
     def _creates_bad_vowel_run(slots_seq: Sequence[SegSlot], idx: int, new_v: str) -> bool:
         n_s = len(slots_seq)
@@ -1439,12 +1500,13 @@ def ensure_inventory_coverage(
         singleton_c_only: bool = False,
         respect_donor_coda: bool = True,
     ) -> bool:
-        # Prefer untouched entries first so rare segments spread cleanly across distinct stems.
-        ordered = [k for k in ordered_keys if k not in touched_keys] + [
-            k for k in ordered_keys if k in touched_keys
-        ]
+        # Randomize candidate concept indices (untouched entries first) so no CONCEPT_001..010 front-loading occurs.
+        untouched = _shuffled_keys([k for k in ordered_keys if k not in touched_keys])
+        touched = _shuffled_keys([k for k in ordered_keys if k in touched_keys])
+        ordered = untouched + touched
         is_reduced_v = need_vowel and seg in _REDUCED_PRESYLLABLE_VOWELS
         is_laryngeal = (not need_vowel) and (seg in LARYNGEAL_SYMBOLS)
+        is_long_c = (not need_vowel) and (get_feature_vector(seg)["long"] == "+")
         for key in ordered:
             entry = target_lex[key]
             form = entry.citation_forms[0]
@@ -1459,7 +1521,12 @@ def ensure_inventory_coverage(
                     continue
                 if (get_feature_vector(old_sym)["syllabic"] == "+") != need_vowel:
                     continue
-                if require_count_ge_2 and active_counts[old_sym] < 2:
+                min_keep = (
+                    target_min_count
+                    if (anchors_only and old_sym in _CORE_ANCHOR_SEGMENTS)
+                    else (2 if require_count_ge_2 else 1)
+                )
+                if active_counts[old_sym] <= min_keep:
                     continue
                 if need_vowel:
                     if _creates_bad_vowel_run(form.slots, s_idx, seg):
@@ -1468,6 +1535,10 @@ def ensure_inventory_coverage(
                     is_singleton = _is_singleton_c_slot(form.slots, s_idx)
                     if singleton_c_only and not is_singleton:
                         continue
+                    # Long/geminate consonants (#kː-) are strictly intervocalic V_V only!
+                    if is_long_c:
+                        if s_idx == 0 or s_idx == n_slots - 1 or not is_singleton:
+                            continue
                     # Never create adjacent identical consonants or laryngeal-consonant clusters (e.g. *ʔrama).
                     if (s_idx > 0 and form.slots[s_idx - 1].symbol == seg) or (
                         s_idx + 1 < n_slots and form.slots[s_idx + 1].symbol == seg
@@ -1499,6 +1570,8 @@ def ensure_inventory_coverage(
                 candidate = form.model_copy(update={"slots": tuple(new_slots), "syllables": ()})
                 if syllabify_fn is not None:
                     candidate = syllabify_fn(candidate)
+                if not _codas_licit_for_form(candidate, respect_donor_coda=respect_donor_coda):
+                    continue
                 new_surface = candidate.serialize_tokens()
                 if new_surface in seen_surfaces:
                     continue
@@ -1526,19 +1599,32 @@ def ensure_inventory_coverage(
         active_counts: Counter[str],
         is_core_target: bool,
     ) -> bool:
-        """Fallback: replace an eligible core/pool entry with a guaranteed-licit CVCV stem."""
+        """Fallback: replace a randomly selected eligible entry with a guaranteed-licit CVCV stem."""
         if not consonants or not vowels:
             return False
-        local_rng = rng if rng is not None else np.random.default_rng(0)
-        ordered = [k for k in ordered_keys if k not in touched_keys] + [
-            k for k in ordered_keys if k in touched_keys
-        ]
-        safe_c_list = [c for c in consonants if c not in LARYNGEAL_SYMBOLS] or list(consonants)
+        local_rng = order_rng
+        untouched = _shuffled_keys([k for k in ordered_keys if k not in touched_keys])
+        touched = _shuffled_keys([k for k in ordered_keys if k in touched_keys])
+        ordered = untouched + touched
+        safe_c_list = [
+            c
+            for c in consonants
+            if c not in LARYNGEAL_SYMBOLS and get_feature_vector(c)["long"] == "-"
+        ] or [c for c in consonants if c not in LARYNGEAL_SYMBOLS] or list(consonants)
+        is_long_c = (not need_vowel) and (get_feature_vector(seg)["long"] == "+")
         for key in ordered:
             entry = target_lex[key]
             old_form = entry.citation_forms[0]
             old_c = Counter(s.symbol for s in old_form.slots)
-            if any(active_counts[sym] - cnt <= 0 for sym, cnt in old_c.items()):
+            if any(
+                active_counts[sym] - cnt
+                < (
+                    target_min_count
+                    if (anchors_only and sym in _CORE_ANCHOR_SEGMENTS)
+                    else 1
+                )
+                for sym, cnt in old_c.items()
+            ):
                 continue
             old_surface = old_form.serialize_tokens()
             for attempt in range(24):
@@ -1548,6 +1634,9 @@ def ensure_inventory_coverage(
                 c1 = safe_c_list[(attempt + 1) % len(safe_c_list)]
                 if need_vowel:
                     cand_segs: tuple[str, ...] = (c0, seg, c1, v1) if attempt < 16 else (c0, v0, c1, seg)
+                elif is_long_c:
+                    # Geminate consonants strictly intervocalic (never word-initial #Cː-!).
+                    cand_segs = (c0, v0, seg, v1)
                 else:
                     cand_segs = (seg, v0, c1, v1) if attempt < 16 else (c0, v0, seg, v1)
                 candidate = build_stem_word_form(
@@ -1569,6 +1658,8 @@ def ensure_inventory_coverage(
                     candidate.slots, candidate.boundaries, grammar
                 ):
                     continue
+                if not _codas_licit_for_form(candidate, respect_donor_coda=True):
+                    continue
                 new_surface = candidate.serialize_tokens()
                 if new_surface in seen_surfaces:
                     continue
@@ -1587,86 +1678,90 @@ def ensure_inventory_coverage(
                 return True
         return False
 
-    # Seed every missing inventory segment into core_lexicon FIRST so 0 phantom phonemes exist at N00.
+    # Seed required target segments across randomized concept indices.
     for seg in missing_core:
-        if core_counts[seg] > 0:
-            continue
         need_vowel = get_feature_vector(seg)["syllabic"] == "+"
-        placed = False
-        if core_keys:
-            if not need_vowel:
-                placed = _try_seed_in_lexicon(
-                    core_lexicon,
-                    core_keys,
-                    seg,
-                    need_vowel,
-                    active_counts=core_counts,
-                    is_core_target=True,
-                    require_count_ge_2=True,
-                    singleton_c_only=True,
-                )
-            if not placed:
-                placed = _try_seed_in_lexicon(
-                    core_lexicon,
-                    core_keys,
-                    seg,
-                    need_vowel,
-                    active_counts=core_counts,
-                    is_core_target=True,
-                    require_count_ge_2=True,
-                )
-            if not placed:
-                placed = _try_replace_with_licit_cv_stem(
-                    core_lexicon,
-                    core_keys,
-                    seg,
-                    need_vowel,
-                    active_counts=core_counts,
-                    is_core_target=True,
-                )
-            if not placed:
-                placed = _try_seed_in_lexicon(
-                    core_lexicon,
-                    core_keys,
-                    seg,
-                    need_vowel,
-                    active_counts=core_counts,
-                    is_core_target=True,
-                    require_count_ge_2=True,
-                    respect_donor_coda=False,
-                )
-        if not placed and pool_keys and total_counts[seg] == 0:
-            if not need_vowel:
-                placed = _try_seed_in_lexicon(
-                    latent_pool,
-                    pool_keys,
-                    seg,
-                    need_vowel,
-                    active_counts=total_counts,
-                    is_core_target=False,
-                    require_count_ge_2=True,
-                    singleton_c_only=True,
-                )
-            if not placed:
-                placed = _try_seed_in_lexicon(
-                    latent_pool,
-                    pool_keys,
-                    seg,
-                    need_vowel,
-                    active_counts=total_counts,
-                    is_core_target=False,
-                    require_count_ge_2=True,
-                )
-            if not placed:
-                placed = _try_replace_with_licit_cv_stem(
-                    latent_pool,
-                    pool_keys,
-                    seg,
-                    need_vowel,
-                    active_counts=total_counts,
-                    is_core_target=False,
-                )
-        if placed:
+        placed_any = False
+        while core_counts[seg] < target_min_count:
+            placed = False
+            if core_keys:
+                if not need_vowel:
+                    placed = _try_seed_in_lexicon(
+                        core_lexicon,
+                        core_keys,
+                        seg,
+                        need_vowel,
+                        active_counts=core_counts,
+                        is_core_target=True,
+                        require_count_ge_2=True,
+                        singleton_c_only=True,
+                    )
+                if not placed:
+                    placed = _try_seed_in_lexicon(
+                        core_lexicon,
+                        core_keys,
+                        seg,
+                        need_vowel,
+                        active_counts=core_counts,
+                        is_core_target=True,
+                        require_count_ge_2=True,
+                    )
+                if not placed:
+                    placed = _try_replace_with_licit_cv_stem(
+                        core_lexicon,
+                        core_keys,
+                        seg,
+                        need_vowel,
+                        active_counts=core_counts,
+                        is_core_target=True,
+                    )
+                if not placed and allowed_coda_set is None:
+                    placed = _try_seed_in_lexicon(
+                        core_lexicon,
+                        core_keys,
+                        seg,
+                        need_vowel,
+                        active_counts=core_counts,
+                        is_core_target=True,
+                        require_count_ge_2=True,
+                        respect_donor_coda=False,
+                    )
+            if not placed and (not anchors_only) and pool_keys and total_counts[seg] == 0:
+                if not need_vowel:
+                    placed = _try_seed_in_lexicon(
+                        latent_pool,
+                        pool_keys,
+                        seg,
+                        need_vowel,
+                        active_counts=total_counts,
+                        is_core_target=False,
+                        require_count_ge_2=True,
+                        singleton_c_only=True,
+                    )
+                if not placed:
+                    placed = _try_seed_in_lexicon(
+                        latent_pool,
+                        pool_keys,
+                        seg,
+                        need_vowel,
+                        active_counts=total_counts,
+                        is_core_target=False,
+                        require_count_ge_2=True,
+                    )
+                if not placed:
+                    placed = _try_replace_with_licit_cv_stem(
+                        latent_pool,
+                        pool_keys,
+                        seg,
+                        need_vowel,
+                        active_counts=total_counts,
+                        is_core_target=False,
+                    )
+            if placed:
+                placed_any = True
+            else:
+                break
+        if placed_any:
             seeded.append(seg)
 
     return tuple(seeded)
@@ -1802,6 +1897,7 @@ def _build_t0_derived_form(
     affix_tone_policy: AffixTonePolicy,
     checked_tone_categories: Sequence[str],
     available_vowels: Sequence[str] | None = None,
+    available_consonants: Sequence[str] | None = None,
     syllabify_fn: SyllabifyFn | None = None,
 ) -> WordForm:
     """Construct a ``t = 0`` derived stem sharing ``base_form``'s root ``etymon_id`` + ``-`` affix."""
@@ -1984,6 +2080,7 @@ def _build_t0_derived_form(
         all_tones,
         cloned_base.lexical_stress_slot_id,
         available_vowels=available_vowels,
+        available_consonants=available_consonants,
         seam_indices={seam_idx},
     )
 
@@ -2136,6 +2233,7 @@ def _apply_initial_clics3_links(
                     affix_tone_policy=affix_tone_policy,
                     checked_tone_categories=checked_tone_categories,
                     available_vowels=clean_v,
+                    available_consonants=clean_c,
                     syllabify_fn=syllabify_fn,
                 )
                 # Reject any residual VVV triphthong or identical V_i V_i hiatus at N00.
@@ -2356,7 +2454,11 @@ def initialize_proto_lexicon(
             paradigm=None,
         )
 
-    # Guarantee 100% root_inventory segment attestation across (core_lexicon ∪ latent_pool).
+    # Iter-4 B3.2: Ensure only core structural anchors ({p,t,k,m,n,a,i,u}) reach >= 2 tokens in
+    # core_lexicon at randomly shuffled concept indices (dedicated substream, 0 CONCEPT_001..010
+    # front-loading, strict onset/geminate/coda licensing). Non-anchor secondary phonemes are
+    # left organic and pruned across (core_lexicon U latent_pool) at t = 0.
+    anchor_rng = np.random.default_rng(int(rng.integers(0, 2**63 - 1)))
     ensure_inventory_coverage(
         core_lexicon,
         latent_pool,
@@ -2365,7 +2467,7 @@ def initialize_proto_lexicon(
         seen_surfaces,
         grammar=grammar,
         sampler=eff_sampler,
-        rng=rng,
+        rng=anchor_rng,
         stress_system=eff_stress,
         tone_realization_map=tone_realization_map,
         tone_targets_map=tone_targets_map,
@@ -2373,6 +2475,12 @@ def initialize_proto_lexicon(
         checked_tone_categories=checked_tone_categories,
         keep_reduced_presyllables_toneless=keep_reduced,
         syllabify_fn=syllabify_fn,
+        anchors_only=True,
+        min_anchor_count=2,
+        allowed_codas=(
+            SINOSPHERE_ALLOWED_CODAS if config.preset is PresetName.TONAL_SINOSPHERE else None
+        ),
+        shuffle_rng=anchor_rng,
     )
 
     # Apply optional t = 0 CLICS3 cross-concept derivation and colexification links.

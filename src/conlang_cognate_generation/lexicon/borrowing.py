@@ -731,6 +731,118 @@ def _donor_tone_peak_pitch(donor_tone: ToneAuto | None) -> float:
     return 0.0
 
 
+def _donor_tone_mean_pitch(donor_tone: ToneAuto | None) -> float:
+    if donor_tone is None:
+        return -1.0
+    if donor_tone.surface_chao is not None and is_chao_tone_token(donor_tone.surface_chao):
+        lvls = parse_chao_tone(donor_tone.surface_chao)
+        if lvls:
+            return sum(lvls) / float(len(lvls))
+    if donor_tone.targets:
+        vals = [5.0 if t == "H" else (3.0 if t == "M" else 1.0) for t in donor_tone.targets]
+        return sum(vals) / float(len(vals))
+    return 0.0
+
+
+def _strip_redundant_borrowed_citation_suffix(
+    borrowed_stem: WordForm,
+    donor_stem: WordForm,
+    recipient_template: Any,
+) -> WordForm:
+    """Strip a fused donor suffix identical to the recipient's productive citation suffix (B5.2).
+
+    Prevents reduplicative inflectional doubling (e.g. fused donor ``laduk`` borrowed into a
+    recipient whose productive ``nom_sg`` suffix is ``-uk`` -> reanalyzed as ``lad-uk`` instead
+    of ``laduk-uk``) while preserving ``>= 2`` segments and ``>= 1`` vowel in the stem.
+    """
+    cit_spec = next(
+        (c for c in recipient_template.cells if c.cell_id == recipient_template.citation_cell_id),
+        None,
+    )
+    if cit_spec is None or cit_spec.role is not MorphRole.SUFFIX:
+        return borrowed_stem
+    has_fused_suffix = any(
+        m.lexicalized and m.role is MorphRole.SUFFIX for m in donor_stem.morphs
+    )
+    stem_syms = tuple(canonicalize_bipa_token(s.symbol) for s in borrowed_stem.slots)
+    strip_len = 0
+
+    base_suf = (
+        tuple(canonicalize_bipa_token(s) for s in cit_spec.segments)
+        if cit_spec.segments
+        else ()
+    )
+    pv_suf = (
+        tuple(canonicalize_bipa_token(s) for s in cit_spec.post_vowel_segments)
+        if cit_spec.post_vowel_segments
+        else ()
+    )
+
+    if base_suf and (has_fused_suffix or len(base_suf) >= 2):
+        k = len(base_suf)
+        if len(stem_syms) > k and stem_syms[-k:] == base_suf:
+            rem_slots = borrowed_stem.slots[:-k]
+            if (
+                len(rem_slots) >= 2
+                and any(get_feature_vector(s.symbol)["syllabic"] == "+" for s in rem_slots)
+                and (
+                    not pv_suf
+                    or pv_suf == base_suf
+                    or get_feature_vector(rem_slots[-1].symbol)["syllabic"] == "-"
+                )
+            ):
+                strip_len = k
+
+    if strip_len == 0 and pv_suf and (has_fused_suffix or len(pv_suf) >= 2):
+        k = len(pv_suf)
+        if len(stem_syms) > k and stem_syms[-k:] == pv_suf:
+            rem_slots = borrowed_stem.slots[:-k]
+            if (
+                len(rem_slots) >= 2
+                and any(get_feature_vector(s.symbol)["syllabic"] == "+" for s in rem_slots)
+                and get_feature_vector(rem_slots[-1].symbol)["syllabic"] == "+"
+            ):
+                strip_len = k
+
+    if strip_len <= 0:
+        return borrowed_stem
+
+    kept_slots = borrowed_stem.slots[:-strip_len]
+    kept_sids = {s.slot_id for s in kept_slots}
+    kept_mids = {s.morph_id for s in kept_slots}
+    kept_morphs = tuple(m for m in borrowed_stem.morphs if m.morph_id in kept_mids)
+    kept_bounds = tuple(
+        b.model_copy(
+            update={
+                "left_morph_id": kept_slots[b.after_slot_index].morph_id,
+                "right_morph_id": kept_slots[b.after_slot_index + 1].morph_id,
+            }
+        )
+        for b in borrowed_stem.boundaries
+        if 0 <= b.after_slot_index < len(kept_slots) - 1
+    )
+    kept_tones = tuple(
+        t
+        for t in borrowed_stem.tones
+        if t.docked_nucleus_slot_id is None or t.docked_nucleus_slot_id in kept_sids
+    )
+    kept_stress = (
+        borrowed_stem.lexical_stress_slot_id
+        if borrowed_stem.lexical_stress_slot_id in kept_sids
+        else None
+    )
+    return borrowed_stem.model_copy(
+        update={
+            "slots": kept_slots,
+            "boundaries": kept_bounds,
+            "morphs": kept_morphs,
+            "tones": kept_tones,
+            "syllables": (),
+            "lexical_stress_slot_id": kept_stress,
+        }
+    )
+
+
 def _nativize_stem_tones_for_recipient(
     *,
     base_stem: WordForm,
@@ -956,11 +1068,17 @@ def _nativize_stem_tones_for_recipient(
         h_tgts = _resolve_targets_for_cat(
             h_cat, recipient_tone_realization_map, recipient_tone_targets_map
         )
-        donor_had_any_tone = any(
-            donor_tone_by_new_slot.get(info[0]) is not None for info in syl_infos
-        )
-        stressed_elig = [i for i in eligible if syl_infos[i][4]]
-        default_peak_idx = stressed_elig[0] if stressed_elig else (eligible[0] if eligible else -1)
+        present_donor_tones = [
+            donor_tone_by_new_slot[info[0]]
+            for info in syl_infos
+            if donor_tone_by_new_slot.get(info[0]) is not None
+        ]
+        # Iter-4 B5.3: Keep loans from atonal donors or exclusively-Low donors (mean Chao <= 2.5)
+        # unaccented (tones = ()) instead of spuriously slapping H=⁵⁵ onto Low/toneless loans.
+        if not present_donor_tones:
+            return ()
+        if all(_donor_tone_mean_pitch(dt) <= 2.5 for dt in present_donor_tones):
+            return ()
 
         out_tones: list[ToneAuto] = []
         prev_had_h = False
@@ -974,11 +1092,7 @@ def _nativize_stem_tones_for_recipient(
                 prev_had_h = False
                 continue
             d_tone = donor_tone_by_new_slot.get(nuc_id)
-            assign_h = (
-                _donor_tone_peak_pitch(d_tone) >= 4.0
-                if donor_had_any_tone
-                else (i == default_peak_idx)
-            )
+            assign_h = _donor_tone_peak_pitch(d_tone) >= 4.0 and _donor_tone_mean_pitch(d_tone) > 2.5
             if assign_h:
                 out_tones.append(
                     ToneAuto(
@@ -993,14 +1107,19 @@ def _nativize_stem_tones_for_recipient(
                 prev_had_h = True
             else:
                 prev_had_h = False
-        # If a tonal donor had >= 1 mid/high tone (peak >= 3.0) and Meeussen/threshold left 0 H,
-        # preserve peak prominence on the highest-pitch eligible syllable.
-        if donor_had_any_tone and not out_tones and eligible:
+        # If a tonal donor had >= 1 mid/high syllable (mean > 2.5, peak >= 3.0) and Meeussen/threshold
+        # left 0 H, preserve peak prominence on the highest-pitch eligible non-Low syllable.
+        if not out_tones and eligible:
             best_i = max(
                 eligible,
-                key=lambda i: (_donor_tone_peak_pitch(donor_tone_by_new_slot.get(syl_infos[i][0])), -i),
+                key=lambda i: (
+                    _donor_tone_mean_pitch(donor_tone_by_new_slot.get(syl_infos[i][0])),
+                    _donor_tone_peak_pitch(donor_tone_by_new_slot.get(syl_infos[i][0])),
+                    -i,
+                ),
             )
-            if _donor_tone_peak_pitch(donor_tone_by_new_slot.get(syl_infos[best_i][0])) >= 3.0:
+            best_dt = donor_tone_by_new_slot.get(syl_infos[best_i][0])
+            if _donor_tone_mean_pitch(best_dt) > 2.5 and _donor_tone_peak_pitch(best_dt) >= 3.0:
                 out_tones.append(
                     ToneAuto(
                         tone_id=f"T_{safe_fid}_0",
@@ -1438,9 +1557,14 @@ def execute_borrowing_event(
 
     new_paradigm: InflectionalParadigm | None = None
     if recipient_paradigm_templates is not None:
+        recip_tmpl = recipient_paradigm_templates.for_pos(recipient_entry.pos)
+        if not is_external_substrate:
+            borrowed_stem = _strip_redundant_borrowed_citation_suffix(
+                borrowed_stem, donor_stem, recip_tmpl
+            )
         new_paradigm = inflect_stem(
             borrowed_stem,
-            recipient_paradigm_templates.for_pos(recipient_entry.pos),
+            recip_tmpl,
             variety_id=recipient_variety_id,
             concept_id=concept_id,
             form_id_prefix=stem_fid,
@@ -1712,7 +1836,7 @@ def simulate_time_slice_borrowing(
         if not ok_geo:
             continue
         p_donor = _safe_prestige_at(geography, bid, t_mid)
-        w_eff = w_spatial * _pairwise_prestige_factor(p_donor, recip_prestige, alpha_prestige)
+        w_eff = (w_spatial ** 3) * _pairwise_prestige_factor(p_donor, recip_prestige, alpha_prestige)
         if w_eff > 0.0:
             donor_weights[bid] = w_eff
     donor_weight_sum = sum(donor_weights.values())
@@ -2211,7 +2335,7 @@ def simulate_time_slice_borrowing(
                     # low -> high prestige relay hops when prestige asymmetry is active).
                     if alpha_prestige > 0.0 and next_p > curr_p:
                         continue
-                    w_next = w_spatial_next * _pairwise_prestige_factor(
+                    w_next = (w_spatial_next ** 3) * _pairwise_prestige_factor(
                         curr_p, next_p, alpha_prestige
                     )
                     if w_next <= 0.0:

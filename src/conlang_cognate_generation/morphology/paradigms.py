@@ -1853,6 +1853,45 @@ def adapt_paradigm_templates_to_inventory(
     )
 
 
+_STEM_MORPH_ROLES: Final[frozenset[MorphRole]] = frozenset(
+    {MorphRole.ROOT, MorphRole.COMPOUND_STEM, MorphRole.REDUPLICANT}
+)
+_HIATUS_GLIDE_BUFFERS: Final[tuple[str, ...]] = ("j", "w", "ʔ", "h", "n")
+
+
+def _pick_seam_hiatus_buffer(
+    avail_c_set: Collection[str],
+    left_v: str,
+    right_v: str,
+) -> str | None:
+    """Select an in-inventory glide/glottal buffer consonant for root+affix vowel hiatus."""
+    if not avail_c_set:
+        return None
+    lv = canonicalize_bipa_token(left_v)
+    rv = canonicalize_bipa_token(right_v)
+    fv_l = get_feature_vector(lv)
+    fv_r = get_feature_vector(rv)
+    avoid_j = (fv_l["high"] == "+" and fv_l["back"] == "-") or (
+        fv_r["high"] == "+" and fv_r["back"] == "-"
+    )
+    avoid_w = (fv_l["high"] == "+" and fv_l["round"] == "+") or (
+        fv_r["high"] == "+" and fv_r["round"] == "+"
+    )
+    ordered: list[str] = []
+    for cand in _HIATUS_GLIDE_BUFFERS:
+        if cand not in avail_c_set:
+            continue
+        if (cand == "j" and avoid_j) or (cand == "w" and avoid_w):
+            continue
+        ordered.append(cand)
+    if ordered:
+        return ordered[0]
+    for cand in _HIATUS_GLIDE_BUFFERS:
+        if cand in avail_c_set:
+            return cand
+    return None
+
+
 def resolve_seam_hiatus(
     slots: Sequence[SegSlot],
     boundaries: Sequence[BoundarySlot],
@@ -1861,6 +1900,7 @@ def resolve_seam_hiatus(
     lexical_stress_slot_id: str | None = None,
     *,
     available_vowels: Sequence[str] | None = None,
+    available_consonants: Sequence[str] | None = None,
     seam_indices: Collection[int] | None = None,
 ) -> tuple[
     tuple[SegSlot, ...],
@@ -1872,10 +1912,12 @@ def resolve_seam_hiatus(
 ]:
     """Deterministically resolve identical ``V_i + V_i`` or ``VVV+`` hiatus across morph seams.
 
-    - For identical adjacent vowels ``V_i + V_i`` across a morph seam: contracts to long
-      ``V_iː`` if present in ``available_vowels``, otherwise elides one ``V_i``.
-    - For ``>= 3`` consecutive vowels crossing a morph seam: elides an unstressed seam
-      vowel from the side carrying more vowels in the hiatus run.
+    Hard Iter-4 B4.3 invariant: **NEVER** delete a vowel slot belonging to a root/stem
+    morpheme (``ROOT``, ``COMPOUND_STEM``, ``REDUPLICANT``) if doing so would leave that
+    morpheme with ``< 1`` vowel! When a vowel-final root (e.g. ``sao`` or ``foa``) meets a
+    single-vowel affix (``-a``), inserts an in-inventory glide/glottal buffer (``j``/``w``/``ʔ``)
+    when ``available_consonants`` supplies one, or absorbs/coalesces the affix vowel while
+    keeping ``>= 1`` root vowel intact.
     Preserves non-empty contiguous morphs, synchronized boundaries, tones, and lexical stress.
     """
     cur_slots = list(slots)
@@ -1902,7 +1944,67 @@ def resolve_seam_hiatus(
             if get_feature_vector(cv)["syllabic"] == "+":
                 avail_v_set.add(cv)
 
+    avail_c_set: set[str] = set()
+    if available_consonants:
+        for c in available_consonants:
+            cc = canonicalize_bipa_token(c)
+            if get_feature_vector(cc)["syllabic"] == "-":
+                avail_c_set.add(cc)
+
     active_seams: set[int] | None = set(seam_indices) if seam_indices is not None else None
+    buf_seq = 0
+
+    def _insert_buffer_at_seam(seam_i: int, buf_sym: str, *, attach_to_right: bool) -> None:
+        nonlocal cur_slots, cur_bounds, active_seams, buf_seq
+        ins_pos = seam_i + 1
+        anchor = cur_slots[seam_i + 1] if attach_to_right else cur_slots[seam_i]
+        existing_sids = {s.slot_id for s in cur_slots}
+        new_sid = f"{anchor.slot_id}_hb{buf_seq}"
+        while new_sid in existing_sids:
+            buf_seq += 1
+            new_sid = f"{anchor.slot_id}_hb{buf_seq}"
+        buf_seq += 1
+        buf_slot = SegSlot(
+            slot_id=new_sid,
+            symbol=buf_sym,
+            morph_id=anchor.morph_id,
+            origin_etymon_id=anchor.origin_etymon_id,
+            is_borrowed=anchor.is_borrowed,
+        )
+        cur_slots.insert(ins_pos, buf_slot)
+
+        rebuilt_b: list[BoundarySlot] = []
+        for b in cur_bounds:
+            if b.after_slot_index > seam_i:
+                new_after = b.after_slot_index + 1
+            elif b.after_slot_index == seam_i and not attach_to_right:
+                new_after = b.after_slot_index + 1
+            else:
+                new_after = b.after_slot_index
+            if 0 <= new_after < len(cur_slots) - 1:
+                rebuilt_b.append(
+                    b.model_copy(
+                        update={
+                            "after_slot_index": new_after,
+                            "left_morph_id": cur_slots[new_after].morph_id,
+                            "right_morph_id": cur_slots[new_after + 1].morph_id,
+                        }
+                    )
+                )
+        cur_bounds = rebuilt_b
+
+        if active_seams is not None:
+            shifted: set[int] = set()
+            for s_idx in active_seams:
+                if s_idx > seam_i:
+                    ns = s_idx + 1
+                elif s_idx == seam_i and not attach_to_right:
+                    ns = s_idx + 1
+                else:
+                    ns = s_idx
+                if 0 <= ns < len(cur_slots) - 1:
+                    shifted.add(ns)
+            active_seams = shifted
 
     def _delete_slot_at(drop_idx: int, keep_idx: int) -> None:
         nonlocal cur_slots, cur_bounds, cur_morphs, cur_tones, cur_stress_sid, active_seams
@@ -1973,13 +2075,20 @@ def resolve_seam_hiatus(
                     shifted.add(ns)
             active_seams = shifted
 
-    for _ in range(4):
+    for _ in range(6):
         n = len(cur_slots)
         if n < 2:
             break
         is_v = [get_feature_vector(s.symbol)["syllabic"] == "+" for s in cur_slots]
         morph_by_id = {m.morph_id: m for m in cur_morphs}
         morph_counts = Counter(s.morph_id for s in cur_slots)
+        morph_vowel_counts = Counter(s.morph_id for s, v in zip(cur_slots, is_v) if v)
+
+        def _can_drop_vowel_of(mid: str) -> bool:
+            m_obj = morph_by_id.get(mid)
+            if m_obj is not None and m_obj.role in _STEM_MORPH_ROLES:
+                return morph_vowel_counts[mid] >= 2
+            return True
 
         # Priority 1: Identical vowels V_i + V_i across a morph seam.
         found_ident: int | None = None
@@ -1999,20 +2108,78 @@ def resolve_seam_hiatus(
             i = found_ident
             v_sym = cur_slots[i].symbol
             long_cand = canonicalize_bipa_token(f"{v_sym}ː")
-            can_contract = bool(avail_v_set) and long_cand != v_sym and long_cand in avail_v_set
-            c_left = morph_counts[cur_slots[i].morph_id]
-            c_right = morph_counts[cur_slots[i + 1].morph_id]
-            left_m = morph_by_id.get(cur_slots[i].morph_id)
+            can_contract = (
+                get_feature_vector(v_sym)["long"] == "-"
+                and bool(avail_v_set)
+                and long_cand != v_sym
+                and long_cand in avail_v_set
+            )
+            left_mid = cur_slots[i].morph_id
+            right_mid = cur_slots[i + 1].morph_id
+            c_left = morph_counts[left_mid]
+            c_right = morph_counts[right_mid]
+            left_m = morph_by_id.get(left_mid)
+            right_m = morph_by_id.get(right_mid)
             left_is_prefix = left_m is not None and left_m.role is MorphRole.PREFIX
+            right_is_suffix = right_m is not None and right_m.role is MorphRole.SUFFIX
+            can_drop_left = _can_drop_vowel_of(left_mid)
+            can_drop_right = _can_drop_vowel_of(right_mid)
+            buf = _pick_seam_hiatus_buffer(avail_c_set, v_sym, v_sym)
 
-            if left_is_prefix and c_right > 1:
-                keep_idx, drop_idx = i, i + 1
-            elif c_right > 1 and (cur_slots[i + 1].slot_id != cur_stress_sid or c_left == 1):
-                keep_idx, drop_idx = i, i + 1
-            elif c_left > 1:
-                keep_idx, drop_idx = i + 1, i
+            # If this identical V_i+V_i seam is part of a VVV+ run between a stem and a single-vowel
+            # affix (e.g. foa + -a) and a glide/glottal buffer is available, insert the buffer cleanly
+            # inside the affix morph (foa-ja) instead of eroding the CVV root!
+            in_vvv_run = (i > 0 and is_v[i - 1]) or (i + 2 < n and is_v[i + 2])
+            if in_vvv_run and buf is not None:
+                l_is_stem = left_m is not None and left_m.role in _STEM_MORPH_ROLES
+                r_is_stem = right_m is not None and right_m.role in _STEM_MORPH_ROLES
+                if (l_is_stem and not r_is_stem and c_right == 1) or (
+                    r_is_stem and not l_is_stem and c_left == 1
+                ):
+                    _insert_buffer_at_seam(i, buf, attach_to_right=(l_is_stem and not r_is_stem))
+                    notes.append(f"hiatus_epenthesis_vvv:{buf}")
+                    continue
+
+            if can_drop_left and can_drop_right:
+                if left_is_prefix and c_right > 1:
+                    keep_idx, drop_idx = i, i + 1
+                elif c_right > 1 and (cur_slots[i + 1].slot_id != cur_stress_sid or c_left == 1):
+                    keep_idx, drop_idx = i, i + 1
+                elif c_left > 1:
+                    keep_idx, drop_idx = i + 1, i
+                elif buf is not None:
+                    _insert_buffer_at_seam(i, buf, attach_to_right=not left_is_prefix)
+                    notes.append(f"hiatus_epenthesis:{buf}")
+                    continue
+                else:
+                    keep_idx, drop_idx = i, i + 1
+            elif not can_drop_left and can_drop_right:
+                if c_right > 1:
+                    keep_idx, drop_idx = i, i + 1
+                elif buf is not None:
+                    _insert_buffer_at_seam(i, buf, attach_to_right=True)
+                    notes.append(f"hiatus_epenthesis:{buf}")
+                    continue
+                else:
+                    # Absorb the single-vowel suffix into the root vowel (root keeps >= 1 vowel!).
+                    keep_idx, drop_idx = i, i + 1
+            elif can_drop_left and not can_drop_right:
+                if c_left > 1:
+                    keep_idx, drop_idx = i + 1, i
+                elif buf is not None:
+                    _insert_buffer_at_seam(i, buf, attach_to_right=False)
+                    notes.append(f"hiatus_epenthesis:{buf}")
+                    continue
+                else:
+                    # Absorb the single-vowel prefix into the root vowel (root keeps >= 1 vowel!).
+                    keep_idx, drop_idx = i + 1, i
             else:
-                keep_idx, drop_idx = i, i + 1
+                # Both sides are 1-vowel root/stem morphs: insert buffer if available, else stop.
+                if buf is not None:
+                    _insert_buffer_at_seam(i, buf, attach_to_right=not right_is_suffix)
+                    notes.append(f"hiatus_epenthesis:{buf}")
+                    continue
+                break
 
             if can_contract and not (left_is_prefix and keep_idx == i):
                 cur_slots[keep_idx] = cur_slots[keep_idx].model_copy(update={"symbol": long_cand})
@@ -2048,15 +2215,57 @@ def resolve_seam_hiatus(
         if found_vvv is not None:
             r_start, r_end = found_vvv
             run_morph_vowels = Counter(cur_slots[k].morph_id for k in range(r_start, r_end))
-            seam_positions = {
-                k
-                for k in range(r_start, r_end - 1)
-                if cur_slots[k].morph_id != cur_slots[k + 1].morph_id
-                and (active_seams is None or k in active_seams)
-            }
+            seam_positions = sorted(
+                {
+                    k
+                    for k in range(r_start, r_end - 1)
+                    if cur_slots[k].morph_id != cur_slots[k + 1].morph_id
+                    and (active_seams is None or k in active_seams)
+                }
+            )
+            # If a vowel-final/initial stem meets a single-vowel affix (e.g. sao + -a, foa + -a)
+            # and an in-inventory glide/glottal buffer is available, insert the buffer cleanly
+            # inside the affix morph (sao-ja, foa-ja) instead of eroding root vowels!
+            buffered_vvv = False
+            if avail_c_set:
+                for seam_i in seam_positions:
+                    l_mid = cur_slots[seam_i].morph_id
+                    r_mid = cur_slots[seam_i + 1].morph_id
+                    l_m = morph_by_id.get(l_mid)
+                    r_m = morph_by_id.get(r_mid)
+                    l_is_stem = l_m is not None and l_m.role in _STEM_MORPH_ROLES
+                    r_is_stem = r_m is not None and r_m.role in _STEM_MORPH_ROLES
+                    if (l_is_stem and not r_is_stem and morph_counts[r_mid] == 1) or (
+                        r_is_stem and not l_is_stem and morph_counts[l_mid] == 1
+                    ):
+                        buf_vvv = _pick_seam_hiatus_buffer(
+                            avail_c_set, cur_slots[seam_i].symbol, cur_slots[seam_i + 1].symbol
+                        )
+                        if buf_vvv is not None:
+                            _insert_buffer_at_seam(
+                                seam_i, buf_vvv, attach_to_right=(l_is_stem and not r_is_stem)
+                            )
+                            notes.append(f"hiatus_epenthesis_vvv:{buf_vvv}")
+                            buffered_vvv = True
+                            break
+            if buffered_vvv:
+                continue
+
             candidates = sorted(
                 {k for s in seam_positions for k in (s, s + 1) if r_start <= k < r_end}
             )
+            safe_candidates = [k for k in candidates if _can_drop_vowel_of(cur_slots[k].morph_id)]
+            if not safe_candidates:
+                # Never violate Minimum-1-Root-Vowel invariant; try buffer insertion else stop.
+                seam_i = seam_positions[0]
+                buf_fb = _pick_seam_hiatus_buffer(
+                    avail_c_set, cur_slots[seam_i].symbol, cur_slots[seam_i + 1].symbol
+                )
+                if buf_fb is not None:
+                    _insert_buffer_at_seam(seam_i, buf_fb, attach_to_right=True)
+                    notes.append(f"hiatus_epenthesis_vvv:{buf_fb}")
+                    continue
+                break
 
             def _drop_priority(k: int) -> tuple[int, int, int, int, int]:
                 mid = cur_slots[k].morph_id
@@ -2074,7 +2283,7 @@ def resolve_seam_hiatus(
                     -k,
                 )
 
-            drop_idx = min(candidates, key=_drop_priority)
+            drop_idx = min(safe_candidates, key=_drop_priority)
             keep_idx = drop_idx - 1 if drop_idx > r_start else drop_idx + 1
             dropped_sym = cur_slots[drop_idx].symbol
             _delete_slot_at(drop_idx, keep_idx)
@@ -3135,6 +3344,8 @@ def _replace_morph_slots_by_analogy(
     model_form: WordForm | None = None,
     grammar: SyllabificationGrammar | None = None,
     available_vowels: Sequence[str] | None = None,
+    available_consonants: Sequence[str] | None = None,
+    cell_spec: ParadigmAffixSpec | None = None,
     tone_realization_map: Mapping[str, str] | None = None,
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
     checked_tone_categories: Sequence[str] = (),
@@ -3290,6 +3501,177 @@ def _replace_morph_slots_by_analogy(
             )
         )
     )
+    rebuilt_morphs: list[Morph] = list(target_form.morphs)
+
+    # Iter-4 B4.3 (FAM_05 Med #6): When leveling copies a vowel-final/initial stem onto a cell
+    # whose template carries post_vowel_segments allomorphy (-im/-m, -it/-t), select the matching
+    # allomorph cleanly before seam hiatus & cluster repair!
+    if cell_spec is not None and cell_spec.post_vowel_segments is not None and cell_spec.segments:
+        aff_morph = next(
+            (
+                m
+                for m in rebuilt_morphs
+                if not m.lexicalized
+                and m.morph_id != target_morph_id
+                and m.role is cell_spec.role
+                and (m.etymon_id == cell_spec.etymon_id or m.gloss == cell_spec.cell_id)
+            ),
+            None,
+        )
+        if aff_morph is not None:
+            aff_indices = [i for i, s in enumerate(rebuilt_slots) if s.morph_id == aff_morph.morph_id]
+            if aff_indices and aff_indices == list(range(aff_indices[0], aff_indices[-1] + 1)):
+                a_start = aff_indices[0]
+                a_end = aff_indices[-1] + 1
+                stem_edge = (
+                    rebuilt_slots[a_start - 1]
+                    if (cell_spec.role is MorphRole.SUFFIX and a_start > 0)
+                    else (
+                        rebuilt_slots[a_end]
+                        if (cell_spec.role is MorphRole.PREFIX and a_end < len(rebuilt_slots))
+                        else None
+                    )
+                )
+                if stem_edge is not None:
+                    is_v_edge = get_feature_vector(stem_edge.symbol)["syllabic"] == "+"
+                    desired_aff = (
+                        cell_spec.post_vowel_segments if is_v_edge else cell_spec.segments
+                    )
+                    cur_aff_syms = tuple(s.symbol for s in rebuilt_slots[a_start:a_end])
+                    if cur_aff_syms != desired_aff and cur_aff_syms in (
+                        cell_spec.segments,
+                        cell_spec.post_vowel_segments,
+                    ):
+                        old_aff_slots = rebuilt_slots[a_start:a_end]
+                        old_aff_sids = {s.slot_id for s in old_aff_slots}
+                        existing_sids_a = {s.slot_id for s in rebuilt_slots}
+                        new_aff_slots: list[SegSlot] = []
+                        for a_i, seg_sym in enumerate(desired_aff):
+                            a_sid = f"S_{safe_fid}_allo_{a_i}"
+                            while a_sid in existing_sids_a:
+                                a_sid = f"{a_sid}_x"
+                            existing_sids_a.add(a_sid)
+                            new_aff_slots.append(
+                                SegSlot(
+                                    slot_id=a_sid,
+                                    symbol=seg_sym,
+                                    morph_id=aff_morph.morph_id,
+                                    origin_etymon_id=cell_spec.etymon_id,
+                                    is_borrowed=old_aff_slots[0].is_borrowed,
+                                )
+                            )
+                        delta_aff = len(new_aff_slots) - len(old_aff_slots)
+                        rebuilt_slots = (
+                            rebuilt_slots[:a_start] + new_aff_slots + rebuilt_slots[a_end:]
+                        )
+                        shifted_ab: list[BoundarySlot] = []
+                        seen_ab: set[int] = set()
+                        for b in rebuilt_boundaries:
+                            if b.after_slot_index < a_start:
+                                na = b.after_slot_index
+                            elif b.after_slot_index >= a_end - 1:
+                                na = b.after_slot_index + delta_aff
+                            else:
+                                continue
+                            if 0 <= na < len(rebuilt_slots) - 1 and na not in seen_ab:
+                                seen_ab.add(na)
+                                shifted_ab.append(
+                                    b.model_copy(
+                                        update={
+                                            "after_slot_index": na,
+                                            "left_morph_id": rebuilt_slots[na].morph_id,
+                                            "right_morph_id": rebuilt_slots[na + 1].morph_id,
+                                        }
+                                    )
+                                )
+                        rebuilt_boundaries = shifted_ab
+                        old_aff_tones = [
+                            t for t in rebuilt_tones if t.docked_nucleus_slot_id in old_aff_sids
+                        ]
+                        kept_tones_a = [
+                            t for t in rebuilt_tones if t.docked_nucleus_slot_id not in old_aff_sids
+                        ]
+                        new_aff_vowels = [
+                            s for s in new_aff_slots if get_feature_vector(s.symbol)["syllabic"] == "+"
+                        ]
+                        used_tids_a = {t.tone_id for t in kept_tones_a}
+                        for av_i, av_slot in enumerate(new_aff_vowels):
+                            src_at = (
+                                old_aff_tones[av_i]
+                                if av_i < len(old_aff_tones)
+                                else (old_aff_tones[-1] if old_aff_tones else None)
+                            )
+                            if src_at is None and _is_omnisyllabic_tonal_context(
+                                kept_tones_a, rebuilt_slots, tone_realization_map, tone_domain=tone_domain
+                            ):
+                                ep_spec_a = _pick_default_epenthetic_tone_spec(
+                                    tone_realization_map,
+                                    tone_targets_map=tone_targets_map,
+                                    checked_tone_categories=checked_tone_categories,
+                                    existing_tones=kept_tones_a,
+                                )
+                                if ep_spec_a is not None:
+                                    a_tid = f"T_{safe_fid}_allo_{av_i}"
+                                    while a_tid in used_tids_a:
+                                        a_tid = f"{a_tid}_x"
+                                    used_tids_a.add(a_tid)
+                                    kept_tones_a.append(
+                                        ToneAuto(
+                                            tone_id=a_tid,
+                                            targets=ep_spec_a[0],
+                                            docked_nucleus_slot_id=av_slot.slot_id,
+                                            surface_chao=ep_spec_a[1],
+                                            tone_category=ep_spec_a[2],
+                                        )
+                                    )
+                            elif src_at is not None:
+                                a_tid = f"T_{safe_fid}_allo_{av_i}"
+                                while a_tid in used_tids_a:
+                                    a_tid = f"{a_tid}_x"
+                                used_tids_a.add(a_tid)
+                                kept_tones_a.append(
+                                    src_at.model_copy(
+                                        update={"tone_id": a_tid, "docked_nucleus_slot_id": av_slot.slot_id}
+                                    )
+                                )
+                        rebuilt_tones = kept_tones_a
+                        if rebuilt_lex_stress_sid in old_aff_sids:
+                            rebuilt_lex_stress_sid = (
+                                new_aff_vowels[0].slot_id
+                                if new_aff_vowels
+                                else (new_span_vowels[0][0] if new_span_vowels else None)
+                            )
+
+    # Resolve any V_i+V_i or VVV+ hiatus created at the leveled stem seam (preserving >= 1 root vowel).
+    lvl_seams = {
+        idx
+        for idx in range(len(rebuilt_slots) - 1)
+        if (rebuilt_slots[idx].morph_id == target_morph_id)
+        != (rebuilt_slots[idx + 1].morph_id == target_morph_id)
+    }
+    if lvl_seams:
+        (
+            hs_slots,
+            hs_bounds,
+            hs_morphs,
+            hs_tones,
+            rebuilt_lex_stress_sid,
+            _,
+        ) = resolve_seam_hiatus(
+            rebuilt_slots,
+            rebuilt_boundaries,
+            rebuilt_morphs,
+            rebuilt_tones,
+            rebuilt_lex_stress_sid,
+            available_vowels=available_vowels,
+            available_consonants=available_consonants,
+            seam_indices=lvl_seams,
+        )
+        rebuilt_slots = list(hs_slots)
+        rebuilt_boundaries = list(hs_bounds)
+        rebuilt_morphs = list(hs_morphs)
+        rebuilt_tones = list(hs_tones)
+
     # 3-pass phonotactic seam/linking-vowel repair after analogical stem replacement
     # so leveling NEVER leaves illegal stem+affix codas/clusters like -kl#, -km#, -hl#.
     if grammar is not None and find_phonotactic_violations(rebuilt_slots, rebuilt_boundaries, grammar):
@@ -3437,7 +3819,7 @@ def _replace_morph_slots_by_analogy(
         cell_id=target_form.cell_id,
         slots=tuple(rebuilt_slots),
         boundaries=tuple(rebuilt_boundaries),
-        morphs=target_form.morphs,
+        morphs=tuple(rebuilt_morphs),
         tones=tuple(rebuilt_tones),
         syllables=(),
         etymon_id=target_form.etymon_id,
@@ -3624,6 +4006,7 @@ def apply_analogical_leveling(
     class_migration_rate_per_ky: float = 0.0,
     class_contagion_strength: float = 1.5,
     available_vowels: Sequence[str] = ("a", "i", "u"),
+    available_consonants: Sequence[str] | None = None,
     tone_realization_map: Mapping[str, str] | None = None,
     tone_targets_map: Mapping[str, tuple[ToneLevelVal, ...]] | None = None,
     checked_tone_categories: Sequence[str] = (),
@@ -3814,6 +4197,10 @@ def apply_analogical_leveling(
                         model_slots = cell_stems[model_cell_id][1]
 
                     model_form = next(c.form for c in paradigm.cells if c.cell_id == model_cell_id)
+                    par_cell_specs: dict[str, ParadigmAffixSpec] = {}
+                    if templates is not None and entry.pos in templates.templates:
+                        par_tmpl_a = templates.for_pos_and_class(entry.pos, paradigm.class_id)
+                        par_cell_specs = {cs.cell_id: cs for cs in par_tmpl_a.cells}
                     new_cells: list[ParadigmCell] = []
                     leveled_any = False
                     note_suffix = ":contagion" if contagion_boosted else ""
@@ -3834,6 +4221,8 @@ def apply_analogical_leveling(
                             model_form=model_form,
                             grammar=grammar,
                             available_vowels=available_vowels,
+                            available_consonants=available_consonants,
+                            cell_spec=par_cell_specs.get(cell.cell_id),
                             tone_realization_map=tone_realization_map,
                             tone_targets_map=tone_targets_map,
                             checked_tone_categories=checked_tone_categories,
