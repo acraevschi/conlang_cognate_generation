@@ -3273,6 +3273,29 @@ def _apply_rule_to_lexicon(
     return updated, rule_edges, noise_edges, affected_cids, affected_fids, skipped_cids, transitions
 
 
+def _collect_attested_tone_categories(
+    lexicon: Mapping[str, LexemeEntry],
+) -> frozenset[str]:
+    """Return all tone categories attested (``count >= 1``) in live ``lexicon`` forms."""
+    attested: set[str] = set()
+    for entry in lexicon.values():
+        if entry.paradigm is not None:
+            for cell in entry.paradigm.cells:
+                for tone in cell.form.tones:
+                    if tone.tone_category is not None:
+                        attested.add(tone.tone_category)
+            for syn in entry.citation_forms[1:]:
+                for tone in syn.tones:
+                    if tone.tone_category is not None:
+                        attested.add(tone.tone_category)
+        else:
+            for form in entry.citation_forms:
+                for tone in form.tones:
+                    if tone.tone_category is not None:
+                        attested.add(tone.tone_category)
+    return frozenset(attested)
+
+
 def _apply_tone_drift_map_to_lexicon(
     lexicon: Mapping[str, LexemeEntry],
     *,
@@ -5206,7 +5229,6 @@ def _run_track_a_vertical_spine(
         if td_res.details.get("skipped"):
             return
         prev_tone_map = st.inventory.copy_tone_map()
-        t_ev = _next_monotonic_time(st, t_ev)
         bid = st.edge.branch_id
         safe_bid = _cldf_frag(bid)
         ev_id = f"EVT_TDRIFT_{safe_bid}_{st.step_order:04d}"
@@ -5216,7 +5238,7 @@ def _run_track_a_vertical_spine(
         new_inv = td_res.inventory
         new_tmap = dict(new_inv.tone_realization_map)
 
-        st.core_lexicon, td_edges, aff_cids, aff_fids = _apply_tone_drift_map_to_lexicon(
+        new_core_lexicon, td_edges, aff_cids, aff_fids = _apply_tone_drift_map_to_lexicon(
             st.core_lexicon,
             tone_map=new_tmap,
             merged_from=str(merged_from) if merged_from is not None else None,
@@ -5230,6 +5252,12 @@ def _run_track_a_vertical_spine(
             demoted_to_simple=demoted,
             record_edges=True,
         )
+        # Iter-10 Zero-Load tone_drift skip: never emit a vacuous 0-hit contour drift
+        # or mutate tone_realization_map on Track A when 0 live core forms change!
+        if td_res.stage == "contour_drift" and not aff_fids:
+            return
+        t_ev = _next_monotonic_time(st, t_ev)
+        st.core_lexicon = new_core_lexicon
         st.latent_pool, _, _, _ = _apply_tone_drift_map_to_lexicon(
             st.latent_pool,
             tone_map=new_tmap,
@@ -6483,25 +6511,30 @@ def _run_track_a_vertical_spine(
                 record_for_areal=False,
             )
         elif channel == "tone_drift":
-            # Iter-5 RCD.3: Prevent back-to-back EVT_TDRIFT reversals (e.g. H1: ⁵³ > ¹¹ > ⁵³)
-            # on the same branch (FAM_01 Med #2).
-            chosen_td: Any | None = None
-            for _td_try in range(6):
-                cand_td = apply_tone_contour_drift(
-                    (),
-                    st.inventory,
-                    st.prosody_cfg,
-                    priors=priors,
-                    rng=rng_pros,
-                    grammar=st.grammar,
-                    merge_probability=0.0,
-                    branch_id=bid,
-                )
-                if not _is_tone_drift_reversal(st, cand_td):
-                    chosen_td = cand_td
-                    break
-            if chosen_td is not None:
-                _execute_tone_drift_or_merger(st, t_ev, chosen_td)
+            # Iter-5 RCD.3 + Iter-10: Prevent back-to-back EVT_TDRIFT reversals (e.g. H1: ⁵³ > ¹¹ > ⁵³)
+            # and restrict contour drift strictly to tone categories attested (count >= 1) in st.core_lexicon.
+            live_tone_cats = _collect_attested_tone_categories(st.core_lexicon)
+            if live_tone_cats:
+                chosen_td: Any | None = None
+                for _td_try in range(6):
+                    cand_td = apply_tone_contour_drift(
+                        (),
+                        st.inventory,
+                        st.prosody_cfg,
+                        priors=priors,
+                        rng=rng_pros,
+                        grammar=st.grammar,
+                        merge_probability=0.0,
+                        branch_id=bid,
+                        attested_categories=live_tone_cats,
+                    )
+                    if cand_td.details.get("skipped"):
+                        break
+                    if not _is_tone_drift_reversal(st, cand_td):
+                        chosen_td = cand_td
+                        break
+                if chosen_td is not None:
+                    _execute_tone_drift_or_merger(st, t_ev, chosen_td)
         elif channel == "tone_merger":
             tm_res = apply_tone_merger(
                 (),
@@ -7212,7 +7245,11 @@ def _replay_chronological(
                     if post_tone_td is not None:
                         st.inventory = post_tone_td
                         _sync_replay_templates(st)
-                    if record_truth:
+                    is_vacuous_contour_drift = (
+                        not aff_fids
+                        and details.get("kind") in ("contour_shift", "flip_flop")
+                    )
+                    if record_truth and not is_vacuous_contour_drift:
                         all_edges.extend(td_edges)
                         all_events.append(
                             SimulationEventTruth(

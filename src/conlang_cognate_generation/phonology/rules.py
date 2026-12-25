@@ -2765,16 +2765,18 @@ def classify_rule_family_from_mapping(rule: ExecutableSoundRule) -> RuleFamily:
     if all(_fast_fv(s)["syllabic"] == "-" and _fast_fv(s)["nasal"] == "+" and _fast_fv(d)["nasal"] == "+" for s, d in pairs):
         if any(_has_homorganic_consonant_context(d, lp, rp, lps, rps) for _, d in pairs):
             return RuleFamily.ASSIMILATION
-    if rp and rp.get("syllabic") == "-" and rp.get("sonorant") == "-" and rp.get("voice") in ("+", "-"):
-        tgt_v = rp["voice"]
-        if all(
-            _fast_fv(s)["sonorant"] == "-"
-            and _fast_fv(d)["sonorant"] == "-"
-            and _fast_fv(d)["voice"] == tgt_v
-            and _fast_fv(s)["voice"] != tgt_v
-            for s, d in pairs
-        ):
-            return RuleFamily.ASSIMILATION
+    for ctx_p in (rp, lp):
+        if ctx_p and ctx_p.get("syllabic") == "-" and ctx_p.get("voice") in ("+", "-"):
+            tgt_v = ctx_p["voice"]
+            if all(
+                _fast_fv(s)["syllabic"] == "-"
+                and _fast_fv(d)["syllabic"] == "-"
+                and _fast_fv(s)["continuant"] == _fast_fv(d)["continuant"]
+                and _fast_fv(d)["voice"] == tgt_v
+                and _fast_fv(s)["voice"] != tgt_v
+                for s, d in pairs
+            ):
+                return RuleFamily.ASSIMILATION
     if (
         all(
             _fast_fv(s)["dorsal"] == "+"
@@ -4233,6 +4235,99 @@ def _pred_is_voiced_consonant(pred: Mapping[str, str] | None) -> bool:
     return pred.get("syllabic") == "-" and pred.get("voice") == "+"
 
 
+def _pred_is_voiceless_consonant(pred: Mapping[str, str] | None) -> bool:
+    if not pred or pred.get("syllabic") != "-":
+        return False
+    if pred.get("voice") == "-":
+        return True
+    return pred.get("spread_glottis") == "+" and pred.get("voice") != "+"
+
+
+def _pred_is_voiced_or_nasal_consonant(pred: Mapping[str, str] | None) -> bool:
+    if not pred or pred.get("syllabic") != "-":
+        return False
+    if pred.get("voice") == "-":
+        return False
+    return pred.get("voice") == "+" or pred.get("nasal") == "+"
+
+
+def _pred_is_consonant_context(pred: Mapping[str, str] | None) -> bool:
+    """Return True iff ``pred`` is a non-boundary consonant context predicate."""
+    return bool(pred) and pred.get("syllabic") == "-" and pred.get("_boundary") != "#"
+
+
+def _tighten_consonant_voicing_context_predicates(
+    left_p: dict[str, FeatureValue],
+    right_p: dict[str, FeatureValue],
+    *,
+    voice_delta: Literal["+", "-"],
+) -> tuple[dict[str, FeatureValue], dict[str, FeatureValue]]:
+    """Tighten bare / voice-unspecified adjacent consonant contexts on consonant voicing/devoicing rules.
+
+    - Consonant voicing (``voice_delta == "+"``): bare consonant context ``{"syllabic": "-"}``
+      (or any non-nasal consonant predicate lacking explicit ``"voice"``) tightens by adding
+      ``"voice": "+"`` (e.g. ``{"syllabic": "-", "voice": "+"}`` -> ``[-syllabic, +voice]``),
+      preventing anti-assimilatory voicing adjacent to voiceless obstruents (``k - k > g - k``).
+    - Consonant devoicing (``voice_delta == "-"``): bare consonant context ``{"syllabic": "-"}``
+      (or any non-sonorant/non-nasal consonant predicate lacking explicit ``"voice"``/``"spread_glottis"``)
+      tightens by adding ``"voice": "-"`` (e.g. ``{"syllabic": "-", "voice": "-"}`` -> ``[-syllabic, -voice]``),
+      preventing anti-assimilatory devoicing adjacent to voiced sonorants/glides (``d w > t w``).
+    - Leaves non-consonant contexts (``V _ V``, ``_ #``, ``@coda``, ``# _``) untouched.
+    """
+    out_l = dict(left_p)
+    out_r = dict(right_p)
+    for pred in (out_l, out_r):
+        if not pred or pred.get("syllabic") != "-":
+            continue
+        if "voice" in pred:
+            continue
+        if voice_delta == "+":
+            if pred.get("nasal") != "+":
+                pred["voice"] = "+"
+        else:
+            if (
+                pred.get("nasal") != "+"
+                and pred.get("sonorant") != "+"
+                and pred.get("spread_glottis") != "+"
+            ):
+                pred["voice"] = "-"
+    return out_l, out_r
+
+
+def _is_valid_consonant_voicing_context(
+    adj_left: Mapping[str, str],
+    adj_right: Mapping[str, str],
+) -> bool:
+    """Validate adjacent consonant triggers for consonant voicing (``voice: '-' -> '+'``).
+
+    Every adjacent consonant context (left or right) MUST require voicing (``[+voice]``
+    or non-voiceless ``[+nasal]``); bare ``$CONSONANT`` (``{"syllabic": "-"}``) and
+    explicit ``[-voice]`` consonant triggers are rejected as anti-assimilatory.
+    """
+    for ctx in (adj_left, adj_right):
+        if _pred_is_consonant_context(ctx) and not _pred_is_voiced_or_nasal_consonant(ctx):
+            return False
+    return True
+
+
+def _is_valid_consonant_devoicing_context(
+    adj_left: Mapping[str, str],
+    adj_right: Mapping[str, str],
+) -> bool:
+    """Validate adjacent consonant triggers for consonant devoicing (``voice: '+' -> '-'``).
+
+    Every adjacent consonant context (left or right) MUST require voicelessness (``[-voice]``
+    or non-voiced ``[+spread_glottis]``); bare ``$CONSONANT`` (``{"syllabic": "-"}``) and
+    anti-assimilatory ``[+voice]`` / nasal / sonorant consonant triggers are rejected.
+    Word-final (``_ #``), coda (``@coda``), word-initial (``# _``), and unconditioned devoicing
+    carry no adjacent consonant predicate and remain completely untouched.
+    """
+    for ctx in (adj_left, adj_right):
+        if _pred_is_consonant_context(ctx) and not _pred_is_voiceless_consonant(ctx):
+            return False
+    return True
+
+
 def _pred_is_generic_consonant(pred: Mapping[str, str] | None) -> bool:
     """Return True iff ``pred`` is a bare generic ``$CONSONANT`` context without place/manner triggers."""
     if not pred or pred.get("syllabic") != "-":
@@ -4673,9 +4768,20 @@ def is_articulatory_step_plausible(
         if not (fv_s["airstream"] == "+" and fv_s["voice"] == "-"):
             return False
 
-    # 9. Obstruent voicing pathway validator:
-    #    Ban vowel-quality-conditioned voicing ({f,s,θ}>{v,z,ð}/_$FRONT_VOWEL), post-voiceless C_
-    #    voicing (s kʲ > s ɣʲ), and unconditioned single-stop voicing when voiced stops are absent.
+    # 9. Consonant & obstruent voicing pathway validator (Iter-10 Bug 2):
+    #    - Any adjacent consonant trigger (left OR right) on consonant voicing MUST be [+voice]
+    #      or non-voiceless [+nasal]; ban bare `$CONSONANT` (`k > g / _ $CONSONANT`) and
+    #      anti-assimilatory `[-voice]` consonant triggers on either side.
+    #    - Ban vowel-quality-conditioned obstruent voicing ({f,s,θ}>{v,z,ð}/_$FRONT_VOWEL),
+    #      prevocalic-only voicing, and unconditioned single-stop voicing without voiced stops.
+    if (
+        fv_s["syllabic"] == "-"
+        and fv_d["syllabic"] == "-"
+        and fv_s["voice"] == "-"
+        and fv_d["voice"] == "+"
+    ):
+        if not _is_valid_consonant_voicing_context(adj_left, adj_right):
+            return False
     if (
         fv_s["syllabic"] == "-"
         and fv_s["sonorant"] == "-"
@@ -4684,15 +4790,12 @@ def is_articulatory_step_plausible(
         and fv_d["voice"] == "+"
     ):
         is_verner = bool(adj_left and adj_left.get("_stressed") == "-")
-        if adj_left and adj_left.get("syllabic") == "-" and adj_left.get("_boundary") != "#":
-            if not (_pred_is_voiced_consonant(adj_left) or is_post_nasal):
-                return False
         has_valid_voice_trigger = (
             is_iv
             or is_post_nasal
             or is_verner
-            or _pred_is_voiced_consonant(adj_left)
-            or _pred_is_voiced_consonant(adj_right)
+            or _pred_is_voiced_or_nasal_consonant(adj_left)
+            or _pred_is_voiced_or_nasal_consonant(adj_right)
         )
         if not has_valid_voice_trigger:
             if _pred_specifies_vowel_quality(adj_right) or _pred_specifies_vowel_quality(adj_left):
@@ -4994,9 +5097,21 @@ def is_articulatory_step_plausible(
         ):
             return False
 
-    # 21. Prevocalic/postvocalic obstruent devoicing ban (b > p / _ $VOWEL or $VOWEL _ banned),
-    #     while keeping #_ initial devoicing (#b > p), _#/coda final devoicing, _[-voice] assimilation,
-    #     and unconditioned global devoicing legal (#286 RCA.6).
+    # 21. Consonant devoicing trigger discipline (Iter-10 Bug 2 + #286 RCA.6):
+    #     - Any adjacent consonant trigger (left OR right) on consonant devoicing MUST be [-voice]
+    #       (or non-voiced [+spread_glottis]); ban bare `$CONSONANT` (`d > t / _ $CONSONANT`) and
+    #       anti-assimilatory `[+voice]` consonant triggers on either side.
+    #     - Prevocalic/postvocalic obstruent devoicing ban (b > p / _ $VOWEL or $VOWEL _ banned),
+    #       while keeping #_ initial devoicing (#b > p), _#/coda final devoicing, _[-voice] assimilation,
+    #       and unconditioned global devoicing completely untouched.
+    if (
+        fv_s["syllabic"] == "-"
+        and fv_d["syllabic"] == "-"
+        and fv_s["voice"] == "+"
+        and fv_d["voice"] == "-"
+    ):
+        if not _is_valid_consonant_devoicing_context(adj_left, adj_right):
+            return False
     if (
         fv_s["syllabic"] == "-"
         and fv_s["sonorant"] == "-"
@@ -5008,8 +5123,8 @@ def is_articulatory_step_plausible(
         has_explicit_devoicing_env = (
             is_word_initial
             or is_wf_or_coda
-            or (bool(adj_left) and adj_left.get("syllabic") == "-" and adj_left.get("voice") == "-")
-            or (bool(adj_right) and adj_right.get("syllabic") == "-" and adj_right.get("voice") == "-")
+            or _pred_is_voiceless_consonant(adj_left)
+            or _pred_is_voiceless_consonant(adj_right)
         )
         if (_pred_is_vowel_any(adj_left) or _pred_is_vowel_any(adj_right)) and not has_explicit_devoicing_env:
             return False
@@ -5347,6 +5462,18 @@ def _rule_plausibility_and_context_multiplier(
         if not _is_valid_vowel_rounding_non_syllabic_context(
             adj_l_vr, adj_r_vr, lps, rps, is_low_nasal_backing=is_low_nasal_vr
         ):
+            return 0.0
+    if (
+        not pairs
+        and rule.target_predicate.get("syllabic") != "+"
+        and rule.feature_delta.get("voice") in ("+", "-")
+    ):
+        adj_l_vc = lps[-1] if lps else lp
+        adj_r_vc = rps[0] if rps else rp
+        if rule.feature_delta["voice"] == "+":
+            if not _is_valid_consonant_voicing_context(adj_l_vc, adj_r_vc):
+                return 0.0
+        elif not _is_valid_consonant_devoicing_context(adj_l_vc, adj_r_vc):
             return 0.0
 
     # 1b. Block multi-segment $SONORANT -> [-sonorant] obstruentization sweeps
@@ -7507,6 +7634,26 @@ def _build_candidates_for_family(
             and fv_d["voice"] == "+"
         )
 
+    def _is_consonant_voicing_pair(s_sym: str, d_sym: str) -> bool:
+        fv_s = _fast_fv(s_sym)
+        fv_d = _fast_fv(d_sym)
+        return (
+            fv_s["syllabic"] == "-"
+            and fv_d["syllabic"] == "-"
+            and fv_s["voice"] == "-"
+            and fv_d["voice"] == "+"
+        )
+
+    def _is_consonant_devoicing_pair(s_sym: str, d_sym: str) -> bool:
+        fv_s = _fast_fv(s_sym)
+        fv_d = _fast_fv(d_sym)
+        return (
+            fv_s["syllabic"] == "-"
+            and fv_d["syllabic"] == "-"
+            and fv_s["voice"] == "+"
+            and fv_d["voice"] == "-"
+        )
+
     def _is_sonorant_devoicing_pair(s_sym: str, d_sym: str) -> bool:
         fv_s = _fast_fv(s_sym)
         fv_d = _fast_fv(d_sym)
@@ -7582,6 +7729,16 @@ def _build_candidates_for_family(
                 is_cond_nct = bool(left_p or right_p or syl_pos_nct != "any")
                 is_v_shift = bundle.get("syllabic") == "+"
                 force_cond_nct = (need_c_expansion and not is_v_shift) or (need_v_expansion and is_v_shift)
+                has_c_voi_nct = any(_is_consonant_voicing_pair(sk, dv) for sk, dv in shifted_raw.items())
+                has_c_dev_nct = any(_is_consonant_devoicing_pair(sk, dv) for sk, dv in shifted_raw.items())
+                if has_c_voi_nct and not has_c_dev_nct:
+                    left_p, right_p = _tighten_consonant_voicing_context_predicates(
+                        left_p, right_p, voice_delta="+"
+                    )
+                elif has_c_dev_nct and not has_c_voi_nct:
+                    left_p, right_p = _tighten_consonant_voicing_context_predicates(
+                        left_p, right_p, voice_delta="-"
+                    )
                 if any(_needs_front_trigger_pair(sk, dv) for sk, dv in shifted_raw.items()):
                     if not (_pred_is_front_or_palatal_trigger(left_p) or _pred_is_front_or_palatal_trigger(right_p)):
                         left_p, right_p, syl_pos_nct = _template_to_context("_[+front]")
@@ -7596,9 +7753,8 @@ def _build_candidates_for_family(
                 elif any(_is_obstruent_voicing_pair(sk, dv) for sk, dv in shifted_raw.items()):
                     if not (
                         _is_intervocalic_ctx(syl_pos_nct, left_p, right_p)
-                        or (left_p and left_p.get("nasal") == "+")
-                        or _pred_is_voiced_consonant(left_p)
-                        or _pred_is_voiced_consonant(right_p)
+                        or _pred_is_voiced_or_nasal_consonant(left_p)
+                        or _pred_is_voiced_or_nasal_consonant(right_p)
                     ):
                         left_p, right_p, syl_pos_nct = _template_to_context("V_V")
                         is_cond_nct = True
@@ -7627,6 +7783,15 @@ def _build_candidates_for_family(
                     )
                     left_p, right_p, syl_pos_nct = _template_to_context(tmpl_nct)
                     is_cond_nct = bool(left_p or right_p or syl_pos_nct != "any")
+
+                if has_c_voi_nct and not has_c_dev_nct:
+                    left_p, right_p = _tighten_consonant_voicing_context_predicates(
+                        left_p, right_p, voice_delta="+"
+                    )
+                elif has_c_dev_nct and not has_c_voi_nct:
+                    left_p, right_p = _tighten_consonant_voicing_context_predicates(
+                        left_p, right_p, voice_delta="-"
+                    )
 
                 has_vowel_round_nct = any(
                     _fast_fv(sk)["syllabic"] == "+"
@@ -7813,7 +7978,9 @@ def _build_candidates_for_family(
             ):
                 left_p, right_p, syl_pos = {"syllabic": "-", "labial": "+"}, {}, "any"
             # Post-consonantal stop spirantization must be post-continuant/liquid/glide (never post-nasal),
-            # AND post-consonantal voicing requires [+voice] on left context (B2.2).
+            # AND pre-/post-consonantal consonant voicing/devoicing tightens bare `$CONSONANT` triggers
+            # to `[+voice, -syllabic]` / `[-voice, -syllabic]` (B2.2 + Iter-10 Bug 2).
+            raw_left_s, raw_right_s = dict(left_p), dict(right_p)
             if tmpl == "C_":
                 is_spir_s = (
                     _fast_fv(src)["syllabic"] == "-"
@@ -7829,6 +7996,14 @@ def _build_candidates_for_family(
                     left_p = {"syllabic": "-", "continuant": "+"}
                 elif is_voi_s:
                     left_p = {"syllabic": "-", "voice": "+"}
+            if _is_consonant_voicing_pair(src, dst):
+                left_p, right_p = _tighten_consonant_voicing_context_predicates(
+                    left_p, right_p, voice_delta="+"
+                )
+            elif _is_consonant_devoicing_pair(src, dst):
+                left_p, right_p = _tighten_consonant_voicing_context_predicates(
+                    left_p, right_p, voice_delta="-"
+                )
             if (
                 _fast_fv(src)["syllabic"] == "+"
                 and _fast_fv(dst)["syllabic"] == "+"
@@ -7866,12 +8041,19 @@ def _build_candidates_for_family(
                 explicit_mapping={src: dst},
                 description="",
             )
-            eff_fam_s = classify_rule_family_from_mapping(cand_single)
-            cand_single = replace(
-                cand_single,
-                rule_family=eff_fam_s,
-                description=f"{eff_fam_s.value}: {src} > {dst} ({tmpl})",
-            )
+            if left_p != raw_left_s or right_p != raw_right_s:
+                cand_single, _, _ = regenerate_rule_dsl_and_description(
+                    cand_single,
+                    inventory_segments=inventory.all_active_segments,
+                    syllable_grammar=grammar,
+                )
+            else:
+                eff_fam_s = classify_rule_family_from_mapping(cand_single)
+                cand_single = replace(
+                    cand_single,
+                    rule_family=eff_fam_s,
+                    description=f"{eff_fam_s.value}: {src} > {dst} ({tmpl})",
+                )
             append_cand(cand_single, raw_w * mult)
 
     if include_natural_class and empirical_pairs:
@@ -7984,6 +8166,16 @@ def _build_candidates_for_family(
                     left_p = {"syllabic": "-", "continuant": "+"}
                 elif is_voi_l:
                     left_p = {"syllabic": "-", "voice": "+"}
+            has_c_voi_l = any(_is_consonant_voicing_pair(s_k, d_v) for s_k, d_v in lift_map_raw.items())
+            has_c_dev_l = any(_is_consonant_devoicing_pair(s_k, d_v) for s_k, d_v in lift_map_raw.items())
+            if has_c_voi_l and not has_c_dev_l:
+                left_p, right_p = _tighten_consonant_voicing_context_predicates(
+                    left_p, right_p, voice_delta="+"
+                )
+            elif has_c_dev_l and not has_c_voi_l:
+                left_p, right_p = _tighten_consonant_voicing_context_predicates(
+                    left_p, right_p, voice_delta="-"
+                )
             if any(
                 _fast_fv(s_k)["syllabic"] == "+"
                 and _fast_fv(d_v)["syllabic"] == "+"

@@ -4115,8 +4115,14 @@ def apply_tone_contour_drift(
     merge_probability: float = 0.25,
     branch_id: str = "branch",
     event_id: str = "ev_tone_drift",
+    attested_categories: Iterable[str] | None = None,
 ) -> TonogenesisResult:
-    """Apply Stage-3 contour drift / flip-flop or tone-box merger on a tonal lineage."""
+    """Apply Stage-3 contour drift / flip-flop or tone-box merger on a tonal lineage.
+
+    When ``attested_categories`` is supplied or ``forms`` is non-empty, contour drift / flip-flop
+    restricts selection strictly to tone categories attested (``count >= 1``) in the live lexicon
+    and skips emitting a vacuous 0-hit drift when no driftable category is attested or 0 forms change.
+    """
     if not inventory.is_tonal or not inventory.tone_categories:
         return TonogenesisResult(
             stage="contour_drift",
@@ -4145,11 +4151,35 @@ def apply_tone_contour_drift(
             event_id=event_id,
         )
 
+    if attested_categories is not None:
+        allowed_cats = frozenset(attested_categories)
+        driftable_cats = [c for c in cats if c in allowed_cats]
+    elif forms:
+        allowed_cats = frozenset(
+            t.tone_category
+            for form in forms
+            for t in form.tones
+            if t.tone_category is not None
+        )
+        driftable_cats = [c for c in cats if c in allowed_cats]
+    else:
+        driftable_cats = list(cats)
+
+    if not driftable_cats:
+        return TonogenesisResult(
+            stage="contour_drift",
+            forms=tuple(forms),
+            inventory=inventory,
+            edges=(),
+            affected_form_count=0,
+            details={"skipped": True, "reason": "no_attested_tone_categories"},
+        )
+
     details: dict[str, str | int | float | bool | None] = {}
 
-    # Contour drift / flip-flop: preserve checked D short/level contour constraints.
-    smooth_cats = [c for c in cats if c not in checked_set]
-    flip_pool = smooth_cats if len(smooth_cats) >= 2 else cats
+    # Contour drift / flip-flop: restrict to attested categories and preserve checked D constraints.
+    smooth_cats = [c for c in driftable_cats if c not in checked_set]
+    flip_pool = smooth_cats if len(smooth_cats) >= 2 else driftable_cats
     if len(flip_pool) >= 2 and float(local_rng.random()) < 0.45:
         pair_idx = local_rng.choice(len(flip_pool), size=2, replace=False)
         cat_a, cat_b = flip_pool[int(pair_idx[0])], flip_pool[int(pair_idx[1])]
@@ -4164,7 +4194,7 @@ def apply_tone_contour_drift(
         mutated_cats = {cat_a, cat_b}
         details = {"kind": "flip_flop", "cat_a": cat_a, "cat_b": cat_b, "new_a": chao_b, "new_b": chao_a}
     else:
-        target_cat = cats[int(local_rng.integers(0, len(cats)))]
+        target_cat = driftable_cats[int(local_rng.integers(0, len(driftable_cats)))]
         is_checked_cat = target_cat in checked_set
         old_chao = tone_map.get(target_cat, "³³" if max_t >= 2 else "³")
         used_chaos = set(tone_map.values())
@@ -4277,6 +4307,16 @@ def apply_tone_contour_drift(
         if form_changed or constrained.tones != form.tones:
             affected += 1
         out_forms.append(constrained)
+
+    if forms and affected == 0:
+        return TonogenesisResult(
+            stage="contour_drift",
+            forms=tuple(forms),
+            inventory=inventory,
+            edges=(),
+            affected_form_count=0,
+            details={"skipped": True, "reason": "zero_affected_forms"},
+        )
 
     return TonogenesisResult(
         stage="contour_drift",
