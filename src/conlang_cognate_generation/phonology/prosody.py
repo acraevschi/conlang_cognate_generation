@@ -562,6 +562,48 @@ def is_reduced_minor_presyllable(
     return get_feature_vector(nuc_sym)["long"] == "-"
 
 
+def _overt_affix_morph_ids(form: WordForm) -> frozenset[str]:
+    """Return ``morph_id``s of overt, non-lexicalized affixes separated by an overt ``'-'`` seam."""
+    if not form.boundaries:
+        return frozenset()
+    left_mids_dash: set[str] = set()
+    right_mids_dash: set[str] = set()
+    any_touch_dash: set[str] = set()
+    for b in form.boundaries:
+        if b.symbol == "-":
+            left_mids_dash.add(b.left_morph_id)
+            right_mids_dash.add(b.right_morph_id)
+            any_touch_dash.add(b.left_morph_id)
+            any_touch_dash.add(b.right_morph_id)
+    if not any_touch_dash:
+        return frozenset()
+    out: set[str] = set()
+    for m in form.morphs:
+        if m.lexicalized or m.role not in _AFFIX_MORPH_ROLES:
+            continue
+        if m.role is MorphRole.PREFIX:
+            if m.morph_id in left_mids_dash:
+                out.add(m.morph_id)
+        elif m.role is MorphRole.SUFFIX:
+            if m.morph_id in right_mids_dash:
+                out.add(m.morph_id)
+        elif m.morph_id in any_touch_dash:
+            out.add(m.morph_id)
+    return frozenset(out)
+
+
+def is_overt_nonlexicalized_affix_morph(form: WordForm, morph_id: str) -> bool:
+    """Return True iff ``morph_id`` is an overt, non-lexicalized affix separated by ``'-'``.
+
+    Fused affixes (``morph.lexicalized=True``) and affixes lacking an overt stem-facing
+    ``'-'`` ``BoundarySlot`` (``left_morph_id == morph_id`` for prefixes, ``right_morph_id ==
+    morph_id`` for suffixes, either side for infixes) return ``False`` so they behave
+    identically to stem morphemes across tonogenesis, registrogenesis, tone docking, and sandhi.
+    Roots and ``MorphRole.COMPOUND_STEM`` always return ``False``.
+    """
+    return morph_id in _overt_affix_morph_ids(form)
+
+
 def classify_syllable_role(
     form: WordForm,
     syl: DerivedSyllable,
@@ -574,7 +616,7 @@ def classify_syllable_role(
     morph_role_by_id = {m.morph_id: m.role for m in form.morphs}
     nuc_slot = slot_by_id[syl.nucleus_slot_ids[0]]
     role = morph_role_by_id.get(nuc_slot.morph_id, MorphRole.ROOT)
-    is_affix = role in _AFFIX_MORPH_ROLES
+    is_affix = is_overt_nonlexicalized_affix_morph(form, nuc_slot.morph_id)
     is_minor = is_reduced_minor_presyllable(syl, domain_len, syl_pos, slot_by_id, prosody_cfg)
     checked = is_checked_syllable(syl, slot_by_id)
     return role, is_affix, is_minor, checked
@@ -1144,7 +1186,7 @@ def resolve_affix_tone(
         if t.docked_nucleus_slot_id is not None
     }
     slot_by_id = {s.slot_id: s for s in syl_stem.slots}
-    morph_role_by_id = {m.morph_id: m.role for m in syl_stem.morphs}
+    overt_affix_mids = _overt_affix_morph_ids(syl_stem)
 
     root_toned: list[ToneAuto] = []
     any_toned: list[ToneAuto] = []
@@ -1154,8 +1196,7 @@ def resolve_affix_tone(
         if tone is None:
             continue
         any_toned.append(tone)
-        role = morph_role_by_id.get(slot_by_id[nuc_id].morph_id, MorphRole.ROOT)
-        if role not in _AFFIX_MORPH_ROLES:
+        if slot_by_id[nuc_id].morph_id not in overt_affix_mids:
             root_toned.append(tone)
 
     toned_seq = root_toned if root_toned else any_toned
@@ -1394,9 +1435,7 @@ def apply_intraword_tone_constraints(
 
     slot_by_id: dict[str, SegSlot] = {s.slot_id: s for s in syllabified.slots}
     morph_role_by_id: dict[str, MorphRole] = {m.morph_id: m.role for m in syllabified.morphs}
-    morph_lexicalized_by_id: dict[str, bool] = {
-        m.morph_id: bool(m.lexicalized) for m in syllabified.morphs
-    }
+    overt_affix_mids: frozenset[str] = _overt_affix_morph_ids(syllabified)
     max_t = int(prosody_cfg.max_targets_per_tbu)
 
     orig_tone_by_nuc: dict[str, ToneAuto] = {
@@ -1564,11 +1603,12 @@ def apply_intraword_tone_constraints(
             # --- Pass 2: Minor Presyllable & Affix Tone Resolution ---
             # In equipollent OMNISYLLABIC_CONTOUR systems (e.g. Sinosphere and 2-overt-contour H/L),
             # every root/stem syllable retains its lexical tone (never strip tones from epenthesized/reduced Cə).
+            is_equipollent_sys = is_equipollent_syllable_tone_system(
+                inventory.tone_domain, inventory.tone_realization_map
+            )
             if (
                 prosody_cfg.keep_reduced_presyllables_toneless
-                and not is_equipollent_syllable_tone_system(
-                    inventory.tone_domain, inventory.tone_realization_map
-                )
+                and not is_equipollent_sys
             ):
                 for syl_pos, syl in enumerate(dom_syls):
                     if is_reduced_minor_presyllable(syl, domain_len, syl_pos, slot_by_id, prosody_cfg):
@@ -1583,10 +1623,13 @@ def apply_intraword_tone_constraints(
             for syl_pos, syl in enumerate(dom_syls):
                 nuc_id = syl.nucleus_slot_ids[0]
                 mid = slot_by_id[nuc_id].morph_id
-                role = morph_role_by_id.get(mid, MorphRole.ROOT)
-                if role not in _AFFIX_MORPH_ROLES or morph_lexicalized_by_id.get(mid, False):
+                if mid not in overt_affix_mids:
                     continue
-                if is_reduced_minor_presyllable(syl, domain_len, syl_pos, slot_by_id, prosody_cfg):
+                role = morph_role_by_id.get(mid, MorphRole.ROOT)
+                if (
+                    not is_equipollent_sys
+                    and is_reduced_minor_presyllable(syl, domain_len, syl_pos, slot_by_id, prosody_cfg)
+                ):
                     tone_by_nuc.pop(nuc_id, None)
                     continue
 
@@ -1599,15 +1642,15 @@ def apply_intraword_tone_constraints(
                 if role is MorphRole.PREFIX:
                     for j in range(syl_pos + 1, domain_len):
                         cand_nuc = dom_syls[j].nucleus_slot_ids[0]
-                        cand_role = morph_role_by_id.get(slot_by_id[cand_nuc].morph_id, MorphRole.ROOT)
-                        if cand_role not in _AFFIX_MORPH_ROLES and cand_nuc in tone_by_nuc:
+                        cand_mid = slot_by_id[cand_nuc].morph_id
+                        if cand_mid not in overt_affix_mids and cand_nuc in tone_by_nuc:
                             adj_tone = tone_by_nuc[cand_nuc]
                             break
                 elif role is MorphRole.SUFFIX:
                     for j in range(syl_pos - 1, -1, -1):
                         cand_nuc = dom_syls[j].nucleus_slot_ids[0]
-                        cand_role = morph_role_by_id.get(slot_by_id[cand_nuc].morph_id, MorphRole.ROOT)
-                        if cand_role not in _AFFIX_MORPH_ROLES and cand_nuc in tone_by_nuc:
+                        cand_mid = slot_by_id[cand_nuc].morph_id
+                        if cand_mid not in overt_affix_mids and cand_nuc in tone_by_nuc:
                             adj_tone = tone_by_nuc[cand_nuc]
                             break
                 else:
@@ -1616,10 +1659,8 @@ def apply_intraword_tone_constraints(
                         for j in (syl_pos - offset, syl_pos + offset):
                             if 0 <= j < domain_len:
                                 cand_nuc = dom_syls[j].nucleus_slot_ids[0]
-                                cand_role = morph_role_by_id.get(
-                                    slot_by_id[cand_nuc].morph_id, MorphRole.ROOT
-                                )
-                                if cand_role not in _AFFIX_MORPH_ROLES and cand_nuc in tone_by_nuc:
+                                cand_mid = slot_by_id[cand_nuc].morph_id
+                                if cand_mid not in overt_affix_mids and cand_nuc in tone_by_nuc:
                                     adj_tone = tone_by_nuc[cand_nuc]
                                     break
                         if adj_tone is not None:
@@ -1906,10 +1947,7 @@ def apply_intraword_tone_constraints(
                         if t_cand is not None and t_cand.surface_chao is not None:
                             if first_toned_idx is None:
                                 first_toned_idx = cand_idx
-                            cand_role = morph_role_by_id.get(
-                                slot_by_id[n_cand].morph_id, MorphRole.ROOT
-                            )
-                            if cand_role not in _AFFIX_MORPH_ROLES:
+                            if slot_by_id[n_cand].morph_id not in overt_affix_mids:
                                 head_idx = cand_idx
                                 break
                     if head_idx is None:
@@ -2090,8 +2128,7 @@ def enforce_tone_domain_invariants(
         return syllabified
 
     slot_by_id = {s.slot_id: s for s in syllabified.slots}
-    morph_role_by_id = {m.morph_id: m.role for m in syllabified.morphs}
-    morph_lexicalized_by_id = {m.morph_id: bool(m.lexicalized) for m in syllabified.morphs}
+    overt_affix_mids = _overt_affix_morph_ids(syllabified)
     tone_map = inventory.tone_realization_map
     max_t = int(prosody_cfg.max_targets_per_tbu)
     checked_cats = set(inventory.checked_tone_categories)
@@ -2119,21 +2156,21 @@ def enforce_tone_domain_invariants(
     )
     default_checked_cat = inventory.checked_tone_categories[0] if inventory.checked_tone_categories else None
 
+    equipollent_sys = is_equipollent_syllable_tone_system(inventory.tone_domain, tone_map)
     domains = _group_syllables_by_compound_domain(syllabified)
     for dom_syls in domains:
         domain_len = len(dom_syls)
         major_root_syls = [
             (pos, syl)
             for pos, syl in enumerate(dom_syls)
-            if (
-                morph_role_by_id.get(slot_by_id[syl.nucleus_slot_ids[0]].morph_id, MorphRole.ROOT)
-                not in _AFFIX_MORPH_ROLES
-                or morph_lexicalized_by_id.get(slot_by_id[syl.nucleus_slot_ids[0]].morph_id, False)
+            if slot_by_id[syl.nucleus_slot_ids[0]].morph_id not in overt_affix_mids
+            and (
+                equipollent_sys
+                or not is_reduced_minor_presyllable(syl, domain_len, pos, slot_by_id, prosody_cfg)
             )
-            and not is_reduced_minor_presyllable(syl, domain_len, pos, slot_by_id, prosody_cfg)
         ]
 
-        if is_equipollent_syllable_tone_system(inventory.tone_domain, tone_map):
+        if equipollent_sys:
             for _pos, syl in major_root_syls:
                 nuc_id = syl.nucleus_slot_ids[0]
                 if nuc_id in tone_by_nuc:
@@ -2682,15 +2719,19 @@ def apply_coda_tonogenesis_to_form(
         edge_idx += 1
         return eid
 
+    equipollent_sys = is_equipollent_syllable_tone_system(eff_domain, tone_map)
+    overt_affix_mids = _overt_affix_morph_ids(syllabified)
     domains = _group_syllables_by_compound_domain(syllabified)
     for dom_syls in domains:
         domain_len = len(dom_syls)
         for syl_pos, syl in enumerate(dom_syls):
             nuc_id = syl.nucleus_slot_ids[0]
             coda_slots = [slot_by_id[cid] for cid in syl.coda_slot_ids]
-            role = morph_role_by_id.get(slot_by_id[nuc_id].morph_id, MorphRole.ROOT)
-            is_affix = role in _AFFIX_MORPH_ROLES
-            is_minor = is_reduced_minor_presyllable(syl, domain_len, syl_pos, slot_by_id, prosody_cfg)
+            is_affix = slot_by_id[nuc_id].morph_id in overt_affix_mids
+            is_minor = (
+                not equipollent_sys
+                and is_reduced_minor_presyllable(syl, domain_len, syl_pos, slot_by_id, prosody_cfg)
+            )
 
             # Inspect coda for laryngeal triggers ʔ or h, or checked oral obstruent stop.
             trigger_slot: SegSlot | None = None
@@ -3276,6 +3317,7 @@ def apply_onset_registrogenesis_to_form(
     is_denovo_simple = target_regime is ToneRegime.SIMPLE
     eff_max_t = 1 if is_denovo_simple else int(prosody_cfg.max_targets_per_tbu)
     equipollent_sys = is_equipollent_syllable_tone_system(eff_domain, tone_map)
+    overt_affix_mids = _overt_affix_morph_ids(syllabified)
 
     domains = _group_syllables_by_compound_domain(syllabified)
     for dom_syls in domains:
@@ -3283,8 +3325,7 @@ def apply_onset_registrogenesis_to_form(
         for syl_pos, syl in enumerate(dom_syls):
             nuc_id = syl.nucleus_slot_ids[0]
             existing = existing_by_nuc.get(nuc_id)
-            role = morph_role_by_id.get(slot_by_id[nuc_id].morph_id, MorphRole.ROOT)
-            is_affix = role in _AFFIX_MORPH_ROLES
+            is_affix = slot_by_id[nuc_id].morph_id in overt_affix_mids
             is_minor = (
                 not equipollent_sys
                 and is_reduced_minor_presyllable(syl, domain_len, syl_pos, slot_by_id, prosody_cfg)
@@ -5230,6 +5271,7 @@ __all__ = [
     "initialize_system_wide_tones",
     "is_checked_syllable",
     "is_equipollent_syllable_tone_system",
+    "is_overt_nonlexicalized_affix_morph",
     "is_reduced_minor_presyllable",
     "is_true_privative_zero_tone_system",
     "local_max_targets_for_syllable",

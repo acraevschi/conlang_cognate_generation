@@ -41,6 +41,7 @@ from conlang_cognate_generation.phonology.features import (
 )
 from conlang_cognate_generation.phonology.phonotactics import SINOSPHERE_ALLOWED_CODAS
 from conlang_cognate_generation.phonology.prosody import (
+    _overt_affix_morph_ids,
     chao_to_targets,
     is_equipollent_syllable_tone_system,
     is_true_privative_zero_tone_system,
@@ -365,8 +366,9 @@ def _dock_tones_on_fused_toneless_syllables(
     checked_tone_categories: Sequence[str] = (),
     inventory: Any | None = None,
     grammar: SyllabificationGrammar | None = None,
+    morphs: Sequence[Morph] = (),
 ) -> tuple[tuple[ToneAuto, ...], tuple[str, ...]]:
-    """Dock valid declared tones onto newly fused toneless syllables in ``OMNISYLLABIC_CONTOUR`` (Iter-5 RCC.2)."""
+    """Dock valid declared tones onto newly fused toneless syllables in equipollent systems (Iter-5 RCC.2 / Iter-14 SP-2c)."""
     eff_tone_map = tone_realization_map
     if eff_tone_map is None and inventory is not None and getattr(inventory, "is_tonal", False):
         eff_tone_map = getattr(inventory, "tone_realization_map", None) or None
@@ -387,7 +389,7 @@ def _dock_tones_on_fused_toneless_syllables(
         cell_id="citation",
         slots=tuple(slots),
         boundaries=tuple(boundaries),
-        morphs=(),
+        morphs=tuple(morphs),
         tones=tuple(tones),
         syllables=(),
         etymon_id="E0",
@@ -399,11 +401,16 @@ def _dock_tones_on_fused_toneless_syllables(
     )
     slot_by_id = {s.slot_id: s for s in syl_form.slots}
     docked_sids = {t.docked_nucleus_slot_id for t in tones if t.docked_nucleus_slot_id}
+    skip_overt_toneless = bool(
+        morphs
+        and inventory is not None
+        and getattr(inventory, "affix_tone_policy", None) is AffixTonePolicy.TONELESS
+    )
+    overt_affix_mids = _overt_affix_morph_ids(syl_form) if skip_overt_toneless else frozenset()
 
     out_tones = list(tones)
     used_tids = {t.tone_id for t in out_tones}
     dock_notes: list[str] = []
-    n_syls = len(syl_form.syllables)
 
     for syl_idx, syl in enumerate(syl_form.syllables):
         if not syl.nucleus_slot_ids:
@@ -411,12 +418,9 @@ def _dock_tones_on_fused_toneless_syllables(
         nuc_id = syl.nucleus_slot_ids[0]
         if nuc_id in docked_sids:
             continue
-        nuc_sym = canonicalize_bipa_token(slot_by_id[nuc_id].symbol)
-        has_coda = bool(syl.coda_slot_ids)
-        # Skip reduced open non-final minor presyllables (ə / ɨ) only; dock every non-ə/ɨ
-        # syllable (and every closed or final syllable) so fused words have 0 toneless syllables.
-        if nuc_sym in ("ə", "ɨ") and not has_coda and syl_idx < n_syls - 1:
+        if skip_overt_toneless and slot_by_id[nuc_id].morph_id in overt_affix_mids:
             continue
+        has_coda = bool(syl.coda_slot_ids)
         is_checked = has_coda and _is_checked_coda_symbol(
             slot_by_id[syl.coda_slot_ids[-1]].symbol
         )
@@ -1844,6 +1848,7 @@ def _fuse_word_form_boundaries_with_notes(
         checked_tone_categories=checked_tone_categories,
         inventory=inventory,
         grammar=grammar,
+        morphs=updated_morphs,
     )
     if fusion_tone_notes:
         hiatus_notes = hiatus_notes + fusion_tone_notes

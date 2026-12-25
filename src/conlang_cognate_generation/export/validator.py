@@ -28,6 +28,10 @@ from conlang_cognate_generation.phonology.features import (
     is_chao_tone_token,
     is_known_bipa_segment,
 )
+from conlang_cognate_generation.phonology.prosody import (
+    _overt_affix_morph_ids,
+    is_equipollent_syllable_tone_system,
+)
 from conlang_cognate_generation.phonology.syllable import (
     SyllabificationGrammar,
     find_phonotactic_violations,
@@ -646,8 +650,8 @@ def _validate_iter3_truth_invariants(
     # ------------------------------------------------------------------
     # (c) Zero max_onset / max_coda violations on clean truth forms/cells
     # ------------------------------------------------------------------
+    gram_by_node: dict[str, SyllabificationGrammar] = {}
     if proto_lex_truth.node_syllable_grammars:
-        gram_by_node: dict[str, SyllabificationGrammar] = {}
         for nid, gmap in proto_lex_truth.node_syllable_grammars.items():
             if "max_onset" in gmap and "max_coda" in gmap:
                 gram_by_node[nid] = SyllabificationGrammar(
@@ -698,6 +702,64 @@ def _validate_iter3_truth_invariants(
             errors.append(
                 f"Found {len(phono_viols)} clean truth form/cell phonotactic violation(s) "
                 f"against node_syllable_grammars: {phono_viols[:8]}"
+            )
+
+    # ------------------------------------------------------------------
+    # (c2) Iter-14 SP-2e: Equipollent syllable tone completeness check
+    # ------------------------------------------------------------------
+    if not is_golden_fixture and check_tones and paradigms_truth is not None:
+        equipollent_toneless_hits: list[str] = []
+        for par in paradigms_truth.paradigms:
+            nid = par.variety_id
+            dom_n = proto_lex_truth.node_tone_domains.get(nid)
+            tmap_n = proto_lex_truth.node_tone_realizations.get(nid, {})
+            if not tmap_n or not is_equipollent_syllable_tone_system(dom_n, tmap_n):
+                continue
+            cfg_n = proto_lex_truth.node_tone_constraint_configs.get(nid) or {}
+            affix_pol_n = str(cfg_n.get("affix_tone_policy", "toneless")).strip().lower()
+            allow_toneless_overt_affix = affix_pol_n == "toneless"
+            gram_n = gram_by_node.get(nid)
+            for cell in par.cells:
+                cf = cell.form
+                if (
+                    cf.form_id in fw_form_ids
+                    or "fieldwork" in cf.noise_channels
+                    or cf.has_fieldwork_noise
+                ):
+                    continue
+                syl_cf = cf if cf.syllables else syllabify_word(cf, grammar=gram_n)
+                if not syl_cf.syllables:
+                    continue
+                slot_by_id = {s.slot_id: s for s in syl_cf.slots}
+                docked_nucs = {
+                    t.docked_nucleus_slot_id
+                    for t in syl_cf.tones
+                    if t.docked_nucleus_slot_id is not None and t.surface_chao is not None
+                }
+                overt_affix_mids = (
+                    _overt_affix_morph_ids(syl_cf) if allow_toneless_overt_affix else frozenset()
+                )
+                for syl in syl_cf.syllables:
+                    if not syl.nucleus_slot_ids:
+                        continue
+                    nuc_id = syl.nucleus_slot_ids[0]
+                    if nuc_id in docked_nucs:
+                        continue
+                    nuc_slot = slot_by_id.get(nuc_id)
+                    if (
+                        allow_toneless_overt_affix
+                        and nuc_slot is not None
+                        and nuc_slot.morph_id in overt_affix_mids
+                    ):
+                        continue
+                    nuc_lbl = nuc_slot.symbol if nuc_slot is not None else nuc_id
+                    equipollent_toneless_hits.append(
+                        f"{nid}/{cf.form_id}:syl{syl.syllable_index}({nuc_lbl})"
+                    )
+        if equipollent_toneless_hits:
+            errors.append(
+                f"Found {len(equipollent_toneless_hits)} toneless non-exempt syllable(s) in "
+                f"equipollent tonal paradigms_truth: {equipollent_toneless_hits[:8]}"
             )
 
     # ------------------------------------------------------------------

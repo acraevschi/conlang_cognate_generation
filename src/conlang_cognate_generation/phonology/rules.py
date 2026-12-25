@@ -64,6 +64,7 @@ from conlang_cognate_generation.phonology.phonotactics import (
     measure_lexicon_cluster_tension,
 )
 from conlang_cognate_generation.phonology.prosody import (
+    _overt_affix_morph_ids,
     adjust_boundaries_for_kept_indices,
     apply_coda_tonogenesis_to_form,
     apply_intraword_tone_constraints,
@@ -75,6 +76,7 @@ from conlang_cognate_generation.phonology.prosody import (
     chao_to_targets,
     is_checked_syllable,
     is_equipollent_syllable_tone_system,
+    is_overt_nonlexicalized_affix_morph,
     is_reduced_minor_presyllable,
     reconcile_checked_tones_on_form,
     resolve_floating_tones_on_deletion,
@@ -1343,7 +1345,7 @@ def _dock_tones_on_new_nuclei(
         return form, ()
 
     slot_by_id: dict[str, SegSlot] = {s.slot_id: s for s in form.slots}
-    morph_role_by_id: dict[str, MorphRole] = {m.morph_id: m.role for m in form.morphs}
+    overt_affix_mids: frozenset[str] = _overt_affix_morph_ids(form)
     existing_by_nuc: dict[str, ToneAuto] = {
         t.docked_nucleus_slot_id: t
         for t in form.tones
@@ -1362,8 +1364,7 @@ def _dock_tones_on_new_nuclei(
         nuc_id = syl.nucleus_slot_ids[0]
         if nuc_id not in new_vowel_slot_ids or nuc_id in existing_by_nuc:
             continue
-        role = morph_role_by_id.get(slot_by_id[nuc_id].morph_id, MorphRole.ROOT)
-        if skip_toneless_affixes and role in _AFFIX_MORPH_ROLES:
+        if skip_toneless_affixes and slot_by_id[nuc_id].morph_id in overt_affix_mids:
             continue
         syl_checked = is_checked_syllable(syl, slot_by_id)
         cat, chao = _select_default_active_tone(
@@ -4709,6 +4710,35 @@ def _pred_is_noncoronal_nonpalatal_nasal(pred: Mapping[str, str] | None) -> bool
     return True
 
 
+_CORONAL_RHOTIC_SEGMENTS: Final[frozenset[str]] = frozenset(
+    {"r", "ɾ", "r̥", "ɾ̥", "ɹ", "ɻ", "ɽ"}
+)
+_BILABIAL_FRICATIVES: Final[frozenset[str]] = frozenset({"ɸ", "β"})
+_LABIODENTAL_FRICATIVES: Final[frozenset[str]] = frozenset({"f", "v"})
+
+
+def _is_coronal_rhotic(sym: str) -> bool:
+    """Return True for coronal trills, taps/flaps, and rhotic approximants (``r, ɾ, r̥, ɾ̥, ɹ, ɻ, ɽ``, etc.)."""
+    if sym in _CORONAL_RHOTIC_SEGMENTS:
+        return True
+    fv = _fast_fv(sym)
+    return (
+        fv["syllabic"] == "-"
+        and fv["sonorant"] == "+"
+        and fv["consonantal"] == "+"
+        and fv["coronal"] == "+"
+        and fv["nasal"] == "-"
+        and fv["lateral"] != "+"
+    )
+
+
+def _pred_is_nasal_consonant(pred: Mapping[str, str] | None) -> bool:
+    """Return True iff ``pred`` targets a non-syllabic nasal consonant (``[+nasal, -syllabic]``)."""
+    if not pred or pred.get("_boundary") == "#":
+        return False
+    return pred.get("nasal") == "+" and pred.get("syllabic") != "+"
+
+
 def _is_voiced_rhotic(sym: str) -> bool:
     fv = _fast_fv(sym)
     if not (
@@ -5331,6 +5361,8 @@ def is_articulatory_step_plausible(
             or _pred_is_voiced_or_nasal_consonant(adj_right)
         )
         if not has_valid_voice_trigger:
+            if is_stressed and not (adj_left or adj_right):
+                return False
             if _pred_specifies_vowel_quality(adj_right) or _pred_specifies_vowel_quality(adj_left):
                 return False
             if (adj_right and adj_right.get("syllabic") == "+" and not adj_left):
@@ -5701,6 +5733,52 @@ def is_articulatory_step_plausible(
         if (_pred_is_vowel_any(adj_left) or _pred_is_vowel_any(adj_right)) and not has_explicit_devoicing_env:
             return False
 
+    # 22. Iter-14 SP-3.1: Ban 1-step non-coronal oral stop (p, pʰ, b, k, kʰ, g, q, ...) ->
+    #     coronal rhotic (r, ɾ, r̥, ɾ̥, ɹ, ɻ, ɽ, ...); coronal rhotacism (t/d > ɾ/r) stays legal.
+    if (
+        fv_s["syllabic"] == "-"
+        and fv_s["sonorant"] == "-"
+        and fv_s["continuant"] == "-"
+        and fv_s["coronal"] != "+"
+        and _is_coronal_rhotic(d_can)
+    ):
+        return False
+
+    # 23. Iter-14 SP-3.3: Ban pre-nasal (`_ $NASAL`) oral-stop affrication without a front/palatal
+    #     trigger, while keeping post-nasal (`$NASAL _`, High German Kampf/Pflanze/Minze), `# _`,
+    #     `@stressed`, `_ {i, e, j}`, and unconditioned affrication 100% legal!
+    if (
+        fv_s["syllabic"] == "-"
+        and fv_s["sonorant"] == "-"
+        and fv_s["continuant"] == "-"
+        and fv_s["delayed_release"] != "+"
+        and fv_s["nasal"] != "+"
+        and fv_d["syllabic"] == "-"
+        and fv_d["sonorant"] == "-"
+        and fv_d["delayed_release"] == "+"
+    ):
+        if _pred_is_nasal_consonant(adj_right) and not is_front_trigger:
+            return False
+
+    # 24. Iter-14 SP-3.4: Ban bilabial <-> labiodental fricative shifts ({ɸ, β} <-> {f, v}) when
+    #     an adjacent [+nasal, -syllabic] consonant (either side) is the ONLY conditioning trigger.
+    if (
+        (s_can in _BILABIAL_FRICATIVES and d_can in _LABIODENTAL_FRICATIVES)
+        or (s_can in _LABIODENTAL_FRICATIVES and d_can in _BILABIAL_FRICATIVES)
+    ):
+        left_is_nasal_c = _pred_is_nasal_consonant(adj_left)
+        right_is_nasal_c = _pred_is_nasal_consonant(adj_right)
+        if left_is_nasal_c or right_is_nasal_c:
+            has_other_left = bool(adj_left) and not left_is_nasal_c
+            has_other_right = bool(adj_right) and not right_is_nasal_c
+            has_multi_slot_other = (
+                len(lps) > (1 if left_is_nasal_c else 0)
+                or len(rps) > (1 if right_is_nasal_c else 0)
+            )
+            has_prosodic_pos = eff_pos != "any" or stress_cond is not None
+            if not (has_other_left or has_other_right or has_multi_slot_other or has_prosodic_pos):
+                return False
+
     return True
 
 
@@ -6045,8 +6123,53 @@ def _rule_plausibility_and_context_multiplier(
         if rule.feature_delta["voice"] == "+":
             if not _is_valid_consonant_voicing_context(adj_l_vc, adj_r_vc):
                 return 0.0
+            if (
+                pos == "stressed"
+                and not (adj_l_vc or adj_r_vc)
+                and rule.target_predicate.get("sonorant") != "+"
+            ):
+                return 0.0
         elif not _is_valid_consonant_devoicing_context(adj_l_vc, adj_r_vc):
             return 0.0
+    if (
+        not pairs
+        and rule.target_predicate.get("syllabic") != "+"
+        and rule.feature_delta.get("delayed_release") == "+"
+        and rule.target_predicate.get("continuant") != "+"
+        and rule.target_predicate.get("sonorant") != "+"
+        and rule.target_predicate.get("nasal") != "+"
+    ):
+        adj_l_aff = lps[-1] if lps else lp
+        adj_r_aff = rps[0] if rps else rp
+        has_front_aff = _pred_is_front_or_palatal_trigger(adj_r_aff) or _pred_is_front_or_palatal_trigger(adj_l_aff)
+        if _pred_is_nasal_consonant(adj_r_aff) and not has_front_aff:
+            return 0.0
+    if (
+        not pairs
+        and rule.target_predicate.get("syllabic") != "+"
+        and (
+            rule.feature_delta.get("strident") in ("+", "-")
+            or rule.feature_delta.get("sonorant") == "+"
+            or rule.feature_delta.get("coronal") == "+"
+            or rule.feature_delta.get("vibrant") in ("+", "-")
+        )
+    ):
+        for sym in inventory.all_active_consonants:
+            if not _fast_matches(sym, rule.target_predicate):
+                continue
+            out_c = _resolve_substitute_symbol(sym, rule)
+            if out_c is not None and out_c != sym:
+                if not is_articulatory_step_plausible(
+                    sym,
+                    out_c,
+                    left_ctx=eff_left_ctx,
+                    right_ctx=eff_right_ctx,
+                    syllable_pos=pos,
+                    operation=rule.operation,
+                    inventory_segments=inv_segs,
+                    allow_series_breathy=allow_series_breathy,
+                ):
+                    return 0.0
     if (
         not pairs
         and rule.target_predicate.get("nasal") == "+"

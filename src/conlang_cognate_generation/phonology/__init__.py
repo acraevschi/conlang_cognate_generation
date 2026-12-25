@@ -80,6 +80,7 @@ if TYPE_CHECKING:
         initialize_system_wide_tones,
         is_checked_syllable,
         is_equipollent_syllable_tone_system,
+        is_overt_nonlexicalized_affix_morph,
         is_reduced_minor_presyllable,
         is_true_privative_zero_tone_system,
         local_max_targets_for_syllable,
@@ -242,6 +243,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "conlang_cognate_generation.phonology.prosody",
         "is_equipollent_syllable_tone_system",
     ),
+    "is_overt_nonlexicalized_affix_morph": (
+        "conlang_cognate_generation.phonology.prosody",
+        "is_overt_nonlexicalized_affix_morph",
+    ),
     "is_reduced_minor_presyllable": (
         "conlang_cognate_generation.phonology.prosody",
         "is_reduced_minor_presyllable",
@@ -393,6 +398,7 @@ __all__ = [
     "is_checked_syllable",
     "is_equipollent_syllable_tone_system",
     "is_known_bipa_segment",
+    "is_overt_nonlexicalized_affix_morph",
     "is_reduced_minor_presyllable",
     "is_skeleton_licit_for_grammar",
     "is_true_privative_zero_tone_system",

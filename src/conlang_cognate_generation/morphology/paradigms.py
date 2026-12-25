@@ -37,6 +37,7 @@ from conlang_cognate_generation.phonology.features import (
 )
 from conlang_cognate_generation.phonology.prosody import (
     chao_to_targets,
+    is_checked_syllable,
     is_equipollent_syllable_tone_system,
     is_true_privative_zero_tone_system,
 )
@@ -2979,6 +2980,97 @@ def _inflect_single_cell_spec(
     elif syllabify_fn is not None:
         cell_form = syllabify_fn(cell_form)
 
+    # Iter-14 SP-2: An early-fused affix (early_fuse=True, no overt '-' boundary) forms a
+    # single surface phonological word with the stem; in equipollent tonal systems every
+    # early-fused affix syllable must carry a valid declared tone (respecting checked vs smooth).
+    if (
+        active_affix_segments
+        and cell_spec.early_fuse
+        and eff_tone_map
+        and is_equipollent_syllable_tone_system(tone_domain, eff_tone_map)
+    ):
+        syl_ef = cell_form if cell_form.syllables else syllabify_word(cell_form, grammar=grammar)
+        slot_by_id_ef = {s.slot_id: s for s in syl_ef.slots}
+        docked_ef = {
+            t.docked_nucleus_slot_id
+            for t in syl_ef.tones
+            if t.docked_nucleus_slot_id is not None and t.surface_chao is not None
+        }
+        affix_mid_ef = f"M_{cell_form_id}_affix"
+        checked_set_ef = set(eff_checked) | {
+            c for c in eff_tone_map if c == "D" or (c.startswith("D") and len(c) >= 2 and c[1:].isdigit())
+        }
+        checked_pool_ef = [
+            (cat, chao)
+            for cat, chao in sorted(eff_tone_map.items())
+            if cat in checked_set_ef and is_chao_tone_token(chao)
+        ]
+        ef_tones = list(cell_form.tones)
+        used_tids_ef = {t.tone_id for t in ef_tones}
+        added_ef = False
+        for syl_i_ef, syl in enumerate(syl_ef.syllables):
+            if not syl.nucleus_slot_ids:
+                continue
+            nuc_id = syl.nucleus_slot_ids[0]
+            if nuc_id in docked_ef:
+                continue
+            if slot_by_id_ef[nuc_id].morph_id != affix_mid_ef:
+                continue
+            syl_chk = is_checked_syllable(syl, slot_by_id_ef)
+            if syl_chk and checked_pool_ef:
+                ef_cat, ef_chao = min(
+                    checked_pool_ef,
+                    key=lambda item: (
+                        max(parse_chao_tone(item[1])) - min(parse_chao_tone(item[1])),
+                        abs((sum(parse_chao_tone(item[1])) / float(len(parse_chao_tone(item[1])))) - 3.0),
+                        item[0],
+                    ),
+                )
+                ef_tgts = (
+                    tone_targets_map[ef_cat]
+                    if (tone_targets_map is not None and ef_cat in tone_targets_map)
+                    else chao_to_targets(ef_chao)
+                )
+            else:
+                ef_spec = _pick_default_epenthetic_tone_spec(
+                    eff_tone_map,
+                    tone_targets_map=tone_targets_map,
+                    checked_tone_categories=eff_checked,
+                    existing_tones=ef_tones,
+                )
+                if ef_spec is None:
+                    continue
+                ef_tgts, ef_chao, ef_cat = ef_spec
+            ef_tid = f"T_{cell_form_id}_ef_{syl_i_ef}"
+            while ef_tid in used_tids_ef:
+                ef_tid = f"{ef_tid}_x"
+            used_tids_ef.add(ef_tid)
+            ef_tones.append(
+                ToneAuto(
+                    tone_id=ef_tid,
+                    targets=ef_tgts,
+                    docked_nucleus_slot_id=nuc_id,
+                    surface_chao=ef_chao,
+                    tone_category=ef_cat,
+                )
+            )
+            docked_ef.add(nuc_id)
+            added_ef = True
+        if added_ef:
+            slot_ord_ef = {s.slot_id: idx for idx, s in enumerate(cell_form.slots)}
+            ef_tones.sort(
+                key=lambda t: (
+                    slot_ord_ef.get(t.docked_nucleus_slot_id, len(cell_form.slots))
+                    if t.docked_nucleus_slot_id is not None
+                    else len(cell_form.slots) + 1
+                )
+            )
+            cell_form = cell_form.model_copy(update={"tones": tuple(ef_tones), "syllables": ()})
+            if syllabify_fn is not None:
+                cell_form = syllabify_fn(cell_form)
+            elif grammar is not None:
+                cell_form = syllabify_word(cell_form, grammar=grammar)
+
     return ParadigmCell(
         cell_id=cell_spec.cell_id,
         features=cell_spec.features,
@@ -3222,6 +3314,11 @@ def initialize_paradigms(
         if inventory is not None
         else tuple(getattr(proto_lexicon, "checked_tone_categories", ()) or ())
     )
+    eff_domain = (
+        getattr(inventory, "tone_domain", None)
+        if inventory is not None
+        else getattr(proto_lexicon, "tone_domain", None)
+    )
 
     templates = build_paradigm_templates(
         morphology_config,
@@ -3263,6 +3360,7 @@ def initialize_paradigms(
                     eff_tone_map=eff_tone_map,
                     tone_targets_map=eff_targets_map,
                     eff_checked=eff_checked,
+                    tone_domain=eff_domain,
                     grammar=grammar,
                     syllabify_fn=syllabify_fn,
                 )
@@ -3283,6 +3381,7 @@ def initialize_paradigms(
                 tone_realization_map=eff_tone_map,
                 tone_targets_map=eff_targets_map,
                 checked_tone_categories=eff_checked,
+                tone_domain=eff_domain,
                 grammar=grammar,
                 syllabify_fn=syllabify_fn,
             )
@@ -3945,6 +4044,45 @@ def _extract_stem_form_from_paradigm(
                     }
                 )
             )
+
+    # Iter-14 SP-2d: When stripping an inner morph between two kept spans drops both flanking
+    # boundaries, emit one replacement boundary at the newly adjacent seam (strongest symbol: '+' > '-').
+    used_bids: set[str] = {b.boundary_id for b in stem_boundaries}
+    for new_i in range(len(kept_indexed_slots) - 1):
+        if new_i in seen_bpos:
+            continue
+        orig_left, left_slot = kept_indexed_slots[new_i]
+        orig_right, right_slot = kept_indexed_slots[new_i + 1]
+        if left_slot.morph_id == right_slot.morph_id:
+            continue
+        dropped_between = [
+            b
+            for b in cit_form.boundaries
+            if orig_left <= b.after_slot_index < orig_right
+        ]
+        if not dropped_between:
+            continue
+        rep_symbol: Literal["+", "-"] = (
+            "+" if any(b.symbol == "+" for b in dropped_between) else "-"
+        )
+        rep_bid = dropped_between[0].boundary_id
+        if rep_bid in used_bids:
+            suffix_n = 1
+            while f"{rep_bid}_r{suffix_n}" in used_bids:
+                suffix_n += 1
+            rep_bid = f"{rep_bid}_r{suffix_n}"
+        used_bids.add(rep_bid)
+        seen_bpos.add(new_i)
+        stem_boundaries.append(
+            BoundarySlot(
+                boundary_id=rep_bid,
+                symbol=rep_symbol,
+                after_slot_index=new_i,
+                left_morph_id=left_slot.morph_id,
+                right_morph_id=right_slot.morph_id,
+            )
+        )
+    stem_boundaries.sort(key=lambda item: item.after_slot_index)
 
     stem_slot_ids = {s.slot_id for s in stem_slots}
     stem_tones = tuple(

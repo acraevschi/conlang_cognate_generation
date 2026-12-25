@@ -2413,6 +2413,32 @@ def _refresh_inventory_from_lexicon(
     )
 
 
+def _compute_kept_marginal_segments(
+    *,
+    prev_core: set[str] | frozenset[str],
+    prev_marginal: set[str] | frozenset[str],
+    live_syms: set[str] | frozenset[str],
+    c_trans: Collection[tuple[str, str]] = (),
+    promoted_core: set[str] | frozenset[str] = frozenset(),
+) -> set[str]:
+    """Compute post-step marginal segments without demoting core phonemes on marginal->core mergers (Iter-14 SP-1).
+
+    - Any segment already in ``prev_core`` is never demoted into marginal by a ``marginal -> core``
+      merger (e.g. ``ts > s`` when ``s`` is inherited core).
+    - Any segment fed by a native core segment (``core_fed``) is promoted to core even if it was
+      previously marginal (``core -> marginal`` merger).
+    """
+    core_fed = {dst for src, dst in c_trans if src in prev_core}
+    kept_marginal = (
+        ((set(prev_marginal) & set(live_syms)) - core_fed)
+        | (
+            {dst for src, dst in c_trans if src in prev_marginal and dst in live_syms}
+            - (set(prev_core) | core_fed)
+        )
+    )
+    return kept_marginal - set(promoted_core)
+
+
 def _encode_tone_inventory_details(
     inv: PhonemeInventory,
     prosody_cfg: ProsodyToneConfig | None = None,
@@ -7217,11 +7243,14 @@ def _replay_chronological(
                 if src in st.promoted_core_segments and dst in live_syms
             }
         prev_m_set = st.inventory.marginal_segment_set
-        kept_marginal = (
-            (prev_m_set & live_syms)
-            | {dst for src, dst in c_trans if src in prev_m_set and dst in live_syms}
+        prev_core = set(st.inventory.consonants) | set(st.inventory.vowels)
+        kept_marginal = _compute_kept_marginal_segments(
+            prev_core=prev_core,
+            prev_marginal=prev_m_set,
+            live_syms=live_syms,
+            c_trans=c_trans,
+            promoted_core=st.promoted_core_segments,
         )
-        kept_marginal = kept_marginal - st.promoted_core_segments
 
         cons: set[str] = set(st.inventory.consonants) if preserve_prev_segments else set()
         vows: set[str] = set(st.inventory.vowels) if preserve_prev_segments else set()
