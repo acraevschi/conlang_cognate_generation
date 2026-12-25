@@ -742,14 +742,23 @@ def _find_marked_stress_token_index(tokens: Sequence[str]) -> int | None:
 def _format_stress_marked_surface(
     tokens: Sequence[str],
     stressed_token_index: int | None,
+    *,
+    secondary_token_indices: Sequence[int] | None = None,
 ) -> str:
-    """Format a surface string with primary stress ``ˈ`` prefixed onto ``tokens[stressed_token_index]``."""
+    """Format a surface string with primary ``ˈ`` and optional secondary ``ˌ`` stress marks."""
+    sec_set = {
+        int(i)
+        for i in (secondary_token_indices or ())
+        if i is not None and int(i) != stressed_token_index
+    }
     parts: list[str] = []
     for idx, tok in enumerate(tokens):
         if is_boundary_token(tok):
             continue
-        if stressed_token_index is not None and idx == stressed_token_index and not tok.startswith("ˈ"):
-            parts.append("ˈ" + tok)
+        if stressed_token_index is not None and idx == stressed_token_index:
+            parts.append(tok if tok.startswith("ˈ") else ("ˈ" + tok.lstrip("ˌ")))
+        elif idx in sec_set:
+            parts.append(tok if tok.startswith(("ˌ", "ˈ")) else ("ˌ" + tok))
         else:
             parts.append(tok)
     return "".join(parts)
@@ -1231,8 +1240,13 @@ def _extract_node_tone_meta(
             if k not in meta and src.get(k) not in (None, ""):
                 meta[k] = str(src[k]).strip().lower()
 
-    # 1. Per-node structured maps in proto_lexicons.json
-    for map_key in ("node_tone_metadata", "node_prosody", "node_tone_profiles"):
+    # 1. Per-node structured maps in proto_lexicons.json (incl. v21 node_tone_constraint_configs)
+    for map_key in (
+        "node_tone_metadata",
+        "node_prosody",
+        "node_tone_profiles",
+        "node_tone_constraint_configs",
+    ):
         nmap = proto_lexicons.get(map_key)
         if isinstance(nmap, Mapping):
             _merge_dict(nmap.get(nid))
@@ -1434,11 +1448,15 @@ def _compact_paradigm_wordform(
     boundary_after = {int(b["after_slot_index"]): str(b["symbol"]) for b in boundaries}
 
     stressed_nucleus_sid: str | None = None
+    secondary_stressed_nucleus_sids: set[str] = set()
     if include_stress:
         for syl in syllables:
             if syl.get("stressed") and syl.get("nucleus_slot_ids"):
-                stressed_nucleus_sid = str(syl["nucleus_slot_ids"][0])
-                break
+                nuc_sid = str(syl["nucleus_slot_ids"][0])
+                if stressed_nucleus_sid is None:
+                    stressed_nucleus_sid = nuc_sid
+                elif nuc_sid != stressed_nucleus_sid:
+                    secondary_stressed_nucleus_sids.add(nuc_sid)
 
     tones_after_slot: dict[int, list[tuple[str, str]]] = defaultdict(list)
     emitted_tones: set[str] = set()
@@ -1484,6 +1502,7 @@ def _compact_paradigm_wordform(
     owners: list[str | None] = []
     stressed_token_index: int | None = None
     stressed_vowel_index: int | None = None
+    secondary_stressed_token_indices: list[int] = []
     vowel_ord = 0
     for idx, slot in enumerate(slots):
         sym = str(slot["symbol"])
@@ -1495,10 +1514,13 @@ def _compact_paradigm_wordform(
                 is_v = bool(bare) and get_feature_vector(bare)["syllabic"] == "+"
             except KeyError:
                 is_v = False
-            if str(slot.get("slot_id")) == stressed_nucleus_sid:
+            sid_str = str(slot.get("slot_id"))
+            if sid_str == stressed_nucleus_sid:
                 stressed_token_index = tok_pos
                 if is_v:
                     stressed_vowel_index = vowel_ord
+            elif sid_str in secondary_stressed_nucleus_sids:
+                secondary_stressed_token_indices.append(tok_pos)
             if is_v:
                 vowel_ord += 1
         tokens.append(sym)
@@ -1564,7 +1586,13 @@ def _compact_paradigm_wordform(
     }
     if stressed_token_index is not None:
         out["stressed_token_index"] = stressed_token_index
-        out["stress_marked_form"] = _format_stress_marked_surface(tokens, stressed_token_index)
+        if secondary_stressed_token_indices:
+            out["secondary_stressed_token_indices"] = secondary_stressed_token_indices
+        out["stress_marked_form"] = _format_stress_marked_surface(
+            tokens,
+            stressed_token_index,
+            secondary_token_indices=secondary_stressed_token_indices,
+        )
         if stressed_vowel_index is not None:
             out["stressed_vowel_index"] = stressed_vowel_index
     return out
@@ -1638,6 +1666,7 @@ def extract_family_view_payload(
     proto_lexicons = _load_json_if_exists(truth_dir / "proto_lexicons.json") or {}
     branch_rules_file = _load_json_if_exists(truth_dir / "branch_rules.json") or {}
     rule_extensions_file = _load_json_if_exists(truth_dir / "rule_extensions.json") or {}
+    typology_tail_file = _load_json_if_exists(truth_dir / "typology_tail_events.json") or {}
     events_file = _load_json_if_exists(truth_dir / "events.json") or {}
     traces_file = _load_json_if_exists(truth_dir / "derivation_traces.json") or {}
     paradigms_file = _load_json_if_exists(truth_dir / "paradigms.json") or {}
@@ -1761,6 +1790,74 @@ def extract_family_view_payload(
         for k, v in (proto_lexicons.get("node_tone_realizations") or {}).items()
         if v
     }
+    raw_attested_tone_cats: dict[str, list[str]] = {}
+    for k, v in (proto_lexicons.get("node_attested_tone_categories") or {}).items():
+        if isinstance(v, (list, tuple)):
+            cats = [str(c).strip() for c in v if str(c).strip()]
+            if cats:
+                raw_attested_tone_cats[str(k)] = cats
+    raw_tone_constraint_configs: dict[str, Mapping[str, Any]] = {
+        str(k): v
+        for k, v in (proto_lexicons.get("node_tone_constraint_configs") or {}).items()
+        if isinstance(v, Mapping)
+    }
+
+    # WALS rare typological tail telemetry (truth/typology_tail_events.json, v21+)
+    typology_tail_events: list[dict[str, Any]] = []
+    branch_tail_events: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for raw_te in typology_tail_file.get("events") or []:
+        if not isinstance(raw_te, Mapping):
+            continue
+        te_tag = str(raw_te.get("tag") or "").strip()
+        if not te_tag:
+            continue
+        te_bid = str(raw_te.get("branch_id") or "").strip()
+        te_nid = str(raw_te.get("node_id") or "").strip() or (
+            te_bid.split("->", 1)[1] if "->" in te_bid else ""
+        )
+        raw_mult = raw_te.get("multiplier") if raw_te.get("multiplier") is not None else raw_te.get("mult")
+        te_mult = _round_opt(raw_mult, 4)
+        te_rule_ids = [str(r).strip() for r in (raw_te.get("rule_ids") or ()) if str(r).strip()]
+        te_rule_id = str(raw_te.get("rule_id") or "").strip() or (te_rule_ids[-1] if te_rule_ids else None)
+        te_leaves = [
+            blind_leaf_id_map.get(str(lid).strip(), str(lid).strip())
+            for lid in (raw_te.get("leaf_ids") or ())
+            if str(lid).strip()
+        ]
+        te_rec: dict[str, Any] = {
+            "branch_id": te_bid,
+            "node_id": te_nid,
+            "tag": te_tag,
+            "multiplier": te_mult,
+            "rule_id": te_rule_id,
+        }
+        if te_rule_ids:
+            te_rec["rule_count"] = len(te_rule_ids)
+        if te_leaves:
+            te_rec["leaf_ids"] = te_leaves
+        if raw_te.get("pre_count") is not None and raw_te.get("post_count") is not None:
+            try:
+                te_rec["pre_count"] = int(raw_te["pre_count"])
+                te_rec["post_count"] = int(raw_te["post_count"])
+            except (TypeError, ValueError):
+                pass
+        typology_tail_events.append(te_rec)
+        if te_bid:
+            branch_tail_events[te_bid].append(te_rec)
+
+    leaf_tail_tags: dict[str, list[str]] = {}
+    for raw_lid, raw_tags in (typology_tail_file.get("leaf_tail_tags") or {}).items():
+        lid = blind_leaf_id_map.get(str(raw_lid).strip(), str(raw_lid).strip())
+        if not lid:
+            continue
+        tags_list: list[str] = []
+        if isinstance(raw_tags, (list, tuple, set)):
+            for t in raw_tags:
+                ts = str(t).strip()
+                if ts and ts not in tags_list:
+                    tags_list.append(ts)
+        if tags_list:
+            leaf_tail_tags[lid] = tags_list
 
     node_stress_systems: dict[str, str] = {
         str(k): str(v).strip()
@@ -1834,18 +1931,46 @@ def extract_family_view_payload(
         if nid in node_syllable_grammars:
             node["syllable_grammar"] = node_syllable_grammars[nid]
         node["tones"] = tone_realizations.get(nid, {})
+        if nid in leaf_tail_tags:
+            node["tail_tags"] = leaf_tail_tags[nid]
         tmeta = _extract_node_tone_meta(nid, proto_lexicons, manifest)
-        if tmeta:
-            node["tone_meta"] = tmeta
-            for mk, mv in tmeta.items():
-                if mk == "tone_regime":
-                    _rank = {"atonal": 0, "simple": 1, "complex": 2}
-                    cur = family_tone_meta.get(mk)
-                    if cur is None or _rank.get(mv, 0) > _rank.get(cur, 0):
-                        family_tone_meta[mk] = mv
-                elif mk not in family_tone_meta or family_tone_meta[mk] in ("none", "atonal", ""):
-                    if mv not in ("none", "atonal", "") or mk not in family_tone_meta:
-                        family_tone_meta[mk] = mv
+        node_attested_raw = raw_attested_tone_cats.get(nid) or []
+        node_cfg = raw_tone_constraint_configs.get(nid) or {}
+        checked_cat_set = {
+            str(c).strip()
+            for c in (node_cfg.get("checked_tone_categories") or ())
+            if str(c).strip()
+        }
+        node_is_tonal = (
+            bool(node["tones"])
+            or bool(node_attested_raw)
+            or (tmeta.get("tone_regime") not in (None, "", "atonal"))
+        )
+        if node_is_tonal:
+            if tmeta.get("tone_regime") not in (None, "", "atonal"):
+                node["tone_regime"] = tmeta["tone_regime"]
+            if tmeta.get("tone_domain") not in (None, "", "none"):
+                node["tone_domain"] = tmeta["tone_domain"]
+            if node_attested_raw:
+                node["attested_tone_categories"] = [
+                    {
+                        "category": cat,
+                        "chao": node["tones"].get(cat, ""),
+                        **({"checked": True} if cat in checked_cat_set else {}),
+                    }
+                    for cat in node_attested_raw
+                ]
+            if tmeta:
+                node["tone_meta"] = tmeta
+                for mk, mv in tmeta.items():
+                    if mk == "tone_regime":
+                        _rank = {"atonal": 0, "simple": 1, "complex": 2}
+                        cur = family_tone_meta.get(mk)
+                        if cur is None or _rank.get(mv, 0) > _rank.get(cur, 0):
+                            family_tone_meta[mk] = mv
+                    elif mk not in family_tone_meta or family_tone_meta[mk] in ("none", "atonal", ""):
+                        if mv not in ("none", "atonal", "") or mk not in family_tone_meta:
+                            family_tone_meta[mk] = mv
 
     # Phoneme classes
     phoneme_classes = [
@@ -1858,7 +1983,7 @@ def extract_family_view_payload(
         for c in (phoneme_classes_file.get("classes") or [])
     ]
 
-    # Index exact v2 rule extensions (truth/rule_extensions.json) when available
+    # Index exact v2/v21 rule extensions (truth/rule_extensions.json) when available
     rext_by_branch_rule: dict[tuple[str, str], dict[str, Any]] = {}
     rext_by_rule: dict[str, dict[str, Any]] = {}
     for rext in rule_extensions_file.get("rule_extensions") or []:
@@ -1873,12 +1998,29 @@ def extract_family_view_payload(
             if aff_cids
             else len({str(t[0]) for t in triples if isinstance(t, (list, tuple)) and len(t) >= 3})
         )
-        ext_rec = {
+        has_citation_scope = (
+            "citation_extension_triples" in rext or "citation_affected_concept_ids" in rext
+        )
+        cit_triples = rext.get("citation_extension_triples") or []
+        cit_aff_cids = rext.get("citation_affected_concept_ids") or []
+        sample_source = cit_triples if (has_citation_scope and cit_triples) else triples
+        ext_rec: dict[str, Any] = {
             "operation": str(rext.get("operation") or ""),
             "firing_count": len(triples),
             "concept_count": concept_count,
-            "samples": _select_rule_extension_samples(triples, max_samples=_MAX_RULE_EXTENSION_SAMPLES),
+            "samples": _select_rule_extension_samples(sample_source, max_samples=_MAX_RULE_EXTENSION_SAMPLES),
         }
+        if has_citation_scope:
+            cit_firing_count = len(cit_triples)
+            cit_concept_count = (
+                len({str(c) for c in cit_aff_cids if c})
+                if cit_aff_cids
+                else len({str(t[0]) for t in cit_triples if isinstance(t, (list, tuple)) and len(t) >= 3})
+            )
+            ext_rec["citation_firing_count"] = cit_firing_count
+            ext_rec["citation_concept_count"] = cit_concept_count
+            ext_rec["samples_scope"] = "citation" if cit_triples else ("full" if triples else "none")
+            ext_rec["paradigm_only"] = len(triples) > 0 and cit_firing_count == 0
         rext_by_branch_rule[(rbid, rrid)] = ext_rec
         rext_by_rule.setdefault(rrid, ext_rec)
 
@@ -2180,6 +2322,10 @@ def extract_family_view_payload(
         branch["prosody_shift_count"] = len(ps_list)
         if ps_list:
             branch["prosody_shifts"] = ps_list
+        te_list = branch_tail_events.get(bid) or []
+        if te_list:
+            branch["tail_event_count"] = len(te_list)
+            branch["tail_events"] = te_list
         branch["rate_mult"] = child_geo.get("rate_mult", 1.0)
         branch["island_jump"] = bool(child_geo.get("island_jump", False))
 
@@ -2460,17 +2606,50 @@ def extract_family_view_payload(
             "badges": sorted(set(badges)),
         }
         raw_svi = pf.get("stressed_vowel_index")
+        svi: int | None = None
         if raw_svi is not None:
             try:
-                svi = int(raw_svi)
+                parsed_svi = int(raw_svi)
+                if parsed_svi >= 0:
+                    svi = parsed_svi
             except (TypeError, ValueError):
-                svi = -1
-            if svi >= 0:
-                proto_entry["stressed_vowel_index"] = svi
-                st_tok_idx = _resolve_stressed_token_index(tokens, svi)
-                if st_tok_idx is not None:
-                    proto_entry["stressed_token_index"] = st_tok_idx
-                    proto_entry["stress_marked_form"] = _format_stress_marked_surface(tokens, st_tok_idx)
+                svi = None
+
+        svis: list[int] = []
+        raw_svis = pf.get("stressed_vowel_indices")
+        if isinstance(raw_svis, (list, tuple)):
+            for item in raw_svis:
+                try:
+                    iv = int(item)
+                except (TypeError, ValueError):
+                    continue
+                if iv >= 0 and iv not in svis:
+                    svis.append(iv)
+        if svi is None and svis:
+            svi = svis[0]
+
+        if svi is not None:
+            proto_entry["stressed_vowel_index"] = svi
+            if len(svis) >= 2:
+                proto_entry["stressed_vowel_indices"] = svis
+            st_tok_idx = _resolve_stressed_token_index(tokens, svi)
+            sec_tok_indices: list[int] = []
+            if len(svis) >= 2:
+                for sec_v in svis:
+                    if sec_v == svi:
+                        continue
+                    sec_ti = _resolve_stressed_token_index(tokens, sec_v)
+                    if sec_ti is not None and sec_ti != st_tok_idx and sec_ti not in sec_tok_indices:
+                        sec_tok_indices.append(sec_ti)
+            if st_tok_idx is not None:
+                proto_entry["stressed_token_index"] = st_tok_idx
+                if sec_tok_indices:
+                    proto_entry["secondary_stressed_token_indices"] = sec_tok_indices
+                proto_entry["stress_marked_form"] = _format_stress_marked_surface(
+                    tokens,
+                    st_tok_idx,
+                    secondary_token_indices=sec_tok_indices,
+                )
         forms_by_concept[cid][nid].append(proto_entry)
 
         for vr in pf.get("validity_by_view") or []:
@@ -3349,7 +3528,25 @@ def extract_family_view_payload(
                 else {}
             ),
             **({"tone_meta": family_tone_meta} if family_tone_meta else {}),
+            **(
+                {
+                    "typology_tail_event_count": len(typology_tail_events),
+                    "leaf_tail_tag_count": sum(len(v) for v in leaf_tail_tags.values()),
+                }
+                if (typology_tail_events or leaf_tail_tags)
+                else {}
+            ),
         },
+        **(
+            {
+                "typology_tail_events": {
+                    "events": typology_tail_events,
+                    "leaf_tail_tags": leaf_tail_tags,
+                }
+            }
+            if typology_tail_file
+            else {}
+        ),
         "tree": tree,
         "geography_domain": {"radius": geo_radius},
         "phoneme_classes": phoneme_classes,

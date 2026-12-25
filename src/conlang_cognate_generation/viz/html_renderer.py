@@ -631,7 +631,9 @@ _APP_SCRIPT_JS = r"""
         none: 'No sandhi',
         meeussen: "Meeussen's OCP",
         contour_dissimilation: 'Contour dissimilation',
-        contour_sandhi: 'Contour sandhi'
+        contour_sandhi: 'Contour sandhi',
+        right_dominant: 'Right-dominant sandhi',
+        left_dominant: 'Left-dominant sandhi'
       }
     };
     const sub = maps[k] || {};
@@ -1049,16 +1051,81 @@ _APP_SCRIPT_JS = r"""
     return pillHtml(r.replace(/_/g, ' '), 'var(--chart-6)', 'Prosody shift mechanism: ' + reason);
   }
 
+  function humanTailTag(tag) {
+    return String(tag || '')
+      .trim()
+      .replace(/_/g, ' ')
+      .replace(/\b5v\b/gi, '5V');
+  }
+
+  function renderTailTagBadge(tag) {
+    if (!tag) return '';
+    return pillHtml(
+      'WALS: ' + humanTailTag(tag),
+      'var(--warning)',
+      'WALS rare typological tail: ' + String(tag)
+    );
+  }
+
+  function renderToneRegimePills(node) {
+    if (!node || typeof node !== 'object') return '';
+    const reg = node.tone_regime || (node.tone_meta && node.tone_meta.tone_regime) || '';
+    const dom = node.tone_domain || (node.tone_meta && node.tone_meta.tone_domain) || '';
+    const pills = [];
+    if (reg && String(reg).toLowerCase() !== 'atonal') {
+      pills.push(pillHtml(humanToneMetaLabel('tone_regime', reg), 'var(--chart-4)', 'tone_regime=' + reg));
+    }
+    if (dom && String(dom).toLowerCase() !== 'none') {
+      pills.push(pillHtml(humanToneMetaLabel('tone_domain', dom), 'var(--chart-4)', 'tone_domain=' + dom));
+    }
+    return pills.join(' ');
+  }
+
+  function renderAttestedToneChips(node, maxShow) {
+    if (!node || typeof node !== 'object') return '';
+    const attested = Array.isArray(node.attested_tone_categories) ? node.attested_tone_categories : [];
+    let items = [];
+    if (attested.length) {
+      items = attested.map(it => ({
+        cat: String((it && it.category) || ''),
+        chao: String((it && it.chao) || ''),
+        checked: Boolean(it && it.checked)
+      })).filter(it => it.cat);
+    } else if (node.tones && typeof node.tones === 'object') {
+      items = Object.entries(node.tones).map(([k, v]) => ({
+        cat: String(k),
+        chao: String(v || ''),
+        checked: false
+      }));
+    }
+    if (!items.length) return '';
+    const limit = (maxShow && maxShow > 0) ? maxShow : items.length;
+    const shown = items.slice(0, limit);
+    const chips = shown.map(it => {
+      const lbl = it.chao ? (it.cat + ' ' + it.chao) : it.cat;
+      const tip = 'Attested tone category ' + it.cat + (it.chao ? (' → ' + it.chao) : '') + (it.checked ? ' (checked syllable)' : '');
+      return '<span title="' + esc(tip) + '" class="inline-block px-1.5 py-0.5 rounded text-[11px] font-mono border border-[var(--chart-4)] text-[var(--chart-4)] bg-[var(--content)]">' + esc(lbl) + (it.checked ? '<sup class="ml-0.5 opacity-80">D</sup>' : '') + '</span>';
+    });
+    if (items.length > limit) {
+      chips.push('<span class="text-[11px] font-mono text-[var(--muted-foreground)]">+' + esc(items.length - limit) + '</span>');
+    }
+    return chips.join(' ');
+  }
+
   function renderPrimaryStressText(text) {
     const str = String(text || '');
-    if (!str.includes('ˈ')) return esc(str);
-    return str.split('ˈ').map(esc).join('<span class="text-[var(--chart-5)] font-bold" title="Primary stress">ˈ</span>');
+    if (!str.includes('ˈ') && !str.includes('ˌ')) return esc(str);
+    return str.split(/([ˈˌ])/).map(part => {
+      if (part === 'ˈ') return '<span class="text-[var(--chart-5)] font-bold" title="Primary stress">ˈ</span>';
+      if (part === 'ˌ') return '<span class="text-[var(--chart-3)] font-bold" title="Secondary stress">ˌ</span>';
+      return esc(part);
+    }).join('');
   }
 
   function renderFormSurfaceHtml(f, isLeaf) {
     if (!f) return '';
     const rawForm = String(f.form || '');
-    const displayForm = rawForm.includes('ˈ')
+    const displayForm = (rawForm.includes('ˈ') || rawForm.includes('ˌ'))
       ? rawForm
       : (f.stress_marked_form ? String(f.stress_marked_form) : rawForm);
     return (isLeaf ? '' : '*') + renderPrimaryStressText(displayForm);
@@ -1112,8 +1179,8 @@ _APP_SCRIPT_JS = r"""
     }
   }
 
-  // Unified color-coded morpheme chips with integrated Chao tone superscripts & primary stress (ˈ)
-  function renderMorphTokens(tokens, slices, nowrap, stressedTokenIdx) {
+  // Unified color-coded morpheme chips with integrated Chao tone superscripts & primary (ˈ) / secondary (ˌ) stress
+  function renderMorphTokens(tokens, slices, nowrap, stressedTokenIdx, secondaryTokenIndices) {
     const toks = tokens || [];
     if (!toks.length) return '';
 
@@ -1122,6 +1189,11 @@ _APP_SCRIPT_JS = r"""
       stressedTokenIdx !== undefined &&
       !Number.isNaN(Number(stressedTokenIdx));
     const stressIdxNum = hasExplicitStressIdx ? Number(stressedTokenIdx) : -1;
+    const secStressSet = new Set(
+      Array.isArray(secondaryTokenIndices)
+        ? secondaryTokenIndices.map(Number).filter(n => !Number.isNaN(n) && n !== stressIdxNum)
+        : []
+    );
 
     const orderedSlices = (slices || []).slice().sort((a, b) => a.start - b.start);
     const items = [];
@@ -1195,13 +1267,20 @@ _APP_SCRIPT_JS = r"""
         if (isChaoTone(tok)) {
           return '<span class="text-[0.95em] font-semibold opacity-95 ml-[0.5px]">' + esc(tok) + '</span>';
         }
-        if (String(tok || '').startsWith('ˈ')) {
-          return '<span class="text-[var(--chart-5)] font-bold" title="Primary stress">ˈ</span>' + esc(String(tok).slice(1));
+        const tokStr = String(tok || '');
+        if (tokStr.startsWith('ˈ')) {
+          return '<span class="text-[var(--chart-5)] font-bold" title="Primary stress">ˈ</span>' + esc(tokStr.slice(1));
+        }
+        if (tokStr.startsWith('ˌ')) {
+          return '<span class="text-[var(--chart-3)] font-bold" title="Secondary stress">ˌ</span>' + esc(tokStr.slice(1));
         }
         if (hasExplicitStressIdx && ti === stressIdxNum) {
-          return '<span class="text-[var(--chart-5)] font-bold" title="Primary stress">ˈ</span>' + esc(tok);
+          return '<span class="text-[var(--chart-5)] font-bold" title="Primary stress">ˈ</span>' + esc(tokStr);
         }
-        return esc(tok);
+        if (secStressSet.has(ti)) {
+          return '<span class="text-[var(--chart-3)] font-bold" title="Secondary stress">ˌ</span>' + esc(tokStr);
+        }
+        return esc(tokStr);
       }).join('');
 
       return (
@@ -1855,6 +1934,8 @@ _APP_SCRIPT_JS = r"""
       if (Number(b.paradigm_class_splits || 0) > 0) morphTipParts.push(b.paradigm_class_splits + ' class split' + (Number(b.paradigm_class_splits) === 1 ? '' : 's'));
       const psList = Array.isArray(b.prosody_shifts) ? b.prosody_shifts : [];
       if (psList.length) morphTipParts.push('Prosody: ' + psList.map(ps => ps.summary).join('; '));
+      const teList = Array.isArray(b.tail_events) ? b.tail_events : [];
+      if (teList.length) morphTipParts.push('WALS tails: ' + teList.map(te => te.tag).join(', '));
       const branchTitle = esc('Click to inspect ' + b.parent_id + ' → ' + b.child_id + ' | ' + b.rule_count + ' sound laws | sound-change rate rₑ=' + fmtNum(rate, 2) + (morphTipParts.length ? (' | ' + morphTipParts.join(', ')) : '') + (isJump ? ' | Island jump dispersal' : (isIslandClade ? ' | Island clade' : '')));
       svg += '<path data-branch-id="' + esc(b.id) + '" d="' + d + '" fill="none" stroke="transparent" stroke-width="16" class="cursor-pointer">' +
         '<title>' + branchTitle + '</title></path>';
@@ -2448,12 +2529,48 @@ _APP_SCRIPT_JS = r"""
           const ext = r.extension || null;
           if (ext) {
             const opTxt = ext.operation ? (' · ' + ext.operation.replace(/_/g, ' ')) : '';
-            flags.push(pillHtml(
-              String(ext.firing_count) + (Number(ext.firing_count) === 1 ? ' firing' : ' firings') +
-              ' (' + String(ext.concept_count) + (Number(ext.concept_count) === 1 ? ' concept' : ' concepts') + ')' + opTxt,
-              'var(--primary)',
-              'Exact rule firings recorded in truth/rule_extensions.json'
-            ));
+            const hasCitScope = ext.citation_firing_count !== undefined && ext.citation_firing_count !== null;
+            if (hasCitScope) {
+              const citF = Number(ext.citation_firing_count || 0);
+              const fullF = Number(ext.firing_count || 0);
+              const citC = Number(ext.citation_concept_count || 0);
+              const fullC = Number(ext.concept_count || 0);
+              const isParOnly = Boolean(ext.paradigm_only || (fullF > 0 && citF === 0));
+              if (isParOnly) {
+                flags.push(pillHtml(
+                  '0 cit / ' + String(fullF) + ' full ' + (fullF === 1 ? 'firing' : 'firings') +
+                  ' (' + String(fullC) + (fullC === 1 ? ' concept' : ' concepts') + ')' + opTxt,
+                  'var(--primary)',
+                  'Citation-scoped vs. full-grammar firings in truth/rule_extensions.json'
+                ));
+                flags.push(pillHtml(
+                  'paradigm-only',
+                  'var(--chart-3)',
+                  'Fired only on non-citation oblique paradigm forms (0 citation-form firings)'
+                ));
+              } else if (citF !== fullF || citC !== fullC) {
+                flags.push(pillHtml(
+                  String(citF) + ' cit / ' + String(fullF) + ' full firings' +
+                  ' (' + String(citC) + '/' + String(fullC) + ' concepts)' + opTxt,
+                  'var(--primary)',
+                  'Citation-scoped (' + String(citF) + ' firings, ' + String(citC) + ' concepts) vs. full-grammar (' + String(fullF) + ' firings, ' + String(fullC) + ' concepts)'
+                ));
+              } else {
+                flags.push(pillHtml(
+                  String(citF) + (citF === 1 ? ' cit firing' : ' cit firings') +
+                  ' (' + String(citC) + (citC === 1 ? ' concept' : ' concepts') + ')' + opTxt,
+                  'var(--primary)',
+                  'Exact citation-scoped rule firings recorded in truth/rule_extensions.json'
+                ));
+              }
+            } else {
+              flags.push(pillHtml(
+                String(ext.firing_count) + (Number(ext.firing_count) === 1 ? ' firing' : ' firings') +
+                ' (' + String(ext.concept_count) + (Number(ext.concept_count) === 1 ? ' concept' : ' concepts') + ')' + opTxt,
+                'var(--primary)',
+                'Exact rule firings recorded in truth/rule_extensions.json'
+              ));
+            }
           }
           const deltaStr = Object.entries(r.delta || {}).map(([k, v]) => v + k).join(', ');
           const classHints = (r.classes || []).map(cid => {
@@ -2461,17 +2578,24 @@ _APP_SCRIPT_JS = r"""
             return '<span class="text-xs text-[var(--muted-foreground)] font-mono break-words">$' + esc(cid) + '={' + esc(mem) + '}</span>';
           }).join(' ');
           const extSamples = (ext && Array.isArray(ext.samples)) ? ext.samples : [];
+          const extScopeTotal = (ext && ext.samples_scope === 'citation' && ext.citation_firing_count !== undefined && ext.citation_firing_count !== null)
+            ? Number(ext.citation_firing_count)
+            : Number((ext && ext.firing_count) || 0);
+          const extScopeNote = (ext && ext.paradigm_only)
+            ? '<span class="text-[10px] font-mono px-1 py-0.25 rounded border border-[var(--chart-3)] text-[var(--chart-3)]">paradigm-only</span>'
+            : '';
           const extSamplesHtml = extSamples.length
             ? '<div class="flex flex-wrap items-center gap-1 pt-1 border-t border-[var(--card-border)]">' +
               '<span class="text-[11px] font-medium text-[var(--muted-foreground)] mr-0.5">Firings:</span>' +
+              extScopeNote +
               extSamples.map(ex => (
                 '<button type="button" data-jump-concept="' + esc(ex.concept_id) + '" data-jump-node="' + esc(targetNodeForJump) + '" ' +
                 'title="Trace ' + esc(ex.concept_id) + ' in Tab 2 (' + esc(ex.before) + ' → ' + esc(ex.after) + ')" ' +
                 'class="sp-btn px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] hover:bg-[var(--accent)] font-mono text-[11px] text-[var(--muted-foreground)]">' +
                 esc(ex.concept_id) + ': <span class="text-[var(--foreground)] font-semibold">' + esc(ex.before) + ' → ' + esc(ex.after) + '</span></button>'
               )).join('') +
-              (Number(ext.firing_count || 0) > extSamples.length
-                ? '<span class="text-[11px] font-mono text-[var(--muted-foreground)]">+' + esc(Number(ext.firing_count) - extSamples.length) + ' more</span>'
+              (extScopeTotal > extSamples.length
+                ? '<span class="text-[11px] font-mono text-[var(--muted-foreground)]">+' + esc(extScopeTotal - extSamples.length) + ' more</span>'
                 : '') +
               '</div>'
             : '';
@@ -2507,6 +2631,37 @@ _APP_SCRIPT_JS = r"""
             '    <span class="font-mono text-[var(--foreground)]">' + esc(pe.summary || 'Prosodic / syllable reanalysis') + '</span>' +
             '  </div>' +
             '  <span class="font-mono text-[11px] text-[var(--muted-foreground)]">t=' + fmtNum(pe.time_ky, 2) + ' ky' + (affCnt > 0 ? (' · ' + esc(affCnt) + ' concepts') : '') + '</span>' +
+            '</div>'
+          );
+        }).join('') +
+        '</div>'
+      : '';
+    const branchTailEvents = (selBranch && Array.isArray(selBranch.tail_events)) ? selBranch.tail_events : [];
+    const branchTailCalloutHtml = branchTailEvents.length
+      ? '<div class="p-2.5 rounded border border-[var(--warning)] bg-[var(--content)] space-y-1.5">' +
+        '  <div class="flex flex-wrap items-center justify-between gap-2">' +
+        '    <span class="text-xs font-semibold text-[var(--warning)]">WALS Rare Typological Tail Events on Branch (' + esc(branchTailEvents.length) + ')</span>' +
+        '  </div>' +
+        branchTailEvents.map(te => {
+          const multPill = (te.multiplier !== null && te.multiplier !== undefined)
+            ? pillHtml('×' + fmtNum(te.multiplier, 2), 'var(--chart-3)', 'WALS rare-tail acceptance multiplier')
+            : '';
+          const rulePill = te.rule_id
+            ? pillHtml(
+                String(te.rule_id) + (Number(te.rule_count || 0) > 1 ? (' (' + String(te.rule_count) + ' rules)') : ''),
+                'var(--border)',
+                'Triggering sound-change rule ID'
+              )
+            : '';
+          const invDelta = (te.pre_count !== undefined && te.pre_count !== null && te.post_count !== undefined && te.post_count !== null)
+            ? '<span class="font-mono text-[11px] text-[var(--muted-foreground)]">inv ' + esc(te.pre_count) + '→' + esc(te.post_count) + '</span>'
+            : '';
+          return (
+            '<div class="flex flex-wrap items-center justify-between gap-2 text-xs">' +
+            '  <div class="flex flex-wrap items-center gap-1.5">' +
+            renderTailTagBadge(te.tag) + multPill + rulePill +
+            '  </div>' +
+            invDelta +
             '</div>'
           );
         }).join('') +
@@ -2563,18 +2718,20 @@ _APP_SCRIPT_JS = r"""
       ? selNode.inventory.map(p => '<span class="inline-block px-1.5 py-0.5 rounded text-xs font-mono border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)]">' + esc(p) + '</span>').join(' ')
       : '<span class="text-xs text-[var(--muted-foreground)]">Inventory not recorded.</span>';
 
+    const selAttestedTones = (selNode && Array.isArray(selNode.attested_tone_categories)) ? selNode.attested_tone_categories : [];
     const tonesEntries = (selNode && selNode.tones) ? Object.entries(selNode.tones) : [];
-    const tonesHtml = tonesEntries.length
-      ? tonesEntries.map(([k, v]) => '<span class="inline-block px-2 py-0.5 rounded text-xs font-mono border border-[var(--chart-4)] text-[var(--chart-4)]">' + esc(k + ' → ' + v) + '</span>').join(' ')
-      : '<span class="text-xs text-[var(--muted-foreground)]">Non-tonal (atonal)</span>';
+    const hasNodeTones = selAttestedTones.length > 0 || tonesEntries.length > 0;
+    const tonesHtml = selAttestedTones.length
+      ? renderAttestedToneChips(selNode, 0)
+      : (tonesEntries.length
+          ? tonesEntries.map(([k, v]) => '<span class="inline-block px-2 py-0.5 rounded text-xs font-mono border border-[var(--chart-4)] text-[var(--chart-4)]">' + esc(k + ' → ' + v) + '</span>').join(' ')
+          : '<span class="text-xs text-[var(--muted-foreground)]">Non-tonal (atonal)</span>');
 
     const rawToneMetaEntries = (selNode && selNode.tone_meta) ? Object.entries(selNode.tone_meta) : [];
-    const toneMetaEntries = tonesEntries.length
-      ? rawToneMetaEntries
-      : rawToneMetaEntries.filter(([, mv]) => {
-          const low = String(mv || '').trim().toLowerCase();
-          return low !== '' && low !== 'atonal' && low !== 'none';
-        });
+    const toneMetaEntries = rawToneMetaEntries.filter(([, mv]) => {
+      const low = String(mv || '').trim().toLowerCase();
+      return low !== '' && low !== 'atonal' && low !== 'none';
+    });
     const toneMetaHtml = toneMetaEntries.length
       ? '<div class="flex flex-wrap gap-1.5 pt-1">' + toneMetaEntries.map(([mk, mv]) =>
           '<span title="' + esc(mk + '=' + mv) + '" class="px-2 py-0.5 rounded text-xs border border-[var(--border)] bg-[var(--content)] text-[var(--muted-foreground)]">' + esc(humanToneMetaLabel(mk, mv)) + '</span>'
@@ -2603,6 +2760,9 @@ _APP_SCRIPT_JS = r"""
     }
     if (selNode && Array.isArray(selNode.marginal_inventory) && selNode.marginal_inventory.length) {
       nodeMetaPills.push(pillHtml('Marginal: ' + selNode.marginal_inventory.map(s => '/' + s + '/').join(', '), 'var(--chart-4)', 'Prestige-gated marginal loan phonemes'));
+    }
+    if (selNode && Array.isArray(selNode.tail_tags) && selNode.tail_tags.length) {
+      selNode.tail_tags.forEach(tag => nodeMetaPills.push(renderTailTagBadge(tag)));
     }
     const nodeMetaPillsHtml = nodeMetaPills.length
       ? '<div class="flex flex-wrap gap-1.5">' + nodeMetaPills.join('') + '</div>'
@@ -2748,13 +2908,51 @@ _APP_SCRIPT_JS = r"""
       if (Number(selBranch.prosody_shift_count || 0) > 0) {
         branchMorphPills.push(pillHtml(selBranch.prosody_shift_count + (Number(selBranch.prosody_shift_count) === 1 ? ' prosody shift' : ' prosody shifts'), 'var(--chart-6)', 'Stress shift or syllable-template drift on this branch'));
       }
+      if (branchTailEvents.length) {
+        branchMorphPills.push(pillHtml(branchTailEvents.length + (branchTailEvents.length === 1 ? ' WALS tail' : ' WALS tails'), 'var(--warning)', 'Rare WALS typological tail event(s) logged on this branch'));
+      }
+      const pNodeB = nodeById[selBranch.parent_id];
+      const cNodeB = nodeById[selBranch.child_id];
+      const pReg = (pNodeB && pNodeB.tone_regime) || '';
+      const cReg = (cNodeB && cNodeB.tone_regime) || '';
+      const pCatN = pNodeB ? ((Array.isArray(pNodeB.attested_tone_categories) && pNodeB.attested_tone_categories.length) || Object.keys(pNodeB.tones || {}).length) : 0;
+      const cCatN = cNodeB ? ((Array.isArray(cNodeB.attested_tone_categories) && cNodeB.attested_tone_categories.length) || Object.keys(cNodeB.tones || {}).length) : 0;
+      if (pReg || cReg || pCatN > 0 || cCatN > 0) {
+        if (pReg && cReg && pReg !== cReg) {
+          branchMorphPills.push(pillHtml(
+            'Tone: ' + humanToneMetaLabel('tone_regime', pReg) + ' → ' + humanToneMetaLabel('tone_regime', cReg) + ' (' + pCatN + '→' + cCatN + ' cats)',
+            'var(--chart-4)',
+            'Tonal regime transition across branch'
+          ));
+        } else if (pCatN !== cCatN) {
+          branchMorphPills.push(pillHtml(
+            'Tones: ' + String(pCatN) + ' → ' + String(cCatN) + ' cats',
+            'var(--chart-4)',
+            'Attested tone category count change across branch'
+          ));
+        } else if (cReg) {
+          branchMorphPills.push(pillHtml(
+            'Tone: ' + humanToneMetaLabel('tone_regime', cReg) + (cCatN > 0 ? (' (' + String(cCatN) + ' cats)') : ''),
+            'var(--chart-4)',
+            'Active tonal regime on branch'
+          ));
+        }
+      }
     }
 
     const allTreeNodes = fam.tree.nodes || [];
-    const hasAnyProsodyMeta = allTreeNodes.some(n => n.stress_system || n.syllable_grammar || n.stress_transcribed !== undefined);
     const hasAnyLeafStressFlag = allTreeNodes.some(n => n.is_leaf && n.stress_transcribed !== undefined);
+    const hasAnyTonalNode = allTreeNodes.some(n =>
+      Boolean(n.tone_regime) ||
+      (Array.isArray(n.attested_tone_categories) && n.attested_tone_categories.length > 0) ||
+      (n.tones && Object.keys(n.tones).length > 0)
+    );
+    const hasAnyTailTags = allTreeNodes.some(n => Array.isArray(n.tail_tags) && n.tail_tags.length > 0);
+    const hasAnyProsodyMeta = allTreeNodes.some(n =>
+      n.stress_system || n.syllable_grammar || n.stress_transcribed !== undefined
+    ) || hasAnyTonalNode || hasAnyTailTags;
     const prosodyMatrixHtml = hasAnyProsodyMeta
-      ? '<details class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0"' + (hasAnyLeafStressFlag || Number((fam.summary && fam.summary.prosody_shift_count) || 0) > 0 ? ' open' : '') + '>' +
+      ? '<details class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 min-w-0"' + (hasAnyLeafStressFlag || hasAnyTonalNode || hasAnyTailTags || Number((fam.summary && fam.summary.prosody_shift_count) || 0) > 0 ? ' open' : '') + '>' +
         '  <summary class="cursor-pointer flex flex-wrap items-center justify-between gap-2 text-sm font-semibold text-[var(--foreground)] select-none">' +
         '    <span>Node &amp; Leaf Prosody / Syllable Grammar Overview (' + esc(allTreeNodes.length) + ' lineages)</span>' +
         '    <span class="sp-hint-pill">Click any lineage row to inspect ↑</span>' +
@@ -2767,6 +2965,8 @@ _APP_SCRIPT_JS = r"""
         '        <th class="py-1.5 px-2 whitespace-nowrap">Stress System</th>' +
         '        <th class="py-1.5 px-2 whitespace-nowrap">Syllable Grammar (O,C)</th>' +
         (hasAnyLeafStressFlag ? '<th class="py-1.5 px-2 whitespace-nowrap">Leaf Stress Marking</th>' : '') +
+        (hasAnyTonalNode ? '<th class="py-1.5 px-2 whitespace-nowrap">Tone Regime &amp; Categories</th>' : '') +
+        (hasAnyTailTags ? '<th class="py-1.5 px-2 whitespace-nowrap">WALS Rare Tails</th>' : '') +
         '        <th class="py-1.5 px-2 whitespace-nowrap">Incoming Branch Prosody Shifts</th>' +
         '      </tr></thead>' +
         '      <tbody>' +
@@ -2783,6 +2983,14 @@ _APP_SCRIPT_JS = r"""
                 renderProsodyReasonPill(ps.reason) + ' <span class="font-mono text-[11px] text-[var(--foreground)]">' + esc(ps.summary) + '</span>'
               )).join(' ') + '</div>'
             : '<span class="text-xs text-[var(--muted-foreground)]">—</span>';
+          const toneRegimeHtml = renderToneRegimePills(n);
+          const toneChipsHtml = renderAttestedToneChips(n, 8);
+          const toneCellHtml = (toneRegimeHtml || toneChipsHtml)
+            ? '<div class="flex flex-wrap items-center gap-1">' + toneRegimeHtml + (toneRegimeHtml && toneChipsHtml ? ' ' : '') + toneChipsHtml + '</div>'
+            : '<span class="text-xs text-[var(--muted-foreground)]">—</span>';
+          const tailCellHtml = (Array.isArray(n.tail_tags) && n.tail_tags.length)
+            ? '<div class="flex flex-wrap items-center gap-1">' + n.tail_tags.map(renderTailTagBadge).join(' ') + '</div>'
+            : '<span class="text-xs text-[var(--muted-foreground)]">—</span>';
           return (
             '<tr data-select-lineage="' + esc(n.id) + '" tabindex="0" role="button" aria-label="Select lineage ' + esc(n.id) + '" class="sp-row-hoverable cursor-pointer ' + (isSel ? 'sp-row-active' : '') + '">' +
             '  <td class="py-1.5 px-2 text-xs font-mono whitespace-nowrap" style="padding-left:' + (8 + indentPx) + 'px">' +
@@ -2794,6 +3002,8 @@ _APP_SCRIPT_JS = r"""
             (hasAnyLeafStressFlag
               ? '  <td class="py-1.5 px-2 whitespace-nowrap">' + (n.is_leaf ? (renderLeafStressTranscribedBadge(n.stress_transcribed) || '<span class="text-xs text-[var(--muted-foreground)]">—</span>') : '<span class="text-xs text-[var(--muted-foreground)]">—</span>') + '</td>'
               : '') +
+            (hasAnyTonalNode ? '  <td class="py-1.5 px-2">' + toneCellHtml + '</td>' : '') +
+            (hasAnyTailTags ? '  <td class="py-1.5 px-2">' + tailCellHtml + '</td>' : '') +
             '  <td class="py-1.5 px-2">' + psCellHtml + '</td>' +
             '</tr>'
           );
@@ -2833,6 +3043,7 @@ _APP_SCRIPT_JS = r"""
       '        <div class="flex flex-wrap items-center gap-1.5"><span class="text-xs font-mono text-[var(--muted-foreground)]">' + esc(bRules.length) + ' sound laws · ' + esc(nonRuleEvents.length) + ' other events</span>' + (branchMorphPills.length ? ' ' + branchMorphPills.join(' ') : '') + '</div>' +
       '      </div>' +
       branchProsodyCalloutHtml +
+      branchTailCalloutHtml +
       '      <div class="space-y-1.5">' + rulesHtml + '</div>' +
       '      <div class="pt-2 border-t border-[var(--card-border)]"><div class="text-xs font-medium text-[var(--muted-foreground)] mb-1">Branch Events (Contact, Morphology, Shifts — click a concept to trace)</div>' + eventsHtml + '</div>' +
       '    </div>' +
@@ -3326,7 +3537,7 @@ _APP_SCRIPT_JS = r"""
           '  </td>' +
           '  <td class="py-1.5 px-2 text-xs font-mono tabular-nums text-[var(--muted-foreground)] whitespace-nowrap">' + fmtNum(n.t_end_ky, 2) + ' ky</td>' +
           '  <td class="py-1.5 px-2 text-xs font-mono font-semibold text-[var(--foreground)] whitespace-nowrap">' + renderFormSurfaceHtml(f, n.is_leaf) + '</td>' +
-          '  <td class="py-1.5 px-2 whitespace-nowrap">' + renderMorphTokens(f.tokens, f.slices, true, f.stressed_token_index) + '</td>' +
+          '  <td class="py-1.5 px-2 whitespace-nowrap">' + renderMorphTokens(f.tokens, f.slices, true, f.stressed_token_index, f.secondary_stressed_token_indices) + '</td>' +
           '  <td class="py-1.5 px-2 text-xs whitespace-nowrap">' +
           '    <span class="font-mono text-[var(--muted-foreground)] mr-1.5">' + esc(cogLabel) + '</span>' +
           renderBadges(f.badges) +
@@ -3417,7 +3628,7 @@ _APP_SCRIPT_JS = r"""
         (f
           ? '<div class="mt-1.5 flex flex-wrap items-center gap-2">' +
             '  <span class="text-sm font-mono font-bold text-[var(--foreground)]">' + renderFormSurfaceHtml(f, node.is_leaf) + '</span>' +
-            '  <div>' + renderMorphTokens(f.tokens, f.slices, false, f.stressed_token_index) + '</div>' +
+            '  <div>' + renderMorphTokens(f.tokens, f.slices, false, f.stressed_token_index, f.secondary_stressed_token_indices) + '</div>' +
             renderBadges(f.badges) +
             (nodeCardPills.length ? nodeCardPills.join(' ') : '') +
             '</div>'
@@ -3726,7 +3937,7 @@ _APP_SCRIPT_JS = r"""
           renderFormSurfaceHtml(cell, n.is_leaf) +
           (isCit ? ' <span class="text-[var(--primary)]" title="Citation cell">★</span>' : '') +
           '  </div>' +
-          '  <div class="mt-1">' + renderMorphTokens(cell.tokens, cell.slices, true, cell.stressed_token_index) + '</div>' +
+          '  <div class="mt-1">' + renderMorphTokens(cell.tokens, cell.slices, true, cell.stressed_token_index, cell.secondary_stressed_token_indices) + '</div>' +
           '</td>'
         );
       }).join('');
@@ -3899,8 +4110,22 @@ _APP_SCRIPT_JS = r"""
     if (selRec && selCell) {
       const protoForms = (fam.forms && fam.forms[selRec.concept_id] && fam.forms[selRec.concept_id][selRec.node_id]) || [];
       const pf0 = protoForms.length ? protoForms[0] : null;
+      const pf0SecSet = new Set(
+        (pf0 && Array.isArray(pf0.secondary_stressed_token_indices))
+          ? pf0.secondary_stressed_token_indices.map(Number)
+          : []
+      );
       const trueFormStr = pf0
-        ? (pf0.tokens || []).map((tok, ti) => (pf0.stressed_token_index !== null && pf0.stressed_token_index !== undefined && ti === Number(pf0.stressed_token_index) && !String(tok).startsWith('ˈ')) ? ('ˈ' + tok) : tok).join(' ')
+        ? (pf0.tokens || []).map((tok, ti) => {
+            const tStr = String(tok || '');
+            if (pf0.stressed_token_index !== null && pf0.stressed_token_index !== undefined && ti === Number(pf0.stressed_token_index) && !tStr.startsWith('ˈ')) {
+              return 'ˈ' + tStr.replace(/^ˌ/, '');
+            }
+            if (pf0SecSet.has(ti) && !tStr.startsWith('ˌ') && !tStr.startsWith('ˈ')) {
+              return 'ˌ' + tStr;
+            }
+            return tStr;
+          }).join(' ')
         : '—';
       const isVal = selCell.v === 'validated_target';
       const vCol = isVal ? 'var(--success)' : (selCell.v === 'underdetermined' ? 'var(--error)' : 'var(--warning)');

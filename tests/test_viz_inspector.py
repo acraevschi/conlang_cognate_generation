@@ -3581,6 +3581,355 @@ def test_v2_prosody_stress_grammar_and_rule_extensions_extraction_and_jsc(
         assert "OK_V2_JSC_AUDIT" in res.stdout
 
 
+# ---------------------------------------------------------------------------
+# 11. v21 Telemetry: WALS Tails, Compound ˈ/ˌ Stress, Citation Rule Firings,
+#     and Tonal Regime / Attested Tone Categories
+# ---------------------------------------------------------------------------
+
+
+def test_v21_wals_tails_compound_stress_citation_firings_and_tonal_categories(
+    golden_bundle_dir: Path,
+    tmp_path: Path,
+) -> None:
+    """Verify extraction, backward compatibility, XSS safety, and JSC rendering of all v21 fields."""
+    import shutil
+    from conlang_cognate_generation.viz.html_renderer import _APP_SCRIPT_JS
+
+    # Build a synthetic v21 bundle cloned from golden_bundle_dir with all 4 v21 sidecars/fields
+    v21_dir = tmp_path / "v21_bundle"
+    shutil.copytree(golden_bundle_dir, v21_dir)
+    truth_dir = v21_dir / "truth"
+
+    # 1. WALS Rare Typological Tail Telemetry (truth/typology_tail_events.json)
+    tail_payload = {
+        "schema_version": "synthphylo-typology-tails-v1",
+        "family_id": "SYNTH_GOLDEN_001",
+        "events": [
+            {
+                "branch_id": "N00->N01",
+                "node_id": "N01",
+                "tag": "no_mid_vowel_in_5v_system",
+                "mult": 0.2,
+                "rule_ids": ["R_N00_to_N01_0001", "R_N00_to_N01_0002"],
+                "leaf_ids": ["L01", "L02"],
+                "pre_count": 24,
+                "post_count": 22,
+            }
+        ],
+        "leaf_tail_tags": {
+            "L01": ["no_mid_vowel_in_5v_system", "no_coronal_oral_stops"],
+        },
+    }
+    (truth_dir / "typology_tail_events.json").write_text(
+        json.dumps(tail_payload, ensure_ascii=False), encoding="utf-8"
+    )
+
+    # 2. Compound Primary (ˈ) & Secondary (ˌ) Stress + Tonal Constraint Configs & Attested Categories
+    pl_path = truth_dir / "proto_lexicons.json"
+    pl_data = json.loads(pl_path.read_text(encoding="utf-8"))
+    # Annotate CONCEPT_009 compound at N00 (*ka+pata -> vowels at indices 0, 1, 2) with plural stressed_vowel_indices
+    patched_cmpd = False
+    for pf in pl_data["proto_forms"]:
+        if pf["node_id"] == "N00" and pf["concept_id"] == "CONCEPT_009":
+            pf["stressed_vowel_index"] = 0
+            pf["stressed_vowel_indices"] = [0, 1]
+            patched_cmpd = True
+            break
+    assert patched_cmpd, "Expected CONCEPT_009 at N00 in golden fixture"
+
+    pl_data["node_tone_constraint_configs"] = {
+        "N00": {
+            "tone_regime": "atonal",
+            "tone_domain": "none",
+            "affix_tone_policy": "toneless",
+            "sandhi_regime": "none",
+            "checked_tone_categories": [],
+        },
+        "N01": {
+            "tone_regime": "simple",
+            "tone_domain": "word_culminative",
+            "affix_tone_policy": "toneless",
+            "sandhi_regime": "none",
+            "checked_tone_categories": [],
+        },
+        "L01": {
+            "tone_regime": "complex",
+            "tone_domain": "omnisyllabic_contour",
+            "affix_tone_policy": "toneless",
+            "sandhi_regime": "right_dominant",
+            "checked_tone_categories": ["D1"],
+        },
+        "L03": {
+            "tone_regime": "atonal",
+            "tone_domain": "none",
+            "affix_tone_policy": "toneless",
+            "sandhi_regime": "none",
+            "checked_tone_categories": [],
+        },
+    }
+    pl_data["node_tone_realizations"] = {
+        "N01": {"H": "⁵⁵"},
+        "L01": {"A1": "²¹", "B1": "⁵⁵", "D1": "³³"},
+    }
+    pl_data["node_attested_tone_categories"] = {
+        "N01": ["H"],
+        "L01": ["A1", "B1", "D1"],
+    }
+    pl_path.write_text(json.dumps(pl_data, ensure_ascii=False), encoding="utf-8")
+
+    # 3. Citation-Scoped vs. Full-Grammar Rule Extensions (mixed + paradigm-only)
+    br_data = json.loads((truth_dir / "branch_rules.json").read_text(encoding="utf-8"))
+    n00_n01_rules = [r for r in br_data["rules"] if r["branch_id"] == "N00->N01"]
+    assert len(n00_n01_rules) >= 1
+    first_rid = n00_n01_rules[0]["rule_id"]
+    # Add a second rule on N00->N01 if needed so we can test both mixed and paradigm-only
+    if len(n00_n01_rules) < 2:
+        second_rule = json.loads(json.dumps(n00_n01_rules[0]))
+        second_rule["rule_id"] = "R_N00_to_N01_PAR_ONLY"
+        second_rule["step_order"] = int(second_rule["step_order"]) + 1
+        second_rule["dsl_projection"] = "d > t / _ #"
+        br_data["rules"].append(second_rule)
+        (truth_dir / "branch_rules.json").write_text(
+            json.dumps(br_data, ensure_ascii=False), encoding="utf-8"
+        )
+        second_rid = "R_N00_to_N01_PAR_ONLY"
+    else:
+        second_rid = n00_n01_rules[1]["rule_id"]
+
+    rext_payload = {
+        "schema_version": "synthphylo-rule-extensions-v21",
+        "family_id": "SYNTH_GOLDEN_001",
+        "rule_extensions": [
+            {
+                "branch_id": "N00->N01",
+                "rule_id": first_rid,
+                "step_order": 1,
+                "operation": "substitute",
+                "extension_triples": [
+                    ["CONCEPT_001", "k", "tʃ"],
+                    ["CONCEPT_002", "k", "tʃ"],
+                    ["CONCEPT_003", "g", "dʒ"],
+                ],
+                "affected_concept_ids": ["CONCEPT_001", "CONCEPT_002", "CONCEPT_003"],
+                "citation_extension_triples": [
+                    ["CONCEPT_003", "g", "dʒ"],
+                ],
+                "citation_affected_concept_ids": ["CONCEPT_003"],
+            },
+            {
+                "branch_id": "N00->N01",
+                "rule_id": second_rid,
+                "step_order": 2,
+                "operation": "substitute",
+                "extension_triples": [
+                    ["CONCEPT_010", "d", "t"],
+                    ["CONCEPT_011", "d", "t"],
+                ],
+                "affected_concept_ids": ["CONCEPT_010", "CONCEPT_011"],
+                "citation_extension_triples": [],
+                "citation_affected_concept_ids": [],
+            },
+        ],
+    }
+    (truth_dir / "rule_extensions.json").write_text(
+        json.dumps(rext_payload, ensure_ascii=False), encoding="utf-8"
+    )
+
+    payload = extract_family_view_payload(v21_dir)
+
+    # Assert WALS tail telemetry extraction
+    assert payload["summary"]["typology_tail_event_count"] == 1
+    assert payload["summary"]["leaf_tail_tag_count"] == 2
+    assert len(payload["typology_tail_events"]["events"]) == 1
+    assert payload["typology_tail_events"]["leaf_tail_tags"]["L01"] == [
+        "no_mid_vowel_in_5v_system",
+        "no_coronal_oral_stops",
+    ]
+    nodes = {n["id"]: n for n in payload["tree"]["nodes"]}
+    branches = {b["id"]: b for b in payload["tree"]["branches"]}
+    assert nodes["L01"]["tail_tags"] == ["no_mid_vowel_in_5v_system", "no_coronal_oral_stops"]
+    assert "tail_tags" not in nodes["L03"]
+    assert branches["N00->N01"]["tail_event_count"] == 1
+    assert branches["N00->N01"]["tail_events"][0]["tag"] == "no_mid_vowel_in_5v_system"
+    assert branches["N00->N01"]["tail_events"][0]["multiplier"] == pytest.approx(0.2)
+    assert branches["N00->N01"]["tail_events"][0]["rule_id"] == "R_N00_to_N01_0002"
+
+    # Assert compound primary (ˈ) & secondary (ˌ) stress without mutating raw form/tokens
+    c9_n00 = payload["forms"]["CONCEPT_009"]["N00"][0]
+    assert c9_n00["form"] == "kapata"
+    assert c9_n00["tokens"] == ["k", "a", "+", "p", "a", "t", "a"]
+    assert c9_n00["stressed_vowel_index"] == 0
+    assert c9_n00["stressed_vowel_indices"] == [0, 1]
+    assert c9_n00["stressed_token_index"] == 1
+    assert c9_n00["secondary_stressed_token_indices"] == [4]
+    assert c9_n00["stress_marked_form"] == "kˈapˌata"
+
+    # Assert citation-scoped vs. full-grammar rule extensions
+    r_by_id = {r["rule_id"]: r for r in payload["branch_rules"]["N00->N01"]}
+    ext_mixed = r_by_id[first_rid]["extension"]
+    assert ext_mixed["firing_count"] == 3
+    assert ext_mixed["concept_count"] == 3
+    assert ext_mixed["citation_firing_count"] == 1
+    assert ext_mixed["citation_concept_count"] == 1
+    assert ext_mixed["samples_scope"] == "citation"
+    assert ext_mixed["paradigm_only"] is False
+    # Observable citation triple is preferred over non-citation triples
+    assert ext_mixed["samples"] == [{"concept_id": "CONCEPT_003", "before": "g", "after": "dʒ"}]
+
+    ext_par = r_by_id[second_rid]["extension"]
+    assert ext_par["firing_count"] == 2
+    assert ext_par["citation_firing_count"] == 0
+    assert ext_par["citation_concept_count"] == 0
+    assert ext_par["samples_scope"] == "full"
+    assert ext_par["paradigm_only"] is True
+    # Automatic fallback to extension_triples when citation_extension_triples is empty
+    assert len(ext_par["samples"]) == 2
+    assert ext_par["samples"][0]["concept_id"] == "CONCEPT_010"
+
+    # Assert tonal regime & live attested tone categories (and clean omission on atonal nodes)
+    assert nodes["L01"]["tone_regime"] == "complex"
+    assert nodes["L01"]["tone_domain"] == "omnisyllabic_contour"
+    assert nodes["L01"]["tone_meta"]["sandhi_regime"] == "right_dominant"
+    assert nodes["L01"]["attested_tone_categories"] == [
+        {"category": "A1", "chao": "²¹"},
+        {"category": "B1", "chao": "⁵⁵"},
+        {"category": "D1", "chao": "³³", "checked": True},
+    ]
+    assert nodes["N01"]["tone_regime"] == "simple"
+    assert nodes["N01"]["attested_tone_categories"] == [{"category": "H", "chao": "⁵⁵"}]
+    # Atonal nodes omit tone_regime, tone_domain, attested_tone_categories, and tone_meta cleanly
+    for atonal_nid in ("N00", "L03"):
+        assert "tone_regime" not in nodes[atonal_nid]
+        assert "tone_domain" not in nodes[atonal_nid]
+        assert "attested_tone_categories" not in nodes[atonal_nid]
+        assert "tone_meta" not in nodes[atonal_nid]
+
+    # Backward compatibility check: pre-v21 bundle without typology_tail_events.json / v21 tone configs
+    old_dir = tmp_path / "pre_v21_bundle"
+    shutil.copytree(golden_bundle_dir, old_dir)
+    if (old_dir / "truth" / "typology_tail_events.json").is_file():
+        (old_dir / "truth" / "typology_tail_events.json").unlink()
+    old_pl_path = old_dir / "truth" / "proto_lexicons.json"
+    old_pl = json.loads(old_pl_path.read_text(encoding="utf-8"))
+    old_pl.pop("node_tone_constraint_configs", None)
+    old_pl.pop("node_attested_tone_categories", None)
+    old_pl_path.write_text(json.dumps(old_pl, ensure_ascii=False), encoding="utf-8")
+
+    old_payload = extract_family_view_payload(old_dir)
+    assert "typology_tail_events" not in old_payload
+    assert "typology_tail_event_count" not in old_payload["summary"]
+    assert all("tail_tags" not in n for n in old_payload["tree"]["nodes"])
+    assert all("tail_events" not in b for b in old_payload["tree"]["branches"])
+
+    # HTML hygiene + headless JavaScriptCore rendering & XSS verification
+    html_text = render_family_inspector_html(payload, antigravity_ui=True)
+    _assert_antigravity_token_hygiene(html_text)
+
+    jsc = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+    if jsc.is_file():
+        app_p = tmp_path / "app_v21.js"
+        pay_p = tmp_path / "pay_v21.json"
+        xss_p = tmp_path / "pay_v21_xss.json"
+
+        xss_payload = json.loads(json.dumps(payload))
+        evil = "<script>alert('v21_xss')</script>"
+        for b in xss_payload["tree"]["branches"]:
+            if b["id"] == "N00->N01":
+                b["tail_events"][0]["tag"] = evil
+                b["tail_events"][0]["rule_id"] = evil
+        for n in xss_payload["tree"]["nodes"]:
+            if n["id"] == "L01":
+                n["tail_tags"] = [evil]
+                n["attested_tone_categories"][0]["category"] = evil
+
+        app_p.write_text(_APP_SCRIPT_JS, encoding="utf-8")
+        pay_p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        xss_p.write_text(json.dumps(xss_payload, ensure_ascii=False), encoding="utf-8")
+
+        harness = f"""
+        const appSrc = read({str(app_p)!r});
+        const v21Fam = JSON.parse(read({str(pay_p)!r}));
+        const xssFam = JSON.parse(read({str(xss_p)!r}));
+        new Function(appSrc);
+
+        globalThis.window = globalThis;
+        globalThis.addEventListener = function() {{}};
+        globalThis.getComputedStyle = function() {{ return {{ getPropertyValue() {{ return '#3b82f6'; }} }}; }};
+        globalThis.document = {{
+          title: 'V21 JSC Audit',
+          readyState: 'complete',
+          documentElement: {{ style: {{ setProperty() {{}} }}, getAttribute() {{ return 'dark'; }} }},
+          getElementById() {{ return null; }},
+          querySelectorAll() {{ return []; }},
+          addEventListener() {{}},
+        }};
+        eval(appSrc.replace(
+          "  boot();",
+          "  globalThis.__SP_V21__ = {{ state, initFamilyDefaults, renderPhyloTab, renderConceptTab, renderParadigmTab, renderOracleTab }};"
+        ));
+        const app = globalThis.__SP_V21__;
+        app.state.families = [v21Fam];
+        app.initFamilyDefaults(v21Fam);
+        app.state.selectedBranchId = 'N00->N01';
+        app.state.selectedNodeId = 'L01';
+
+        const tab1 = app.renderPhyloTab(v21Fam);
+        for (const m of [
+          'WALS Rare Typological Tail Events on Branch',
+          'WALS: no mid vowel in 5V system',
+          '×0.20',
+          'R_N00_to_N01_0002',
+          'WALS Rare Tails',
+          'Tone Regime &amp; Categories',
+          'Complex contour tone',
+          'Omnisyllabic contour',
+          'Right-dominant sandhi',
+          'A1 ²¹',
+          'D1 ³³',
+          '1 cit / 3 full firings (1/3 concepts)',
+          '0 cit / 2 full firings (2 concepts)',
+          'paradigm-only',
+          'Firings:',
+        ]) {{
+          if (!tab1.includes(m)) throw new Error('Missing v21 Tab 1 marker: ' + m);
+        }}
+        if (tab1.includes('NaN') || tab1.includes('undefined')) {{
+          throw new Error('v21 Tab 1 contains NaN/undefined');
+        }}
+
+        app.state.selectedConceptId = 'CONCEPT_009';
+        app.state.traceTargetNodeId = 'L01';
+        const tab2 = app.renderConceptTab(v21Fam);
+        if (!tab2.includes('title="Primary stress">ˈ</span>')) {{
+          throw new Error('Missing primary stress ˈ highlight in v21 Tab 2');
+        }}
+        if (!tab2.includes('title="Secondary stress">ˌ</span>')) {{
+          throw new Error('Missing secondary stress ˌ highlight in v21 Tab 2');
+        }}
+        if (tab2.includes('NaN') || tab2.includes('undefined')) {{
+          throw new Error('v21 Tab 2 contains NaN/undefined');
+        }}
+
+        // XSS escaping check on v21 fields
+        app.state.families = [xssFam];
+        app.initFamilyDefaults(xssFam);
+        app.state.selectedBranchId = 'N00->N01';
+        app.state.selectedNodeId = 'L01';
+        const xTab1 = app.renderPhyloTab(xssFam);
+        if (xTab1.includes("<script>alert('v21_xss')</script>")) {{
+          throw new Error('Unescaped XSS in v21 fields!');
+        }}
+        if (!xTab1.includes('&lt;script&gt;alert(&#39;v21_xss&#39;)&lt;/script&gt;')) {{
+          throw new Error('Expected escaped XSS string missing in v21 fields!');
+        }}
+        print('OK_V21_JSC_AUDIT');
+        """
+        res = subprocess.run([str(jsc), "-e", harness], capture_output=True, text=True)
+        assert res.returncode == 0, f"JSC v21 audit failed:\nstdout={res.stdout}\nstderr={res.stderr}"
+        assert "OK_V21_JSC_AUDIT" in res.stdout
+
+
+
 
 
 
