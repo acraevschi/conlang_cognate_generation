@@ -4050,12 +4050,32 @@ def validate_post_rule_inventory_floors(
         pre_v = set()
 
     # 1. Tier-(a): >= 2 oral stops across >= 2 distinct major places (any phonation; grandfathered).
-    post_plos = [c for c in post_c if _is_oral_plosive(c) and not _is_doubly_articulated_labiovelar(c)]
+    # Iter-18 SP-18.6a: When BOTH post_counts and pre_counts are present, filter BOTH post and pre
+    # symmetrically to core-attested consonants (count >= 2) so 1-token marginal loan/diffusion relics
+    # cannot mask total loss of core oral stops while preventing grandfather over-blocking.
+    if post_counts is not None and pre_counts is not None:
+        post_cnt: dict[str, int] = {}
+        for raw_k, raw_v in post_counts.items():
+            if not is_boundary_token(raw_k) and not is_chao_tone_token(raw_k) and is_known_bipa_segment(raw_k):
+                ck = _fast_canon(raw_k)
+                post_cnt[ck] = post_cnt.get(ck, 0) + int(raw_v)
+        pre_cnt: dict[str, int] = {}
+        for raw_k, raw_v in pre_counts.items():
+            if not is_boundary_token(raw_k) and not is_chao_tone_token(raw_k) and is_known_bipa_segment(raw_k):
+                ck = _fast_canon(raw_k)
+                pre_cnt[ck] = pre_cnt.get(ck, 0) + int(raw_v)
+        plos_post_c = {c for c in post_c if post_cnt.get(c, 0) >= 2}
+        plos_pre_c = {c for c in pre_c if pre_cnt.get(c, 0) >= 2}
+    else:
+        plos_post_c = post_c
+        plos_pre_c = pre_c
+
+    post_plos = [c for c in plos_post_c if _is_oral_plosive(c) and not _is_doubly_articulated_labiovelar(c)]
     post_plos_places = {_major_place_signature(c) for c in post_plos}
     if len(post_plos) < 2 or len(post_plos_places) < 2:
         if pre_set is None:
             return False, "oral_stop_place_floor"
-        pre_plos = [c for c in pre_c if _is_oral_plosive(c) and not _is_doubly_articulated_labiovelar(c)]
+        pre_plos = [c for c in plos_pre_c if _is_oral_plosive(c) and not _is_doubly_articulated_labiovelar(c)]
         pre_plos_places = {_major_place_signature(c) for c in pre_plos}
         if (
             (len(pre_plos) >= 2 and len(pre_plos_places) >= 2)
@@ -4747,6 +4767,50 @@ def _pred_is_nasal_consonant(pred: Mapping[str, str] | None) -> bool:
     if not pred or pred.get("_boundary") == "#":
         return False
     return pred.get("nasal") == "+" and pred.get("syllabic") != "+"
+
+
+def _pred_is_rhotic_consonant(pred: Mapping[str, str] | None) -> bool:
+    """Return True iff ``pred`` explicitly identifies a rhotic consonant (trill, tap/flap, or rhotic approximant)."""
+    if not pred or pred.get("syllabic") == "+" or pred.get("_boundary") == "#":
+        return False
+    if pred.get("vibrant") in ("+", "-") and pred.get("labial") != "+":
+        return True
+    return (
+        pred.get("syllabic") == "-"
+        and pred.get("consonantal") == "+"
+        and pred.get("sonorant") == "+"
+        and pred.get("nasal") == "-"
+        and pred.get("lateral") == "-"
+        and pred.get("labial") != "+"
+    )
+
+
+def _pred_is_retroflex_consonant(pred: Mapping[str, str] | None) -> bool:
+    """Return True iff ``pred`` explicitly identifies a retroflex consonant."""
+    if not pred or pred.get("syllabic") == "+" or pred.get("_boundary") == "#":
+        return False
+    return (
+        pred.get("coronal") == "+"
+        and pred.get("anterior") == "-"
+        and pred.get("distributed") == "-"
+    )
+
+
+def _pred_is_rhotic_or_retroflex_consonant(pred: Mapping[str, str] | None) -> bool:
+    return _pred_is_rhotic_consonant(pred) or _pred_is_retroflex_consonant(pred)
+
+
+def _pred_is_ruki_left_trigger(pred: Mapping[str, str] | None) -> bool:
+    """Return True iff ``pred`` is a classic RUKI left trigger (rhotic, ``[+high, +syllabic]``, or ``[+dorsal]``)."""
+    if not pred or pred.get("_boundary") == "#":
+        return False
+    if pred.get("syllabic") == "+" and pred.get("high") == "+":
+        return True
+    if _pred_is_rhotic_consonant(pred):
+        return True
+    if pred.get("syllabic") != "+" and pred.get("dorsal") == "+":
+        return True
+    return False
 
 
 def _is_voiced_rhotic(sym: str) -> bool:
@@ -5519,6 +5583,18 @@ def is_articulatory_step_plausible(
     ):
         return False
 
+    # 11e. Iter-18 SP-18.5a: Block stressed schwa reduction (`a > ə / @stressed`), keeping
+    #      `@unstressed` reduction `V > ə`, `@stressed` fortition `ə > a/e/ʌ`, and unconditioned
+    #      lax `ɪ/ʊ > ə` open.
+    if (
+        fv_s["syllabic"] == "+"
+        and fv_d["syllabic"] == "+"
+        and s_can not in ("ə", "əː")
+        and d_can in ("ə", "əː")
+        and is_stressed
+    ):
+        return False
+
     # 12. Ban w > b/p before front vowels (and non-initial w > b/p), w > β/v before front, and #ŋ > ʎ/l.
     if s_can == "w" and d_can in ("b", "p"):
         if is_front_trigger or not is_word_initial:
@@ -5745,8 +5821,39 @@ def is_articulatory_step_plausible(
                 or same_major_place
                 or is_labialized_to_labial
             ):
-                if has_any_cons_ctx and not has_homorganic_cons:
+                has_rhotic_retro_ctx_19 = d_can == "ɳ" and (
+                    _pred_is_rhotic_or_retroflex_consonant(adj_left)
+                    or _pred_is_rhotic_or_retroflex_consonant(adj_right)
+                )
+                if has_any_cons_ctx and not (has_homorganic_cons or has_rhotic_retro_ctx_19):
                     return False
+                if is_coronal_unmarked_fronting:
+                    # Iter-18 SP-18.1a(i): Prosodic stress never drives nasal place fronting.
+                    if is_stressed or is_unstressed:
+                        return False
+                    # Iter-18 SP-18.1a(ii): Source-specific vowel-quality discipline.
+                    if fv_s["dorsal"] == "+" and fv_s["back"] == "+":
+                        # Dorsal sources (ŋ, ɴ): reject any adjacent vowel predicate specifying
+                        # vowel quality unless it is explicitly a front/palatal trigger (back == "-").
+                        for v_ctx in (adj_left, adj_right):
+                            if (
+                                bool(v_ctx)
+                                and v_ctx.get("syllabic") == "+"
+                                and _pred_specifies_vowel_quality(v_ctx)
+                                and not _pred_is_front_or_palatal_trigger(v_ctx)
+                            ):
+                                return False
+                    elif s_can == "ɲ" or (fv_s["dorsal"] == "+" and fv_s["back"] == "-"):
+                        # Palatal ɲ > n: allow Slavic-type depalatalization next to back or
+                        # unspecified vowels, rejecting ONLY when an adjacent vowel (left OR right)
+                        # is explicitly front (back == "-").
+                        for v_ctx in (adj_left, adj_right):
+                            if (
+                                bool(v_ctx)
+                                and v_ctx.get("syllabic") == "+"
+                                and v_ctx.get("back") == "-"
+                            ):
+                                return False
             elif not (is_wf_or_coda or has_homorganic_cons):
                 return False
 
@@ -5898,6 +6005,55 @@ def is_articulatory_step_plausible(
             if not (has_other_left or has_other_right or has_multi_slot_other or has_prosodic_pos):
                 return False
 
+    # 25. Iter-18 SP-18.1b: Spontaneous retroflex genesis guard (`SUBSTITUTE` only) + 2-step `ʒ > ɻ` ban.
+    if s_can == "ʒ" and d_can == "ɻ":
+        return False
+    src_is_retro = (
+        fv_s["syllabic"] == "-"
+        and fv_s["coronal"] == "+"
+        and fv_s["anterior"] == "-"
+        and fv_s["distributed"] == "-"
+    )
+    dst_is_retro = (
+        fv_d["syllabic"] == "-"
+        and fv_d["coronal"] == "+"
+        and fv_d["anterior"] == "-"
+        and fv_d["distributed"] == "-"
+    )
+    if op_val is RuleOperation.SUBSTITUTE and dst_is_retro and not src_is_retro:
+        is_rhotic_to_retro_rhotic = s_can in ("r", "ɾ", "ɹ", "r̥", "ɾ̥") and d_can in ("ɻ", "ɽ")
+        is_same_manner_postalveolar_retraction = (
+            fv_s["coronal"] == "+"
+            and fv_s["anterior"] == "-"
+            and fv_s["sonorant"] == fv_d["sonorant"]
+            and fv_s["continuant"] == fv_d["continuant"]
+            and fv_s["delayed_release"] == fv_d["delayed_release"]
+        )
+        if not (is_rhotic_to_retro_rhotic or is_same_manner_postalveolar_retraction):
+            has_rhotic_or_retro_ctx = (
+                _pred_is_rhotic_or_retroflex_consonant(adj_left)
+                or _pred_is_rhotic_or_retroflex_consonant(adj_right)
+            )
+            has_ruki_ctx = (
+                s_can in ("s", "z")
+                and d_can in ("ʂ", "ʐ")
+                and _pred_is_ruki_left_trigger(adj_left)
+            )
+            if not (has_rhotic_or_retro_ctx or has_ruki_ctx):
+                has_other_retro_in_inv = inventory_segments is not None and any(
+                    is_known_bipa_segment(x)
+                    and (x_can := _fast_canon(x)) != d_can
+                    and _fast_fv(x_can)["syllabic"] == "-"
+                    and _fast_fv(x_can)["coronal"] == "+"
+                    and _fast_fv(x_can)["anterior"] == "-"
+                    and _fast_fv(x_can)["distributed"] == "-"
+                    for x in inventory_segments
+                )
+                if not has_other_retro_in_inv:
+                    return False
+                if s_can == "n" and d_can == "ɳ" and is_wf_or_coda:
+                    return False
+
     return True
 
 
@@ -5934,7 +6090,9 @@ def _is_word_final_vowel_apocope(rule: ExecutableSoundRule) -> bool:
         return False
     if rule.syllable_position == "word_final":
         return True
-    if rule.right_context_predicates and rule.right_context_predicates[-1].get("_boundary") == "#":
+    if rule.right_context_predicate and rule.right_context_predicate.get("_boundary") == "#":
+        return True
+    if rule.right_context_predicates and rule.right_context_predicates[0].get("_boundary") == "#":
         return True
     return False
 
@@ -6422,7 +6580,7 @@ def _rule_plausibility_and_context_multiplier(
                                 and _fast_fv(d)["back"] in ("-", "0")
                                 and _fast_fv(d)["high"] == "+"
                             )
-                            or (_fast_fv(d)["coronal"] == "+" and _fast_fv(d)["anterior"] == "-")
+                            or _fast_fv(d)["coronal"] == "+"
                         )
                     )
                 ))
@@ -7152,6 +7310,21 @@ def _evaluate_candidate_homeostasis_and_info(
         if rejection_histogram is not None:
             rejection_histogram[reason] = rejection_histogram.get(reason, 0) + 1
         return False, aff, nc, nv, 0.0
+
+    # Iter-18 SP-18.3: Belt-and-braces guard — under final stress, never allow word-final vowel
+    # apocope without explicit @unstressed (or target `_stressed == "-"`).
+    if (
+        config.prosody_tone.stress_system == "final"
+        and _is_word_final_vowel_apocope(rule)
+        and rule.syllable_position != "unstressed"
+        and rule.target_predicate.get("_stressed") != "-"
+    ):
+        return _reject(
+            "final_stress_apocope_requires_unstressed",
+            0,
+            len(inventory.consonants),
+            len(inventory.vowels),
+        )
 
     if not forms and not candidate_forms:
         cur_c = len(inventory.consonants)
@@ -8134,8 +8307,9 @@ def _build_candidates_for_family(
                     # Upgrade ALL compiled natural-class vowel deletions (incl. syl_pos="any" C_C)
                     # to single-site stress-anchored, edge-anchored, or apocope templates (B1 + Iter-5 RCB).
                     # Minimality gates stay (1, 1) because the DSL environment itself encodes the syllable anchor!
+                    # Iter-18 SP-18.3: Keep "unstressed" whenever allow_stress_tmpls is True (incl. final stress).
                     apocope_syl_pos: SyllablePosition = (
-                        "unstressed" if (allow_stress_tmpls and stress_sys != "final") else "word_final"
+                        "unstressed" if allow_stress_tmpls else "word_final"
                     )
                     if is_v_cls:
                         if syl_pos == "word_final":
@@ -8196,7 +8370,7 @@ def _build_candidates_for_family(
                     short_v_pred: dict[str, FeatureValue] = {"syllabic": "+", "long": "-"}
                     short_high_v_pred: dict[str, FeatureValue] = {"syllabic": "+", "high": "+", "long": "-"}
                     apocope_pos_4b: SyllablePosition = (
-                        "unstressed" if (allow_stress_tmpls and stress_sys != "final") else "word_final"
+                        "unstressed" if allow_stress_tmpls else "word_final"
                     )
                     if allow_stress_tmpls:
                         append_cand(
@@ -8441,7 +8615,7 @@ def _build_candidates_for_family(
                             )
                 if not need_v_expansion:
                     apocope_pos_sg: SyllablePosition = (
-                        "unstressed" if (allow_stress_tmpls and stress_sys != "final") else "word_final"
+                        "unstressed" if allow_stress_tmpls else "word_final"
                     )
                     for v_seg in live_v:
                         # Require [-long] on unstressed syncope/apocope vowel deletion targets (no eː > Ø!).
@@ -10700,7 +10874,7 @@ def sample_next_sound_rule(
                 ):
                     ap_pos: SyllablePosition = (
                         "unstressed"
-                        if config.prosody_tone.stress_system not in ("none", "final")
+                        if config.prosody_tone.stress_system != "none"
                         else "word_final"
                     )
                     narrowed = replace(
@@ -11561,6 +11735,14 @@ def adapt_rule_for_recipient_branch(
             return None
         new_explicit = h_map_recip
     elif op is RuleOperation.DELETE:
+        # Iter-18 SP-18.3: Under recipient final stress, never adopt unguarded word-final vowel apocope.
+        if (
+            config.prosody_tone.stress_system == "final"
+            and _is_word_final_vowel_apocope(rule)
+            and rule.syllable_position != "unstressed"
+            and rule.target_predicate.get("_stressed") != "-"
+        ):
+            return None
         # TONAL_SINOSPHERE apocope coda canon guard during areal/linkage adaptation.
         if (
             config.preset is PresetName.TONAL_SINOSPHERE

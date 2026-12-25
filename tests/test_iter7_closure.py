@@ -852,10 +852,11 @@ def test_sp4_three_narrow_conditioning_guards() -> None:
     assert _is_valid_martinet_consonant_push_escape("n", "ŋ", "ɳ") is False
     assert _is_valid_martinet_consonant_push_escape("t", "k", "ʈ") is False
     assert _is_valid_martinet_consonant_push_escape("d", "g", "ɖ") is False
-    # Allowed: Hawaiian COR <-> DOR `t > k`, same-articulator `t > ʈ`, and general retroflexion `n > ɳ`:
+    # Allowed: Hawaiian COR <-> DOR `t > k`, same-articulator `t > ʈ`, and general retroflexion `n > ɳ`
+    # (when an existing retroflex is already present in inventory per Iter-18 SP-18.1b):
     assert _is_valid_martinet_consonant_push_escape("d", "t", "k") is True
     assert _is_valid_martinet_consonant_push_escape("d", "t", "ʈ") is True
-    assert is_articulatory_step_plausible("n", "ɳ") is True
+    assert is_articulatory_step_plausible("n", "ɳ", inventory_segments=("p", "t", "ʈ", "n")) is True
 
     # --- SP4.3: Word-final coda spontaneous consonant -> palatal ---
     # Blocked when conditioned solely on word-final _ # with zero front-vowel/glide trigger:

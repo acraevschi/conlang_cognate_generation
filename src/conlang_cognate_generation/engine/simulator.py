@@ -137,6 +137,7 @@ from conlang_cognate_generation.phonology.prosody import (
     build_stage2_tone_map,
     build_tone_constraint_config,
     chao_to_targets,
+    collect_attested_tone_categories,
     compute_lexical_tone_preconditions,
     compute_prosody_ctmc_hazards,
     evaluate_syllable_grammar_drift,
@@ -7110,6 +7111,27 @@ def _run_track_a_vertical_spine(
         safe_bid = _cldf_frag(bid)
         if channel == "coda_tonogenesis":
             target_reg = select_coda_tonogenesis_target_regime(preconditions, st.prosody_cfg)
+            if target_reg is ToneRegime.SIMPLE:
+                # Iter-18 SP-18.4: Privative ToneRegime.SIMPLE (H-only) coda tonogenesis triggers
+                # strictly on live coda glottal stop `-ʔ`; skip if only `-h/-ɦ` codas exist.
+                has_live_coda_glottal = False
+                for wf_gl in _collect_all_live_forms(st.core_lexicon):
+                    syl_wf = syllabify_word(
+                        wf_gl,
+                        grammar=st.grammar,
+                        stress_system=st.prosody_cfg.stress_system,
+                    )
+                    s_by_id = {sl.slot_id: sl for sl in syl_wf.slots}
+                    if any(
+                        canonicalize_bipa_token(s_by_id[cid].symbol) == "ʔ"
+                        for syl in syl_wf.syllables
+                        for cid in syl.coda_slot_ids
+                        if cid in s_by_id
+                    ):
+                        has_live_coda_glottal = True
+                        break
+                if not has_live_coda_glottal:
+                    return
             plan = apply_coda_tonogenesis(
                 (),
                 st.inventory,
@@ -7125,8 +7147,13 @@ def _run_track_a_vertical_spine(
                 rule_family=RuleFamily.PROSODY_TONOGENESIS,
                 operation=RuleOperation.TONOGENESIS_CODA,
                 target_predicate={"syllabic": "-", "consonantal": "-", "sonorant": "-"},
+                target_symbols=(("ʔ",) if target_reg is ToneRegime.SIMPLE else ()),
                 syllable_position="coda",
-                description="Haudricourt coda laryngeal tonogenesis",
+                description=(
+                    "Haudricourt coda glottal-stop tonogenesis (simple privative H)"
+                    if target_reg is ToneRegime.SIMPLE
+                    else "Haudricourt coda laryngeal tonogenesis"
+                ),
             )
             _execute_and_record_sound_rule(
                 st,
@@ -9898,6 +9925,14 @@ def simulate_family(
         },
         node_tone_realizations={
             nid: dict(realized_node_inv[nid].tone_realization_map)
+            for nid in sorted(realized_node_inv)
+            if realized_node_inv[nid].tone_realization_map
+        },
+        node_attested_tone_categories={
+            nid: collect_attested_tone_categories(
+                pre_fieldwork_node_core.get(nid, clean_export_node_core[nid]),
+                realized_node_inv[nid].tone_realization_map,
+            )
             for nid in sorted(realized_node_inv)
             if realized_node_inv[nid].tone_realization_map
         },

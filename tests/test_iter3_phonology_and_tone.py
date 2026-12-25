@@ -259,13 +259,15 @@ def test_rc1_universal_articulatory_pathway_validator() -> None:
     any_v = {"syllabic": "+"}
     vcd_c = {"syllabic": "-", "voice": "+"}
 
-    # (a) Sibilant stopping/affrication banned everywhere except post-nasal N _.
+    # (a) Sibilant stopping/affrication banned everywhere except post-nasal N _
+    #     (for non-same-manner retroflex `ʃ > ʈ`, pass existing retroflex inventory per Iter-18 SP-18.1b).
+    retro_inv = ("p", "t", "ɖ", "ʃ", "s", "z")
     for src, dst in (("s", "t"), ("s", "ts"), ("ʃ", "ʈ"), ("ʃ", "tʃ"), ("z", "d"), ("z", "dz")):
-        assert is_articulatory_step_plausible(src, dst) is False
-        assert is_articulatory_step_plausible(src, dst, syllable_pos="word_initial") is False
-        assert is_articulatory_step_plausible(src, dst, syllable_pos="intervocalic") is False
-        assert is_articulatory_step_plausible(src, dst, right_ctx=front_v) is False
-        assert is_articulatory_step_plausible(src, dst, left_ctx=nasal_c) is True
+        assert is_articulatory_step_plausible(src, dst, inventory_segments=retro_inv) is False
+        assert is_articulatory_step_plausible(src, dst, syllable_pos="word_initial", inventory_segments=retro_inv) is False
+        assert is_articulatory_step_plausible(src, dst, syllable_pos="intervocalic", inventory_segments=retro_inv) is False
+        assert is_articulatory_step_plausible(src, dst, right_ctx=front_v, inventory_segments=retro_inv) is False
+        assert is_articulatory_step_plausible(src, dst, left_ctx=nasal_c, inventory_segments=retro_inv) is True
 
     # (b) Word-initial fricative-to-stop hardening banned.
     for src, dst in (("f", "p"), ("s", "t"), ("x", "k"), ("ɸ", "p"), ("ʃ", "t"), ("χ", "q")):

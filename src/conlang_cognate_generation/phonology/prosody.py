@@ -2750,6 +2750,9 @@ def apply_coda_tonogenesis_to_form(
             )
 
             # Inspect coda for laryngeal triggers ʔ or h, or checked oral obstruent stop.
+            # Iter-18 SP-18.4: Privative ToneRegime.SIMPLE (H-only) Haudricourt coda tonogenesis
+            # triggers STRICTLY on coda glottal stop `-ʔ`, skipping `-h/-ɦ` (continuing scan so
+            # a preceding `ʔ` in a cluster still matches, preserving 100% ForwardRuleEngine parity).
             trigger_slot: SegSlot | None = None
             category = "A"
             for c_slot in reversed(coda_slots):
@@ -2759,6 +2762,8 @@ def apply_coda_tonogenesis_to_form(
                     category = "B"
                     break
                 if sym in ("h", "ɦ"):
+                    if target_regime is ToneRegime.SIMPLE:
+                        continue
                     trigger_slot = c_slot
                     category = "C"
                     break
@@ -5312,6 +5317,33 @@ def evaluate_syllable_grammar_drift(
     return current_grammar.with_limits(max_onset=new_max_onset, max_coda=new_max_coda)
 
 
+def collect_attested_tone_categories(
+    lexemes: Mapping[str, Any],
+    declared_tone_map: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Return tone categories actually attested across ``lexemes`` (citation forms ∪ paradigm cells).
+
+    When ``declared_tone_map`` is supplied, categories present in ``declared_tone_map`` follow its
+    declaration order, followed by any additional attested categories in sorted order.
+    """
+    attested: set[str] = set()
+    for entry in lexemes.values():
+        for wf in entry.citation_forms:
+            for t in wf.tones:
+                if t.tone_category:
+                    attested.add(t.tone_category)
+        if entry.paradigm is not None:
+            for cell in entry.paradigm.cells:
+                for t in cell.form.tones:
+                    if t.tone_category:
+                        attested.add(t.tone_category)
+    if declared_tone_map:
+        ordered = [c for c in declared_tone_map if c in attested]
+        extras = sorted(c for c in attested if c not in declared_tone_map)
+        return tuple(ordered + extras)
+    return tuple(sorted(attested))
+
+
 __all__ = [
     "DEFAULT_STAGE1_CHAO",
     "DEFAULT_STAGE1_TARGETS",
@@ -5336,6 +5368,7 @@ __all__ = [
     "build_tone_constraint_config",
     "chao_to_targets",
     "classify_syllable_role",
+    "collect_attested_tone_categories",
     "compute_lexical_tone_preconditions",
     "compute_prosody_ctmc_hazards",
     "devoice_obstruent_for_registrogenesis",

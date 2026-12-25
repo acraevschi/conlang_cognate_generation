@@ -637,7 +637,16 @@ class SimulationEventTruth(SynthPhyloModel):
 
 
 class ProtoLexiconTruthFile(SynthPhyloModel):
-    """Serialized `truth/proto_lexicons.json`."""
+    """Serialized `truth/proto_lexicons.json`.
+
+    Notes on inventory and tone sidecar semantics:
+    - ``node_inventories`` captures core pre-fieldwork segments attested at ``count >= 2`` across
+      ``core_lexicon ∪ paradigm cells`` (whereas ``leaf_phoneme_classes`` is citation-only).
+    - ``node_tone_realizations`` preserves the node's full active + latent etymological tone
+      category table for event-driven ``ForwardRuleEngine`` replay parity, while
+      ``node_attested_tone_categories`` explicitly records the subset of categories surface-attested
+      at that node across ``core_lexicon ∪ paradigm cells``.
+    """
 
     schema_version: Literal["synthphylo-truth-v1", "synthphylo-truth-v1.1"] = TRUTH_SCHEMA_VERSION
     family_id: NonEmptyStr
@@ -648,6 +657,9 @@ class ProtoLexiconTruthFile(SynthPhyloModel):
     proto_forms: tuple[ProtoFormTruth, ...] = ()
     node_inventories: dict[NonEmptyStr, tuple[NonEmptyStr, ...]] = Field(default_factory=dict)
     node_tone_realizations: dict[NonEmptyStr, dict[NonEmptyStr, NonEmptyStr]] = Field(
+        default_factory=dict
+    )
+    node_attested_tone_categories: dict[NonEmptyStr, tuple[NonEmptyStr, ...]] = Field(
         default_factory=dict
     )
     node_tone_regimes: dict[NonEmptyStr, ToneRegime] = Field(default_factory=dict)

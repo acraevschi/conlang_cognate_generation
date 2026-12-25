@@ -2608,6 +2608,7 @@ def test_v03_mechanisms_1_2_4_5_8_and_zero_noise_inventory_leak_invariance(tmp_p
         seed=404,
         tree=TreeConfig(num_leaves=10, root_depth_ky=4.0),
         lexicon=LexiconConfig(num_core_concepts=40, latent_pool_multiplier=2),
+        morphology=MorphologyConfig(grammaticalization_probability=1.0),
         phonology=PhonologyConfig(areal_phon_coupling_strength=0.90, linkage_sharing_prob=0.65),
         borrowing=BorrowingConfig(
             enabled=True,
@@ -3149,11 +3150,35 @@ def test_v04_diachronic_paradigm_evolution_end_to_end_borrowing_isolating_and_cr
     b_noisy = simulate_family(cfg_v04_noisy)
 
     assert b_sterile.phylogeny == b_noisy.phylogeny
-    assert b_sterile.executable_rules_by_branch == b_noisy.executable_rules_by_branch
-    # Iter-6 A1.2: branch_rules.affected_form_count reflects realized Track-C application (which
-    # varies under diffusion skips); all rule identities, ordering, timings, and DSLs stay 100% CRN-invariant.
-    assert [r.model_copy(update={"affected_form_count": 0}) for r in b_sterile.branch_rules.rules] == [
-        r.model_copy(update={"affected_form_count": 0}) for r in b_noisy.branch_rules.rules
+    # Under Iter-7 SP2, sporadic/diffusion skips on a 1-hit companion rule during Track C may drop
+    # that specific 0-hit rule and log it under `branch_diagnostics[bid]["dropped_zero_hit_rules"]`.
+    # Every non-dropped rule's identity, ordering, timing, and DSL remain 100% CRN-invariant!
+    noisy_dropped_keys: set[tuple[str, str]] = {
+        (bid, rid)
+        for bid, diag in b_noisy.typology_tail_events.branch_diagnostics.items()
+        for rid in diag.get("dropped_zero_hit_rules", ())
+    }
+    sterile_dropped_keys: set[tuple[str, str]] = {
+        (bid, rid)
+        for bid, diag in b_sterile.typology_tail_events.branch_diagnostics.items()
+        for rid in diag.get("dropped_zero_hit_rules", ())
+    }
+    either_dropped = noisy_dropped_keys | sterile_dropped_keys
+    assert {
+        bid: tuple(r for r in rules if (bid, r.rule_id) not in either_dropped)
+        for bid, rules in b_sterile.executable_rules_by_branch.items()
+    } == {
+        bid: tuple(r for r in rules if (bid, r.rule_id) not in either_dropped)
+        for bid, rules in b_noisy.executable_rules_by_branch.items()
+    }
+    assert [
+        r.model_copy(update={"affected_form_count": 0, "step_order": 0})
+        for r in b_sterile.branch_rules.rules
+        if (r.branch_id, r.rule_id) not in either_dropped
+    ] == [
+        r.model_copy(update={"affected_form_count": 0, "step_order": 0})
+        for r in b_noisy.branch_rules.rules
+        if (r.branch_id, r.rule_id) not in either_dropped
     ]
     assert sum(1 for f in b_sterile.leaf_forms if f.has_noise) == 0
     assert sum(1 for f in b_noisy.leaf_forms if f.has_noise) > 0

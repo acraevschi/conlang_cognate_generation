@@ -50,6 +50,7 @@ from conlang_cognate_generation.phonology.features import (
     validate_bipa_token,
 )
 from conlang_cognate_generation.phonology.phonotactics import (
+    LARYNGEAL_SYMBOLS,
     SINOSPHERE_ALLOWED_CODAS,
     DonorEnvelope,
     PhonotacticSampler,
@@ -1310,6 +1311,12 @@ def _sample_coinage_segments_with_canon(
     return (c_init, v_nuc)
 
 
+def _form_has_adjacent_laryngeals(form: WordForm) -> bool:
+    """Return True iff ``form`` contains adjacent laryngeal segments (e.g. ``h h``, ``h ʔ``, ``ʔ ʔ``)."""
+    syms = [canonicalize_bipa_token(s.symbol) for s in form.slots]
+    return any(a in LARYNGEAL_SYMBOLS and b in LARYNGEAL_SYMBOLS for a, b in zip(syms, syms[1:]))
+
+
 def _select_pool_candidate(
     target_profile: ConceptProfile,
     latent_pool: Mapping[str, LexemeEntry],
@@ -1321,7 +1328,13 @@ def _select_pool_candidate(
     if not latent_pool:
         return None, True
 
-    pool_ids = sorted(latent_pool)
+    all_pool_ids = sorted(latent_pool)
+    clean_pool_ids = [
+        pid
+        for pid in all_pool_ids
+        if not _form_has_adjacent_laryngeals(latent_pool[pid].citation_forms[0])
+    ]
+    pool_ids = clean_pool_ids if clean_pool_ids else all_pool_ids
     primary_ids: list[str] = []
     primary_weights: list[float] = []
     fallback_weights: list[float] = []

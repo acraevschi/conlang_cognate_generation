@@ -903,7 +903,8 @@ def test_item_3_3_generalized_nasal_place_plausibility_and_velar_back_guard() ->
     assert is_articulatory_step_plausible("ŋ", "n", right_ctx=vowel_ctx) is True
     assert is_articulatory_step_plausible("ŋ", "n", syllable_pos="word_final") is True
     assert is_articulatory_step_plausible("ɲ", "n") is True
-    assert is_articulatory_step_plausible("n", "ɳ") is True
+    # Under Iter-18 SP-18.1b, unconditioned retroflexion `n > ɳ` requires an existing retroflex in inventory.
+    assert is_articulatory_step_plausible("n", "ɳ", inventory_segments=("p", "t", "ʈ", "n")) is True
     assert is_articulatory_step_plausible("ŋʷ", "m") is True
 
     # Rule-level plausibility multiplier rejects FAM_06 `n > ŋ / $CONSONANT _`

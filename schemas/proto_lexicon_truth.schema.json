@@ -340,7 +340,7 @@
     }
   },
   "additionalProperties": false,
-  "description": "Serialized `truth/proto_lexicons.json`.",
+  "description": "Serialized `truth/proto_lexicons.json`.\n\nNotes on inventory and tone sidecar semantics:\n- ``node_inventories`` captures core pre-fieldwork segments attested at ``count >= 2`` across\n  ``core_lexicon ∪ paradigm cells`` (whereas ``leaf_phoneme_classes`` is citation-only).\n- ``node_tone_realizations`` preserves the node's full active + latent etymological tone\n  category table for event-driven ``ForwardRuleEngine`` replay parity, while\n  ``node_attested_tone_categories`` explicitly records the subset of categories surface-attested\n  at that node across ``core_lexicon ∪ paradigm cells``.",
   "properties": {
     "blind_cognateset_map": {
       "additionalProperties": {
@@ -399,6 +399,20 @@
       "minLength": 1,
       "title": "Newick",
       "type": "string"
+    },
+    "node_attested_tone_categories": {
+      "additionalProperties": {
+        "items": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "propertyNames": {
+        "minLength": 1
+      },
+      "title": "Node Attested Tone Categories",
+      "type": "object"
     },
     "node_geographies": {
       "default": [],

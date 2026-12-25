@@ -89,7 +89,10 @@ from conlang_cognate_generation.phonology.features import (
     STANDARD_NATURAL_CLASSES,
 )
 from conlang_cognate_generation.phonology.inventory import PhonemeInventory
-from conlang_cognate_generation.phonology.prosody import build_tone_constraint_config
+from conlang_cognate_generation.phonology.prosody import (
+    build_tone_constraint_config,
+    collect_attested_tone_categories,
+)
 from conlang_cognate_generation.phonology.rules import (
     ExecutableSoundRule,
     RuleOperation,
@@ -1603,6 +1606,14 @@ def build_golden_fixture_bundle(
         node_inventories={nid: inv.all_segments for nid, inv in node_inventories.items()},
         node_tone_realizations={
             nid: dict(inv.tone_realization_map)
+            for nid, inv in node_inventories.items()
+            if inv.tone_realization_map
+        },
+        node_attested_tone_categories={
+            nid: collect_attested_tone_categories(
+                node_core_map[nid],
+                inv.tone_realization_map,
+            )
             for nid, inv in node_inventories.items()
             if inv.tone_realization_map
         },

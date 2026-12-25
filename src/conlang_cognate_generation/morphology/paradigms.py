@@ -3595,12 +3595,34 @@ def _replace_morph_slots_by_analogy(
         ),
     )
 
+    old_span_vowels = [
+        old_slot.slot_id
+        for old_slot in old_span_slots
+        if get_feature_vector(old_slot.symbol)["syllabic"] == "+"
+    ]
+
+    def _resolve_leveled_stem_stress_sid(old_stress_sid: str | None) -> str | None:
+        if not new_span_vowels:
+            return None
+        # Iter-18 SP-18.2:
+        # (a) If model_form's stressed slot matches a paired model_sid in new_span_vowels, use its new_sid.
+        if model_form is not None and model_form.lexical_stress_slot_id is not None:
+            model_stress_sid = model_form.lexical_stress_slot_id
+            for new_sid, model_sid in new_span_vowels:
+                if model_sid == model_stress_sid:
+                    return new_sid
+        # (b) Otherwise preserve target's ordinal stressed vowel position within the replaced stem span.
+        if old_stress_sid is not None and old_stress_sid in old_span_vowels:
+            k = old_span_vowels.index(old_stress_sid)
+            return new_span_vowels[min(k, len(new_span_vowels) - 1)][0]
+        # (c) Fallback to stem vowel 0.
+        return new_span_vowels[0][0]
+
     rebuilt_lex_stress_sid = target_form.lexical_stress_slot_id
     if rebuilt_lex_stress_sid is not None and rebuilt_lex_stress_sid not in surviving_slot_ids:
-        if new_span_vowels:
-            rebuilt_lex_stress_sid = new_span_vowels[0][0]
-        else:
-            rebuilt_lex_stress_sid = None
+        rebuilt_lex_stress_sid = _resolve_leveled_stem_stress_sid(
+            target_form.lexical_stress_slot_id
+        )
 
     merged_noise_channels = tuple(
         dict.fromkeys(
@@ -3748,7 +3770,9 @@ def _replace_morph_slots_by_analogy(
                             rebuilt_lex_stress_sid = (
                                 new_aff_vowels[0].slot_id
                                 if new_aff_vowels
-                                else (new_span_vowels[0][0] if new_span_vowels else None)
+                                else _resolve_leveled_stem_stress_sid(
+                                    target_form.lexical_stress_slot_id
+                                )
                             )
 
     # Resolve any V_i+V_i or VVV+ hiatus created at the leveled stem seam (preserving >= 1 root vowel).

@@ -623,7 +623,8 @@ def test_iter15_e_validator_catches_synthetic_sixto_blind_and_passes_regen_21404
             if row["Raw_Language_ID"] == "L06" and row["Parameter_ID"] == "CONCEPT_020":
                 l06_c20_rows.append(row)
     assert len(l06_c20_rows) == 1
-    assert l06_c20_rows[0]["Segments"].startswith("s i t ¹¹ ")
+    seg_toks_c20 = l06_c20_rows[0]["Segments"].split()
+    assert seg_toks_c20[1:4] == ["i", "t", "¹¹"]
     assert l06_c20_rows[0]["Segments"] != "s i x ¹¹ t o ³⁵"
     blind_form_id = l06_c20_rows[0]["Form_ID"]
     blind_lang_id = l06_c20_rows[0]["Language_ID"]

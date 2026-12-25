@@ -43,6 +43,7 @@ from conlang_cognate_generation.phonology.phonotactics import SINOSPHERE_ALLOWED
 from conlang_cognate_generation.phonology.prosody import (
     _overt_affix_morph_ids,
     chao_to_targets,
+    collect_attested_tone_categories,
     is_equipollent_syllable_tone_system,
     is_true_privative_zero_tone_system,
 )
@@ -820,6 +821,42 @@ def _erode_donor_to_affix_segments(
     return ()
 
 
+def _collect_live_coda_consonants(
+    lexemes: Mapping[str, LexemeEntry],
+    *,
+    grammar: SyllabificationGrammar | None = None,
+    syllabify_fn: SyllabifyFn | None = None,
+) -> set[str]:
+    """Return canonical consonant symbols currently attested in syllable codas across ``lexemes``."""
+    live_codas: set[str] = set()
+    eff_gram = grammar if grammar is not None else SyllabificationGrammar()
+    for entry in lexemes.values():
+        forms_to_scan: list[WordForm] = list(entry.citation_forms)
+        if entry.paradigm is not None:
+            forms_to_scan.extend(cell.form for cell in entry.paradigm.cells)
+        for wf in forms_to_scan:
+            if not wf.slots:
+                continue
+            syl_wf = (
+                wf
+                if wf.syllables
+                else (
+                    syllabify_fn(wf)
+                    if syllabify_fn is not None
+                    else syllabify_word(wf, grammar=eff_gram)
+                )
+            )
+            slot_by_id = {sl.slot_id: sl for sl in syl_wf.slots}
+            for syl in syl_wf.syllables:
+                for cid in syl.coda_slot_ids:
+                    c_slot = slot_by_id.get(cid)
+                    if c_slot is not None:
+                        sym = canonicalize_bipa_token(c_slot.symbol)
+                        if get_feature_vector(sym)["syllabic"] == "-":
+                            live_codas.add(sym)
+    return live_codas
+
+
 def apply_clade_affixation(
     lexemes: Mapping[str, LexemeEntry],
     concept_profiles: Mapping[str, ConceptProfile],
@@ -886,6 +923,18 @@ def apply_clade_affixation(
         if not segs:
             return ParadigmEvolutionResult(lexemes=dict(lexemes))
     else:
+        # Iter-18 SP-18.6b: Inspect live attested syllable codas across `lexemes` (citations ∪ cells)
+        # intersected with `consonants` (and `allowed_codas` when set) so newly coined affixes never
+        # resurrect extinct coda consonants (e.g., dead stop codas `-k`).
+        avail_c_canon = {canonicalize_bipa_token(c) for c in consonants}
+        live_coda_pool_set = (
+            _collect_live_coda_consonants(lexemes, grammar=grammar, syllabify_fn=syllabify_fn)
+            & avail_c_canon
+        )
+        if allowed_codas is not None:
+            live_coda_pool_set &= {canonicalize_bipa_token(c) for c in allowed_codas}
+        live_coda_pool = tuple(sorted(live_coda_pool_set))
+
         segs = ()
         if (
             donor_lexemes
@@ -926,12 +975,10 @@ def apply_clade_affixation(
             )
             if (
                 eroded
-                and allowed_codas is not None
                 and get_feature_vector(eroded[-1])["syllabic"] == "-"
-                and canonicalize_bipa_token(eroded[-1])
-                not in {canonicalize_bipa_token(c) for c in allowed_codas}
+                and canonicalize_bipa_token(eroded[-1]) not in live_coda_pool_set
             ):
-                # Keep only legal open/licensed-coda semi-affix under Sinosphere coda constraints.
+                # Keep only live-attested (and allowed_codas-licensed) codas; trim extinct coda.
                 trimmed = eroded[:-1]
                 if trimmed and any(get_feature_vector(s)["syllabic"] == "+" for s in trimmed):
                     eroded = trimmed
@@ -945,10 +992,14 @@ def apply_clade_affixation(
                 gram_src_form = "".join(src_syms)
 
         if not segs:
+            allow_closed_affix = bool(live_coda_pool) and (grammar is None or grammar.max_coda >= 1)
             if is_isolating:
-                raw_skels = ("CV", "CVC") if (grammar is None or grammar.max_coda >= 1) else ("CV",)
+                raw_skels = ("CV", "CVC") if allow_closed_affix else ("CV",)
             else:
-                raw_skels = ("CV", "V") if chosen_role is MorphRole.PREFIX else ("V", "CV", "VC")
+                if chosen_role is MorphRole.PREFIX or not allow_closed_affix:
+                    raw_skels = ("CV", "V")
+                else:
+                    raw_skels = ("V", "CV", "VC")
             if grammar is not None:
                 filtered_skels = tuple(
                     s
@@ -970,13 +1021,15 @@ def apply_clade_affixation(
                 grammar=grammar,
             )
             if (
-                allowed_codas is not None
-                and len(segs) >= 2
+                len(segs) >= 2
                 and get_feature_vector(segs[-1])["syllabic"] == "-"
-                and canonicalize_bipa_token(segs[-1])
-                not in {canonicalize_bipa_token(c) for c in allowed_codas}
+                and canonicalize_bipa_token(segs[-1]) not in live_coda_pool_set
             ):
-                segs = segs[:-1]
+                if live_coda_pool:
+                    live_coda = live_coda_pool[int(rng.integers(0, len(live_coda_pool)))]
+                    segs = (*segs[:-1], live_coda)
+                else:
+                    segs = segs[:-1]
 
     # Select target subset: explicit IDs > explicit cluster > explicit POS > auto cluster/POS.
     scope_kind = "explicit"
@@ -1085,10 +1138,23 @@ def apply_clade_affixation(
                 if affix_tone_category is not None and affix_tone_category in valid_tmap:
                     chosen_iso_tone_cat = affix_tone_category
                 else:
-                    if ends_checked and checked_set:
-                        tone_pool = sorted(checked_set)
+                    # Iter-18 SP-18.6b: Intersect tone_pool with live attested tone categories
+                    # across `lexemes` (citations ∪ cells); use checked categories ONLY when
+                    # the coined affix itself is checked AND that checked category is live-attested.
+                    live_attested_tone_cats = (
+                        set(collect_attested_tone_categories(lexemes)) & set(valid_tmap)
+                    )
+                    smooth_cats = sorted(c for c in valid_tmap if c not in checked_set)
+                    live_checked = sorted(checked_set & live_attested_tone_cats)
+                    live_smooth = sorted(c for c in smooth_cats if c in live_attested_tone_cats)
+                    if ends_checked and live_checked:
+                        tone_pool = live_checked
+                    elif live_smooth:
+                        tone_pool = live_smooth
+                    elif live_attested_tone_cats:
+                        tone_pool = smooth_cats or sorted(live_attested_tone_cats)
                     else:
-                        tone_pool = sorted(c for c in valid_tmap if c not in checked_set) or sorted(valid_tmap)
+                        tone_pool = smooth_cats or sorted(valid_tmap)
                     chosen_iso_tone_cat = tone_pool[int(rng.integers(0, len(tone_pool)))]
                 iso_chao = valid_tmap[chosen_iso_tone_cat]
                 iso_tgts = (

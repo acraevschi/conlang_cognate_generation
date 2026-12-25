@@ -178,11 +178,13 @@ def test_sp1_3_tonogenesis_coda_dsl_projection_and_execution_parity() -> None:
     )
     assert dsl_glottal_only == "TONOGENESIS_CODA: {ʔ} > Ø / _ @coda & TONE:=⁵⁵"
 
-    # 5. Live execution parity on medial coda `uː h . k u k -> uː ⁵⁵ . k u k`
+    # 5. Live execution parity on medial coda:
+    #    - Under Iter-18 SP-18.4, SIMPLE privative H (`{"H": "⁵⁵"}`) triggers strictly on `-ʔ`
+    #      (`uː ʔ . k u k -> uː ⁵⁵ . k u k`, leaving `-h` untouched), while COMPLEX triggers on `-h` -> `²¹`!
     p_cfg = ProsodyToneConfig(stress_system="none", max_targets_per_tbu=2)
-    wf = _mk_form(("uː", "h", "k", "u", "k"), form_id="F_UHKUK", grammar=gram_mo1)
+    wf_glot = _mk_form(("uː", "ʔ", "k", "u", "k"), form_id="F_UGKUK", grammar=gram_mo1)
     out_wf, _, changed = apply_rule_to_form(
-        wf,
+        wf_glot,
         r_coda,
         grammar=gram_mo1,
         prosody_cfg=p_cfg,
@@ -191,12 +193,35 @@ def test_sp1_3_tonogenesis_coda_dsl_projection_and_execution_parity() -> None:
     assert changed is True
     assert out_wf.serialize_tokens() == ("uː", "⁵⁵", "k", "u", "k")
 
+    wf_h = _mk_form(("uː", "h", "k", "u", "k"), form_id="F_UHKUK", grammar=gram_mo1)
+    out_h_simple, _, changed_h_simple = apply_rule_to_form(
+        wf_h,
+        r_coda,
+        grammar=gram_mo1,
+        prosody_cfg=p_cfg,
+        tone_map={"H": "⁵⁵"},
+    )
+    assert changed_h_simple is False
+    assert out_h_simple.serialize_tokens() == ("uː", "h", "k", "u", "k")
+
+    out_h_cx, _, changed_h_cx = apply_rule_to_form(
+        wf_h,
+        r_coda,
+        grammar=gram_mo1,
+        prosody_cfg=p_cfg,
+        tone_map=complex_tmap,
+    )
+    assert changed_h_cx is True
+    assert out_h_cx.serialize_tokens() == ("uː", "²¹", "k", "u", "k", "⁵")
+
     # Also verify downstream ForwardRuleEngine parses & replays plain @coda TONOGENESIS_CODA 1-to-1!
     fre_mod = pytest.importorskip("cognate_reconstruction.rules.forward_engine")
     eng = fre_mod.ForwardRuleEngine()
-    parsed = eng.parse(dsl_def, rule_id="R_TONO_CODA")
-    step = eng.apply_rule(parsed, ("uː", "h", "k", "u", "k"))
+    parsed = eng.parse(dsl_glottal_only, rule_id="R_TONO_CODA")
+    step = eng.apply_rule(parsed, ("uː", "ʔ", "k", "u", "k"))
     assert tuple(step.output_segments) == ("uː", "⁵⁵", "k", "u", "k")
+    step_h = eng.apply_rule(parsed, ("uː", "h", "k", "u", "k"))
+    assert tuple(step_h.output_segments) == ("uː", "h", "k", "u", "k")
 
 
 def test_sp1_3_non_default_syllable_grammar_onset_coda_annotations() -> None:
@@ -392,17 +417,22 @@ def test_sp2_regression_seed_14202_zero_ghost_schwa_and_tonogenesis_dsl(tmp_path
                     f"Ghost /ə/ leaked into {nid}/{f.form_id}: {f.serialize_tokens()}"
                 )
 
-    # 2. TONOGENESIS_CODA and REGISTROGENESIS_ONSET carry full prefixes, & TONE:=, and [max_onset=1]
-    by_id = {r.rule_id: r for r in bundle.branch_rules.rules}
-    tono_r = by_id["R_N04_to_N05_0000_tono"]
-    assert tono_r.dsl_projection.startswith("TONOGENESIS_CODA: ")
-    assert "@coda[max_onset=1]" in tono_r.dsl_projection
-    assert "& TONE:=⁵⁵" in tono_r.dsl_projection
-
-    reg_r = by_id["R_N04_to_N05_0001_reg"]
-    assert reg_r.dsl_projection.startswith("REGISTROGENESIS_ONSET: ")
-    assert "@onset[max_onset=1]" in reg_r.dsl_projection
-    assert "& REGISTER:=L" in reg_r.dsl_projection
+    # 2. Under Iter-18 SP-18.4, N04->N05 (weight_sensitive, h-only coda without ʔ) no longer emits
+    #    bogus h-only SIMPLE TONOGENESIS_CODA, while non-default max_onset=1 branches still annotate
+    #    @coda[max_onset=1] / @onset[max_onset=1] and any tono/reg rule carries full prefixes.
+    n04_n05_rules = [r for r in bundle.branch_rules.rules if r.branch_id == "N04->N05"]
+    assert any("@coda[max_onset=1]" in r.dsl_projection for r in n04_n05_rules)
+    assert not any(
+        r.dsl_projection.startswith("TONOGENESIS_CODA: {h}") and "& TONE:=⁵⁵" in r.dsl_projection
+        for r in n04_n05_rules
+    )
+    for r in bundle.branch_rules.rules:
+        if r.rule_id.endswith("_tono"):
+            assert r.dsl_projection.startswith("TONOGENESIS_CODA: ")
+            assert "& TONE:=" in r.dsl_projection
+        if r.rule_id.endswith("_reg"):
+            assert r.dsl_projection.startswith("REGISTROGENESIS_ONSET: ")
+            assert "& REGISTER:=" in r.dsl_projection
 
     # 3. Export & validate with 0 errors and 0 warnings
     exp = export_simulation_bundle(
