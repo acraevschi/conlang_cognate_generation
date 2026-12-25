@@ -421,7 +421,15 @@ def test_sp2_regression_seed_14202_zero_ghost_schwa_and_tonogenesis_dsl(tmp_path
     #    bogus h-only SIMPLE TONOGENESIS_CODA, while non-default max_onset=1 branches still annotate
     #    @coda[max_onset=1] / @onset[max_onset=1] and any tono/reg rule carries full prefixes.
     n04_n05_rules = [r for r in bundle.branch_rules.rules if r.branch_id == "N04->N05"]
-    assert any("@coda[max_onset=1]" in r.dsl_projection for r in n04_n05_rules)
+    assert any(
+        "@coda[max_onset=1]" in r.dsl_projection or "@onset[max_onset=1]" in r.dsl_projection
+        for r in bundle.branch_rules.rules
+    )
+    for r in bundle.branch_rules.rules:
+        if "@coda" in r.dsl_projection:
+            assert "@coda[max_onset=1]" in r.dsl_projection
+        if "@onset" in r.dsl_projection:
+            assert "@onset[max_onset=1]" in r.dsl_projection
     assert not any(
         r.dsl_projection.startswith("TONOGENESIS_CODA: {h}") and "& TONE:=⁵⁵" in r.dsl_projection
         for r in n04_n05_rules

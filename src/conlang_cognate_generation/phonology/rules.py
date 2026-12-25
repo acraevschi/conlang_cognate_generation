@@ -4987,8 +4987,11 @@ def _is_anti_assimilatory_before_front_vowel(
         return True
     if "ʷ" in dst and "ʷ" not in src:
         return True
-    # 3. Ban depalatalization (ʃ>s, ʒ>z, tʃ>ts, dʒ>dz, ʂ>s, ɕ>s, ɲ>n, ʎ>l, kʲ>k).
+    # 3. Ban depalatalization (ʃ>s, ʒ>z, tʃ>ts, dʒ>dz, ʂ>s, ɕ>s, ɲ>n, ʎ>l, kʲ>k,
+    #    and palatal glide j/ɥ > coronal rhotic before front vowels: Iter-19 SP-19.4a).
     if fv_s["coronal"] == "+" and fv_s["anterior"] == "-" and fv_d["anterior"] == "+":
+        return True
+    if src in ("j", "ɥ") and _is_coronal_rhotic(dst):
         return True
     if src in ("ɲ", "ʎ", "c", "cʰ", "ɟ", "ç", "ʝ") and dst in (
         "n", "n̪", "ɳ", "l", "l̪", "ɭ", "t", "t̪", "ʈ", "d", "d̪", "ɖ", "s", "z", "k", "g", "x", "ɣ", "ŋ"
@@ -5583,15 +5586,47 @@ def is_articulatory_step_plausible(
     ):
         return False
 
-    # 11e. Iter-18 SP-18.5a: Block stressed schwa reduction (`a > ə / @stressed`), keeping
-    #      `@unstressed` reduction `V > ə`, `@stressed` fortition `ə > a/e/ʌ`, and unconditioned
-    #      lax `ɪ/ʊ > ə` open.
+    # 11e. Iter-18 SP-18.5a + Iter-19 SP-19.3b: Block stressed schwa reduction (`V(≠ə) > ə / @stressed`)
+    #      and bare `@stressed` low/peripheral centralization (`a > ɘ/ɤ/ʌ/ɜ`, `ɑ̃ > ɤ̃`, `e > ɘ`, `o > ɘ`),
+    #      keeping `@unstressed` reduction `V > ə`, `@stressed` fortition `ə > a/e/ʌ`, `ɛ > e`,
+    #      `ʊ > ʌ`, `ɯ > ɤ`, `ɨ > ɘ`, `a > e`, `a > o`, unconditioned lax `ɪ/ʊ > ə`, and
+    #      conditioned `a > ɨ / _ N` open.
+    if fv_s["syllabic"] == "+" and fv_d["syllabic"] == "+" and is_stressed:
+        if s_can not in ("ə", "əː") and d_can in ("ə", "əː"):
+            return False
+        if (
+            not (lp or rp or lps or rps)
+            and fv_d["high"] == "-"
+            and fv_d["low"] == "-"
+            and fv_d["round"] == "-"
+            and fv_d["back"] != "-"
+            and (
+                fv_s["low"] == "+"
+                or (
+                    fv_d["back"] == "0"
+                    and (fv_s["back"] == "-" or fv_s["round"] == "+")
+                )
+            )
+        ):
+            return False
+
+    # 11f. Iter-19 SP-19.2b: Ban bare `@stressed` plain non-aspirated oral stop lenition /
+    #      spirantization (`k > x`, `g > ɣ`, `b > β`, `d > ɾ`, `ɢ > ɣ`), keeping `t > tʰ`,
+    #      `t > ts`, `kʰ > x`, `ts > s`, `r > d`, `ð > d`, and `V _ V` lenition open.
     if (
-        fv_s["syllabic"] == "+"
-        and fv_d["syllabic"] == "+"
-        and s_can not in ("ə", "əː")
-        and d_can in ("ə", "əː")
-        and is_stressed
+        op_val is RuleOperation.SUBSTITUTE
+        and eff_pos == "stressed"
+        and not (lp or rp or lps or rps)
+        and fv_s["syllabic"] == "-"
+        and fv_s["sonorant"] == "-"
+        and fv_s["continuant"] == "-"
+        and fv_s["delayed_release"] != "+"
+        and fv_s["spread_glottis"] != "+"
+        and fv_d["syllabic"] == "-"
+        and (
+            fv_d["sonorant"] == "+"
+            or (fv_d["continuant"] == "+" and fv_d["delayed_release"] != "+")
+        )
     ):
         return False
 
@@ -5739,9 +5774,43 @@ def is_articulatory_step_plausible(
         if not (is_iv or is_post_voc or is_wf_or_coda or _pred_is_voiced_consonant(adj_right)):
             return False
 
-    # 17. Nasal -> oral obstruent fricative & trill/tap -> labiovelar glide bans (#286 RCA.4):
+    # 16c. Iter-19 SP-19.1: Ban 1-step non-COALESCE obstruent -> voiceless coronal rhotic
+    #      (`t > r̥`, `t > ɾ̥`, `s > r̥`, `h > r̥`); voiceless rhotics arise from `r` devoicing (#7b)
+    #      or `hr`/`sr` COALESCE, keeping `r > r̥`, `l > l̥`, `t > ɾ` (post-vocalic), `d > r`,
+    #      and `s > r / _ [+voice C]` open.
+    if (
+        op_val is not RuleOperation.COALESCE
+        and fv_s["syllabic"] == "-"
+        and fv_s["sonorant"] == "-"
+        and fv_d["voice"] == "-"
+        and _is_coronal_rhotic(d_can)
+    ):
+        return False
+
+    # 16d. Iter-19 SP-19.1: Ban non-intervocalic right-vowel-quality coronal oral stop ->
+    #      voiced rhotic (`d > r / _ {e, i}` with empty left context), while keeping unconditioned
+    #      `d > r/ɾ`, `V _ V`, `V _`, `_ #`, `@coda`, and `# _` (Austronesian/Umbrian tail) open.
+    if (
+        op_val is not RuleOperation.COALESCE
+        and fv_s["syllabic"] == "-"
+        and fv_s["sonorant"] == "-"
+        and fv_s["continuant"] == "-"
+        and fv_s["delayed_release"] != "+"
+        and fv_s["coronal"] == "+"
+        and _is_voiced_rhotic(d_can)
+        and not adj_left
+        and _pred_specifies_vowel_quality(adj_right)
+        and not is_iv
+    ):
+        return False
+
+    # 17. Nasal -> oral obstruent fricative/affricate & trill/tap -> labiovelar glide bans
+    #     (#286 RCA.4 + Iter-19 SP-19.4b):
     #     - Ban 1-step nasal -> oral fricative (ŋ > ɣ, n > z), keeping Irish lenition m > v/β/β̃/ṽ / V_V
     #       (at low weight), m > w / V_V, ŋ > g, ŋ > n, and V N > Ṽ COALESCE legal!
+    #     - Ban 1-step non-COALESCE nasal -> oral affricate (n > dz, m > bv, ŋ > dʒ, n > dʒ),
+    #       preserving attested palatal/palatalized hardening (nʲ/ɲ > dʒ/dʑ), nʲ > dʲ, n > d,
+    #       and prenasalized stops (sonorant='-')!
     #     - Ban trill/tap (r, ɾ, ɽ, ʀ, ʙ) -> labiovelar glide (w, ɥ), keeping lateral l > w and
     #       approximant ɹ > ʋ / w legal!
     if (
@@ -5756,6 +5825,22 @@ def is_articulatory_step_plausible(
         is_irish_m_lenition = s_can == "m" and d_can in ("v", "β", "β̃", "ṽ") and is_iv
         if not is_irish_m_lenition:
             return False
+    if (
+        op_val is not RuleOperation.COALESCE
+        and fv_s["syllabic"] == "-"
+        and fv_s["sonorant"] == "+"
+        and fv_s["nasal"] == "+"
+        and fv_d["syllabic"] == "-"
+        and fv_d["sonorant"] == "-"
+        and fv_d["nasal"] == "-"
+        and fv_d["delayed_release"] == "+"
+        and not (
+            _is_palatal_or_palatalized_consonant(s_can)
+            and fv_d["coronal"] == "+"
+            and fv_d["anterior"] == "-"
+        )
+    ):
+        return False
     if (
         _is_rhotic_trill_or_tap(s_can)
         and fv_d["syllabic"] == "-"
@@ -6956,6 +7041,19 @@ def _resolve_series_delta_mapping(
                         if not fv_c.matches(eff_series_delta):
                             continue
                         if any(fv_c[pf] != fv_s[pf] for pf in _MAJOR_PLACE_FEATURES):
+                            continue
+                        # (b2) Iter-19 SP-19.3a: Pure [±tense] vowel fallback must preserve vowel
+                        #      quality (high/low/back/round), blocking a>ɘ, ɑ>ɤ, ɑ̃>ɤ̃, æ>e, ɒ>ɔ
+                        #      while leaving {high:+}, {round:+}, and {long:+} fallbacks untouched.
+                        if (
+                            src_syl == "+"
+                            and "tense" in eff_series_delta
+                            and set(eff_series_delta) <= {"tense", "long", "nasal"}
+                            and any(
+                                fv_c[k] != fv_s[k]
+                                for k in ("high", "low", "back", "round")
+                            )
+                        ):
                             continue
                         d = feature_vector_distance(target_fv, fv_c)
                         if d < best_dist or (d == best_dist and best_sym is not None and cand < best_sym):
