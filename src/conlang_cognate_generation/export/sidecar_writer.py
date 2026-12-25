@@ -17,6 +17,8 @@ from conlang_cognate_generation.export.cldf_writer import (
 )
 from conlang_cognate_generation.phonology.syllable import (
     StressSystem,
+    all_stressed_syllable_indices,
+    all_stressed_vowel_indices,
     primary_stressed_syllable_index,
     primary_stressed_vowel_index,
 )
@@ -139,6 +141,8 @@ def build_proto_form_truth(
         stressed_vowel_index=primary_stressed_vowel_index(
             form, stress_system=stress_system
         ),
+        stressed_syllable_indices=all_stressed_syllable_indices(form),
+        stressed_vowel_indices=all_stressed_vowel_indices(form),
     )
 
 

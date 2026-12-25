@@ -47,6 +47,7 @@ from conlang_cognate_generation.phonology.inventory import PhonemeInventory
 from conlang_cognate_generation.phonology.syllable import (
     StressSystem,
     SyllabificationGrammar,
+    absorb_fused_vowelless_toned_coda_remnants,
     find_phonotactic_violations,
     syllabify_word,
 )
@@ -604,6 +605,84 @@ def _is_checked_tone_category_name(cat: str | None) -> bool:
     if not cat:
         return False
     return cat == "D" or (cat.startswith("D") and len(cat) >= 2 and cat[1:].isdigit())
+
+
+def _allow_contour_on_checked(prosody_cfg: ProsodyToneConfig) -> bool:
+    """Return True iff checked syllables are allowed to bear contour tones (Iter-13 1.3)."""
+    return not bool(
+        prosody_cfg.enforce_checked_syllable_licensing
+        or prosody_cfg.enforce_contour_crowding_simplification
+    )
+
+
+def _derive_post_split_checked_metadata(
+    tone_map: Mapping[str, str],
+    inventory: PhonemeInventory | None,
+    *,
+    target_regime: ToneRegime | None = None,
+) -> tuple[tuple[str, ...], dict[str, str]]:
+    """Derive ``(checked_tone_categories, checked_opening_map)`` after a register split (Iter-13 1.2).
+
+    Preserves unsplit checked categories (e.g. ``"D"`` surviving via ``preserved_map`` alongside
+    split ``A1..C2``) and remaps their ``checked_opening_map`` target ``t`` cleanly to ``t``
+    (if still in ``tone_map``), else ``f"{t}1"`` (if in ``tone_map``), else the first smooth
+    category in ``tone_map``.
+    """
+    if target_regime is ToneRegime.SIMPLE or not tone_map:
+        return (), {}
+    inv_checked = (
+        set(inventory.checked_tone_categories) if inventory is not None else set()
+    )
+    checked_cats = tuple(
+        c for c in tone_map if c in inv_checked or _is_checked_tone_category_name(c)
+    )
+    if not checked_cats:
+        return (), {}
+    checked_set = set(checked_cats)
+    smooth_cats = [c for c in tone_map if c not in checked_set]
+    first_smooth = smooth_cats[0] if smooth_cats else next(iter(tone_map))
+    inv_open_map = (
+        inventory.checked_opening_map if inventory is not None else {}
+    )
+    checked_map: dict[str, str] = {}
+    for chk_cat in checked_cats:
+        if chk_cat == "D1":
+            checked_map[chk_cat] = (
+                "B1"
+                if ("B1" in tone_map and "B1" not in checked_set)
+                else (
+                    "A1"
+                    if ("A1" in tone_map and "A1" not in checked_set)
+                    else first_smooth
+                )
+            )
+        elif chk_cat == "D2":
+            checked_map[chk_cat] = (
+                "C2"
+                if ("C2" in tone_map and "C2" not in checked_set)
+                else (
+                    "A2"
+                    if ("A2" in tone_map and "A2" not in checked_set)
+                    else first_smooth
+                )
+            )
+        else:
+            orig_t = inv_open_map.get(chk_cat)
+            if orig_t and orig_t in tone_map and orig_t not in checked_set:
+                checked_map[chk_cat] = orig_t
+            elif (
+                orig_t
+                and f"{orig_t}1" in tone_map
+                and f"{orig_t}1" not in checked_set
+            ):
+                checked_map[chk_cat] = f"{orig_t}1"
+            elif chk_cat == "D" and "A" in tone_map and "A" not in checked_set:
+                checked_map[chk_cat] = "A"
+            elif chk_cat == "D" and "A1" in tone_map and "A1" not in checked_set:
+                checked_map[chk_cat] = "A1"
+            else:
+                checked_map[chk_cat] = first_smooth
+    return checked_cats, checked_map
 
 
 def _mean_chao_pitch(chao: str) -> float:
@@ -1973,10 +2052,11 @@ def apply_intraword_tone_constraints(
                 e_idx += 1
 
     if final_tones == syllabified.tones:
-        return syllabified, tuple(edges)
+        return absorb_fused_vowelless_toned_coda_remnants(syllabified), tuple(edges)
 
     updated = syllabified.model_copy(update={"tones": final_tones})
     updated = syllabify_word(updated, grammar=grammar, stress_system=prosody_cfg.stress_system)
+    updated = absorb_fused_vowelless_toned_coda_remnants(updated)
     return updated, tuple(edges)
 
 
@@ -3195,6 +3275,7 @@ def apply_onset_registrogenesis_to_form(
 
     is_denovo_simple = target_regime is ToneRegime.SIMPLE
     eff_max_t = 1 if is_denovo_simple else int(prosody_cfg.max_targets_per_tbu)
+    equipollent_sys = is_equipollent_syllable_tone_system(eff_domain, tone_map)
 
     domains = _group_syllables_by_compound_domain(syllabified)
     for dom_syls in domains:
@@ -3204,7 +3285,10 @@ def apply_onset_registrogenesis_to_form(
             existing = existing_by_nuc.get(nuc_id)
             role = morph_role_by_id.get(slot_by_id[nuc_id].morph_id, MorphRole.ROOT)
             is_affix = role in _AFFIX_MORPH_ROLES
-            is_minor = is_reduced_minor_presyllable(syl, domain_len, syl_pos, slot_by_id, prosody_cfg)
+            is_minor = (
+                not equipollent_sys
+                and is_reduced_minor_presyllable(syl, domain_len, syl_pos, slot_by_id, prosody_cfg)
+            )
 
             onset_slots = [slot_by_id[sid] for sid in syl.onset_slot_ids]
             voiced_obstruent_slots: list[SegSlot] = []
@@ -3258,6 +3342,8 @@ def apply_onset_registrogenesis_to_form(
                             )
 
             if is_minor or is_affix:
+                if existing is not None:
+                    new_tones.append(existing)
                 if is_voiced_obstruent:
                     _devoice_all_onset_obstruents()
                 continue
@@ -3431,12 +3517,9 @@ def apply_onset_registrogenesis_to_form(
     updated = syllabify_word(updated, grammar=grammar, stress_system=prosody_cfg.stress_system)
 
     # Run deterministic intra-word tone constraints.
-    checked_cats_out = tuple(c for c in ("D1", "D2") if c in tone_map)
-    checked_map_out: dict[str, str] = {}
-    if "D1" in tone_map:
-        checked_map_out["D1"] = "B1" if "B1" in tone_map else ("A1" if "A1" in tone_map else next(iter(tone_map)))
-    if "D2" in tone_map:
-        checked_map_out["D2"] = "C2" if "C2" in tone_map else ("A2" if "A2" in tone_map else next(iter(tone_map)))
+    checked_cats_out, checked_map_out = _derive_post_split_checked_metadata(
+        tone_map, inventory, target_regime=target_regime
+    )
 
     if inventory is not None:
         if (
@@ -3673,12 +3756,9 @@ def apply_onset_registrogenesis(
                 else inventory.affix_tone_policy
             )
         )
-        checked_cats = tuple(c for c in ("D1", "D2") if c in tone_map)
-        checked_map = {}
-        if "D1" in tone_map:
-            checked_map["D1"] = "B1" if "B1" in tone_map else ("A1" if "A1" in tone_map else split_cats[0])
-        if "D2" in tone_map:
-            checked_map["D2"] = "C2" if "C2" in tone_map else ("A2" if "A2" in tone_map else split_cats[0])
+        checked_cats, checked_map = _derive_post_split_checked_metadata(
+            tone_map, inventory, target_regime=eff_regime
+        )
 
     preview_inv = inventory.with_tonal_state(
         is_tonal=True,
@@ -4234,8 +4314,13 @@ def apply_tone_contour_drift(
     details: dict[str, str | int | float | bool | None] = {}
 
     # Contour drift / flip-flop: restrict to attested categories and preserve checked D constraints.
+    allow_checked_contour = _allow_contour_on_checked(prosody_cfg)
     smooth_cats = [c for c in driftable_cats if c not in checked_set]
-    flip_pool = smooth_cats if len(smooth_cats) >= 2 else driftable_cats
+    flip_pool = (
+        smooth_cats
+        if (not allow_checked_contour or len(smooth_cats) >= 2)
+        else driftable_cats
+    )
     if len(flip_pool) >= 2 and float(local_rng.random()) < 0.45:
         pair_idx = local_rng.choice(len(flip_pool), size=2, replace=False)
         cat_a, cat_b = flip_pool[int(pair_idx[0])], flip_pool[int(pair_idx[1])]
@@ -4257,11 +4342,16 @@ def apply_tone_contour_drift(
         candidate_chaos: list[tuple[str, float]] = []
 
         if is_checked_cat:
-            # Checked categories only drift among short level or 1-step tones (2-digit when max_t >= 2).
+            # Checked categories drift strictly among level tones when allow_contour_on_checked=False,
+            # or short level / 1-step tones when contour tones on checked syllables are allowed.
             checked_pool = (
                 ("⁵", "⁴", "³", "²", "¹")
                 if max_t == 1
-                else ("⁵⁵", "⁴⁴", "³³", "²²", "¹¹", "²¹", "⁴⁵", "³⁴")
+                else (
+                    ("⁵⁵", "⁴⁴", "³³", "²²", "¹¹", "²¹", "⁴⁵", "³⁴")
+                    if allow_checked_contour
+                    else ("⁵⁵", "⁴⁴", "³³", "²²", "¹¹")
+                )
             )
             for chao in checked_pool:
                 if len(chao) <= max_t and chao not in used_chaos:
@@ -4280,6 +4370,15 @@ def apply_tone_contour_drift(
             weights = np.array([w for _, w in candidate_chaos], dtype=float)
             probs = weights / weights.sum()
             new_chao = candidate_chaos[int(local_rng.choice(len(candidate_chaos), p=probs))][0]
+        elif is_checked_cat and not allow_checked_contour:
+            return TonogenesisResult(
+                stage="contour_drift",
+                forms=tuple(forms),
+                inventory=inventory,
+                edges=(),
+                affected_form_count=0,
+                details={"skipped": True, "reason": "no_level_checked_slot"},
+            )
         elif max_t == 1:
             unused_single = [c for c in _SINGLE_DIGIT_CHAO_TONES if c not in used_chaos]
             if unused_single:
@@ -4883,10 +4982,7 @@ def build_tone_constraint_config(
                 if chk_chao and chk_chao not in checked_open_chao_map:
                     checked_open_chao_map[chk_chao] = fallback_smooth_chao
 
-    allow_contour_on_checked = not bool(
-        prosody_cfg.enforce_checked_syllable_licensing
-        or prosody_cfg.enforce_contour_crowding_simplification
-    )
+    allow_contour_on_checked = _allow_contour_on_checked(prosody_cfg)
     minor_presyllable_neutral = bool(
         prosody_cfg.keep_reduced_presyllables_toneless
         and inventory.is_tonal

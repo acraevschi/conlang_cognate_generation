@@ -82,7 +82,12 @@ from conlang_cognate_generation.phonology.prosody import (
     snap_tone_to_active_inventory,
 )
 from conlang_cognate_generation.phonology.syllable import (
+    StressSystem,
     SyllabificationGrammar,
+    _domain_spans,
+    _is_licit_coda_cluster,
+    _is_licit_onset_cluster,
+    absorb_fused_vowelless_toned_coda_remnants,
     find_phonotactic_violations,
     slot_syllable_map,
     syllabify_word,
@@ -710,6 +715,97 @@ def _form_transition_violates_hard_pronounceability(
             ):
                 return True
     return False
+
+
+def _rule_may_produce_new_laryngeal(rule: ExecutableSoundRule) -> bool:
+    """Return True iff a SUBSTITUTE rule may map a non-laryngeal segment to ``LARYNGEAL_SYMBOLS``."""
+    if rule.operation is not RuleOperation.SUBSTITUTE:
+        return False
+    if not rule.explicit_mapping:
+        return True
+    return any(
+        _fast_canon(src) not in LARYNGEAL_SYMBOLS
+        and _fast_canon(dst) in LARYNGEAL_SYMBOLS
+        for src, dst in rule.explicit_mapping.items()
+    )
+
+
+def _form_transition_violates_narrow_phonotactic_guards(
+    form_in: WordForm,
+    form_out: WordForm,
+    rule: ExecutableSoundRule,
+    grammar: SyllabificationGrammar,
+    *,
+    stress_system: StressSystem = "penultimate",
+) -> str | None:
+    """Narrow O(syllables) structural guards for ``METATHESIS`` and debuccalizing ``SUBSTITUTE`` (Iter-13 3.2).
+
+    - ``RuleOperation.METATHESIS``: rejects newly created/modified tautosyllabic multi-consonant
+      onsets violating ``_is_licit_onset_cluster`` (rising SSP; word-initial ``s+stop`` exempt)
+      and tautosyllabic multi-consonant codas violating ``_is_licit_coda_cluster`` (falling SSP).
+    - ``RuleOperation.SUBSTITUTE`` mapping a non-laryngeal consonant to ``LARYNGEAL_SYMBOLS``:
+      rejects when the resulting laryngeal sits as a non-first member of a tautosyllabic
+      multi-consonant onset cluster (catching ``#pr > #pʔ`` at step 1 while preserving
+      coda/intervocalic/singleton-onset debuccalization and ``#hr/#hl/#hw``).
+    - Deliberately leaves ``DELETE`` and ``EPENTHESIS`` untouched so syncope clusters survive.
+    """
+    if not rule.enforce_hard_pronounceability or not form_out.slots:
+        return None
+
+    op = rule.operation
+    if op is RuleOperation.METATHESIS:
+        moved_ids = {
+            s_out.slot_id
+            for s_in, s_out in zip(form_in.slots, form_out.slots)
+            if s_in.slot_id != s_out.slot_id
+        }
+        if not moved_ids:
+            return None
+        syl_out = (
+            form_out
+            if form_out.syllables
+            else syllabify_word(form_out, grammar=grammar, stress_system=stress_system)
+        )
+        slot_by_id = {s.slot_id: s for s in syl_out.slots}
+        dom_start_sids = {
+            syl_out.slots[start].slot_id
+            for start, _ in _domain_spans(syl_out, grammar)
+            if start < len(syl_out.slots)
+        }
+        for syl in syl_out.syllables:
+            pre_ids = syl.onset_slot_ids + syl.medial_slot_ids
+            if len(pre_ids) >= 2 and any(sid in moved_ids for sid in pre_ids):
+                pre_slots = [slot_by_id[sid] for sid in pre_ids]
+                is_dom_init = pre_ids[0] in dom_start_sids
+                if not _is_licit_onset_cluster(
+                    pre_slots, grammar, allow_s_appendix=is_dom_init
+                ):
+                    return "metathesis_illicit_onset_cluster"
+            coda_ids = syl.coda_slot_ids
+            if len(coda_ids) >= 2 and any(sid in moved_ids for sid in coda_ids):
+                coda_slots = [slot_by_id[sid] for sid in coda_ids]
+                if not _is_licit_coda_cluster(coda_slots, grammar):
+                    return "metathesis_illicit_coda_cluster"
+        return None
+
+    if op is RuleOperation.SUBSTITUTE and _rule_may_produce_new_laryngeal(rule):
+        new_laryngeal_ids = {
+            s_out.slot_id
+            for s_in, s_out in zip(form_in.slots, form_out.slots)
+            if s_in.symbol != s_out.symbol
+            and _fast_canon(s_in.symbol) not in LARYNGEAL_SYMBOLS
+            and _fast_canon(s_out.symbol) in LARYNGEAL_SYMBOLS
+        }
+        if not new_laryngeal_ids:
+            return None
+        syl_out = syllabify_word(form_out, grammar=grammar, stress_system=stress_system)
+        for syl in syl_out.syllables:
+            pre_ids = syl.onset_slot_ids + syl.medial_slot_ids
+            if len(pre_ids) >= 2 and any(sid in new_laryngeal_ids for sid in pre_ids[1:]):
+                return "substitute_laryngeal_in_onset_cluster"
+        return None
+
+    return None
 
 
 def _matches_context_and_position(
@@ -1904,6 +2000,7 @@ def apply_rule_to_form(
             if _emit_edges and rec_edges:
                 edges.extend(rec_edges)
                 edge_idx += len(rec_edges)
+            updated = absorb_fused_vowelless_toned_coda_remnants(updated)
         return updated, tuple(edges), True
 
     # --- 2. VOWEL_HARMONY (unidirectional transparent-neutral or legacy bidirectional) ---
@@ -1939,6 +2036,7 @@ def apply_rule_to_form(
         updated = _clone_form_rules(base_form, form_id=tgt_form_id, slots=tuple(new_slots))
         if not _skip_post_syllabify:
             updated = syllabify_word(updated, grammar=gram, stress_system=p_cfg.stress_system)
+            updated = absorb_fused_vowelless_toned_coda_remnants(updated)
         return updated, tuple(edges), True
 
     # --- 3. DELETE (1-to-0 + Goldsmith REDOCK if a toned vowel is deleted) ---
@@ -2122,6 +2220,7 @@ def apply_rule_to_form(
             if _emit_edges and rec_edges:
                 edges.extend(rec_edges)
                 edge_idx += len(rec_edges)
+            updated = absorb_fused_vowelless_toned_coda_remnants(updated)
         return updated, tuple(edges), True
 
     # --- 4. EPENTHESIS (0-to-1) ---
@@ -2269,6 +2368,7 @@ def apply_rule_to_form(
         if _emit_edges and rec_edges:
             edges.extend(rec_edges)
             edge_idx += len(rec_edges)
+        updated = absorb_fused_vowelless_toned_coda_remnants(updated)
         return updated, tuple(edges), True
 
     # --- 5. COALESCE (2-to-1) ---
@@ -2565,6 +2665,7 @@ def apply_rule_to_form(
         if _emit_edges and rec_edges:
             edges.extend(rec_edges)
             edge_idx += len(rec_edges)
+        updated = absorb_fused_vowelless_toned_coda_remnants(updated)
         return updated, tuple(edges), True
 
     # --- 6. SPLIT (1-to-2 breaking / diphthongization) ---
@@ -2702,17 +2803,19 @@ def apply_rule_to_form(
         if _emit_edges and rec_edges:
             edges.extend(rec_edges)
             edge_idx += len(rec_edges)
+        updated = absorb_fused_vowelless_toned_coda_remnants(updated)
         return updated, tuple(edges), True
 
-    # --- 7. METATHESIS (2-to-2 within same morpheme) ---
+    # --- 7. METATHESIS (2-to-2 across fused stems, blocked at all overt boundaries) ---
     if rule.operation is RuleOperation.METATHESIS:
+        overt_boundaries = {b.after_slot_index for b in base_form.boundaries}
         new_slots = list(slots)
         changed = False
         idx = 0
         while idx + 1 < n_slots:
             if (
                 idx not in cuts
-                and slots[idx].morph_id == slots[idx + 1].morph_id
+                and idx not in overt_boundaries
                 and _matches_target(slots[idx].symbol, rule.target_predicate, rule.target_symbols)
                 and _matches_target(
                     slots[idx + 1].symbol,
@@ -2723,8 +2826,14 @@ def apply_rule_to_form(
             ):
                 s_a = slots[idx]
                 s_b = slots[idx + 1]
-                new_slots[idx] = s_b
-                new_slots[idx + 1] = s_a
+                if s_a.morph_id == s_b.morph_id:
+                    new_slots[idx] = s_b
+                    new_slots[idx + 1] = s_a
+                else:
+                    # Preserve positional morph ownership across a fused boundary so
+                    # morpheme slices stay contiguous and outer BoundarySlots remain valid.
+                    new_slots[idx] = s_b.model_copy(update={"morph_id": s_a.morph_id})
+                    new_slots[idx + 1] = s_a.model_copy(update={"morph_id": s_b.morph_id})
                 changed = True
                 edges.append(
                     DerivationEdge(
@@ -2762,6 +2871,7 @@ def apply_rule_to_form(
         if _emit_edges and rec_edges:
             edges.extend(rec_edges)
             edge_idx += len(rec_edges)
+        updated = absorb_fused_vowelless_toned_coda_remnants(updated)
         return updated, tuple(edges), True
 
     # --- 8. COMPENSATORY_LENGTHENING (V C > Vː Ø, emitting COMP_LEN + DEL) ---
@@ -2895,6 +3005,7 @@ def apply_rule_to_form(
         if _emit_edges and rec_edges:
             edges.extend(rec_edges)
             edge_idx += len(rec_edges)
+        updated = absorb_fused_vowelless_toned_coda_remnants(updated)
         return updated, tuple(edges), True
 
     raise ValueError(f"Unsupported RuleOperation: {rule.operation!r}")
@@ -4263,6 +4374,8 @@ def _has_homorganic_consonant_context(
     dst_place_feats = [pf for pf in _MAJOR_PLACE_FEATURES if fv_d[pf] == "+"]
     if not dst_place_feats:
         return False
+    dst_is_velar_uvular = fv_d["dorsal"] == "+" and fv_d["back"] == "+"
+    dst_is_palatal_dorsal = fv_d["dorsal"] == "+" and fv_d["back"] == "-"
     ctx_preds: list[Mapping[str, str]] = []
     if left_pred:
         ctx_preds.append(left_pred)
@@ -4275,7 +4388,14 @@ def _has_homorganic_consonant_context(
     for cp in ctx_preds:
         if cp.get("syllabic") == "+" or cp.get("_boundary") == "#":
             continue
-        if any(cp.get(pf) == "+" for pf in dst_place_feats):
+        for pf in dst_place_feats:
+            if cp.get(pf) != "+":
+                continue
+            if pf == "dorsal":
+                if dst_is_velar_uvular and cp.get("back") == "-":
+                    continue
+                if dst_is_palatal_dorsal and cp.get("back") == "+":
+                    continue
             return True
     return False
 
@@ -5454,32 +5574,53 @@ def is_articulatory_step_plausible(
     ):
         return False
 
-    # 19. Labial nasal place neutralization (m > n, m > ŋ) restricted to word-final/coda or
-    #     adjacent homorganic consonant trigger (bans #m > #n and unconditioned m > ŋ; #286 RCA.6).
-    #     Iter-7 SP4.3: Palatal nasal target (m > ɲ) requires a front/palatal trigger or homorganic
-    #     palatal consonant (never bare `_ #` or `@coda`), keeping `m > n / _ #`, `m > ŋ / _ #`,
-    #     and `m > ɲ / _ i` legal!
+    # 19. Generalized nasal-to-nasal place change filter (Iter-13 3.3, generalizing #286 RCA.6 & SP4.3):
+    #     - Palatal / palatalized nasal target (ɲ, nʲ, mʲ) requires a front/palatal trigger or
+    #       homorganic palatal consonant (never bare `_ #`, `@coda`, or `$CONSONANT`).
+    #     - Unmarked coronal fronting of non-labial nasals (`ŋ > n`, `ɲ > n`, `ɴ > n`, `ɳ > n`),
+    #       same-major-place non-palatal shifts (`n > ɳ`, `nʲ > n`, `mʲ > m`), and labialized-velar
+    #       labialization (`ŋʷ > m`) stay legal in unconditioned/initial/prevocalic/coda environments,
+    #       while STILL rejecting bare `$CONSONANT` or non-homorganic consonant triggers.
+    #     - All other nasal major-place shifts (`m > n`, `m > ŋ`, `n > ŋ`, `n > m`, `n > ɴ`, `ŋ > m`,
+    #       `ɲ > ŋ`, ...) require word-final/coda neutralization (`is_wf_or_coda`) OR a homorganic
+    #       consonant trigger (blocking `n > ŋ / $CONSONANT _`, `#m > #n`, and palatal-triggered `n > ŋ`).
     if (
         fv_s["syllabic"] == "-"
         and fv_s["sonorant"] == "+"
         and fv_s["nasal"] == "+"
-        and fv_s["labial"] == "+"
         and fv_d["syllabic"] == "-"
         and fv_d["sonorant"] == "+"
         and fv_d["nasal"] == "+"
-        and fv_d["labial"] != "+"
+        and any(
+            fv_s[f] != fv_d[f]
+            for f in ("labial", "coronal", "anterior", "dorsal", "back")
+        )
     ):
+        has_homorganic_cons = _has_homorganic_consonant_context(d_can, lp, rp, lps, rps)
+        has_any_cons_ctx = any(
+            bool(cp) and cp.get("syllabic") == "-"
+            for cp in (adj_left, adj_right)
+        )
         if _is_palatal_or_palatalized_consonant(d_can):
-            if not (
-                is_front_trigger
-                or _has_homorganic_consonant_context(d_can, lp, rp, lps, rps)
-            ):
+            if not (is_front_trigger or has_homorganic_cons):
                 return False
-        elif not (
-            is_wf_or_coda
-            or _has_homorganic_consonant_context(d_can, lp, rp, lps, rps)
-        ):
-            return False
+        else:
+            is_coronal_unmarked_fronting = (
+                fv_s["labial"] != "+"
+                and fv_d["coronal"] == "+"
+                and fv_d["anterior"] == "+"
+            )
+            same_major_place = all(fv_s[pf] == fv_d[pf] for pf in _MAJOR_PLACE_FEATURES)
+            is_labialized_to_labial = fv_s["round"] == "+" and fv_d["labial"] == "+"
+            if (
+                is_coronal_unmarked_fronting
+                or same_major_place
+                or is_labialized_to_labial
+            ):
+                if has_any_cons_ctx and not has_homorganic_cons:
+                    return False
+            elif not (is_wf_or_coda or has_homorganic_cons):
+                return False
 
     # 19b. Iter-7 SP4.3: Block spontaneous consonant -> palatal/alveolopalatal/palatalized
     #      (ɲ, c, ɟ, ʎ, ç, ʝ, tɕ, dʑ, ɕ, ʑ, Cʲ) when conditioned SOLELY on word-final `_ #`
@@ -5906,6 +6047,31 @@ def _rule_plausibility_and_context_multiplier(
                 return 0.0
         elif not _is_valid_consonant_devoicing_context(adj_l_vc, adj_r_vc):
             return 0.0
+    if (
+        not pairs
+        and rule.target_predicate.get("nasal") == "+"
+        and rule.feature_delta.get("nasal") != "-"
+        and any(
+            f in rule.feature_delta
+            for f in ("labial", "coronal", "anterior", "dorsal", "back")
+        )
+    ):
+        for sym in inventory.all_active_consonants:
+            if not _fast_matches(sym, rule.target_predicate):
+                continue
+            out_n = _resolve_substitute_symbol(sym, rule)
+            if out_n is not None and out_n != sym:
+                if not is_articulatory_step_plausible(
+                    sym,
+                    out_n,
+                    left_ctx=eff_left_ctx,
+                    right_ctx=eff_right_ctx,
+                    syllable_pos=pos,
+                    operation=rule.operation,
+                    inventory_segments=inv_segs,
+                    allow_series_breathy=allow_series_breathy,
+                ):
+                    return 0.0
 
     # 1b. Block multi-segment $SONORANT -> [-sonorant] obstruentization sweeps
     #     (keep single-segment #j > dʒ / #w > gʷ fortition and rare Lushootseed N > voiced stop legal).
@@ -6934,6 +7100,15 @@ def _evaluate_candidate_homeostasis_and_info(
             if is_del_rule:
                 return "delete_site_block_rate_exceeded"
             return "hard_pronounceability_violation"
+        narrow_phono_err = _form_transition_violates_narrow_phonotactic_guards(
+            form_in,
+            form_out,
+            rule,
+            grammar,
+            stress_system=config.prosody_tone.stress_system,
+        )
+        if narrow_phono_err is not None:
+            return narrow_phono_err
         if check_sub_lab_w and _rule_creates_labialized_before_w(form_in, form_out):
             return "substitute_creates_labialized_before_w"
         if is_vowel_del_rule and _vowel_delete_empties_root_morph(form_in, form_out):
@@ -9043,7 +9218,8 @@ def _build_candidates_for_family(
                 operation=RuleOperation.METATHESIS,
                 target_predicate={"syllabic": "-", "sonorant": "-", "continuant": "-"},
                 second_target_predicate={"syllabic": "-", "sonorant": "+", "consonantal": "+", "nasal": "-"},
-                description="Stop-liquid adjacent metathesis",
+                left_context_predicate={"syllabic": "+"},
+                description="Post-vocalic stop-liquid adjacent metathesis",
             ),
             0.12,
         )
@@ -11262,7 +11438,7 @@ def adapt_rule_for_recipient_branch(
     )
     if (is_vowel_breaking_split_ad or needs_hp_check_ad) and (recipient_forms or candidate_forms):
         tmap_hp = recipient_inventory.copy_tone_map()
-        gram_hp = SyllabificationGrammar()
+        gram_hp = syllable_grammar if syllable_grammar is not None else SyllabificationGrammar()
         seen_hp_ids: set[str] = set()
         for rf in (*(recipient_forms or ()), *(candidate_forms or ())):
             if rf.form_id in seen_hp_ids:
@@ -11285,6 +11461,14 @@ def adapt_rule_for_recipient_branch(
             if needs_hp_check_ad and _form_transition_violates_hard_pronounceability(
                 rf, nf_hp, gram_hp, operation=op
             ):
+                return None
+            if needs_hp_check_ad and _form_transition_violates_narrow_phonotactic_guards(
+                rf,
+                nf_hp,
+                adapted_candidate,
+                gram_hp,
+                stress_system=config.prosody_tone.stress_system,
+            ) is not None:
                 return None
     elif is_vowel_breaking_split_ad and lexical_words:
         t_set_sp = set(matching_targets)
@@ -12218,6 +12402,15 @@ def to_chronological_rule_truth(
         )
         for k_reg, v_reg in extra_reg.items():
             eff_explicit.setdefault(k_reg, v_reg)
+    eff_target_symbols = (
+        tuple(eff_explicit.keys())
+        if (
+            rule.operation is RuleOperation.REGISTROGENESIS_ONSET
+            and not rule.target_symbols
+            and eff_explicit
+        )
+        else rule.target_symbols
+    )
     rule_for_dsl = (
         replace(rule, explicit_mapping=eff_explicit)
         if eff_explicit != rule.explicit_mapping
@@ -12255,7 +12448,7 @@ def to_chronological_rule_truth(
         left_context_predicates=tuple(dict(p) for p in rule.left_context_predicates),
         right_context_predicates=tuple(dict(p) for p in rule.right_context_predicates),
         syllable_position=rule.syllable_position,
-        target_symbols=rule.target_symbols,
+        target_symbols=eff_target_symbols,
         explicit_mapping=eff_explicit,
         second_target_predicate=dict(rule.second_target_predicate),
         second_target_symbols=rule.second_target_symbols,

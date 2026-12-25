@@ -704,26 +704,44 @@ def test_b4_1_nonfinal_open_low_vowels_keep_tone() -> None:
     assert _REDUCED_MINOR_VOWELS == frozenset({"ə", "ɨ"})
     pcfg = ProsodyToneConfig(stress_system="none", keep_reduced_presyllables_toneless=True, max_targets_per_tbu=2)
     gram = SyllabificationGrammar()
-    tmap = {"A1": "⁵⁵", "A2": "²¹"}
+    # Non-equipollent privative H/Ø system: reduced minor vowels (ə, ɨ) stay toneless while
+    # full non-final open vowels (ɐ, ɜ, ɘ) receive/retain tone.
+    tmap_priv = {"H": "⁵"}
+    # Equipollent OMNISYLLABIC_CONTOUR system (Iter-13 1.1): every syllable retains lexical tone.
+    tmap_equip = {"A1": "⁵⁵", "A2": "²¹"}
 
     for idx_v, (nuc_v, expect_minor) in enumerate((("ɐ", False), ("ɜ", False), ("ɘ", False), ("ə", True), ("ɨ", True))):
         w = _make_word(("k", nuc_v, "t", "a"), form_id=f"F_V{idx_v}", grammar=gram)
         smap = {s.slot_id: s for s in w.slots}
         assert is_reduced_minor_presyllable(w.syllables[0], len(w.syllables), 0, smap, pcfg) is expect_minor
-        out, _, _ = apply_onset_registrogenesis_to_form(
+        out_priv, _, _ = apply_onset_registrogenesis_to_form(
             w,
-            tone_map=tmap,
+            tone_map=tmap_priv,
+            prosody_cfg=pcfg,
+            grammar=gram,
+            target_regime=ToneRegime.SIMPLE,
+            tone_domain=ToneDomain.SYLLABLE_PRIVATIVE,
+        )
+        docked_priv = {t.docked_nucleus_slot_id for t in out_priv.tones}
+        first_nuc_priv = out_priv.syllables[0].nucleus_slot_ids[0]
+        if expect_minor:
+            assert first_nuc_priv not in docked_priv
+        else:
+            assert first_nuc_priv in docked_priv, f"Non-final {nuc_v} must receive/retain tone!"
+
+        out_equip, _, _ = apply_onset_registrogenesis_to_form(
+            w,
+            tone_map=tmap_equip,
             prosody_cfg=pcfg,
             grammar=gram,
             target_regime=ToneRegime.COMPLEX,
             tone_domain=ToneDomain.OMNISYLLABIC_CONTOUR,
         )
-        docked_nucs = {t.docked_nucleus_slot_id for t in out.tones}
-        first_nuc = out.syllables[0].nucleus_slot_ids[0]
-        if expect_minor:
-            assert first_nuc not in docked_nucs
-        else:
-            assert first_nuc in docked_nucs, f"Non-final {nuc_v} must receive/retain tone!"
+        docked_equip = {t.docked_nucleus_slot_id for t in out_equip.tones}
+        first_nuc_equip = out_equip.syllables[0].nucleus_slot_ids[0]
+        assert first_nuc_equip in docked_equip, (
+            f"Equipollent OMNISYLLABIC_CONTOUR syllable with {nuc_v} must retain lexical tone!"
+        )
 
 
 def test_b4_2_onset_cluster_registrogenesis_parity_with_forward_rule_engine() -> None:

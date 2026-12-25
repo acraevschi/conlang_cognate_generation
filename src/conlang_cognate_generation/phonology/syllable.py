@@ -27,6 +27,7 @@ from conlang_cognate_generation.phonology.features import (
 from conlang_cognate_generation.schemas.word_state import (
     BoundarySlot,
     DerivedSyllable,
+    MorphRole,
     SegSlot,
     WordForm,
 )
@@ -438,8 +439,9 @@ def _syllabify_domain(
                 if (
                     all(s.morph_id != left_nuc_slot.morph_id for s in right_part)
                     and len(left_part) <= grammar.max_coda
+                    and len(right_part) >= 1
                     and (
-                        len(right_part) <= 1
+                        len(right_part) == 1
                         or _is_licit_onset_cluster(right_part, grammar)
                     )
                 ):
@@ -765,6 +767,183 @@ def primary_stressed_vowel_index(
     return None
 
 
+def all_stressed_syllable_indices(form: WordForm) -> tuple[int, ...]:
+    """Return all 0-based stressed ``syllable_index`` values on ``form``, sorted ascending."""
+    return tuple(sorted(int(syl.syllable_index) for syl in form.syllables if syl.stressed))
+
+
+def all_stressed_vowel_indices(form: WordForm) -> tuple[int, ...]:
+    """Return all 0-based syllabic-vowel ordinals of stressed nuclei on ``form``, sorted ascending."""
+    stressed_sids = {
+        syl.nucleus_slot_ids[0]
+        for syl in form.syllables
+        if syl.stressed and syl.nucleus_slot_ids
+    }
+    if not stressed_sids:
+        return ()
+    indices: list[int] = []
+    v_ord = 0
+    for slot in form.slots:
+        if _fast_fv(slot.symbol)["syllabic"] == "+":
+            if slot.slot_id in stressed_sids:
+                indices.append(v_ord)
+            v_ord += 1
+    return tuple(indices)
+
+
+def absorb_fused_vowelless_toned_coda_remnants(form: WordForm) -> WordForm:
+    """Absorb fused vowelless post-nuclear coda remnant morphs into their toned host morph (Iter-13 2.2).
+
+    Prevents ``V T C`` serialization splits (e.g. ``k ʊ ⁴⁴ mʲ i ⁴⁴ n`` instead of
+    ``k ʊ ⁴⁴ mʲ i n ⁴⁴``) when a fused suffix loses its vowel via apocope and survives
+    solely as a coda consonant on a toned syllable. Absorbs a morph ``M_rem`` into
+    ``M_host`` **only** when all 5 Opus #334 invariants hold:
+
+    1. ``M_rem`` has no ``+syllabic`` slot left in ``form.slots``;
+    2. There is no ``BoundarySlot`` in ``form.boundaries`` separating ``M_rem`` from ``M_host``;
+    3. All of ``M_rem``'s slots lie in ``syl.coda_slot_ids`` of one syllable ``syl`` whose
+       nucleus slot has ``morph_id == M_host``;
+    4. That syllable ``syl`` carries a docked tone;
+    5. All of ``M_rem``'s slots sit strictly to the RIGHT of ``syl``'s nucleus (prefixal onset
+       remnants such as ``*s-`` remain separate).
+
+    Non-tonal forms (Condition 4) and overt-boundary forms (Condition 2) are returned unchanged.
+    """
+    if not form.tones or len(form.morphs) < 2 or not form.syllables:
+        return form
+
+    docked_nucs = {
+        t.docked_nucleus_slot_id
+        for t in form.tones
+        if t.docked_nucleus_slot_id is not None
+    }
+    if not docked_nucs and not any(syl.tone_id is not None for syl in form.syllables):
+        return form
+
+    slot_pos: dict[str, int] = {s.slot_id: idx for idx, s in enumerate(form.slots)}
+    morph_by_id = {m.morph_id: m for m in form.morphs}
+    boundary_after: set[int] = {b.after_slot_index for b in form.boundaries}
+    coda_syl_by_slot: dict[str, DerivedSyllable] = {}
+    for syl in form.syllables:
+        for sid in syl.coda_slot_ids:
+            coda_syl_by_slot[sid] = syl
+
+    slots_by_morph: dict[str, list[int]] = {}
+    for idx, sl in enumerate(form.slots):
+        slots_by_morph.setdefault(sl.morph_id, []).append(idx)
+
+    # First collect candidate (rem_morph_id -> (host_morph_id, nuc_idx, max_rem_idx)).
+    candidates: dict[str, tuple[str, int, int]] = {}
+    for m in form.morphs:
+        rem_indices = slots_by_morph.get(m.morph_id)
+        if not rem_indices:
+            continue
+        # Condition 1: no +syllabic slot left in M_rem.
+        if any(_fast_fv(form.slots[i].symbol)["syllabic"] == "+" for i in rem_indices):
+            continue
+        # Condition 3: every slot of M_rem lies in coda_slot_ids of ONE syllable syl.
+        target_syl: DerivedSyllable | None = None
+        all_same_coda_syl = True
+        for i in rem_indices:
+            csyl = coda_syl_by_slot.get(form.slots[i].slot_id)
+            if csyl is None:
+                all_same_coda_syl = False
+                break
+            if target_syl is None:
+                target_syl = csyl
+            elif csyl.syllable_index != target_syl.syllable_index:
+                all_same_coda_syl = False
+                break
+        if not all_same_coda_syl or target_syl is None or not target_syl.nucleus_slot_ids:
+            continue
+        nuc_sid = target_syl.nucleus_slot_ids[0]
+        nuc_idx = slot_pos[nuc_sid]
+        host_morph_id = form.slots[nuc_idx].morph_id
+        if host_morph_id == m.morph_id:
+            continue
+        # Never absorb a ROOT morph into an affix morph.
+        host_morph = morph_by_id.get(host_morph_id)
+        if (
+            m.role is MorphRole.ROOT
+            and host_morph is not None
+            and host_morph.role not in (MorphRole.ROOT, MorphRole.COMPOUND_STEM)
+        ):
+            continue
+        # Condition 4: host syllable carries a docked tone.
+        if target_syl.tone_id is None and nuc_sid not in docked_nucs:
+            continue
+        # Condition 5: strictly to the RIGHT of the host nucleus.
+        min_rem = rem_indices[0]
+        max_rem = rem_indices[-1]
+        if min_rem <= nuc_idx:
+            continue
+        # Condition 2: no BoundarySlot separating host nucleus from M_rem's slots.
+        if any(nuc_idx <= b_pos < max_rem for b_pos in boundary_after):
+            continue
+        candidates[m.morph_id] = (host_morph_id, nuc_idx, max_rem)
+
+    if not candidates:
+        return form
+
+    # Contiguity guard: accept a candidate only if every slot strictly between nuc_idx and
+    # max_rem will belong to host_morph_id after absorption (preventing discontinuous slices).
+    remap: dict[str, str] = {mid: info[0] for mid, info in candidates.items()}
+    changed_filter = True
+    while changed_filter and remap:
+        changed_filter = False
+        for mid in list(remap):
+            host_mid, nuc_idx, max_rem = candidates[mid]
+            for k in range(nuc_idx, max_rem + 1):
+                eff_k = remap.get(form.slots[k].morph_id, form.slots[k].morph_id)
+                if eff_k != host_mid:
+                    remap.pop(mid, None)
+                    changed_filter = True
+                    break
+
+    if not remap:
+        return form
+
+    # Final full-form contiguity verification before mutating.
+    seen_runs: set[str] = set()
+    prev_mid: str | None = None
+    for sl in form.slots:
+        eff_mid = remap.get(sl.morph_id, sl.morph_id)
+        if eff_mid != prev_mid:
+            if eff_mid in seen_runs:
+                return form
+            seen_runs.add(eff_mid)
+            prev_mid = eff_mid
+
+    new_slots = tuple(
+        sl.model_copy(update={"morph_id": remap[sl.morph_id]})
+        if sl.morph_id in remap
+        else sl
+        for sl in form.slots
+    )
+    absorbed_mids = set(remap)
+    new_morphs = tuple(m for m in form.morphs if m.morph_id not in absorbed_mids)
+    if not new_morphs:
+        return form
+    new_boundaries = tuple(
+        b.model_copy(
+            update={
+                "left_morph_id": new_slots[b.after_slot_index].morph_id,
+                "right_morph_id": new_slots[b.after_slot_index + 1].morph_id,
+            }
+        )
+        if (b.left_morph_id in absorbed_mids or b.right_morph_id in absorbed_mids)
+        else b
+        for b in form.boundaries
+    )
+    return form.model_copy(
+        update={
+            "slots": new_slots,
+            "morphs": new_morphs,
+            "boundaries": new_boundaries,
+        }
+    )
+
+
 def slot_syllable_map(
     form: WordForm,
 ) -> dict[str, tuple[DerivedSyllable, SyllableRole]]:
@@ -948,6 +1127,9 @@ __all__ = [
     "StressSystem",
     "SyllabificationGrammar",
     "SyllableRole",
+    "absorb_fused_vowelless_toned_coda_remnants",
+    "all_stressed_syllable_indices",
+    "all_stressed_vowel_indices",
     "find_phonotactic_violations",
     "is_skeleton_licit_for_grammar",
     "primary_stressed_syllable_index",

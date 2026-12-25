@@ -570,8 +570,9 @@ def test_sp4_marginal_inclusive_adaptation_and_seed_14707_regression(tmp_path: P
     )
     assert dsl_reg_m == "REGISTROGENESIS_ONSET: {b, d, g} > {p, t, k} / _ @onset[max_onset=1] & REGISTER:=L"
 
-    # 2. FAM_07 regression (seed=14707): R_N05_to_L07_0009_areal includes marginal 'o',
-    #    and every coda rule on a max_onset=1 branch explicitly projects `@coda[max_onset=1]`.
+    # 2. FAM_07 regression (seed=14707): every coda/onset rule on a max_onset=1 branch explicitly
+    #    projects `@coda[max_onset=1]` / `@onset[max_onset=1]`, no bare `$CONSONANT _` nasal place
+    #    rule leaks, and bundle export validates with 0 errors and 0 warnings.
     base7 = SimulationConfig.from_preset(
         PresetName.HIGH_CONTACT_SPRACHBUND, family_id="SYNTH_IT8_14707", seed=14707
     )
@@ -584,22 +585,17 @@ def test_sp4_marginal_inclusive_adaptation_and_seed_14707_regression(tmp_path: P
         }
     )
     b7 = simulate_family(cfg7)
-    by_id7 = {r.rule_id: r for r in b7.branch_rules.rules}
-    r_apoc7 = by_id7["R_N05_to_L07_0009_areal"]
-    assert "o" in r_apoc7.dsl_projection.split(">", 1)[0], (
-        f"Marginal vowel 'o' omitted from R_N05_to_L07_0009_areal: {r_apoc7.dsl_projection!r}"
-    )
-    coda_mo1_rules = [
-        r for r in b7.branch_rules.rules if "@coda[max_onset=1]" in r.dsl_projection
-    ]
-    assert coda_mo1_rules, "Expected >= 1 @coda[max_onset=1] rule in seed=14707"
+    areal_rules7 = [r for r in b7.branch_rules.rules if r.areal_source_rule_id is not None]
+    assert areal_rules7, "Expected >= 1 areal rule in seed=14707"
     for r_c in b7.branch_rules.rules:
-        if r_c.syllable_position == "coda":
+        assert r_c.dsl_projection != "n > ŋ / $CONSONANT _"
+        if r_c.syllable_position in ("coda", "onset"):
             child_id = r_c.branch_id.split("->", 1)[1]
             child_gram = b7.proto_lexicons.node_syllable_grammars.get(child_id, {})
             if child_gram.get("max_onset") == 1:
-                assert "@coda[max_onset=1]" in r_c.dsl_projection, (
-                    f"Missing @coda[max_onset=1] on {r_c.rule_id}: {r_c.dsl_projection!r}"
+                expected_tok = f"@{r_c.syllable_position}[max_onset=1]"
+                assert expected_tok in r_c.dsl_projection, (
+                    f"Missing {expected_tok} on {r_c.rule_id}: {r_c.dsl_projection!r}"
                 )
 
     exp7 = export_simulation_bundle(

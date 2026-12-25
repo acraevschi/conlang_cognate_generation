@@ -47,6 +47,7 @@ from conlang_cognate_generation.phonology.prosody import (
 )
 from conlang_cognate_generation.phonology.syllable import (
     SyllabificationGrammar,
+    absorb_fused_vowelless_toned_coda_remnants,
     find_phonotactic_violations,
     is_skeleton_licit_for_grammar,
     syllabify_word,
@@ -1873,6 +1874,7 @@ def _fuse_word_form_boundaries_with_notes(
             if grammar is not None
             else syllabify_word(fused)
         )
+    fused = absorb_fused_vowelless_toned_coda_remnants(fused)
     return fused, tuple(removed), hiatus_notes
 
 

@@ -392,6 +392,8 @@ class ProtoFormTruth(SynthPhyloModel):
     validity_by_view: tuple[ViewValidityRecord, ...] = ()
     stressed_syllable_index: NonNegInt | None = None
     stressed_vowel_index: NonNegInt | None = None
+    stressed_syllable_indices: tuple[NonNegInt, ...] = ()
+    stressed_vowel_indices: tuple[NonNegInt, ...] = ()
 
     @field_validator("form_id", "node_id", "concept_id", mode="after")
     @classmethod
@@ -451,6 +453,39 @@ class ProtoFormTruth(SynthPhyloModel):
                     f"Duplicate validity_by_view entry for regime={rec.regime.value!r}, view={rec.view.value!r}"
                 )
             seen_views.add(key)
+
+        if self.stressed_syllable_indices:
+            if any(
+                a >= b
+                for a, b in zip(self.stressed_syllable_indices, self.stressed_syllable_indices[1:])
+            ):
+                raise ValueError(
+                    "ProtoFormTruth.stressed_syllable_indices must be strictly sorted ascending"
+                )
+            if (
+                self.stressed_syllable_index is not None
+                and self.stressed_syllable_index not in self.stressed_syllable_indices
+            ):
+                raise ValueError(
+                    f"ProtoFormTruth.stressed_syllable_index {self.stressed_syllable_index} "
+                    f"must belong to stressed_syllable_indices {self.stressed_syllable_indices}"
+                )
+        if self.stressed_vowel_indices:
+            if any(
+                a >= b
+                for a, b in zip(self.stressed_vowel_indices, self.stressed_vowel_indices[1:])
+            ):
+                raise ValueError(
+                    "ProtoFormTruth.stressed_vowel_indices must be strictly sorted ascending"
+                )
+            if (
+                self.stressed_vowel_index is not None
+                and self.stressed_vowel_index not in self.stressed_vowel_indices
+            ):
+                raise ValueError(
+                    f"ProtoFormTruth.stressed_vowel_index {self.stressed_vowel_index} "
+                    f"must belong to stressed_vowel_indices {self.stressed_vowel_indices}"
+                )
 
         return self
 

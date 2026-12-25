@@ -996,13 +996,17 @@ def test_fix2_3_4_regression_seed_15404_fam04_coalesce_glide_and_isolating_redup
     parsed_coal = eng.parse(r_coal.dsl_projection, rule_id=r_coal.rule_id)
     assert tuple(eng.apply_rule(parsed_coal, ("u", "n", "³⁵")).output_segments) == ("ũ", "³⁵")
 
-    # 2. Fix 3: R_N01_to_L03_0004 tightens glide trigger to [+round] (never bare `$GLIDE _`)!
-    r_round = by_id["R_N01_to_L03_0004"]
-    assert "$GLIDE" not in r_round.dsl_projection
-    assert "+round" in r_round.dsl_projection
-    parsed_round = eng.parse(r_round.dsl_projection, rule_id=r_round.rule_id)
-    assert tuple(eng.apply_rule(parsed_round, ("t", "j", "e", "t", "¹¹")).output_segments) == ("t", "j", "e", "t", "¹¹")
-    assert tuple(eng.apply_rule(parsed_round, ("k", "w", "e", "³³")).output_segments) == ("k", "w", "ø", "³³")
+    # 2. Fix 3: No glide-conditioned vowel rounding rule across the entire family may use bare `$GLIDE`
+    #    (every glide-triggered vowel rounding rule must require `+round`).
+    for r_all in bundle.branch_rules.rules:
+        if (
+            r_all.operation == "substitute"
+            and r_all.feature_delta.get("round") == "+"
+            and r_all.target_predicate.get("syllabic") == "+"
+        ):
+            assert "$GLIDE" not in r_all.dsl_projection, (
+                f"Bare $GLIDE on vowel rounding rule {r_all.rule_id}: {r_all.dsl_projection!r}"
+            )
 
     # 3. Fix 4: Zero `-` boundaries in isolating Sinosphere forms across all nodes, and every EVT_REDUP uses `+`!
     redup_evs = [

@@ -154,6 +154,7 @@ from conlang_cognate_generation.phonology.rules import (
     _check_homeostasis_and_activity,
     _creates_monomorphemic_vvv,
     _form_transition_violates_hard_pronounceability,
+    _form_transition_violates_narrow_phonotactic_guards,
     _tone_mutation_edges,
     adapt_rule_for_recipient_branch,
     apply_rule_to_form,
@@ -4622,6 +4623,17 @@ def _run_track_a_vertical_spine(
                     ):
                         st.rejection_reasons["hard:hard_pronounceability_violation"] += 1
                         return False, "hard_pronounceability_violation"
+                    if check_hp_branch:
+                        narrow_err_h = _form_transition_violates_narrow_phonotactic_guards(
+                            pre_f_h,
+                            post_f_h,
+                            rule,
+                            st.grammar,
+                            stress_system=st.prosody_cfg.stress_system,
+                        )
+                        if narrow_err_h is not None:
+                            st.rejection_reasons[f"hard:{narrow_err_h}"] += 1
+                            return False, narrow_err_h
         if (
             rule.operation is RuleOperation.EPENTHESIS
             and rule.insert_symbol is not None
@@ -7482,6 +7494,19 @@ def _replay_chronological(
                             }
                             if eff_explicit_map is not None:
                                 rt_upd["explicit_mapping"] = eff_explicit_map
+                                if (
+                                    act.rule.operation is RuleOperation.REGISTROGENESIS_ONSET
+                                    and not act.rule.target_symbols
+                                ):
+                                    rt_upd["target_symbols"] = tuple(eff_explicit_map.keys())
+                            elif (
+                                act.rule.operation is RuleOperation.REGISTROGENESIS_ONSET
+                                and not act.rule_truth.target_symbols
+                                and eff_rule_for_dsl.explicit_mapping
+                            ):
+                                rt_upd["target_symbols"] = tuple(
+                                    eff_rule_for_dsl.explicit_mapping.keys()
+                                )
                             if (
                                 act.rule_truth.dsl_projection
                                 and act.rule_truth.dsl_projection in act.rule_truth.description

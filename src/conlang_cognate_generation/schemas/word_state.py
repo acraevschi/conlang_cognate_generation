@@ -373,6 +373,7 @@ class WordForm(SynthPhyloModel):
                         and run_end + 1 < n_slots
                         and self.slots[run_end + 1].morph_id != owner_morph
                         and self.slots[run_end + 1].morph_id in toned_morph_ids
+                        and get_feature_vector(self.slots[run_end + 1].symbol)["syllabic"] != "+"
                     ):
                         emit_idx = run_end
                 return emit_idx

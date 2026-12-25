@@ -199,6 +199,15 @@
           "default": null,
           "title": "Stressed Syllable Index"
         },
+        "stressed_syllable_indices": {
+          "default": [],
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "Stressed Syllable Indices",
+          "type": "array"
+        },
         "stressed_vowel_index": {
           "anyOf": [
             {
@@ -211,6 +220,15 @@
           ],
           "default": null,
           "title": "Stressed Vowel Index"
+        },
+        "stressed_vowel_indices": {
+          "default": [],
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "Stressed Vowel Indices",
+          "type": "array"
         },
         "tokens": {
           "items": {
