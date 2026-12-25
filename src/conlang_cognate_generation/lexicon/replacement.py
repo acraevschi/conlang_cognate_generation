@@ -2213,13 +2213,35 @@ def replace_single_concept(
         and float(rng.random()) < float(lexicon_config.synonymy_rate)
     )
     if retain_synonym:
-        retained_forms = tuple(
-            f.model_copy(update={"variety_id": variety_id}) if f.variety_id != variety_id else f
-            for f in old_entry.citation_forms
-            if f.form_id != new_primary_form.form_id
-            and f.serialize_tokens() != new_primary_form.serialize_tokens()
-        )
-        citation_forms = (new_primary_form,) + retained_forms[: max_synonyms - 1]
+        safe_vid = sanitize_id_fragment(variety_id)
+        retained_forms_list: list[WordForm] = []
+        seen_orig_fids: set[str] = {new_primary_form.form_id}
+        used_new_fids: set[str] = {new_primary_form.form_id}
+        seen_toks: set[tuple[str, ...]] = {new_primary_form.serialize_tokens()}
+        for f in old_entry.citation_forms:
+            if len(retained_forms_list) >= max_synonyms - 1:
+                break
+            if f.form_id in seen_orig_fids or f.serialize_tokens() in seen_toks:
+                continue
+            syn_idx = len(retained_forms_list) + 1
+            syn_fid = validate_safe_identifier(
+                f"F_{safe_vid}_{safe_cid}_syn{syn_idx}", field_name="form_id"
+            )
+            while syn_fid in used_new_fids:
+                syn_idx += 1
+                syn_fid = validate_safe_identifier(
+                    f"F_{safe_vid}_{safe_cid}_syn{syn_idx}", field_name="form_id"
+                )
+            f_demoted = (
+                f
+                if (f.variety_id == variety_id and f.form_id == syn_fid)
+                else f.model_copy(update={"variety_id": variety_id, "form_id": syn_fid})
+            )
+            retained_forms_list.append(f_demoted)
+            seen_orig_fids.add(f.form_id)
+            used_new_fids.add(syn_fid)
+            seen_toks.add(f_demoted.serialize_tokens())
+        citation_forms = (new_primary_form,) + tuple(retained_forms_list)
     else:
         citation_forms = (new_primary_form,)
 

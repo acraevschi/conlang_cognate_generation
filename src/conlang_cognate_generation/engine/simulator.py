@@ -1309,21 +1309,33 @@ def _replay_live_lexical_replacement_event(
         if not retained_syn or live_entry is None:
             return (primary_new,)
         live_syns: list[WordForm] = [primary_new]
-        seen_fids = {primary_new.form_id}
+        seen_orig_fids = {primary_new.form_id}
+        used_new_fids = {primary_new.form_id}
         seen_toks = {primary_new.serialize_tokens()}
         cap = max(2, len(ta_entry.citation_forms))
         for lf in live_entry.citation_forms:
             if len(live_syns) >= cap:
                 break
-            lf_v = (
-                lf.model_copy(update={"variety_id": variety_id})
-                if lf.variety_id != variety_id
-                else lf
+            if lf.form_id in seen_orig_fids or lf.serialize_tokens() in seen_toks:
+                continue
+            syn_idx = len(live_syns)
+            syn_fid = validate_safe_identifier(
+                f"F_{safe_vid}_{safe_cid}_syn{syn_idx}", field_name="form_id"
             )
-            if lf_v.form_id not in seen_fids and lf_v.serialize_tokens() not in seen_toks:
-                live_syns.append(lf_v)
-                seen_fids.add(lf_v.form_id)
-                seen_toks.add(lf_v.serialize_tokens())
+            while syn_fid in used_new_fids:
+                syn_idx += 1
+                syn_fid = validate_safe_identifier(
+                    f"F_{safe_vid}_{safe_cid}_syn{syn_idx}", field_name="form_id"
+                )
+            lf_v = (
+                lf
+                if (lf.variety_id == variety_id and lf.form_id == syn_fid)
+                else lf.model_copy(update={"variety_id": variety_id, "form_id": syn_fid})
+            )
+            live_syns.append(lf_v)
+            seen_orig_fids.add(lf.form_id)
+            used_new_fids.add(syn_fid)
+            seen_toks.add(lf_v.serialize_tokens())
         return tuple(live_syns)
 
     eff_tone_map = st.inventory.tone_realization_map or None

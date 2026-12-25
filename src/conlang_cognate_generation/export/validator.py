@@ -741,8 +741,18 @@ def _validate_iter3_truth_invariants(
             )
 
         if events_truth is not None and not is_golden_fixture:
+            midbranch_fid_tag_re = re.compile(
+                r"_(?:cmpdlvl|colex|cmpd|coin|loan|cstem|pstem|spl|aff|red|fus|lvl|ps|cs|sp)\d+"
+                r"|_sync(?=_|$)"
+            )
+            tdrift_note_chao_re = re.compile(r"^tone_drift:[^()]+->[^()]+\(([^()]+)\)$")
+
+            def _fid_matches_concept(fid_s: str, cid_s: str) -> bool:
+                return f"_{cid_s}_" in fid_s or fid_s.endswith(f"_{cid_s}")
+
             edges_by_ev_and_form: dict[tuple[str, str], list[DerivationEdge]] = defaultdict(list)
             tone_edges_by_branch_form: dict[tuple[str, str], list[DerivationEdge]] = defaultdict(list)
+            tone_edges_by_branch_tone_id: dict[tuple[str, str], list[DerivationEdge]] = defaultdict(list)
             for edge in traces_truth.edges:
                 edges_by_ev_and_form[(edge.event_id, edge.target_form_id)].append(edge)
                 if (
@@ -751,6 +761,8 @@ def _validate_iter3_truth_invariants(
                     or edge.tag.value in ("TRANSPHON", "REDOCK")
                 ):
                     tone_edges_by_branch_form[(edge.branch_id, edge.target_form_id)].append(edge)
+                    for tid_e in (*edge.source_tone_ids, *edge.target_tone_ids):
+                        tone_edges_by_branch_tone_id[(edge.branch_id, tid_e)].append(edge)
 
             clean_tones_by_node_form: dict[tuple[str, str], tuple[str, ...]] = {}
             for pf in proto_lex_truth.proto_forms:
@@ -772,6 +784,39 @@ def _validate_iter3_truth_invariants(
                 raw_fid_lf = blind_to_raw_fid.get(fid_lf)
                 if raw_fid_lf:
                     clean_tones_by_node_form[(nid_lf, raw_fid_lf)] = lf_tones
+
+            # Index final paradigm cells (citation + oblique) by form_id, tone_id, and slot_id
+            # so pre-canonicalization mid-branch form_ids (`_cmpd*`, `_ps*`, `_loan*`, `_colex*`,
+            # `_coin*`, `_aff*`, `_cs*`, etc.) resolve unambiguously to their exact final form.
+            paradigm_form_by_node_tone_id: dict[
+                tuple[str, str], tuple[str, bool, tuple[str, ...]]
+            ] = {}
+            paradigm_form_by_node_slot_id: dict[
+                tuple[str, str], tuple[str, bool, tuple[str, ...]]
+            ] = {}
+            if paradigms_truth is not None:
+                for par in paradigms_truth.paradigms:
+                    nid_p = par.variety_id
+                    for cell in par.cells:
+                        cf = cell.form
+                        is_fw_cf = (
+                            cf.form_id in fw_form_ids
+                            or "fieldwork" in cf.noise_channels
+                            or cf.has_fieldwork_noise
+                        )
+                        cf_tones = tuple(
+                            unicodedata.normalize("NFC", t.surface_chao)
+                            for t in cf.tones
+                            if t.surface_chao is not None
+                            and is_chao_tone_token(unicodedata.normalize("NFC", t.surface_chao))
+                        )
+                        if not is_fw_cf and (nid_p, cf.form_id) not in clean_tones_by_node_form:
+                            clean_tones_by_node_form[(nid_p, cf.form_id)] = cf_tones
+                        entry_meta = (cf.form_id, is_fw_cf, cf_tones)
+                        for t_cf in cf.tones:
+                            paradigm_form_by_node_tone_id[(nid_p, t_cf.tone_id)] = entry_meta
+                        for s_cf in cf.slots:
+                            paradigm_form_by_node_slot_id[(nid_p, s_cf.slot_id)] = entry_meta
 
             branch_events_ordered: dict[str, list[SimulationEventTruth]] = defaultdict(list)
             for ev in events_truth.events:
@@ -832,28 +877,134 @@ def _validate_iter3_truth_invariants(
                             "tonogenesis",
                             "morphology",
                         ):
-                            downstream_replaced_cids.update(de.affected_concept_ids)
                             downstream_mutated_fids.update(de.affected_form_ids)
+                            if de.event_kind != "tone_drift":
+                                downstream_replaced_cids.update(de.affected_concept_ids)
                     for afid in ev.affected_form_ids:
-                        final_tones = clean_tones_by_node_form.get((child_nid, afid))
-                        if final_tones is None or m_chao_n in final_tones:
-                            continue
-                        if afid in downstream_mutated_fids:
-                            continue
-                        if any(cid_rep in afid for cid_rep in downstream_replaced_cids):
-                            continue
                         ev_edges_f = edges_by_ev_and_form.get((ev.event_id, afid), ())
+                        ev_tone_ids = tuple(
+                            dict.fromkeys(
+                                tid_ef
+                                for e_ef in ev_edges_f
+                                for tid_ef in (*e_ef.target_tone_ids, *e_ef.source_tone_ids)
+                            )
+                        )
+                        ev_slot_ids = tuple(
+                            dict.fromkeys(
+                                sid_ef
+                                for e_ef in ev_edges_f
+                                for sid_ef in (*e_ef.target_slot_ids, *e_ef.source_slot_ids)
+                            )
+                        )
+
+                        # Resolve final clean tones at child_nid cleanly across pre-canonicalization
+                        # mid-branch form_ids (`_cmpd*`, `_ps*`, `_loan*`, `_colex*`, `_coin*`, etc.)
+                        # and retained synonyms (`_syn*`).
+                        resolved_fid: str = afid
+                        final_tones: tuple[str, ...] | None = None
+                        resolved_is_fw = False
+
+                        # Priority 1: Exact tone_id / slot_id identity match in paradigms_truth.
+                        matched_meta: tuple[str, bool, tuple[str, ...]] | None = None
+                        for tid_ef in ev_tone_ids:
+                            matched_meta = paradigm_form_by_node_tone_id.get((child_nid, tid_ef))
+                            if matched_meta is not None:
+                                break
+                        if matched_meta is None:
+                            for sid_ef in ev_slot_ids:
+                                matched_meta = paradigm_form_by_node_slot_id.get((child_nid, sid_ef))
+                                if matched_meta is not None:
+                                    break
+                        if matched_meta is not None:
+                            resolved_fid, resolved_is_fw, final_tones = matched_meta
+                        else:
+                            # Priority 2: Direct form_id lookup (unreplaced forms & `_syn*`).
+                            if afid in fw_form_ids:
+                                resolved_is_fw = True
+                            else:
+                                final_tones = clean_tones_by_node_form.get((child_nid, afid))
+
+                            # Priority 3: Pre-canonicalization mid-branch form_id strip fallback
+                            # (only for non-synonym primary/cell forms without downstream replacement).
+                            if (
+                                not resolved_is_fw
+                                and final_tones is None
+                                and "_syn" not in afid
+                                and not any(
+                                    _fid_matches_concept(afid, cid_rep)
+                                    for cid_rep in downstream_replaced_cids
+                                )
+                            ):
+                                stripped_fid = midbranch_fid_tag_re.sub("", afid)
+                                if stripped_fid != afid:
+                                    for cand_fid in (
+                                        stripped_fid,
+                                        f"{stripped_fid}_0",
+                                        f"{stripped_fid}_citation",
+                                    ):
+                                        if cand_fid in fw_form_ids:
+                                            resolved_is_fw = True
+                                            break
+                                        cand_tones = clean_tones_by_node_form.get(
+                                            (child_nid, cand_fid)
+                                        )
+                                        if cand_tones is not None:
+                                            resolved_fid = cand_fid
+                                            final_tones = cand_tones
+                                            break
+
+                        if resolved_is_fw or final_tones is None:
+                            continue
+                        # Derive per-form expected surface Chao tone(s) from the form's own
+                        # logged tone_drift edge notes (e.g. `tone_drift:B->B(¹¹)` when a
+                        # COMPLEX->SIMPLE merger simultaneously re-realizes non-merged category B
+                        # alongside `merged_from->merged_into`), falling back to `m_chao_n`.
+                        logged_edge_chaos: set[str] = set()
+                        for e_ef in ev_edges_f:
+                            if e_ef.note:
+                                m_td = tdrift_note_chao_re.match(e_ef.note.strip())
+                                if m_td is not None:
+                                    logged_edge_chaos.add(
+                                        unicodedata.normalize("NFC", m_td.group(1).strip())
+                                    )
                         had_self_constraint_edge = any(
                             e.note and ("sandhi/constraint" in e.note or "neutralised" in e.note)
                             for e in ev_edges_f
                         )
+                        if logged_edge_chaos:
+                            expected_chaos = logged_edge_chaos
+                        elif had_self_constraint_edge:
+                            continue
+                        else:
+                            expected_chaos = {m_chao_n}
+                        missing_chaos = sorted(c for c in expected_chaos if c not in final_tones)
+                        if not missing_chaos:
+                            continue
+                        if afid in downstream_mutated_fids or resolved_fid in downstream_mutated_fids:
+                            continue
+                        if any(
+                            _fid_matches_concept(afid, cid_rep)
+                            or _fid_matches_concept(resolved_fid, cid_rep)
+                            for cid_rep in downstream_replaced_cids
+                        ):
+                            continue
                         had_downstream_tone_edge = any(
                             e.event_id in downstream_ev_ids
                             for e in tone_edges_by_branch_form.get((bid_ev, afid), ())
+                        ) or (
+                            resolved_fid != afid
+                            and any(
+                                e.event_id in downstream_ev_ids
+                                for e in tone_edges_by_branch_form.get((bid_ev, resolved_fid), ())
+                            )
+                        ) or any(
+                            e.event_id in downstream_ev_ids
+                            for tid_ef in ev_tone_ids
+                            for e in tone_edges_by_branch_tone_id.get((bid_ev, tid_ef), ())
                         )
                         if not had_self_constraint_edge and not had_downstream_tone_edge:
                             tdrift_unexplained_contradictions.append(
-                                f"{ev.event_id}:{afid}(expected={m_chao_n},final={final_tones})"
+                                f"{ev.event_id}:{afid}(expected={','.join(missing_chaos)},final={final_tones})"
                             )
 
             if tdrift_missing_edges:

@@ -2045,10 +2045,21 @@ def execute_borrowing_event(
             inherited_prev.form_id != final_form.form_id
             and inherited_prev.serialize_tokens() != final_form.serialize_tokens()
         ):
+            syn_fid = validate_safe_identifier(
+                f"F_{sanitize_id_fragment(recipient_variety_id)}_{safe_cid}_syn1",
+                field_name="form_id",
+            )
+            if syn_fid == final_form.form_id:
+                syn_fid = validate_safe_identifier(f"{syn_fid}_1", field_name="form_id")
             syn_form = (
-                inherited_prev.model_copy(update={"variety_id": recipient_variety_id})
-                if inherited_prev.variety_id != recipient_variety_id
-                else inherited_prev
+                inherited_prev
+                if (
+                    inherited_prev.variety_id == recipient_variety_id
+                    and inherited_prev.form_id == syn_fid
+                )
+                else inherited_prev.model_copy(
+                    update={"variety_id": recipient_variety_id, "form_id": syn_fid}
+                )
             )
             new_citation_forms = (final_form, syn_form)
             retained_syn = True

@@ -1061,3 +1061,197 @@ def test_cr_b4_tonogenesis_registrogenesis_dsl_and_tone_constraint_configs(tmp_p
             assert "TONE_SPLIT_L:={" in r_rec["dsl_projection"]
         if r_rec["operation"] == "tonogenesis_coda":
             assert "TONE:=" in r_rec["dsl_projection"]
+
+
+# ---------------------------------------------------------------------------
+# 7. Iter-11b Regression: Retained-Synonym form_id Demotion & Validator Mid-Branch Resolution
+# ---------------------------------------------------------------------------
+
+
+def test_iter11b_retained_synonym_form_id_demotion_and_tdrift_seed_18404(tmp_path: Path) -> None:
+    """Demoted retained synonyms immediately get _syn{k} form_ids; validator checks pre-canonical IDs."""
+    from conlang_cognate_generation.lexicon.borrowing import execute_borrowing_event
+    from conlang_cognate_generation.schemas.config import BorrowingConfig
+
+    # (a) Unit check: borrowing with retain_inherited_as_synonym=True immediately renames demoted synonym.
+    gram = SyllabificationGrammar(max_onset=1, max_coda=1)
+    donor_f = _make_word_form("F_L01_CONCEPT_001_citation", ["k", "u", "n"], variety_id="L01", grammar=gram)
+    recip_f = _make_word_form("F_L02_CONCEPT_001_citation", ["p", "a", "t"], variety_id="L02", grammar=gram)
+    recip_entry = LexemeEntry(
+        concept_id="CONCEPT_001",
+        pos=PartOfSpeech.NOUN,
+        citation_forms=(recip_f,),
+    )
+    b_entry, _, _, b_ev = execute_borrowing_event(
+        concept_id="CONCEPT_001",
+        donor_form=donor_f,
+        recipient_entry=recip_entry,
+        recipient_variety_id="L02",
+        recipient_branch_id="N00->L02",
+        donor_branch_id="N00->L01",
+        donor_node_id="L01",
+        recipient_consonants=("p", "t", "k", "n"),
+        recipient_vowels=("a", "u"),
+        t_loan_ky=0.5,
+        total_depth_ky=1.0,
+        step_order=7,
+        borrowing_config=BorrowingConfig(),
+        rng=np.random.default_rng(7),
+        retain_inherited_as_synonym=True,
+    )
+    assert b_ev.details["retained_synonym"] is True
+    assert len(b_entry.citation_forms) == 2
+    assert b_entry.citation_forms[0].form_id == "F_L02_CONCEPT_001_loan7"
+    assert b_entry.citation_forms[1].form_id == "F_L02_CONCEPT_001_syn1"
+
+    # (a2) Unit check: lexical replacement with max_synonyms=3 shifts [primary, syn1] -> [new_primary, syn1, syn2]
+    # without dropping the prior synonym due to form_id collision.
+    from conlang_cognate_generation.lexicon.initializer import ConceptProfile
+    from conlang_cognate_generation.lexicon.replacement import replace_single_concept
+    from conlang_cognate_generation.schemas.config import LexiconConfig
+
+    old_prim = _make_word_form("F_L02_CONCEPT_001_citation", ["p", "a", "t"], variety_id="L02", grammar=gram)
+    old_syn1 = _make_word_form("F_L02_CONCEPT_001_syn1", ["m", "o", "k"], variety_id="L02", grammar=gram)
+    rep_lex = {
+        "CONCEPT_001": LexemeEntry(
+            concept_id="CONCEPT_001",
+            pos=PartOfSpeech.NOUN,
+            citation_forms=(old_prim, old_syn1),
+        )
+    }
+    rep_profiles = {
+        "CONCEPT_001": ConceptProfile(
+            concept_id="CONCEPT_001",
+            is_latent=False,
+            pos=PartOfSpeech.NOUN,
+            stability_gamma=1.0,
+            borrowability_b=0.2,
+            semantic_cluster_id=1,
+        )
+    }
+    rep_cits: tuple[WordForm, ...] = ()
+    for trial_seed in range(32):
+        rep_res = replace_single_concept(
+            "CONCEPT_001",
+            rep_lex,
+            {},
+            rep_profiles,
+            ("p", "t", "k", "m", "n"),
+            ("a", "i", "u", "o"),
+            variety_id="L02",
+            branch_id="N00->L02",
+            step_order=11,
+            time_from_root_ky=0.6,
+            lexicon_config=LexiconConfig(
+                num_core_concepts=10,
+                synonymy_rate=0.5,
+            ),
+            rng=np.random.default_rng(trial_seed),
+            forced_mechanism="coinage",
+            max_synonyms=3,
+            grammar=gram,
+        )
+        if rep_res.events[0].details.get("retained_synonym"):
+            rep_cits = rep_res.core_lexicon["CONCEPT_001"].citation_forms
+            break
+    assert len(rep_cits) == 3
+    assert rep_cits[0].form_id == "F_L02_CONCEPT_001_coin11"
+    assert rep_cits[1].form_id == "F_L02_CONCEPT_001_syn1"
+    assert rep_cits[1].serialize_tokens() == old_prim.serialize_tokens()
+    assert rep_cits[2].form_id == "F_L02_CONCEPT_001_syn2"
+    assert rep_cits[2].serialize_tokens() == old_syn1.serialize_tokens()
+
+    # (b) End-to-end tonal_sinosphere seed=18404 blind-leaf-bundle regression (CONCEPT_074 on N00->L06).
+    base_sino = SimulationConfig.from_preset(
+        PresetName.TONAL_SINOSPHERE,
+        family_id="TEST_ITER11B_18404",
+        seed=18404,
+    )
+    sino_cfg = base_sino.model_copy(
+        update={
+            "tree": base_sino.tree.model_copy(update={"num_leaves": 6}),
+            "lexicon": base_sino.lexicon.model_copy(update={"num_core_concepts": 80}),
+            "noise": base_sino.noise.model_copy(update={"level": NoiseLevel.LIGHT_DEFAULT}),
+            "oracle": OracleConfig(enabled=False),
+        }
+    )
+    bundle = simulate_family(sino_cfg)
+    exp = export_simulation_bundle(
+        bundle,
+        tmp_path / "blind_18404",
+        emit_workbench_payload=False,
+        blind_leaf_bundle=True,
+    )
+    out_dir = Path(exp.bundle_root)
+    rep = validate_bundle(out_dir)
+    assert rep.ok, f"seed=18404 blind bundle failed validation: {rep.errors}"
+    assert not rep.warnings, f"seed=18404 blind bundle emitted warnings: {rep.warnings}"
+
+    ev_path = out_dir / "truth" / "events.json"
+    tr_path = out_dir / "truth" / "derivation_traces.json"
+    ev_data = json.loads(ev_path.read_text(encoding="utf-8"))
+    tr_data = json.loads(tr_path.read_text(encoding="utf-8"))
+
+    # Confirm step-45 EVT_TDRIFT on N00->L06 records the demoted synonym's _syn1 form_id (never _citation!).
+    ev_45 = next(
+        ev for ev in ev_data["events"] if ev["event_id"] == "EVT_TDRIFT_N00_to_L06_0045"
+    )
+    assert "F_L06_CONCEPT_074_syn1" in ev_45["affected_form_ids"]
+    assert "F_L06_CONCEPT_074_citation" not in ev_45["affected_form_ids"]
+    tr_45_c74 = [
+        e
+        for e in tr_data["edges"]
+        if e["event_id"] == "EVT_TDRIFT_N00_to_L06_0045" and "CONCEPT_074" in e["target_form_id"]
+    ]
+    assert tr_45_c74 and all(e["target_form_id"] == "F_L06_CONCEPT_074_syn1" for e in tr_45_c74)
+
+    # (c) Validator still catches a pre-canonicalization mid-branch primary form (`_cmpd*`)
+    # contradicting a logged EVT_TDRIFT merger surface_chao (zero false negatives!).
+    orig_ev_text = ev_path.read_text(encoding="utf-8")
+    orig_tr_text = tr_path.read_text(encoding="utf-8")
+    try:
+        # Inject a fake merger contradiction targeting the mid-branch compound primary
+        # `F_L06_CONCEPT_074_cmpd9_citation` (whose final canonical form is `F_L06_CONCEPT_074_citation`
+        # with tones ('³⁵', '³⁵') and tone_id `T_F_L06_CONCEPT_074_cmpd9_citation_stem_0`).
+        ev_mut = json.loads(orig_ev_text)
+        tr_mut = json.loads(orig_tr_text)
+        for ev in ev_mut["events"]:
+            if ev["event_id"] == "EVT_TDRIFT_N00_to_L06_0045":
+                ev["affected_form_ids"].append("F_L06_CONCEPT_074_cmpd9_citation")
+                break
+        tr_mut["edges"].append(
+            {
+                "edge_id": "E_TEST_MIDBRANCH_FAKE_TDRIFT",
+                "branch_id": "N00->L06",
+                "event_id": "EVT_TDRIFT_N00_to_L06_0045",
+                "tag": "SUB",
+                "source_form_id": "F_L06_CONCEPT_074_cmpd9_citation",
+                "target_form_id": "F_L06_CONCEPT_074_cmpd9_citation",
+                "source_slot_ids": [],
+                "target_slot_ids": [],
+                "source_tone_ids": ["T_F_L06_CONCEPT_074_cmpd9_citation_stem_0"],
+                "target_tone_ids": ["T_F_L06_CONCEPT_074_cmpd9_citation_stem_0"],
+                "note": "tone_drift:D1->D2(²²)",
+            }
+        )
+        ev_path.write_text(json.dumps(ev_mut, ensure_ascii=False), encoding="utf-8")
+        tr_path.write_text(json.dumps(tr_mut, ensure_ascii=False), encoding="utf-8")
+        rep_mid = validate_bundle(out_dir)
+        assert not rep_mid.ok
+        assert any(
+            "F_L06_CONCEPT_074_cmpd9_citation" in err
+            and "contradicting logged merged_into/surface_chao" in err
+            for err in rep_mid.errors
+        ), f"Expected mid-branch _cmpd* contradiction error, got: {rep_mid.errors}"
+
+        # (d) Simultaneous non-merged category re-realization inside a merger event (e.g.
+        # COMPLEX->SIMPLE demotion `tone_drift:B2->B2(³⁵)` as seen on open seed=18707)
+        # verifies against the edge's own target Chao tone rather than false-positiving on m_chao.
+        tr_mut["edges"][-1]["note"] = "tone_drift:B2->B2(³⁵)"
+        tr_path.write_text(json.dumps(tr_mut, ensure_ascii=False), encoding="utf-8")
+        rep_rereal = validate_bundle(out_dir)
+        assert rep_rereal.ok, f"Expected non-merged re-realization edge to pass, got: {rep_rereal.errors}"
+    finally:
+        ev_path.write_text(orig_ev_text, encoding="utf-8")
+        tr_path.write_text(orig_tr_text, encoding="utf-8")
+

@@ -387,7 +387,7 @@ def test_mutation_leak_sites_4_5_6_7_closed() -> None:
     )
     for ent in rep.core_lexicon.values():
         for f in ent.citation_forms:
-            if f.form_id != comp_form.form_id:
+            if f.form_id != comp_form.form_id and f.etymon_id != comp_form.etymon_id:
                 assert not find_phonotactic_violations(f.slots, f.boundaries, cv_gram)
 
     # Leak site 5: paradigm templates & clade affixation under max_coda=0 never leave bare "C" affixes
