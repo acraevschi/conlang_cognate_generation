@@ -12,7 +12,7 @@ Implements diachronic morphological innovations on ``WordForm``s and
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 import math
 from typing import Any, Literal
 
@@ -48,6 +48,8 @@ from conlang_cognate_generation.phonology.prosody import (
 )
 from conlang_cognate_generation.phonology.syllable import (
     SyllabificationGrammar,
+    _domain_spans_from_parts,
+    _syllabify_domain,
     absorb_fused_vowelless_toned_coda_remnants,
     find_phonotactic_violations,
     is_skeleton_licit_for_grammar,
@@ -1304,11 +1306,233 @@ def _root_has_onset_consonant_and_vowel(form: WordForm) -> bool:
     return any(get_feature_vector(s.symbol)["syllabic"] == "+" for s in root_slots[1:])
 
 
+def _insert_redup_slots_and_boundaries(
+    form: WordForm,
+    *,
+    root_morph_id: str,
+    redup_slots: Sequence[SegSlot],
+    boundary_symbol: Literal["+", "-"],
+    boundary_id: str,
+    use_model_construct: bool = False,
+) -> tuple[tuple[SegSlot, ...], tuple[BoundarySlot, ...], int]:
+    """Insert ``redup_slots`` immediately before ``root_morph_id`` and shift boundaries."""
+    root_slot_indices = [i for i, s in enumerate(form.slots) if s.morph_id == root_morph_id]
+    insert_idx = root_slot_indices[0] if root_slot_indices else 0
+    shift = len(redup_slots)
+    new_slots = form.slots[:insert_idx] + tuple(redup_slots) + form.slots[insert_idx:]
+
+    shifted_bounds: list[BoundarySlot] = []
+    for b in form.boundaries:
+        new_after = (
+            b.after_slot_index
+            if b.after_slot_index < insert_idx
+            else b.after_slot_index + shift
+        )
+        if 0 <= new_after < len(new_slots) - 1:
+            if use_model_construct:
+                shifted_bounds.append(
+                    BoundarySlot.model_construct(
+                        boundary_id=b.boundary_id,
+                        symbol=b.symbol,
+                        after_slot_index=new_after,
+                        left_morph_id=new_slots[new_after].morph_id,
+                        right_morph_id=new_slots[new_after + 1].morph_id,
+                    )
+                )
+            else:
+                shifted_bounds.append(
+                    b.model_copy(
+                        update={
+                            "after_slot_index": new_after,
+                            "left_morph_id": new_slots[new_after].morph_id,
+                            "right_morph_id": new_slots[new_after + 1].morph_id,
+                        }
+                    )
+                )
+
+    redup_after = insert_idx + shift - 1
+    if 0 <= redup_after < len(new_slots) - 1:
+        if use_model_construct:
+            redup_bound = BoundarySlot.model_construct(
+                boundary_id=boundary_id,
+                symbol=boundary_symbol,
+                after_slot_index=redup_after,
+                left_morph_id=new_slots[redup_after].morph_id,
+                right_morph_id=new_slots[redup_after + 1].morph_id,
+            )
+        else:
+            redup_bound = BoundarySlot(
+                boundary_id=boundary_id,
+                symbol=boundary_symbol,
+                after_slot_index=redup_after,
+                left_morph_id=new_slots[redup_after].morph_id,
+                right_morph_id=new_slots[redup_after + 1].morph_id,
+            )
+        new_boundaries = tuple(
+            sorted([redup_bound] + shifted_bounds, key=lambda b: b.after_slot_index)
+        )
+    else:
+        new_boundaries = tuple(sorted(shifted_bounds, key=lambda b: b.after_slot_index))
+
+    return new_slots, new_boundaries, insert_idx
+
+
+def _build_redup_slots_boundaries(
+    form: WordForm,
+    *,
+    mode: Literal["partial_cv", "full"],
+    boundary_symbol: Literal["+", "-"],
+) -> tuple[tuple[SegSlot, ...], tuple[BoundarySlot, ...]]:
+    """Pure, zero-RNG helper returning the exact post-reduplication ``(slots, boundaries)``.
+
+    Mirrors ``_reduplicate_word_form`` without constructing a ``WordForm`` or invoking
+    ``syllabify_word``.
+    """
+    if not form.slots:
+        return form.slots, form.boundaries
+    root_morph, root_slots = _extract_root_slots_for_reduplication(form)
+    src_slots = _select_reduplicant_source_slots(root_slots, mode)
+    if not src_slots:
+        return form.slots, form.boundaries
+
+    existing_mids = {m.morph_id for m in form.morphs}
+    redup_mid = "__probe_redup_m"
+    while redup_mid in existing_mids:
+        redup_mid = f"{redup_mid}_x"
+
+    existing_sids = {s.slot_id for s in form.slots}
+    redup_slots: list[SegSlot] = []
+    for idx, src in enumerate(src_slots):
+        new_sid = f"__probe_redup_s_{idx}"
+        while new_sid in existing_sids:
+            new_sid = f"{new_sid}_x"
+        existing_sids.add(new_sid)
+        redup_slots.append(
+            SegSlot.model_construct(
+                slot_id=new_sid,
+                symbol=src.symbol,
+                morph_id=redup_mid,
+                origin_etymon_id=src.origin_etymon_id or root_morph.etymon_id,
+                is_borrowed=src.is_borrowed,
+                features=src.features,
+            )
+        )
+
+    existing_bids = {b.boundary_id for b in form.boundaries}
+    new_bid = "__probe_redup_b"
+    while new_bid in existing_bids:
+        new_bid = f"{new_bid}_x"
+
+    new_slots, new_boundaries, _ = _insert_redup_slots_and_boundaries(
+        form,
+        root_morph_id=root_morph.morph_id,
+        redup_slots=redup_slots,
+        boundary_symbol=boundary_symbol,
+        boundary_id=new_bid,
+        use_model_construct=True,
+    )
+    return new_slots, new_boundaries
+
+
+def _count_disallowed_coda_slots(
+    slots: Sequence[SegSlot],
+    boundaries: Sequence[BoundarySlot],
+    grammar: SyllabificationGrammar,
+    allowed_codas_canonical: frozenset[str],
+) -> int:
+    """Count coda slots whose canonical BIPA symbol lies outside ``allowed_codas_canonical``."""
+    if not slots:
+        return 0
+    slot_by_id = {s.slot_id: s for s in slots}
+    bad = 0
+    for start, end in _domain_spans_from_parts(len(slots), boundaries, grammar):
+        syls = _syllabify_domain(
+            domain_slots=slots[start:end],
+            grammar=grammar,
+            stress_system="none",
+            docked_tone_by_slot={},
+            start_syllable_index=0,
+        )
+        for syl in syls:
+            for c_sid in syl.coda_slot_ids:
+                c_slot = slot_by_id.get(c_sid)
+                if (
+                    c_slot is not None
+                    and canonicalize_bipa_token(c_slot.symbol) not in allowed_codas_canonical
+                ):
+                    bad += 1
+    return bad
+
+
+def _entry_eligible_for_reduplication(
+    entry: LexemeEntry,
+    *,
+    mode: Literal["partial_cv", "full"],
+    boundary_symbol: Literal["+", "-"],
+    grammar: SyllabificationGrammar | None,
+    allowed_codas: Collection[str] | None = None,
+) -> bool:
+    """Return True iff every surface form of ``entry`` can be reduplicated without introducing
+    phonotactic cluster violations or unlicensed codas (zero RNG draws).
+    """
+    forms: tuple[WordForm, ...] = (
+        tuple(cell.form for cell in entry.paradigm.cells)
+        if entry.paradigm is not None
+        else (entry.citation_forms[0],)
+    )
+    if mode == "partial_cv" and not all(
+        _root_has_onset_consonant_and_vowel(f) for f in forms
+    ):
+        return False
+
+    if grammar is None and allowed_codas is None:
+        return True
+
+    allowed_codas_canonical: frozenset[str] | None = (
+        frozenset(canonicalize_bipa_token(c) for c in allowed_codas)
+        if allowed_codas is not None
+        else None
+    )
+    eff_coda_grammar = grammar if grammar is not None else SyllabificationGrammar()
+
+    for f in forms:
+        new_slots, new_boundaries = _build_redup_slots_boundaries(
+            f,
+            mode=mode,
+            boundary_symbol=boundary_symbol,
+        )
+        if grammar is not None:
+            before_viols = find_phonotactic_violations(f.slots, f.boundaries, grammar)
+            after_viols = find_phonotactic_violations(new_slots, new_boundaries, grammar)
+            if len(after_viols) > len(before_viols):
+                return False
+        if allowed_codas_canonical is not None:
+            before_bad_codas = _count_disallowed_coda_slots(
+                f.slots,
+                f.boundaries,
+                eff_coda_grammar,
+                allowed_codas_canonical,
+            )
+            after_bad_codas = _count_disallowed_coda_slots(
+                new_slots,
+                new_boundaries,
+                eff_coda_grammar,
+                allowed_codas_canonical,
+            )
+            if after_bad_codas > before_bad_codas:
+                return False
+
+    return True
+
+
 def _entry_eligible_for_partial_cv(entry: LexemeEntry) -> bool:
     """Return True iff every surface form of ``entry`` has a C-initial root eligible for ``partial_cv``."""
-    if entry.paradigm is not None:
-        return all(_root_has_onset_consonant_and_vowel(cell.form) for cell in entry.paradigm.cells)
-    return _root_has_onset_consonant_and_vowel(entry.citation_forms[0])
+    return _entry_eligible_for_reduplication(
+        entry,
+        mode="partial_cv",
+        boundary_symbol="-",
+        grammar=None,
+    )
 
 
 def _reduplicate_word_form(
@@ -1380,26 +1604,6 @@ def _reduplicate_word_form(
                 )
             )
 
-    # Iter-9 Fix 4(b): Insert prefixal reduplicant immediately before the ROOT morph
-    # (not blindly at slot 0 outside an earlier prefix / isolating compound stem).
-    root_slot_indices = [i for i, s in enumerate(form.slots) if s.morph_id == root_morph.morph_id]
-    insert_idx = root_slot_indices[0] if root_slot_indices else 0
-    shift = len(redup_slots)
-    new_slots = form.slots[:insert_idx] + tuple(redup_slots) + form.slots[insert_idx:]
-
-    shifted_bounds: list[BoundarySlot] = []
-    for b in form.boundaries:
-        new_after = b.after_slot_index if b.after_slot_index < insert_idx else b.after_slot_index + shift
-        if 0 <= new_after < len(new_slots) - 1:
-            shifted_bounds.append(
-                b.model_copy(
-                    update={
-                        "after_slot_index": new_after,
-                        "left_morph_id": new_slots[new_after].morph_id,
-                        "right_morph_id": new_slots[new_after + 1].morph_id,
-                    }
-                )
-            )
     existing_bids = {b.boundary_id for b in form.boundaries}
     new_bid = f"B_{safe_fid}_redup"
     while new_bid in existing_bids:
@@ -1411,13 +1615,16 @@ def _reduplicate_word_form(
         boundary_sym = "+"
     else:
         boundary_sym = "-"
-    redup_after = insert_idx + shift - 1
-    redup_bound = BoundarySlot(
+
+    # Iter-9 Fix 4(b): Insert prefixal reduplicant immediately before the ROOT morph
+    # (not blindly at slot 0 outside an earlier prefix / isolating compound stem).
+    new_slots, new_boundaries, insert_idx = _insert_redup_slots_and_boundaries(
+        form,
+        root_morph_id=root_morph.morph_id,
+        redup_slots=redup_slots,
+        boundary_symbol=boundary_sym,
         boundary_id=new_bid,
-        symbol=boundary_sym,
-        after_slot_index=redup_after,
-        left_morph_id=new_slots[redup_after].morph_id,
-        right_morph_id=new_slots[redup_after + 1].morph_id,
+        use_model_construct=False,
     )
 
     root_m_pos = next(
@@ -1461,7 +1668,7 @@ def _reduplicate_word_form(
         concept_id=form.concept_id,
         cell_id=form.cell_id,
         slots=new_slots,
-        boundaries=tuple(sorted([redup_bound] + shifted_bounds, key=lambda b: b.after_slot_index)),
+        boundaries=new_boundaries,
         morphs=new_morphs,
         tones=new_tones,
         syllables=(),
@@ -1508,7 +1715,7 @@ def apply_reduplication(
     grammar: SyllabificationGrammar | None = None,
     is_isolating: bool = False,
     affix_tone_category: str | None = None,
-    allowed_codas: Sequence[str] | None = None,
+    allowed_codas: Collection[str] | None = None,
     tone_domain: ToneDomain | None = None,
 ) -> ParadigmEvolutionResult:
     """Apply partial (``CV-``) or full stem reduplication to selected lexemes."""
@@ -1532,14 +1739,32 @@ def apply_reduplication(
     else:
         chosen_mode = mode
 
-    # Iter-9 Fix 4(c): Require C-initial root morph for `partial_cv` (prevents bare V-V hiatus
-    # like `i - i l a i t i` without destructive seam deletion that would orphan REDUP slots).
+    redup_boundary_sym: Literal["+", "-"] = (
+        "+"
+        if (
+            chosen_mode == "full"
+            or is_isolating
+            or tone_domain is ToneDomain.OMNISYLLABIC_CONTOUR
+        )
+        else "-"
+    )
+
+    # Iter-9 Fix 4(c) + Iter-17b (`SP-Iter17b`): Require C-initial root morph for `partial_cv`
+    # and reject candidates where inserting the reduplicant + boundary introduces phonotactic
+    # cluster violations (e.g., `k i r k + k i r k - a q` creating coda_cluster `-rk` under
+    # max_coda=1, or root-initial clusters exposed after `+`) or unlicensed codas.
     if target_concept_ids is not None:
         selected = [
             cid
             for cid in target_concept_ids
             if cid in lexemes
-            and (chosen_mode != "partial_cv" or _entry_eligible_for_partial_cv(lexemes[cid]))
+            and _entry_eligible_for_reduplication(
+                lexemes[cid],
+                mode=chosen_mode,
+                boundary_symbol=redup_boundary_sym,
+                grammar=grammar,
+                allowed_codas=allowed_codas,
+            )
         ]
     else:
         # Avoid re-reduplicating forms that already have a reduplicant morph.
@@ -1547,7 +1772,13 @@ def apply_reduplication(
             cid
             for cid, ent in lexemes.items()
             if not any(m.role is MorphRole.REDUPLICANT for m in ent.citation_forms[0].morphs)
-            and (chosen_mode != "partial_cv" or _entry_eligible_for_partial_cv(ent))
+            and _entry_eligible_for_reduplication(
+                ent,
+                mode=chosen_mode,
+                boundary_symbol=redup_boundary_sym,
+                grammar=grammar,
+                allowed_codas=allowed_codas,
+            )
         )
         if length_modulation and mean_len > target_word_length_segments:
             short_eligible = [cid for cid in eligible if len(lexemes[cid].citation_forms[0].slots) <= 6]
@@ -1561,16 +1792,6 @@ def apply_reduplication(
 
     if not selected:
         return ParadigmEvolutionResult(lexemes=dict(lexemes))
-
-    redup_boundary_sym: Literal["+", "-"] = (
-        "+"
-        if (
-            chosen_mode == "full"
-            or is_isolating
-            or tone_domain is ToneDomain.OMNISYLLABIC_CONTOUR
-        )
-        else "-"
-    )
 
     safe_branch = sanitize_id_fragment(branch_id)
     event_id = f"EVT_REDUP_{safe_branch}_{step_order}"

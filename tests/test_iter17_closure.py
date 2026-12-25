@@ -53,11 +53,18 @@ from conlang_cognate_generation.engine.simulator import (
 )
 from conlang_cognate_generation.export.validator import validate_bundle
 from conlang_cognate_generation.lexicon.initializer import ConceptProfile
+from conlang_cognate_generation.morphology.innovations import (
+    _build_redup_slots_boundaries,
+    _entry_eligible_for_partial_cv,
+    _entry_eligible_for_reduplication,
+    apply_reduplication,
+)
 from conlang_cognate_generation.morphology.paradigms import build_paradigm_templates
 from conlang_cognate_generation.phonology.features import (
     get_feature_vector,
     is_chao_tone_token,
 )
+from conlang_cognate_generation.phonology.phonotactics import SINOSPHERE_ALLOWED_CODAS
 from conlang_cognate_generation.phonology.inventory import (
     _DEFAULT_INITIAL_TONE_LABELS,
     PhonemeInventory,
@@ -101,11 +108,14 @@ from conlang_cognate_generation.schemas.config import (
 )
 from conlang_cognate_generation.schemas.sidecars import SimulationEventTruth
 from conlang_cognate_generation.schemas.word_state import (
+    BoundarySlot,
     DerivationEdge,
     EdgeTag,
+    InflectionalParadigm,
     LexemeEntry,
     Morph,
     MorphRole,
+    ParadigmCell,
     SegSlot,
     ToneAuto,
     WordForm,
@@ -1176,3 +1186,270 @@ def test_sp17_2_fam04_no_orphan_thj_no_phantom_arms_and_pool_byte_parity(tmp_pat
     #    (FAM_03 icelandic_isolate and FAM_05 fusional_paradigmatic have multiple 0-drop, 0-borrow branches.)
     _, clean_f3 = _run_with_pool_capture("SYNTH_V18_FAM_03", PresetName.ICELANDIC_ISOLATE, 23303)
     assert (clean_f4 + clean_f3) >= 4
+
+
+# ---------------------------------------------------------------------------
+# SP-Iter17b: Phonotactic & coda-licensing eligibility guard in apply_reduplication
+# ---------------------------------------------------------------------------
+
+
+def _mk_affixed_word(
+    morph_specs: tuple[tuple[str, MorphRole, tuple[str, ...]], ...],
+    boundary_symbols: tuple[str, ...],
+    *,
+    form_id: str,
+    variety_id: str = "N02",
+    concept_id: str = "CONCEPT_052",
+    cell_id: str = "prs_3sg",
+    etymon_id: str = "ETY_052",
+    grammar: SyllabificationGrammar | None = None,
+) -> WordForm:
+    """Build a multi-morph ``WordForm`` with explicit ``MorphRole``s and boundary symbols."""
+    assert len(boundary_symbols) == len(morph_specs) - 1
+    slots: list[SegSlot] = []
+    morphs: list[Morph] = []
+    boundaries: list[BoundarySlot] = []
+    for m_idx, (mid, role, segs) in enumerate(morph_specs):
+        morphs.append(Morph(morph_id=mid, etymon_id=etymon_id, role=role))
+        for s_idx, sym in enumerate(segs):
+            slots.append(
+                SegSlot(
+                    slot_id=f"S_{form_id}_{m_idx}_{s_idx}",
+                    symbol=sym,
+                    morph_id=mid,
+                    origin_etymon_id=etymon_id,
+                )
+            )
+        if m_idx < len(boundary_symbols):
+            boundaries.append(
+                BoundarySlot(
+                    boundary_id=f"B_{form_id}_{m_idx}",
+                    symbol=boundary_symbols[m_idx],  # type: ignore[arg-type]
+                    after_slot_index=len(slots) - 1,
+                    left_morph_id=mid,
+                    right_morph_id=morph_specs[m_idx + 1][0],
+                )
+            )
+    wf = WordForm(
+        form_id=form_id,
+        variety_id=variety_id,
+        concept_id=concept_id,
+        cell_id=cell_id,
+        slots=tuple(slots),
+        boundaries=tuple(boundaries),
+        morphs=tuple(morphs),
+        etymon_id=etymon_id,
+    )
+    return syllabify_word(wf, grammar=grammar or SyllabificationGrammar(max_onset=1, max_coda=1))
+
+
+def test_sp17b_reduplication_rejects_coda_cluster_on_kirk_aq_but_allows_partial_cv() -> None:
+    """`k i r k - a q` (`max_coda=1`): rejected for full `+`, eligible for partial_cv `-`, and checked across all paradigm cells."""
+    gram_1_1 = SyllabificationGrammar(max_onset=1, max_coda=1)
+    kirk_aq = _mk_affixed_word(
+        (("M_ROOT", MorphRole.ROOT, ("k", "i", "r", "k")), ("M_SUF", MorphRole.SUFFIX, ("a", "q"))),
+        ("-",),
+        form_id="F_KIRK_AQ",
+        grammar=gram_1_1,
+    )
+    kirik_aq = _mk_affixed_word(
+        (("M_ROOT", MorphRole.ROOT, ("k", "i", "r", "i", "k")), ("M_SUF", MorphRole.SUFFIX, ("a", "q"))),
+        ("-",),
+        form_id="F_KIRIK_AQ",
+        cell_id="prs_1sg",
+        grammar=gram_1_1,
+    )
+
+    # Probe helper builds exact post-reduplication slots & boundaries.
+    full_slots, full_bounds = _build_redup_slots_boundaries(kirk_aq, mode="full", boundary_symbol="+")
+    assert tuple(s.symbol for s in full_slots) == ("k", "i", "r", "k", "k", "i", "r", "k", "a", "q")
+    assert [(b.symbol, b.after_slot_index) for b in full_bounds] == [("+", 3), ("-", 7)]
+
+    part_slots, part_bounds = _build_redup_slots_boundaries(kirk_aq, mode="partial_cv", boundary_symbol="-")
+    assert tuple(s.symbol for s in part_slots) == ("k", "i", "k", "i", "r", "k", "a", "q")
+    assert [(b.symbol, b.after_slot_index) for b in part_bounds] == [("-", 1), ("-", 5)]
+
+    # Single-form entry (`k i r k - a q`): rejected under full `+`, eligible under partial_cv `-`.
+    ent_kirk = LexemeEntry(concept_id="CONCEPT_052", pos=PartOfSpeech.VERB, citation_forms=(kirk_aq,))
+    assert not _entry_eligible_for_reduplication(
+        ent_kirk, mode="full", boundary_symbol="+", grammar=gram_1_1
+    )
+    assert _entry_eligible_for_reduplication(
+        ent_kirk, mode="partial_cv", boundary_symbol="-", grammar=gram_1_1
+    )
+    assert _entry_eligible_for_partial_cv(ent_kirk) is True
+
+    # Multi-cell paradigm where citation cell (`k i r i k - a q`) is legal for full `+`
+    # but another cell (`k i r k - a q`) is not -> whole entry MUST be rejected for full `+`!
+    par = InflectionalParadigm(
+        paradigm_id="PAR_052",
+        variety_id="N02",
+        concept_id="CONCEPT_052",
+        pos=PartOfSpeech.VERB,
+        stem_etymon_id="ETY_052",
+        citation_cell_id="prs_1sg",
+        cells=(
+            ParadigmCell(cell_id="prs_1sg", features=("PRS", "1SG"), is_citation=True, form=kirik_aq),
+            ParadigmCell(cell_id="prs_3sg", features=("PRS", "3SG"), form=kirk_aq),
+        ),
+    )
+    ent_par = LexemeEntry(
+        concept_id="CONCEPT_052",
+        pos=PartOfSpeech.VERB,
+        citation_forms=(kirik_aq,),
+        paradigm=par,
+    )
+    assert not _entry_eligible_for_reduplication(
+        ent_par, mode="full", boundary_symbol="+", grammar=gram_1_1
+    )
+    assert _entry_eligible_for_reduplication(
+        ent_par, mode="partial_cv", boundary_symbol="-", grammar=gram_1_1
+    )
+
+    # End-to-end apply_reduplication filters BOTH target_concept_ids=None and explicit target_concept_ids.
+    lex = {"CONCEPT_052": ent_par}
+    for explicit_targets in (None, ("CONCEPT_052",)):
+        res_full = apply_reduplication(
+            lex,
+            branch_id="N02->N04",
+            step_order=5,
+            time_from_root_ky=0.8,
+            rng=np.random.default_rng(17),
+            mode="full",
+            target_concept_ids=explicit_targets,
+            length_modulation=False,
+            grammar=gram_1_1,
+        )
+        assert res_full.affected_concept_ids == ()
+        assert res_full.events == ()
+
+        res_part = apply_reduplication(
+            lex,
+            branch_id="N02->N04",
+            step_order=5,
+            time_from_root_ky=0.8,
+            rng=np.random.default_rng(17),
+            mode="partial_cv",
+            target_concept_ids=explicit_targets,
+            length_modulation=False,
+            grammar=gram_1_1,
+        )
+        assert res_part.affected_concept_ids == ("CONCEPT_052",)
+        out_3sg = next(
+            c.form for c in res_part.lexemes["CONCEPT_052"].paradigm.cells if c.cell_id == "prs_3sg"
+        )
+        assert out_3sg.serialize_tokens() == ("k", "i", "-", "k", "i", "r", "k", "-", "a", "q")
+
+
+def test_sp17b_reduplication_rejects_prefix_split_onset_clusters_and_unlicensed_codas() -> None:
+    """Prefix-split root-initial clusters (`a - p r i` / `a + p t i`) & unlicensed codas are rejected cleanly."""
+    gram_1_1 = SyllabificationGrammar(max_onset=1, max_coda=1, sonority_sequencing=True)
+    gram_2_1 = SyllabificationGrammar(max_onset=2, max_coda=1, sonority_sequencing=True)
+
+    # 1. `a - p r i`: legal under max_onset=1 (`a p . r i`), but full `+` produces `a - p r i + p r i`
+    #    whose second prosodic domain `p r i` violates `max_onset=1`!
+    a_dash_pri = _mk_affixed_word(
+        (("M_PREF", MorphRole.PREFIX, ("a",)), ("M_ROOT", MorphRole.ROOT, ("p", "r", "i"))),
+        ("-",),
+        form_id="F_A_DASH_PRI",
+        concept_id="CONCEPT_010",
+        grammar=gram_1_1,
+    )
+    ent_a_dash_pri = LexemeEntry(concept_id="CONCEPT_010", pos=PartOfSpeech.NOUN, citation_forms=(a_dash_pri,))
+    assert not _entry_eligible_for_reduplication(
+        ent_a_dash_pri, mode="full", boundary_symbol="+", grammar=gram_1_1
+    )
+    # Under max_onset=2 with SSP, `p r` is a licit rising-sonority onset -> eligible!
+    assert _entry_eligible_for_reduplication(
+        ent_a_dash_pri, mode="full", boundary_symbol="+", grammar=gram_2_1
+    )
+
+    # 2. `a - p t i` (flat sonority `pt`) under max_onset=2, SSP=True: `a p . t i` is clean,
+    #    while `a - p t i + p t i` exposes illicit onset `p t` after `+` -> rejected!
+    a_dash_pti = _mk_affixed_word(
+        (("M_PREF", MorphRole.PREFIX, ("a",)), ("M_ROOT", MorphRole.ROOT, ("p", "t", "i"))),
+        ("-",),
+        form_id="F_A_DASH_PTI",
+        concept_id="CONCEPT_011",
+        grammar=gram_2_1,
+    )
+    ent_a_dash_pti = LexemeEntry(concept_id="CONCEPT_011", pos=PartOfSpeech.NOUN, citation_forms=(a_dash_pti,))
+    assert not _entry_eligible_for_reduplication(
+        ent_a_dash_pti, mode="full", boundary_symbol="+", grammar=gram_2_1
+    )
+
+    # 3. `a + p t i` (pre-existing 1 onset violation): full `+` creates `a + p t i + p t i` (2 violations > 1) -> rejected!
+    a_plus_pti = _mk_affixed_word(
+        (("M_PREF", MorphRole.PREFIX, ("a",)), ("M_ROOT", MorphRole.ROOT, ("p", "t", "i"))),
+        ("+",),
+        form_id="F_A_PLUS_PTI",
+        concept_id="CONCEPT_012",
+        grammar=gram_1_1,
+    )
+    ent_a_plus_pti = LexemeEntry(concept_id="CONCEPT_012", pos=PartOfSpeech.NOUN, citation_forms=(a_plus_pti,))
+    assert not _entry_eligible_for_reduplication(
+        ent_a_plus_pti, mode="full", boundary_symbol="+", grammar=gram_1_1
+    )
+
+    # 4. Unlicensed coda check (`allowed_codas=SINOSPHERE_ALLOWED_CODAS`):
+    #    `k a s - a` (`k a . s a`, 0 codas) -> `k a s + k a s - a` introduces unlicensed coda `s` -> rejected!
+    #    `k a m - a` (`k a . m a`, 0 codas) -> `k a m + k a m - a` introduces licensed coda `m` -> eligible!
+    kas_a = _mk_affixed_word(
+        (("M_ROOT", MorphRole.ROOT, ("k", "a", "s")), ("M_SUF", MorphRole.SUFFIX, ("a",))),
+        ("-",),
+        form_id="F_KAS_A",
+        concept_id="CONCEPT_013",
+        grammar=gram_1_1,
+    )
+    kam_a = _mk_affixed_word(
+        (("M_ROOT", MorphRole.ROOT, ("k", "a", "m")), ("M_SUF", MorphRole.SUFFIX, ("a",))),
+        ("-",),
+        form_id="F_KAM_A",
+        concept_id="CONCEPT_014",
+        grammar=gram_1_1,
+    )
+    ent_kas = LexemeEntry(concept_id="CONCEPT_013", pos=PartOfSpeech.NOUN, citation_forms=(kas_a,))
+    ent_kam = LexemeEntry(concept_id="CONCEPT_014", pos=PartOfSpeech.NOUN, citation_forms=(kam_a,))
+    assert _entry_eligible_for_reduplication(
+        ent_kas, mode="full", boundary_symbol="+", grammar=gram_1_1, allowed_codas=None
+    )
+    assert not _entry_eligible_for_reduplication(
+        ent_kas,
+        mode="full",
+        boundary_symbol="+",
+        grammar=gram_1_1,
+        allowed_codas=SINOSPHERE_ALLOWED_CODAS,
+    )
+    assert _entry_eligible_for_reduplication(
+        ent_kam,
+        mode="full",
+        boundary_symbol="+",
+        grammar=gram_1_1,
+        allowed_codas=SINOSPHERE_ALLOWED_CODAS,
+    )
+
+
+def test_sp17b_fusional_paradigmatic_seed24505_strict_validation_zero_errors_zero_warnings(
+    tmp_path: Path,
+) -> None:
+    """End-to-end `fusional_paradigmatic` seed=24505 (6 leaves, 80 concepts, light_default, paradigms, blind) passes with 0 errors & 0 warnings."""
+    base = SimulationConfig.from_preset(
+        PresetName.FUSIONAL_PARADIGMATIC,
+        family_id="SYNTH_V18_SEED24505",
+        seed=24505,
+    )
+    cfg = base.model_copy(
+        update={
+            "tree": base.tree.model_copy(update={"num_leaves": 6}),
+            "lexicon": base.lexicon.model_copy(update={"num_core_concepts": 80}),
+            "morphology": base.morphology.model_copy(update={"export_paradigms": True}),
+            "noise": NoiseConfig(level=NoiseLevel.LIGHT_DEFAULT),
+            "oracle": OracleConfig(enabled=False),
+        }
+    )
+    bundle = simulate_family(cfg)
+    exp = export_simulation_bundle(bundle, tmp_path, blind_leaf_bundle=True)
+    val = validate_bundle(exp.bundle_root, strict_dir_name=True)
+    assert val.ok, f"seed=24505 validation failed: {val.errors}"
+    assert val.errors == ()
+    assert val.warnings == ()

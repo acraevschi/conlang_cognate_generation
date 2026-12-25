@@ -6556,6 +6556,11 @@ def _run_track_a_vertical_spine(
                 grammar=st.grammar,
                 syllabify_fn=syllabify_fn,
                 is_isolating=is_iso_redup,
+                allowed_codas=(
+                    tuple(sorted(SINOSPHERE_ALLOWED_CODAS))
+                    if config.preset is PresetName.TONAL_SINOSPHERE
+                    else None
+                ),
                 tone_domain=st.inventory.tone_domain,
             )
             if res.affected_concept_ids:
@@ -8371,6 +8376,11 @@ def _replay_chronological(
                         grammar=st.grammar,
                         syllabify_fn=_branch_syllabify,
                         is_isolating=is_iso_redup_rep,
+                        allowed_codas=(
+                            tuple(sorted(SINOSPHERE_ALLOWED_CODAS))
+                            if config.preset is PresetName.TONAL_SINOSPHERE
+                            else None
+                        ),
                         tone_domain=st.inventory.tone_domain,
                     )
                     if res.affected_concept_ids:
