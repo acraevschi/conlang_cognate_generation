@@ -5888,6 +5888,10 @@ def _run_track_a_vertical_spine(
             rng_m = seeds.branch_generator("morphology", bid, subkey=subkey)
             morph_mean_len = _mean_lexicon_segment_length(st.core_lexicon)
             t_m_ev = max(st.last_event_time_ky, t_ev)
+            is_iso_redup = (
+                config.morphology.profile is MorphologyProfile.ISOLATING
+                or config.preset is PresetName.TONAL_SINOSPHERE
+            )
             res = apply_reduplication(
                 st.core_lexicon,
                 branch_id=bid,
@@ -5898,6 +5902,8 @@ def _run_track_a_vertical_spine(
                 mean_length_override=morph_mean_len,
                 grammar=st.grammar,
                 syllabify_fn=syllabify_fn,
+                is_isolating=is_iso_redup,
+                tone_domain=st.inventory.tone_domain,
             )
             if res.affected_concept_ids:
                 t_ev = _next_monotonic_time(st, t_m_ev)
@@ -6986,7 +6992,8 @@ def _replay_chronological(
                     branch_last_event_time[bid] = float(act.time_ky)
 
                 if (
-                    act.active_stress_system is not None
+                    act.kind != "prosody_shift"
+                    and act.active_stress_system is not None
                     and act.active_stress_system != st.prosody_cfg.stress_system
                 ):
                     st.prosody_cfg = st.prosody_cfg.model_copy(
@@ -7262,56 +7269,74 @@ def _replay_chronological(
 
                 elif act.kind == "prosody_shift":
                     ev_id = f"EVT_PROSODY_{safe_bid}_{act.step_order:04d}"
-                    details = dict(act.prosody_shift_details or {})
-                    new_onset = details.get("max_onset")
-                    new_coda = details.get("max_coda")
+                    raw_details = dict(act.prosody_shift_details or {})
                     old_g_rep = st.grammar
+                    prev_max_onset = old_g_rep.max_onset
+                    prev_max_coda = old_g_rep.max_coda
+                    prev_stress = st.prosody_cfg.stress_system
+
+                    new_onset = raw_details.get("max_onset")
+                    new_coda = raw_details.get("max_coda")
+                    has_int_onset = isinstance(new_onset, int) and not isinstance(new_onset, bool)
+                    has_int_coda = isinstance(new_coda, int) and not isinstance(new_coda, bool)
+                    # Only apply onset/coda limit updates that Track A actually changed in this event
+                    # (never let a standalone_stress_shift piggyback a stale Track-A grammar limit).
+                    track_a_changed_onset = has_int_onset and (
+                        "previous_max_onset" not in raw_details
+                        or new_onset != raw_details.get("previous_max_onset")
+                    )
+                    track_a_changed_coda = has_int_coda and (
+                        "previous_max_coda" not in raw_details
+                        or new_coda != raw_details.get("previous_max_coda")
+                    )
                     cand_g_rep = old_g_rep
-                    if (isinstance(new_onset, int) and not isinstance(new_onset, bool)) or (
-                        isinstance(new_coda, int) and not isinstance(new_coda, bool)
-                    ):
+                    if track_a_changed_onset or track_a_changed_coda:
                         cand_g_rep = old_g_rep.with_limits(
-                            max_onset=(
-                                new_onset
-                                if (isinstance(new_onset, int) and not isinstance(new_onset, bool))
-                                else None
-                            ),
-                            max_coda=(
-                                new_coda
-                                if (isinstance(new_coda, int) and not isinstance(new_coda, bool))
-                                else None
-                            ),
+                            max_onset=(new_onset if track_a_changed_onset else None),
+                            max_coda=(new_coda if track_a_changed_coda else None),
                         )
                     # Iter-3 RC4: on Track-C replay with borrowing, never lower max_coda or
                     # max_onset if an earlier loan/form on this branch violates cand_g_rep.
-                    blocked_lowering_rep = False
                     if (
-                        cand_g_rep.max_coda < old_g_rep.max_coda
-                        or cand_g_rep.max_onset < old_g_rep.max_onset
+                        cand_g_rep.max_coda < prev_max_coda
+                        or cand_g_rep.max_onset < prev_max_onset
                     ) and not _grammar_lowering_is_violation_free(st.core_lexicon, cand_g_rep):
-                        blocked_lowering_rep = True
                         cand_g_rep = old_g_rep
-                        details["max_onset"] = old_g_rep.max_onset
-                        details["max_coda"] = old_g_rep.max_coda
+
                     grammar_changed_rep = (
                         cand_g_rep.max_onset,
                         cand_g_rep.max_coda,
-                    ) != (old_g_rep.max_onset, old_g_rep.max_coda)
+                    ) != (prev_max_onset, prev_max_coda)
                     if grammar_changed_rep:
                         st.grammar = cand_g_rep
-                    re_s = details.get("reanalyzed_stress_system")
+
+                    re_s = raw_details.get("reanalyzed_stress_system")
+                    if not (isinstance(re_s, str) and re_s):
+                        re_s = act.active_stress_system
                     stress_changed_rep = bool(
-                        isinstance(re_s, str) and re_s and re_s != st.prosody_cfg.stress_system
+                        isinstance(re_s, str) and re_s and re_s != prev_stress
                     )
                     if stress_changed_rep:
+                        assert isinstance(re_s, str)
                         st.prosody_cfg = st.prosody_cfg.model_copy(
                             update={"stress_system": re_s}
                         )
-                    if not blocked_lowering_rep or stress_changed_rep:
+
+                    # Iter-9 Fix 1: Resyllabify and emit EVT_PROSODY iff Track C's live grammar
+                    # or stress system actually changed, rebuilding details strictly from Track C's
+                    # pre/post state (never exporting Track A's stale values or 0-change phantoms).
+                    if grammar_changed_rep or stress_changed_rep:
                         st.core_lexicon, aff_cids, aff_fids = _resyllabify_lexicon(
                             st.core_lexicon, st.grammar, st.prosody_cfg.stress_system
                         )
                         if record_truth:
+                            ev_details = dict(raw_details)
+                            ev_details["previous_max_onset"] = prev_max_onset
+                            ev_details["max_onset"] = st.grammar.max_onset
+                            ev_details["previous_max_coda"] = prev_max_coda
+                            ev_details["max_coda"] = st.grammar.max_coda
+                            ev_details["previous_stress_system"] = prev_stress
+                            ev_details["reanalyzed_stress_system"] = st.prosody_cfg.stress_system
                             all_events.append(
                                 SimulationEventTruth(
                                     event_id=ev_id,
@@ -7321,7 +7346,7 @@ def _replay_chronological(
                                     event_kind="prosody_shift",
                                     affected_concept_ids=tuple(aff_cids),
                                     affected_form_ids=tuple(aff_fids),
-                                    details=details,
+                                    details=ev_details,
                                 )
                             )
 
@@ -7418,6 +7443,10 @@ def _replay_chronological(
                 elif act.kind == "reduplication":
                     assert act.morph_subkey is not None
                     rng_m = seeds.branch_generator("morphology", bid, subkey=act.morph_subkey)
+                    is_iso_redup_rep = (
+                        config.morphology.profile is MorphologyProfile.ISOLATING
+                        or config.preset is PresetName.TONAL_SINOSPHERE
+                    )
                     res = apply_reduplication(
                         st.core_lexicon,
                         branch_id=bid,
@@ -7430,6 +7459,8 @@ def _replay_chronological(
                         mean_length_override=act.morph_mean_length,
                         grammar=st.grammar,
                         syllabify_fn=_branch_syllabify,
+                        is_isolating=is_iso_redup_rep,
+                        tone_domain=st.inventory.tone_domain,
                     )
                     if res.affected_concept_ids:
                         st.core_lexicon = _apply_intraword_constraints_to_lexicon_subset(

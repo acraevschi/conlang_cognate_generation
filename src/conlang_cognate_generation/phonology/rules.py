@@ -2394,9 +2394,13 @@ def apply_rule_to_form(
     if rule.operation is RuleOperation.COMPENSATORY_LENGTHENING:
         dom_ids = _prosodic_domain_ids(base_form)
         live_domain_slots = {}
-        for i in range(n_slots):
+        domain_vowels: dict[int, int] = {}
+        for i, s in enumerate(slots):
             d = dom_ids[i]
             live_domain_slots[d] = live_domain_slots.get(d, 0) + 1
+            domain_vowels[d] = domain_vowels.get(d, 0) + (
+                1 if _fast_fv(s.symbol)["syllabic"] == "+" else 0
+            )
         min_slots_after = max(1, int(rule.min_domain_slots_after))
         new_slots_list = []
         old_to_new = {}
@@ -2435,41 +2439,54 @@ def apply_rule_to_form(
                         fv_v = get_feature_vector(v_slot.symbol).with_updates(delta)
                         v_long = nearest_bipa_segment(fv_v, candidates=_ALL_VOWELS)
                     if v_long is not None:
-                        pos = len(new_slots_list)
-                        new_v_slot = v_slot.model_copy(update={"symbol": v_long})
-                        new_slots_list.append(new_v_slot)
-                        old_to_new[idx] = [pos]
-                        old_to_new[idx + 1] = []
-                        live_domain_slots[dom] -= 1
-                        changed = True
-                        edges.append(
-                            DerivationEdge(
-                                edge_id=next_edge_id(),
-                                branch_id=branch_id,
-                                event_id=ev_id,
-                                tag=EdgeTag.COMP_LEN,
-                                source_form_id=form.form_id,
-                                target_form_id=tgt_form_id,
-                                source_slot_ids=(v_slot.slot_id, c_slot.slot_id),
-                                target_slot_ids=(new_v_slot.slot_id,),
-                                note=f"{v_slot.symbol} {c_slot.symbol} > {v_long}",
-                            )
+                        v_is_v = _fast_fv(v_slot.symbol)["syllabic"] == "+"
+                        c_is_v = _fast_fv(c_slot.symbol)["syllabic"] == "+"
+                        out_is_v = _fast_fv(v_long)["syllabic"] == "+"
+                        removed_v = (1 if v_is_v else 0) + (1 if c_is_v else 0)
+                        added_v = 1 if out_is_v else 0
+                        dom_v_before = domain_vowels.get(dom, 0)
+                        dom_v_ok = (
+                            (dom_v_before - removed_v + added_v >= 1)
+                            if dom_v_before >= 1
+                            else (added_v >= 1 or removed_v == 0)
                         )
-                        edges.append(
-                            DerivationEdge(
-                                edge_id=next_edge_id(),
-                                branch_id=branch_id,
-                                event_id=ev_id,
-                                tag=EdgeTag.DEL,
-                                source_form_id=form.form_id,
-                                target_form_id=tgt_form_id,
-                                source_slot_ids=(c_slot.slot_id,),
-                                target_slot_ids=(),
-                                note=f"coda {c_slot.symbol} lost with compensatory lengthening",
+                        if dom_v_ok:
+                            pos = len(new_slots_list)
+                            new_v_slot = v_slot.model_copy(update={"symbol": v_long})
+                            new_slots_list.append(new_v_slot)
+                            old_to_new[idx] = [pos]
+                            old_to_new[idx + 1] = []
+                            live_domain_slots[dom] -= 1
+                            domain_vowels[dom] = dom_v_before - removed_v + added_v
+                            changed = True
+                            edges.append(
+                                DerivationEdge(
+                                    edge_id=next_edge_id(),
+                                    branch_id=branch_id,
+                                    event_id=ev_id,
+                                    tag=EdgeTag.COMP_LEN,
+                                    source_form_id=form.form_id,
+                                    target_form_id=tgt_form_id,
+                                    source_slot_ids=(v_slot.slot_id, c_slot.slot_id),
+                                    target_slot_ids=(new_v_slot.slot_id,),
+                                    note=f"{v_slot.symbol} {c_slot.symbol} > {v_long}",
+                                )
                             )
-                        )
-                        idx += 2
-                        continue
+                            edges.append(
+                                DerivationEdge(
+                                    edge_id=next_edge_id(),
+                                    branch_id=branch_id,
+                                    event_id=ev_id,
+                                    tag=EdgeTag.DEL,
+                                    source_form_id=form.form_id,
+                                    target_form_id=tgt_form_id,
+                                    source_slot_ids=(c_slot.slot_id,),
+                                    target_slot_ids=(),
+                                    note=f"coda {c_slot.symbol} lost with compensatory lengthening",
+                                )
+                            )
+                            idx += 2
+                            continue
 
             old_to_new[idx] = [len(new_slots_list)]
             new_slots_list.append(slots[idx])
@@ -4095,12 +4112,84 @@ def _pred_has_round_or_back(pred: Mapping[str, str] | None) -> bool:
     return pred.get("round") == "+" or pred.get("back") == "+"
 
 
+def _pred_is_glide(pred: Mapping[str, str] | None) -> bool:
+    """Return True iff ``pred`` targets non-syllabic glides (``$GLIDE`` / ``j, w, ɥ, ɰ``)."""
+    if not pred:
+        return False
+    return (
+        pred.get("syllabic") == "-"
+        and pred.get("consonantal") == "-"
+        and pred.get("sonorant") == "+"
+    )
+
+
 def _pred_is_round_vowel_or_glide(pred: Mapping[str, str] | None) -> bool:
     if not pred or pred.get("round") != "+":
         return False
     if pred.get("syllabic") == "+":
         return True
     return pred.get("syllabic") == "-" and pred.get("consonantal") == "-" and pred.get("sonorant") == "+"
+
+
+def _tighten_vowel_rounding_context_predicates(
+    left_p: dict[str, FeatureValue],
+    right_p: dict[str, FeatureValue],
+    *,
+    is_vowel_rounding: bool,
+) -> tuple[dict[str, FeatureValue], dict[str, FeatureValue]]:
+    """Require ``[+round]`` on glide triggers and ``[+labial]``/``[+round]`` on generic consonant
+    triggers when constructing an assimilatory vowel-rounding rule (Iter-9 Fix 3).
+    """
+    if not is_vowel_rounding:
+        return left_p, right_p
+    out_l = dict(left_p)
+    out_r = dict(right_p)
+    if _pred_is_glide(out_l) and out_l.get("round") != "+":
+        out_l["round"] = "+"
+    if _pred_is_glide(out_r) and out_r.get("round") != "+":
+        out_r["round"] = "+"
+    if _pred_is_generic_consonant(out_l) and not _pred_has_round_or_labial(out_r):
+        out_l["labial"] = "+"
+    if _pred_is_generic_consonant(out_r) and not _pred_has_round_or_labial(out_l):
+        out_r["labial"] = "+"
+    return out_l, out_r
+
+
+def _is_valid_vowel_rounding_non_syllabic_context(
+    adj_left: Mapping[str, str],
+    adj_right: Mapping[str, str],
+    lps: Sequence[Mapping[str, str]] = (),
+    rps: Sequence[Mapping[str, str]] = (),
+    *,
+    is_low_nasal_backing: bool = False,
+) -> bool:
+    """Validate that vowel rounding (``round: '-' -> '+'``) conditioned on a non-syllabic
+    trigger has an actual ``[+round]`` glide (``w, ɥ``), ``[+round]``/``[+labial]`` consonant,
+    or ``[+round]``/``[+back]`` vowel trigger (Iter-9 Fix 3).
+    """
+    left_is_nonsyl = bool(adj_left) and adj_left.get("syllabic") != "+" and adj_left.get("_boundary") != "#"
+    right_is_nonsyl = bool(adj_right) and adj_right.get("syllabic") != "+" and adj_right.get("_boundary") != "#"
+    if not (left_is_nonsyl or right_is_nonsyl):
+        return True
+    if is_low_nasal_backing:
+        return True
+    for ctx_p in (adj_left, adj_right):
+        if not ctx_p or ctx_p.get("_boundary") == "#":
+            continue
+        if _pred_is_glide(ctx_p):
+            if ctx_p.get("round") == "+":
+                return True
+        elif ctx_p.get("syllabic") == "+":
+            if ctx_p.get("round") == "+" or ctx_p.get("back") == "+":
+                return True
+        else:
+            if _pred_has_round_or_labial(ctx_p):
+                return True
+    # Also permit multi-slot rounding umlaut across an intervening consonant (e.g. `_ C u` / `u C _`).
+    for seq_p in (*lps, *rps):
+        if seq_p.get("syllabic") == "+" and seq_p.get("round") == "+":
+            return True
+    return False
 
 
 def _pred_is_noncoronal_nonpalatal_nasal(pred: Mapping[str, str] | None) -> bool:
@@ -4695,6 +4784,35 @@ def is_articulatory_step_plausible(
         if not (_pred_has_round_or_back(adj_left) or _pred_has_round_or_back(adj_right)):
             return False
 
+    # 13b. Iter-9 Fix 3: Assimilatory vowel rounding (`round: '-' -> '+'` on `[+syllabic]`)
+    #      conditioned on a non-syllabic context trigger requires `[+round]` on glide triggers
+    #      (`w, ɥ`, never unrounded `$GLIDE` or `j`!) and `[+round]` or `[+labial]` on consonant
+    #      triggers (keeping rounded vowels / `_ C u` umlaut and low-vowel `a > õ / _ N` legal).
+    if (
+        op_val is RuleOperation.SUBSTITUTE
+        and fv_s["syllabic"] == "+"
+        and fv_d["syllabic"] == "+"
+        and fv_s["round"] == "-"
+        and fv_d["round"] == "+"
+    ):
+        is_low_nasal_backing = (
+            fv_s["low"] == "+"
+            and fv_s["nasal"] == "-"
+            and fv_d["nasal"] == "+"
+            and (
+                (bool(adj_left) and adj_left.get("nasal") == "+")
+                or (bool(adj_right) and adj_right.get("nasal") == "+")
+            )
+        )
+        if not _is_valid_vowel_rounding_non_syllabic_context(
+            adj_left,
+            adj_right,
+            lps,
+            rps,
+            is_low_nasal_backing=is_low_nasal_backing,
+        ):
+            return False
+
     # 14. Vowel fronting (`back: '+'/'0' -> '-'`) conditioned on bilabial/velar/generic [+nasal]
     #     is banned, while coronal fronting before {n, t, s, l} and palatal ɲ stays legal (#286 RCA.2).
     if fv_s["syllabic"] == "+" and fv_d["syllabic"] == "+" and fv_s["back"] != "-" and fv_d["back"] == "-":
@@ -5210,6 +5328,25 @@ def _rule_plausibility_and_context_multiplier(
 
     if not pairs and rule.feature_delta.get("nasal") == "+":
         if not _pred_has_nasal_context(lp, rp, lps, rps):
+            return 0.0
+    if (
+        not pairs
+        and rule.target_predicate.get("syllabic") == "+"
+        and rule.feature_delta.get("round") == "+"
+    ):
+        adj_l_vr = lps[-1] if lps else lp
+        adj_r_vr = rps[0] if rps else rp
+        is_low_nasal_vr = (
+            rule.target_predicate.get("low") == "+"
+            and rule.feature_delta.get("nasal") == "+"
+            and (
+                (bool(adj_l_vr) and adj_l_vr.get("nasal") == "+")
+                or (bool(adj_r_vr) and adj_r_vr.get("nasal") == "+")
+            )
+        )
+        if not _is_valid_vowel_rounding_non_syllabic_context(
+            adj_l_vr, adj_r_vr, lps, rps, is_low_nasal_backing=is_low_nasal_vr
+        ):
             return 0.0
 
     # 1b. Block multi-segment $SONORANT -> [-sonorant] obstruentization sweeps
@@ -6218,6 +6355,24 @@ def _evaluate_candidate_homeostasis_and_info(
             return "substitute_creates_labialized_before_w"
         if is_vowel_del_rule and _vowel_delete_empties_root_morph(form_in, form_out):
             return "delete_empties_root_morph_vowels"
+        if rule.operation in (RuleOperation.COALESCE, RuleOperation.COMPENSATORY_LENGTHENING):
+            in_dids = _prosodic_domain_ids(form_in)
+            out_dids = _prosodic_domain_ids(form_out)
+            in_dom_v: dict[int, int] = {}
+            for s_i, sl in enumerate(form_in.slots):
+                d_k = in_dids[s_i]
+                in_dom_v[d_k] = in_dom_v.get(d_k, 0) + (
+                    1 if _fast_fv(sl.symbol)["syllabic"] == "+" else 0
+                )
+            out_dom_v: dict[int, int] = {}
+            for s_i, sl in enumerate(form_out.slots):
+                d_k = out_dids[s_i]
+                out_dom_v[d_k] = out_dom_v.get(d_k, 0) + (
+                    1 if _fast_fv(sl.symbol)["syllabic"] == "+" else 0
+                )
+            for d_k, v_before in in_dom_v.items():
+                if v_before >= 1 and out_dom_v.get(d_k, 0) < 1:
+                    return "coalesce_empties_domain_vowels"
         if check_sino_sub_coda and form_out.slots:
             old_by_id_sc = {s.slot_id: _fast_canon(s.symbol) for s in form_in.slots}
             changed_ids_sc = {
@@ -6658,7 +6813,7 @@ def _build_candidates_for_family(
         want_ep = de_submechanism in ("all", "epenthesis")
         want_del = de_submechanism in ("all", "delete")
 
-        # 1. Compensatory lengthening V C > Vː Ø (min_domain_slots_after=2 preserves bimoraic foot!).
+        # 1. Compensatory lengthening V C > Vː Ø (min_domain_slots_after=1; sole-vowel invariant preserves nucleus).
         if want_comp_len and not near_max_inv:
             coda_triggers = [c for c in ("h", "ʔ", "s", "n", "r", "l") if c in live_c]
             short_vs_cl = [v for v in live_v if _fast_fv(v)["long"] == "-"]
@@ -6676,13 +6831,13 @@ def _build_candidates_for_family(
                             second_target_predicate=_minimal_predicate_for_symbol(trig),
                             second_target_symbols=(trig,),
                             syllable_position="coda",
-                            min_domain_slots_after=2,
+                            min_domain_slots_after=1,
                             description=f"Compensatory lengthening before lost coda {trig}",
                         ),
                         (2.0 if need_v_expansion else 1.2) * cl_mult,
                     )
 
-        # 2. Coalescence (2-to-1 contraction: V + N > Ṽ, V + V > Vː; min_domain_slots_after=2).
+        # 2. Coalescence (2-to-1 contraction: V + N > Ṽ, V + V > Vː; min_domain_slots_after=1 with sole-vowel guard).
         if want_coal and not near_max_inv:
             nasal_live = [c for c in live_c if _fast_fv(c)["nasal"] == "+"]
             if nasal_live:
@@ -6700,7 +6855,7 @@ def _build_candidates_for_family(
                             second_target_predicate=dict(STANDARD_NATURAL_CLASSES["NASAL"]),
                             right_context_predicate={"syllabic": "-"},
                             allow_nearest_fallback=False,
-                            min_domain_slots_after=2,
+                            min_domain_slots_after=1,
                             description="Pre-consonantal vowel-nasal coalescence V N > Ṽ / _ C",
                         ),
                         1.4 * vn_mult,
@@ -6715,7 +6870,7 @@ def _build_candidates_for_family(
                             second_target_predicate=dict(STANDARD_NATURAL_CLASSES["NASAL"]),
                             syllable_position="word_final",
                             allow_nearest_fallback=False,
-                            min_domain_slots_after=2,
+                            min_domain_slots_after=1,
                             description="Word-final vowel-nasal coalescence V N > Ṽ / _ #",
                         ),
                         1.2 * vn_mult,
@@ -6746,7 +6901,7 @@ def _build_candidates_for_family(
                                 second_target_symbols=(v2,),
                                 explicit_mapping={f"{v1}+{v2}": v_out},
                                 allow_nearest_fallback=False,
-                                min_domain_slots_after=2,
+                                min_domain_slots_after=1,
                                 description=desc_hi,
                             ),
                             0.65 * m_hi,
@@ -6773,7 +6928,7 @@ def _build_candidates_for_family(
                             second_target_symbols=(sv_h,),
                             explicit_mapping={f"{sv_h}+{sv_h}": sv_out},
                             allow_nearest_fallback=False,
-                            min_domain_slots_after=2,
+                            min_domain_slots_after=1,
                             description=f"Identical hiatus vowel contraction {sv_h} + {sv_h} > {sv_out}",
                         ),
                         0.40 * m_eq,
@@ -7473,6 +7628,18 @@ def _build_candidates_for_family(
                     left_p, right_p, syl_pos_nct = _template_to_context(tmpl_nct)
                     is_cond_nct = bool(left_p or right_p or syl_pos_nct != "any")
 
+                has_vowel_round_nct = any(
+                    _fast_fv(sk)["syllabic"] == "+"
+                    and _fast_fv(dv)["syllabic"] == "+"
+                    and _fast_fv(sk)["round"] != "+"
+                    and _fast_fv(dv)["round"] == "+"
+                    for sk, dv in shifted_raw.items()
+                )
+                if has_vowel_round_nct:
+                    left_p, right_p = _tighten_vowel_rounding_context_predicates(
+                        left_p, right_p, is_vowel_rounding=True
+                    )
+
                 shifted = {
                     sk: dv
                     for sk, dv in shifted_raw.items()
@@ -7662,6 +7829,15 @@ def _build_candidates_for_family(
                     left_p = {"syllabic": "-", "continuant": "+"}
                 elif is_voi_s:
                     left_p = {"syllabic": "-", "voice": "+"}
+            if (
+                _fast_fv(src)["syllabic"] == "+"
+                and _fast_fv(dst)["syllabic"] == "+"
+                and _fast_fv(src)["round"] != "+"
+                and _fast_fv(dst)["round"] == "+"
+            ):
+                left_p, right_p = _tighten_vowel_rounding_context_predicates(
+                    left_p, right_p, is_vowel_rounding=True
+                )
             if not is_articulatory_step_plausible(
                 src,
                 dst,
@@ -7808,6 +7984,16 @@ def _build_candidates_for_family(
                     left_p = {"syllabic": "-", "continuant": "+"}
                 elif is_voi_l:
                     left_p = {"syllabic": "-", "voice": "+"}
+            if any(
+                _fast_fv(s_k)["syllabic"] == "+"
+                and _fast_fv(d_v)["syllabic"] == "+"
+                and _fast_fv(s_k)["round"] != "+"
+                and _fast_fv(d_v)["round"] == "+"
+                for s_k, d_v in lift_map_raw.items()
+            ):
+                left_p, right_p = _tighten_vowel_rounding_context_predicates(
+                    left_p, right_p, is_vowel_rounding=True
+                )
             lift_map = {
                 s_k: d_v
                 for s_k, d_v in lift_map_raw.items()
@@ -8015,7 +8201,7 @@ def _build_candidates_for_family(
                 feature_delta={"high": "+", "back": "-"},
                 second_target_predicate={"syllabic": "-", "consonantal": "-", "sonorant": "+", "back": "-"},
                 second_target_symbols=("j",),
-                min_domain_slots_after=2,
+                min_domain_slots_after=1,
                 description="Coronal + j palatal coalescence",
             ),
             0.25,
