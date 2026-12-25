@@ -372,19 +372,43 @@ def test_crn_invariance_toggling_noise_and_borrowing() -> None:
         "semantic_shift",
     }
 
+    def _dropped_zero_hit_keys(b: Any) -> set[tuple[str, str]]:
+        return {
+            (bid, rid)
+            for bid, diag in b.typology_tail_events.branch_diagnostics.items()
+            for rid in diag.get("dropped_zero_hit_rules", ())
+        }
+
+    def _norm_branch_rules(b: Any, exclude_keys: set[tuple[str, str]]) -> list[Any]:
+        return [
+            r.model_copy(update={"affected_form_count": 0, "step_order": 0})
+            for r in b.branch_rules.rules
+            if (r.branch_id, r.rule_id) not in exclude_keys
+        ]
+
     # (a) Toggling noise.level under full v0.2 defaults (shared turnover + areal tone coupling)
-    # preserves 100% CRN invariance across all vertical streams.
+    # preserves 100% CRN invariance across all vertical streams (modulo Iter-6 A1.2 realized
+    # Track-C affected_form_count and Iter-7 SP2 explicitly logged 0-hit Track-C rule drops).
     assert b_sterile.phylogeny == b_noisy.phylogeny
     assert b_sterile.geography.to_geography_truth() == b_noisy.geography.to_geography_truth()
     assert b_sterile.node_forms_by_node["N00"] == b_noisy.node_forms_by_node["N00"]
-    assert b_sterile.executable_rules_by_branch == b_noisy.executable_rules_by_branch
-    # Iter-6 A1.2: branch_rules.affected_form_count reflects realized Track-C application (which
-    # varies under diffusion skips); all rule identities, ordering, timings, and DSLs stay 100% CRN-invariant.
-    assert [r.model_copy(update={"affected_form_count": 0}) for r in b_sterile.branch_rules.rules] == [
-        r.model_copy(update={"affected_form_count": 0}) for r in b_noisy.branch_rules.rules
-    ]
-    assert [e.event_id for e in b_sterile.events.events if e.event_kind in vert_kinds] == [
-        e.event_id for e in b_noisy.events.events if e.event_kind in vert_kinds
+    dropped_sn = _dropped_zero_hit_keys(b_sterile) | _dropped_zero_hit_keys(b_noisy)
+    assert {
+        bid: tuple(r for r in rules if (bid, r.rule_id) not in dropped_sn)
+        for bid, rules in b_sterile.executable_rules_by_branch.items()
+    } == {
+        bid: tuple(r for r in rules if (bid, r.rule_id) not in dropped_sn)
+        for bid, rules in b_noisy.executable_rules_by_branch.items()
+    }
+    assert _norm_branch_rules(b_sterile, dropped_sn) == _norm_branch_rules(b_noisy, dropped_sn)
+    assert [
+        (e.branch_id, e.event_kind, e.rule_id, e.time_from_root_ky)
+        for e in b_sterile.events.events
+        if e.event_kind in vert_kinds and (e.branch_id, e.rule_id or "") not in dropped_sn
+    ] == [
+        (e.branch_id, e.event_kind, e.rule_id, e.time_from_root_ky)
+        for e in b_noisy.events.events
+        if e.event_kind in vert_kinds and (e.branch_id, e.rule_id or "") not in dropped_sn
     ]
     assert sum(1 for f in b_sterile.leaf_forms if f.has_noise) == 0
     assert sum(1 for f in b_noisy.leaf_forms if f.has_noise) > 0
@@ -411,12 +435,23 @@ def test_crn_invariance_toggling_noise_and_borrowing() -> None:
     assert b_borrow.phylogeny == b_no_borrow.phylogeny
     assert b_borrow.geography.to_geography_truth() == b_no_borrow.geography.to_geography_truth()
     assert b_borrow.node_forms_by_node["N00"] == b_no_borrow.node_forms_by_node["N00"]
-    assert b_borrow.executable_rules_by_branch == b_no_borrow.executable_rules_by_branch
-    assert [r.model_copy(update={"affected_form_count": 0}) for r in b_borrow.branch_rules.rules] == [
-        r.model_copy(update={"affected_form_count": 0}) for r in b_no_borrow.branch_rules.rules
-    ]
-    assert [e.event_id for e in b_borrow.events.events if e.event_kind in vert_kinds] == [
-        e.event_id for e in b_no_borrow.events.events if e.event_kind in vert_kinds
+    dropped_bn = _dropped_zero_hit_keys(b_borrow) | _dropped_zero_hit_keys(b_no_borrow)
+    assert {
+        bid: tuple(r for r in rules if (bid, r.rule_id) not in dropped_bn)
+        for bid, rules in b_borrow.executable_rules_by_branch.items()
+    } == {
+        bid: tuple(r for r in rules if (bid, r.rule_id) not in dropped_bn)
+        for bid, rules in b_no_borrow.executable_rules_by_branch.items()
+    }
+    assert _norm_branch_rules(b_borrow, dropped_bn) == _norm_branch_rules(b_no_borrow, dropped_bn)
+    assert [
+        (e.branch_id, e.event_kind, e.rule_id, e.time_from_root_ky)
+        for e in b_borrow.events.events
+        if e.event_kind in vert_kinds and (e.branch_id, e.rule_id or "") not in dropped_bn
+    ] == [
+        (e.branch_id, e.event_kind, e.rule_id, e.time_from_root_ky)
+        for e in b_no_borrow.events.events
+        if e.event_kind in vert_kinds and (e.branch_id, e.rule_id or "") not in dropped_bn
     ]
     assert sum(1 for e in b_no_borrow.events.events if e.event_kind == "borrowing") == 0
     assert sum(1 for f in b_no_borrow.leaf_forms if f.is_loan) == 0

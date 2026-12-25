@@ -738,7 +738,10 @@ def snap_tone_to_active_inventory(
 
     # Privative H/Ø systems (e.g. {"H": "⁵⁵"}): low/unaccented syllables carry NO ToneSlot.
     is_privative_h = (
-        tone_domain in (ToneDomain.SYLLABLE_PRIVATIVE, ToneDomain.WORD_CULMINATIVE)
+        (
+            is_true_privative_zero_tone_system(tone_domain, valid_map)
+            or tone_domain is ToneDomain.WORD_CULMINATIVE
+        )
         and set(valid_map) == {"H"}
     )
     if is_privative_h:
@@ -1185,6 +1188,37 @@ def _right_dominant_dissimilate(
     return current_category, chao
 
 
+def is_true_privative_zero_tone_system(
+    domain: ToneDomain | None,
+    tone_map: Mapping[str, str] | None,
+) -> bool:
+    """Return True iff ``domain`` is ``SYLLABLE_PRIVATIVE`` with <= 1 non-empty overt tone contour.
+
+    Iter-7 SP1 canonical guard: reserves zero-tone privative behavior (``H`` vs ``Ø``) strictly
+    for genuine 1-overt-contour systems (e.g. ``{"H": "⁵⁵"}`` or ``{"H": "́", "L": ""}``), never
+    equipollent 2-overt-contour systems such as ``{"H": "⁵⁵", "L": "¹¹"}``.
+    """
+    if domain is not ToneDomain.SYLLABLE_PRIVATIVE:
+        return False
+    return sum(1 for v in (tone_map or {}).values() if str(v).strip()) <= 1
+
+
+def is_equipollent_syllable_tone_system(
+    domain: ToneDomain | None,
+    tone_map: Mapping[str, str] | None,
+) -> bool:
+    """Return True iff every non-reduced lexical syllable carries an overt declared tone contour.
+
+    True for ``ToneDomain.OMNISYLLABIC_CONTOUR``, and defensively also when a caller passes
+    ``ToneDomain.SYLLABLE_PRIVATIVE`` alongside ``>= 2`` overt non-empty contours.
+    """
+    if domain is ToneDomain.OMNISYLLABIC_CONTOUR:
+        return True
+    if domain is ToneDomain.SYLLABLE_PRIVATIVE:
+        return not is_true_privative_zero_tone_system(domain, tone_map)
+    return False
+
+
 def _is_privative_simple_system(inventory: PhonemeInventory) -> bool:
     """Return True if ``inventory`` is a privative H/Ø system rather than equipollent H/L."""
     if inventory.tone_realization_map:
@@ -1193,13 +1227,9 @@ def _is_privative_simple_system(inventory: PhonemeInventory) -> bool:
             return False
     if inventory.tone_domain is ToneDomain.WORD_CULMINATIVE:
         return True
-    if len(inventory.tone_categories) <= 1:
+    if is_true_privative_zero_tone_system(inventory.tone_domain, inventory.tone_realization_map):
         return True
-    if (
-        inventory.tone_domain is ToneDomain.SYLLABLE_PRIVATIVE
-        and "H" in inventory.tone_categories
-        and "L" not in inventory.tone_categories
-    ):
+    if len(inventory.tone_categories) <= 1:
         return True
     return False
 
@@ -1448,11 +1478,13 @@ def apply_intraword_tone_constraints(
                             )
 
             # --- Pass 2: Minor Presyllable & Affix Tone Resolution ---
-            # In OMNISYLLABIC_CONTOUR systems (e.g. Sinosphere), every root/stem syllable
-            # retains its lexical tone (never strip tones from epenthesized/reduced Cə syllables).
+            # In equipollent OMNISYLLABIC_CONTOUR systems (e.g. Sinosphere and 2-overt-contour H/L),
+            # every root/stem syllable retains its lexical tone (never strip tones from epenthesized/reduced Cə).
             if (
                 prosody_cfg.keep_reduced_presyllables_toneless
-                and inventory.tone_domain is not ToneDomain.OMNISYLLABIC_CONTOUR
+                and not is_equipollent_syllable_tone_system(
+                    inventory.tone_domain, inventory.tone_realization_map
+                )
             ):
                 for syl_pos, syl in enumerate(dom_syls):
                     if is_reduced_minor_presyllable(syl, domain_len, syl_pos, slot_by_id, prosody_cfg):
@@ -2016,7 +2048,7 @@ def enforce_tone_domain_invariants(
             and not is_reduced_minor_presyllable(syl, domain_len, pos, slot_by_id, prosody_cfg)
         ]
 
-        if inventory.tone_domain is ToneDomain.OMNISYLLABIC_CONTOUR:
+        if is_equipollent_syllable_tone_system(inventory.tone_domain, tone_map):
             for _pos, syl in major_root_syls:
                 nuc_id = syl.nucleus_slot_ids[0]
                 if nuc_id in tone_by_nuc:
@@ -2120,7 +2152,7 @@ def enforce_tone_domain_invariants(
                         tone_category=mel_cat,
                     )
 
-        elif inventory.tone_domain is ToneDomain.SYLLABLE_PRIVATIVE:
+        elif is_true_privative_zero_tone_system(inventory.tone_domain, tone_map):
             if rng is not None:
                 h_cat = "H" if "H" in tone_map else _match_level_category(inventory, "H")
                 h_chao = _ensure_canonical_chao(
@@ -2496,17 +2528,23 @@ def apply_coda_tonogenesis_to_form(
     tgt_form_id = target_form_id or form.form_id
 
     eff_domain = tone_domain
+    overt_coda_n = sum(1 for v in tone_map.values() if str(v).strip())
     if eff_domain is None:
         if inventory is not None and inventory.tone_domain is not ToneDomain.NONE:
             eff_domain = inventory.tone_domain
         elif target_regime is ToneRegime.SIMPLE:
-            eff_domain = (
-                ToneDomain.WORD_CULMINATIVE
-                if prosody_cfg.stress_system != "none"
-                else ToneDomain.SYLLABLE_PRIVATIVE
-            )
+            if prosody_cfg.stress_system != "none":
+                eff_domain = ToneDomain.WORD_CULMINATIVE
+            else:
+                eff_domain = (
+                    ToneDomain.OMNISYLLABIC_CONTOUR
+                    if overt_coda_n >= 2
+                    else ToneDomain.SYLLABLE_PRIVATIVE
+                )
         else:
             eff_domain = ToneDomain.OMNISYLLABIC_CONTOUR
+    if eff_domain is ToneDomain.SYLLABLE_PRIVATIVE and overt_coda_n >= 2:
+        eff_domain = ToneDomain.OMNISYLLABIC_CONTOUR
 
     eff_affix_policy = (
         affix_tone_policy
@@ -2884,6 +2922,11 @@ def apply_coda_tonogenesis(
                 if prosody_cfg.stress_system != "none"
                 else ToneDomain.SYLLABLE_PRIVATIVE
             )
+        if (
+            eff_domain is ToneDomain.SYLLABLE_PRIVATIVE
+            and sum(1 for v in tone_map.values() if str(v).strip()) >= 2
+        ):
+            eff_domain = ToneDomain.OMNISYLLABIC_CONTOUR
         eff_sandhi = (
             sandhi_regime
             if sandhi_regime is not None
@@ -3003,6 +3046,44 @@ def apply_coda_tonogenesis(
 # ---------------------------------------------------------------------------
 
 
+_PROS_OBJ_NEW = object.__new__
+_PROS_OBJ_SETATTR = object.__setattr__
+
+
+def _clone_slot_symbol_pros(slot: SegSlot, new_sym: str) -> SegSlot:
+    m = _PROS_OBJ_NEW(SegSlot)
+    d = slot.__dict__.copy()
+    d["symbol"] = new_sym
+    _PROS_OBJ_SETATTR(m, "__dict__", d)
+    _PROS_OBJ_SETATTR(m, "__pydantic_fields_set__", slot.__pydantic_fields_set__.copy())
+    _PROS_OBJ_SETATTR(m, "__pydantic_extra__", None)
+    _PROS_OBJ_SETATTR(m, "__pydantic_private__", None)
+    return m
+
+
+def _clone_form_pros(
+    form: WordForm,
+    *,
+    form_id: str,
+    slots: tuple[SegSlot, ...],
+    tones: tuple[ToneAuto, ...],
+) -> WordForm:
+    m = _PROS_OBJ_NEW(WordForm)
+    d = form.__dict__.copy()
+    fset = form.__pydantic_fields_set__.copy()
+    d["form_id"] = form_id
+    d["slots"] = slots
+    d["tones"] = tones
+    fset.add("form_id")
+    fset.add("slots")
+    fset.add("tones")
+    _PROS_OBJ_SETATTR(m, "__dict__", d)
+    _PROS_OBJ_SETATTR(m, "__pydantic_fields_set__", fset)
+    _PROS_OBJ_SETATTR(m, "__pydantic_extra__", None)
+    _PROS_OBJ_SETATTR(m, "__pydantic_private__", None)
+    return m
+
+
 def apply_onset_registrogenesis_to_form(
     form: WordForm,
     *,
@@ -3041,13 +3122,20 @@ def apply_onset_registrogenesis_to_form(
     tgt_form_id = target_form_id or form.form_id
 
     eff_domain = tone_domain
+    overt_reg_n = sum(1 for v in tone_map.values() if str(v).strip())
     if eff_domain is None:
         if inventory is not None and inventory.tone_domain is not ToneDomain.NONE:
             eff_domain = inventory.tone_domain
         elif target_regime is ToneRegime.SIMPLE:
-            eff_domain = ToneDomain.SYLLABLE_PRIVATIVE
+            eff_domain = (
+                ToneDomain.OMNISYLLABIC_CONTOUR
+                if overt_reg_n >= 2
+                else ToneDomain.SYLLABLE_PRIVATIVE
+            )
         else:
             eff_domain = ToneDomain.OMNISYLLABIC_CONTOUR
+    if eff_domain is ToneDomain.SYLLABLE_PRIVATIVE and overt_reg_n >= 2:
+        eff_domain = ToneDomain.OMNISYLLABIC_CONTOUR
 
     eff_affix_policy = (
         affix_tone_policy
@@ -3170,7 +3258,10 @@ def apply_onset_registrogenesis_to_form(
 
             if is_denovo_simple:
                 # De novo onset registrogenesis enters SIMPLE (2-way H/L or privative H/Ø, max_targets=1).
-                if eff_domain in (ToneDomain.WORD_CULMINATIVE, ToneDomain.SYLLABLE_PRIVATIVE) and "L" not in tone_map:
+                if (
+                    eff_domain is ToneDomain.WORD_CULMINATIVE
+                    or is_true_privative_zero_tone_system(eff_domain, tone_map)
+                ) and "L" not in tone_map:
                     # Privative H/Ø: voiceless onset -> H ('⁵'), voiced/low -> Ø.
                     if is_low_register:
                         if is_voiced_obstruent:
@@ -3206,7 +3297,9 @@ def apply_onset_registrogenesis_to_form(
                     or (
                         inventory is not None
                         and (
-                            inventory.tone_domain is ToneDomain.SYLLABLE_PRIVATIVE
+                            is_true_privative_zero_tone_system(
+                                inventory.tone_domain, inventory.tone_realization_map
+                            )
                             or inventory.tone_regime is ToneRegime.SIMPLE
                         )
                     )
@@ -3316,19 +3409,18 @@ def apply_onset_registrogenesis_to_form(
 
     if updated_slot_symbols:
         new_slots = tuple(
-            s.model_copy(update={"symbol": updated_slot_symbols[s.slot_id]})
+            _clone_slot_symbol_pros(s, updated_slot_symbols[s.slot_id])
             if s.slot_id in updated_slot_symbols
             else s
             for s in syllabified.slots
         )
     else:
         new_slots = syllabified.slots
-    updated = syllabified.model_copy(
-        update={
-            "form_id": tgt_form_id,
-            "slots": new_slots,
-            "tones": tuple(new_tones),
-        }
+    updated = _clone_form_pros(
+        syllabified,
+        form_id=tgt_form_id,
+        slots=new_slots,
+        tones=tuple(new_tones),
     )
     updated = syllabify_word(updated, grammar=grammar, stress_system=prosody_cfg.stress_system)
 
@@ -3458,12 +3550,19 @@ def apply_onset_registrogenesis(
             "L": _canonical_level_chao("L", max_targets=cfg_max_t),
         }
         split_cats: tuple[str, ...] = ("H", "L")
+        overt_reg_batch_n = sum(1 for v in tone_map.values() if str(v).strip())
         if tone_domain is not None and tone_domain is not ToneDomain.NONE:
             eff_domain = tone_domain
         elif prosody_cfg.initial_tone_domain is not None and prosody_cfg.initial_tone_domain is not ToneDomain.NONE:
             eff_domain = prosody_cfg.initial_tone_domain
         else:
-            eff_domain = ToneDomain.SYLLABLE_PRIVATIVE
+            eff_domain = (
+                ToneDomain.OMNISYLLABIC_CONTOUR
+                if overt_reg_batch_n >= 2
+                else ToneDomain.SYLLABLE_PRIVATIVE
+            )
+        if eff_domain is ToneDomain.SYLLABLE_PRIVATIVE and overt_reg_batch_n >= 2:
+            eff_domain = ToneDomain.OMNISYLLABIC_CONTOUR
         eff_sandhi = (
             sandhi_regime
             if sandhi_regime is not None
@@ -4758,7 +4857,9 @@ __all__ = [
     "evaluate_syllable_grammar_drift",
     "initialize_system_wide_tones",
     "is_checked_syllable",
+    "is_equipollent_syllable_tone_system",
     "is_reduced_minor_presyllable",
+    "is_true_privative_zero_tone_system",
     "local_max_targets_for_syllable",
     "reconcile_checked_tones_on_form",
     "resolve_affix_tone",

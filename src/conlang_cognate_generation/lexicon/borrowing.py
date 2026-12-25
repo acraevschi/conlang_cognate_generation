@@ -55,7 +55,11 @@ from conlang_cognate_generation.phonology.features import (
 )
 from conlang_cognate_generation.phonology import prosody as _prosody_mod
 from conlang_cognate_generation.phonology.phonotactics import SINOSPHERE_ALLOWED_CODAS
-from conlang_cognate_generation.phonology.prosody import chao_to_targets
+from conlang_cognate_generation.phonology.prosody import (
+    chao_to_targets,
+    is_equipollent_syllable_tone_system,
+    is_true_privative_zero_tone_system,
+)
 from conlang_cognate_generation.phonology.syllable import (
     SyllabificationGrammar,
     find_phonotactic_violations,
@@ -551,28 +555,36 @@ def _repair_collapsed_loan_seam_hiatus(
         is_v = [get_feature_vector(s.symbol)["syllabic"] == "+" for s in cur_s]
         if sum(is_v) < 2:
             break
-        # Check identical adjacent vowels across surviving collapsed seam boundaries.
+        # Check same-base-quality adjacent vowels across surviving collapsed seam boundaries,
+        # contracting even when one or both vowels are +long (Iter-7 SP3: iː+i -> iː, i+iː -> iː, iː+iː -> iː).
         did_step = False
         for i in range(len(cur_s) - 1):
             if (
                 is_v[i]
                 and is_v[i + 1]
-                and cur_s[i].symbol == cur_s[i + 1].symbol
                 and cur_s[i].morph_id != cur_s[i + 1].morph_id
             ):
-                v_sym = cur_s[i].symbol
-                long_c = canonicalize_bipa_token(f"{v_sym}ː")
-                if (
-                    get_feature_vector(v_sym)["long"] == "-"
-                    and long_c != v_sym
-                    and long_c in avail_v_set
-                ):
+                v_left = canonicalize_bipa_token(cur_s[i].symbol)
+                v_right = canonicalize_bipa_token(cur_s[i + 1].symbol)
+                base_left = v_left.replace("ː", "")
+                base_right = v_right.replace("ː", "")
+                if base_left != base_right:
+                    continue
+                left_long = get_feature_vector(v_left)["long"] == "+"
+                right_long = get_feature_vector(v_right)["long"] == "+"
+                long_c = canonicalize_bipa_token(f"{base_left}ː")
+                if left_long or right_long:
+                    out_v = v_left if left_long else v_right
+                    cur_s[i] = cur_s[i].model_copy(update={"symbol": out_v})
+                    _drop_vowel_mono(i + 1, i)
+                    all_notes.append(f"loan_hiatus_contract:{v_left}+{v_right}->{out_v}")
+                elif long_c != v_left and long_c in avail_v_set:
                     cur_s[i] = cur_s[i].model_copy(update={"symbol": long_c})
                     _drop_vowel_mono(i + 1, i)
-                    all_notes.append(f"loan_hiatus_contract:{v_sym}+{v_sym}->{long_c}")
+                    all_notes.append(f"loan_hiatus_contract:{v_left}+{v_right}->{long_c}")
                 else:
                     _drop_vowel_mono(i + 1, i)
-                    all_notes.append(f"loan_hiatus_elide_identical:{v_sym}")
+                    all_notes.append(f"loan_hiatus_elide_identical:{v_left}")
                 did_step = True
                 break
         if did_step:
@@ -883,7 +895,9 @@ def _nativize_tone_for_recipient(
     """
     if not recipient_tone_realization_map or recipient_tone_domain is ToneDomain.NONE:
         return None
-    if is_reduced_presyllable and recipient_tone_domain is not ToneDomain.OMNISYLLABIC_CONTOUR:
+    if is_reduced_presyllable and not is_equipollent_syllable_tone_system(
+        recipient_tone_domain, recipient_tone_realization_map
+    ):
         return None
 
     valid_map = {
@@ -1128,7 +1142,9 @@ def _nativize_stem_tones_for_recipient(
             )
             is_reduced = (
                 False
-                if recipient_tone_domain is ToneDomain.OMNISYLLABIC_CONTOUR
+                if is_equipollent_syllable_tone_system(
+                    recipient_tone_domain, recipient_tone_realization_map
+                )
                 else _is_reduced_minor_presyllable(
                     syl_pos=s_pos,
                     total_syls=n_syls,
@@ -1158,7 +1174,9 @@ def _nativize_stem_tones_for_recipient(
             is_checked = has_coda and _is_checked_coda_symbol(coda_slots[-1].symbol)
             is_reduced = (
                 False
-                if recipient_tone_domain is ToneDomain.OMNISYLLABIC_CONTOUR
+                if is_equipollent_syllable_tone_system(
+                    recipient_tone_domain, recipient_tone_realization_map
+                )
                 else _is_reduced_minor_presyllable(
                     syl_pos=s_pos,
                     total_syls=n_syls,
@@ -1310,7 +1328,9 @@ def _nativize_stem_tones_for_recipient(
             )
         return tuple(out_tones_wm)
 
-    if recipient_tone_domain is ToneDomain.SYLLABLE_PRIVATIVE:
+    if is_true_privative_zero_tone_system(
+        recipient_tone_domain, recipient_tone_realization_map
+    ):
         h_cat = _pick_high_tone_category(smooth_cats, recipient_tone_realization_map)
         h_chao = recipient_tone_realization_map[h_cat]
         h_tgts = _resolve_targets_for_cat(
@@ -1647,6 +1667,11 @@ def execute_borrowing_event(
         inv_dom = getattr(recipient_inventory, "tone_domain", ToneDomain.NONE)
         eff_domain = inv_dom if inv_dom is not ToneDomain.NONE else ToneDomain.OMNISYLLABIC_CONTOUR
     else:
+        eff_domain = ToneDomain.OMNISYLLABIC_CONTOUR
+    if (
+        eff_domain is ToneDomain.SYLLABLE_PRIVATIVE
+        and not is_true_privative_zero_tone_system(eff_domain, eff_tone_map)
+    ):
         eff_domain = ToneDomain.OMNISYLLABIC_CONTOUR
 
     eff_affix_policy = recipient_affix_tone_policy

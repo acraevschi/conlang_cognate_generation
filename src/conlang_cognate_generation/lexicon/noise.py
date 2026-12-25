@@ -38,7 +38,10 @@ from conlang_cognate_generation.phonology.features import (
     validate_bipa_token,
 )
 from conlang_cognate_generation.phonology.phonotactics import LARYNGEAL_SYMBOLS
-from conlang_cognate_generation.phonology.prosody import chao_to_targets
+from conlang_cognate_generation.phonology.prosody import (
+    chao_to_targets,
+    is_true_privative_zero_tone_system,
+)
 from conlang_cognate_generation.phonology.syllable import (
     DEFAULT_MEDIAL_GLIDES,
     SyllabificationGrammar,
@@ -1497,13 +1500,13 @@ def _apply_transcription_slip_to_form(
     )
 
     # Privative H-only systems (e.g. SYLLABLE_PRIVATIVE {"H": "⁵⁵"}) do not have contour tones;
-    # suppress Chao contour pitch-slips (⁵⁵ -> ⁴⁵) and apply segmental slips instead (Iter-4 B5.3).
+    # suppress Chao contour pitch-slips (⁵⁵ -> ⁴⁵) and apply segmental slips instead (Iter-4 B5.3 / Iter-7 SP1).
     is_privative_tone = (
-        tone_domain in (ToneDomain.SYLLABLE_PRIVATIVE, ToneDomain.WORD_CULMINATIVE)
+        is_true_privative_zero_tone_system(tone_domain, tone_realization_map)
+        or tone_domain is ToneDomain.WORD_CULMINATIVE
         or (
             tone_realization_map is not None
-            and len(tone_realization_map) == 1
-            and "H" in tone_realization_map
+            and sum(1 for v in tone_realization_map.values() if str(v).strip()) <= 1
         )
     )
 

@@ -73,6 +73,7 @@ from conlang_cognate_generation.phonology.prosody import (
     build_stage2_tone_map,
     chao_to_targets,
     is_checked_syllable,
+    is_equipollent_syllable_tone_system,
     is_reduced_minor_presyllable,
     reconcile_checked_tones_on_form,
     resolve_floating_tones_on_deletion,
@@ -505,8 +506,15 @@ def _matches_multislot_item(
 
 def _domain_hard_stats(
     symbols: Sequence[str],
+    morph_ids: Sequence[str] | None = None,
 ) -> tuple[int, int, int, int, int, int]:
-    """Return ``(n_vowels, onset_run, coda_run, max_medial_run, n_dbl_lar, n_gem_c)``."""
+    """Return ``(n_vowels, onset_run, coda_run, max_medial_run, n_dbl_lar, n_gem_c)``.
+
+    Iter-7 SP2: Adjacent identical consonants (``C_i - C_i``) or laryngeals (``h - h``)
+    across a morpheme boundary (``morph_ids[i] != morph_ids[i + 1]``) are normal
+    heteromorphemic syllable contacts, NOT illegal tautomorphemic geminates or double
+    laryngeals.
+    """
     n = len(symbols)
     if n == 0:
         return 0, 0, 0, 0, 0, 0
@@ -516,10 +524,12 @@ def _domain_hard_stats(
     n_gem_c = 0
     for i in range(n - 1):
         a, b = symbols[i], symbols[i + 1]
-        if a in LARYNGEAL_SYMBOLS and b in LARYNGEAL_SYMBOLS:
-            n_dbl_lar += 1
-        if a == b and not is_v[i]:
-            n_gem_c += 1
+        same_morph = morph_ids is None or morph_ids[i] == morph_ids[i + 1]
+        if same_morph:
+            if a in LARYNGEAL_SYMBOLS and b in LARYNGEAL_SYMBOLS:
+                n_dbl_lar += 1
+            if a == b and not is_v[i]:
+                n_gem_c += 1
     if n_vowels == 0:
         return 0, n, n, n, n_dbl_lar, n_gem_c
     first_v = is_v.index(True)
@@ -565,21 +575,55 @@ def _creates_new_vvv_or_zero_c_polysyllable(
     return new_vvv, new_zero_c
 
 
+def _count_monomorphemic_vvv_runs(form: WordForm) -> int:
+    """Count monomorphemic ``VVV+`` runs (3+ consecutive vowels inside one morph with no boundary)."""
+    slots = form.slots
+    if len(slots) < 3:
+        return 0
+    b_after = {b.after_slot_index for b in form.boundaries}
+    runs = 0
+    v_run = 0
+    prev_mid: str | None = None
+    for i, sl in enumerate(slots):
+        if _fast_fv(sl.symbol)["syllabic"] == "+":
+            if v_run > 0 and sl.morph_id == prev_mid and (i - 1) not in b_after:
+                v_run += 1
+            else:
+                v_run = 1
+                prev_mid = sl.morph_id
+            if v_run == 3:
+                runs += 1
+        else:
+            v_run = 0
+            prev_mid = None
+    return runs
+
+
+def _creates_monomorphemic_vvv(form_in: WordForm, form_out: WordForm) -> bool:
+    """Return True iff ``form_out`` introduces a new monomorphemic ``VVV+`` run absent in ``form_in``."""
+    return _count_monomorphemic_vvv_runs(form_out) > _count_monomorphemic_vvv_runs(form_in)
+
+
 def _violates_hard_pronounceability(
     prev_dom_symbols: Sequence[str],
     cand_dom_symbols: Sequence[str],
     grammar: SyllabificationGrammar,
+    *,
+    prev_morph_ids: Sequence[str] | None = None,
+    cand_morph_ids: Sequence[str] | None = None,
 ) -> bool:
-    """Rare categorical Layer-3 safety net for structural ops (DELETE, EPENTHESIS, METATHESIS).
+    """Categorical Layer-3 hard-pronounceability validator (evaluated at proposal/acceptance time).
 
-    Blocks an individual edit site ONLY if it produces:
+    Flags a transition ONLY if it produces:
     1. 0 vowels in the prosodic domain,
     2. a consonant run strictly worsening past ``max + 1`` (onset, coda, or medial),
-    3. newly created adjacent double laryngeals (``hʔ, ʔh, hh, ʔʔ``), or
-    4. newly created adjacent identical consonant geminate (antigemination).
+    3. newly created tautomorphemic adjacent double laryngeals (``hʔ, ʔh, hh, ʔʔ``), or
+    4. newly created tautomorphemic adjacent identical consonant geminate (antigemination).
+
+    Heteromorphemic ``C_i - C_i`` or ``h - h`` across a morpheme boundary is NOT flagged.
     """
-    pv, p_ons, p_cod, p_med, p_lar, p_gem = _domain_hard_stats(prev_dom_symbols)
-    cv, c_ons, c_cod, c_med, c_lar, c_gem = _domain_hard_stats(cand_dom_symbols)
+    pv, p_ons, p_cod, p_med, p_lar, p_gem = _domain_hard_stats(prev_dom_symbols, prev_morph_ids)
+    cv, c_ons, c_cod, c_med, c_lar, c_gem = _domain_hard_stats(cand_dom_symbols, cand_morph_ids)
     if pv >= 1 and cv == 0:
         return True
     if c_lar > p_lar:
@@ -602,6 +646,68 @@ def _violates_hard_pronounceability(
     max_med_cap = grammar.max_onset + grammar.max_coda + 1
     if c_med > max_med_cap and c_med > p_med:
         return True
+    return False
+
+
+def _form_transition_violates_hard_pronounceability(
+    form_in: WordForm,
+    form_out: WordForm,
+    grammar: SyllabificationGrammar,
+    *,
+    operation: RuleOperation,
+) -> bool:
+    """Proposal-time hard-pronounceability check over each `+`-delimited prosodic domain.
+
+    Evaluated at candidate-proposal and areal/linkage acceptance time rather than via
+    silent per-form skips during ``apply_rule_to_form``, guaranteeing 100% Neogrammarian
+    execution parity with ``ForwardRuleEngine`` while preserving heteromorphemic contacts
+    (e.g. ``t iː m e h - h a d``).
+    """
+    if operation not in (
+        RuleOperation.SUBSTITUTE,
+        RuleOperation.DELETE,
+        RuleOperation.EPENTHESIS,
+        RuleOperation.METATHESIS,
+    ):
+        return False
+    in_dom_ids = _prosodic_domain_ids(form_in)
+    out_dom_ids = _prosodic_domain_ids(form_out)
+    in_by_dom: dict[int, tuple[list[str], list[str]]] = {}
+    for idx, sl in enumerate(form_in.slots):
+        syms, mids = in_by_dom.setdefault(in_dom_ids[idx], ([], []))
+        syms.append(_fast_canon(sl.symbol))
+        mids.append(sl.morph_id)
+    out_by_dom: dict[int, tuple[list[str], list[str]]] = {}
+    for idx, sl in enumerate(form_out.slots):
+        syms, mids = out_by_dom.setdefault(out_dom_ids[idx], ([], []))
+        syms.append(_fast_canon(sl.symbol))
+        mids.append(sl.morph_id)
+
+    for d_key, (prev_syms, prev_mids) in in_by_dom.items():
+        cand_syms, cand_mids = out_by_dom.get(d_key, ([], []))
+        if operation is RuleOperation.SUBSTITUTE:
+            pv, _, _, _, p_lar, _ = _domain_hard_stats(prev_syms, prev_mids)
+            cv, _, _, _, c_lar, _ = _domain_hard_stats(cand_syms, cand_mids)
+            if c_lar > p_lar:
+                return True
+            # Devocalization (V > C): check full hard-pronounceability on the reduced-vowel domain.
+            if cv < pv and _violates_hard_pronounceability(
+                prev_syms,
+                cand_syms,
+                grammar,
+                prev_morph_ids=prev_mids,
+                cand_morph_ids=cand_mids,
+            ):
+                return True
+        else:
+            if _violates_hard_pronounceability(
+                prev_syms,
+                cand_syms,
+                grammar,
+                prev_morph_ids=prev_mids,
+                cand_morph_ids=cand_mids,
+            ):
+                return True
     return False
 
 
@@ -793,17 +899,19 @@ def _is_omnisyllabic_tone_system(
     tone_map: Mapping[str, str],
     base_tones: Sequence[ToneAuto],
 ) -> bool:
-    """Return True iff the tonal system uses ``ToneDomain.OMNISYLLABIC_CONTOUR``."""
+    """Return True iff every non-reduced lexical syllable carries an overt tone contour (Iter-7 SP1)."""
+    eff_map = (
+        inventory.tone_realization_map
+        if (inventory is not None and inventory.tone_realization_map)
+        else tone_map
+    )
     if inventory is not None:
-        return bool(inventory.is_tonal and inventory.tone_domain is ToneDomain.OMNISYLLABIC_CONTOUR)
-    if tone_map:
-        n_cats = len(tone_map)
-        chao_vals = [v for v in tone_map.values() if is_chao_tone_token(v)]
-        max_chao_len = max((len(v) for v in chao_vals), default=1)
-        all_level = bool(chao_vals) and all(len(set(v)) == 1 for v in chao_vals)
-        if n_cats <= 2 and (max_chao_len == 1 or all_level):
+        if not inventory.is_tonal:
             return False
-        return True
+        return is_equipollent_syllable_tone_system(inventory.tone_domain, eff_map)
+    if eff_map:
+        overt_count = sum(1 for v in eff_map.values() if str(v).strip())
+        return overt_count >= 2
     if not base_tones:
         return False
     return any(t.surface_chao is not None and len(t.surface_chao) >= 2 for t in base_tones)
@@ -1219,6 +1327,47 @@ _OPS_NEED_USED_SLOTS: Final[frozenset[RuleOperation]] = frozenset(
 )
 
 
+_RULES_OBJ_NEW = object.__new__
+_RULES_OBJ_SETATTR = object.__setattr__
+
+
+def _clone_slot_symbol_rules(slot: SegSlot, new_sym: str) -> SegSlot:
+    """Fast immutable clone of a validated ``SegSlot`` updating only ``symbol``."""
+    m = _RULES_OBJ_NEW(SegSlot)
+    d = slot.__dict__.copy()
+    d["symbol"] = new_sym
+    _RULES_OBJ_SETATTR(m, "__dict__", d)
+    _RULES_OBJ_SETATTR(m, "__pydantic_fields_set__", slot.__pydantic_fields_set__.copy())
+    _RULES_OBJ_SETATTR(m, "__pydantic_extra__", None)
+    _RULES_OBJ_SETATTR(m, "__pydantic_private__", None)
+    return m
+
+
+def _clone_form_rules(
+    form: WordForm,
+    *,
+    form_id: str,
+    slots: tuple[SegSlot, ...],
+    tones: tuple[ToneAuto, ...] | None = None,
+) -> WordForm:
+    """Fast immutable clone of a validated ``WordForm`` updating ``form_id``, ``slots``, and optional ``tones``."""
+    m = _RULES_OBJ_NEW(WordForm)
+    d = form.__dict__.copy()
+    fset = form.__pydantic_fields_set__.copy()
+    d["form_id"] = form_id
+    d["slots"] = slots
+    fset.add("form_id")
+    fset.add("slots")
+    if tones is not None:
+        d["tones"] = tones
+        fset.add("tones")
+    _RULES_OBJ_SETATTR(m, "__dict__", d)
+    _RULES_OBJ_SETATTR(m, "__pydantic_fields_set__", fset)
+    _RULES_OBJ_SETATTR(m, "__pydantic_extra__", None)
+    _RULES_OBJ_SETATTR(m, "__pydantic_private__", None)
+    return m
+
+
 def apply_rule_to_form(
     form: WordForm,
     rule: ExecutableSoundRule,
@@ -1233,6 +1382,7 @@ def apply_rule_to_form(
     target_form_id: str | None = None,
     _skip_pre_syllabify: bool = False,
     _skip_post_syllabify: bool = False,
+    _emit_edges: bool = True,
     _delete_site_stats_out: dict[str, int] | None = None,
 ) -> tuple[WordForm, tuple[DerivationEdge, ...], bool]:
     """Apply ``rule`` deterministically to ``form`` without global state.
@@ -1256,6 +1406,26 @@ def apply_rule_to_form(
         else syllabify_word(form, grammar=gram, stress_system=p_cfg.stress_system)
     )
     tmap = tone_map if tone_map is not None else {}
+
+    # Fast no-op short-circuit before allocating slots/cuts/syl_map when no slot can match.
+    op_fast = rule.operation
+    if op_fast is RuleOperation.SUBSTITUTE and rule.explicit_mapping:
+        emap_fast = rule.explicit_mapping
+        if not any(
+            (s.symbol in emap_fast or s.symbol not in BIPA_INVENTORY)
+            for s in base_form.slots
+        ):
+            return base_form, (), False
+    elif (
+        op_fast in (RuleOperation.DELETE, RuleOperation.EPENTHESIS, RuleOperation.SPLIT)
+        and rule.target_symbols
+    ):
+        ts_fast = rule.target_symbols
+        if not any(
+            (s.symbol in ts_fast or s.symbol not in BIPA_INVENTORY)
+            for s in base_form.slots
+        ):
+            return base_form, (), False
 
     # --- Dispatch Tonogenesis / Registrogenesis directly to prosody engine ---
     if rule.operation is RuleOperation.TONOGENESIS_CODA:
@@ -1318,74 +1488,75 @@ def apply_rule_to_form(
 
     # --- 1. SUBSTITUTE (1-to-1) ---
     if rule.operation is RuleOperation.SUBSTITUTE:
-        new_slots = list(slots)
-        dom_ids = _prosodic_domain_ids(base_form)
-        domain_vowels: dict[int, int] = {}
-        for i, s in enumerate(slots):
-            d = dom_ids[i]
-            domain_vowels[d] = domain_vowels.get(d, 0) + (
-                1 if _fast_fv(s.symbol)["syllabic"] == "+" else 0
-            )
-        devocalized_ids: set[str] = set()
-        vocalized_ids: set[str] = set()
+        new_slots: list[SegSlot] | None = None
+        dom_ids: list[int] | None = None
+        domain_vowels: dict[int, int] | None = None
+        devocalized_ids: set[str] | None = None
+        vocalized_ids: set[str] | None = None
+        emap_sub = rule.explicit_mapping
+        tpred_sub = rule.target_predicate
+        tsym_sub = rule.target_symbols
         changed = False
         for idx, slot in enumerate(slots):
-            if not _matches_target(slot.symbol, rule.target_predicate, rule.target_symbols):
+            sym_s = slot.symbol
+            if emap_sub and sym_s not in emap_sub and sym_s in BIPA_INVENTORY:
+                continue
+            if not _matches_target(sym_s, tpred_sub, tsym_sub):
                 continue
             if not _matches_context_and_position(base_form, idx, rule, syl_map, cuts):
                 continue
-            new_sym = _resolve_substitute_symbol(slot.symbol, rule)
-            if new_sym is None or new_sym == slot.symbol:
-                continue
-            # Hard pronounceability guard: never create adjacent double laryngeals (hh, hʔ, ʔh, ʔʔ)
-            # via debuccalization/glottalization SUBSTITUTE (matching DELETE/EPENTHESIS/METATHESIS).
-            if (
-                rule.enforce_hard_pronounceability
-                and new_sym in LARYNGEAL_SYMBOLS
-                and slot.symbol not in LARYNGEAL_SYMBOLS
-                and (
-                    (idx > 0 and new_slots[idx - 1].symbol in LARYNGEAL_SYMBOLS)
-                    or (idx + 1 < n_slots and slots[idx + 1].symbol in LARYNGEAL_SYMBOLS)
-                )
-            ):
+            new_sym = emap_sub.get(sym_s) if (emap_sub and sym_s in emap_sub) else _resolve_substitute_symbol(sym_s, rule)
+            if new_sym is None or new_sym == sym_s:
                 continue
             old_is_v = _fast_fv(slot.symbol)["syllabic"] == "+"
             new_is_v = _fast_fv(new_sym)["syllabic"] == "+"
-            dom = dom_ids[idx]
-            # Never devocalize the sole remaining vowel nucleus of any `+`-delimited prosodic-word domain,
-            # or create an unpronounceable peripheral CCC / geminate-glide cluster (e.g. #nww-).
-            if old_is_v and not new_is_v:
-                if domain_vowels.get(dom, 0) <= 1:
-                    continue
-                if rule.enforce_hard_pronounceability:
-                    d_start, d_end = _domain_bounds_for_index(idx, n_slots, cuts)
-                    cur_dom_syms = [new_slots[k].symbol for k in range(d_start, d_end)]
-                    cand_dom_syms = list(cur_dom_syms)
-                    cand_dom_syms[idx - d_start] = new_sym
-                    if _violates_hard_pronounceability(cur_dom_syms, cand_dom_syms, gram):
+            # Never devocalize the sole remaining vowel nucleus of any `+`-delimited prosodic-word domain.
+            # (Iter-7 SP2: hard pronounceability is evaluated strictly at candidate-proposal / areal-acceptance
+            # time, never via silent per-form skips inside apply_rule_to_form.)
+            if old_is_v != new_is_v:
+                if dom_ids is None:
+                    dom_ids = _prosodic_domain_ids(base_form)
+                    domain_vowels = {}
+                    for i_d, s_d in enumerate(slots):
+                        d_k = dom_ids[i_d]
+                        domain_vowels[d_k] = domain_vowels.get(d_k, 0) + (
+                            1 if _fast_fv(s_d.symbol)["syllabic"] == "+" else 0
+                        )
+                assert domain_vowels is not None
+                dom = dom_ids[idx]
+                if old_is_v:
+                    if domain_vowels.get(dom, 0) <= 1:
                         continue
-                domain_vowels[dom] = domain_vowels.get(dom, 0) - 1
-                devocalized_ids.add(slot.slot_id)
-            elif not old_is_v and new_is_v:
-                domain_vowels[dom] = domain_vowels.get(dom, 0) + 1
-                vocalized_ids.add(slot.slot_id)
-            new_slots[idx] = slot.model_copy(update={"symbol": new_sym})
+                    domain_vowels[dom] = domain_vowels.get(dom, 0) - 1
+                    if devocalized_ids is None:
+                        devocalized_ids = set()
+                    devocalized_ids.add(slot.slot_id)
+                else:
+                    domain_vowels[dom] = domain_vowels.get(dom, 0) + 1
+                    if vocalized_ids is None:
+                        vocalized_ids = set()
+                    vocalized_ids.add(slot.slot_id)
+            if new_slots is None:
+                new_slots = list(slots)
+            new_slots[idx] = _clone_slot_symbol_rules(slot, new_sym)
             changed = True
-            edges.append(
-                DerivationEdge(
-                    edge_id=next_edge_id(),
-                    branch_id=branch_id,
-                    event_id=ev_id,
-                    tag=EdgeTag.SUB,
-                    source_form_id=form.form_id,
-                    target_form_id=tgt_form_id,
-                    source_slot_ids=(slot.slot_id,),
-                    target_slot_ids=(slot.slot_id,),
-                    note=f"{slot.symbol} > {new_sym}",
+            if _emit_edges:
+                edges.append(
+                    DerivationEdge(
+                        edge_id=next_edge_id(),
+                        branch_id=branch_id,
+                        event_id=ev_id,
+                        tag=EdgeTag.SUB,
+                        source_form_id=form.form_id,
+                        target_form_id=tgt_form_id,
+                        source_slot_ids=(slot.slot_id,),
+                        target_slot_ids=(slot.slot_id,),
+                        note=f"{slot.symbol} > {new_sym}",
+                    )
                 )
-            )
         if not changed:
             return base_form, (), False
+        assert new_slots is not None
         new_tones = base_form.tones
         if devocalized_ids and base_form.tones and any(
             t.docked_nucleus_slot_id in devocalized_ids for t in base_form.tones
@@ -1408,9 +1579,10 @@ def apply_rule_to_form(
                 target_form_id=tgt_form_id,
                 edge_counter_start=edge_idx,
             )
-            edges.extend(redock_edges)
-        updated = base_form.model_copy(
-            update={"form_id": tgt_form_id, "slots": tuple(new_slots), "tones": new_tones}
+            if _emit_edges:
+                edges.extend(redock_edges)
+        updated = _clone_form_rules(
+            base_form, form_id=tgt_form_id, slots=tuple(new_slots), tones=new_tones
         )
         if not _skip_post_syllabify:
             updated = syllabify_word(updated, grammar=gram, stress_system=p_cfg.stress_system)
@@ -1443,22 +1615,23 @@ def apply_rule_to_form(
         pole_lbl = vowel_harmony_trigger_pole(rule)
         for v_idx, target_sym in edits:
             slot = slots[v_idx]
-            new_slots[v_idx] = slot.model_copy(update={"symbol": target_sym})
-            trig_val_lbl = pole_lbl if pole_lbl is not None else _fast_fv(target_sym)[h_feat]
-            edges.append(
-                DerivationEdge(
-                    edge_id=next_edge_id(),
-                    branch_id=branch_id,
-                    event_id=ev_id,
-                    tag=EdgeTag.SUB,
-                    source_form_id=form.form_id,
-                    target_form_id=tgt_form_id,
-                    source_slot_ids=(slot.slot_id,),
-                    target_slot_ids=(slot.slot_id,),
-                    note=f"vowel harmony [{trig_val_lbl}{h_feat}]: {slot.symbol} > {target_sym}",
+            new_slots[v_idx] = _clone_slot_symbol_rules(slot, target_sym)
+            if _emit_edges:
+                trig_val_lbl = pole_lbl if pole_lbl is not None else _fast_fv(target_sym)[h_feat]
+                edges.append(
+                    DerivationEdge(
+                        edge_id=next_edge_id(),
+                        branch_id=branch_id,
+                        event_id=ev_id,
+                        tag=EdgeTag.SUB,
+                        source_form_id=form.form_id,
+                        target_form_id=tgt_form_id,
+                        source_slot_ids=(slot.slot_id,),
+                        target_slot_ids=(slot.slot_id,),
+                        note=f"vowel harmony [{trig_val_lbl}{h_feat}]: {slot.symbol} > {target_sym}",
+                    )
                 )
-            )
-        updated = base_form.model_copy(update={"form_id": tgt_form_id, "slots": tuple(new_slots)})
+        updated = _clone_form_rules(base_form, form_id=tgt_form_id, slots=tuple(new_slots))
         if not _skip_post_syllabify:
             updated = syllabify_word(updated, grammar=gram, stress_system=p_cfg.stress_system)
         return updated, tuple(edges), True
@@ -1567,52 +1740,25 @@ def apply_rule_to_form(
                 _delete_site_stats_out["matched_sites"] = (
                     _delete_site_stats_out.get("matched_sites", 0) + 1
                 )
-            if rule.enforce_hard_pronounceability:
-                d_start, d_end = _domain_bounds_for_index(idx, n_slots, cuts)
-                cur_dom_syms = [
-                    slots[k].symbol
-                    for k in range(d_start, d_end)
-                    if slots[k].slot_id not in deleted_ids
-                ]
-                cand_dom_syms = [
-                    slots[k].symbol
-                    for k in range(d_start, d_end)
-                    if slots[k].slot_id not in deleted_ids and k != idx
-                ]
-                blocked_hp = _violates_hard_pronounceability(cur_dom_syms, cand_dom_syms, gram)
-                if not blocked_hp and not is_vowel:
-                    new_vvv, new_zero_c = _creates_new_vvv_or_zero_c_polysyllable(
-                        cur_dom_syms, cand_dom_syms
-                    )
-                    if new_vvv or new_zero_c:
-                        blocked_hp = True
-                if blocked_hp:
-                    if _delete_site_stats_out is not None:
-                        _delete_site_stats_out["blocked_sites"] = (
-                            _delete_site_stats_out.get("blocked_sites", 0) + 1
-                        )
-                        _delete_site_stats_out["hidden_blocked_sites"] = (
-                            _delete_site_stats_out.get("hidden_blocked_sites", 0) + 1
-                        )
-                    continue
             deleted_ids.add(slot.slot_id)
             live_domain_slots[dom] -= 1
             if is_vowel:
                 domain_vowels[dom] -= 1
                 deleted_vowels_in_dom[dom] = deleted_vowels_in_dom.get(dom, 0) + 1
-            edges.append(
-                DerivationEdge(
-                    edge_id=next_edge_id(),
-                    branch_id=branch_id,
-                    event_id=ev_id,
-                    tag=EdgeTag.DEL,
-                    source_form_id=form.form_id,
-                    target_form_id=tgt_form_id,
-                    source_slot_ids=(slot.slot_id,),
-                    target_slot_ids=(),
-                    note=f"{slot.symbol} > Ø",
+            if _emit_edges:
+                edges.append(
+                    DerivationEdge(
+                        edge_id=next_edge_id(),
+                        branch_id=branch_id,
+                        event_id=ev_id,
+                        tag=EdgeTag.DEL,
+                        source_form_id=form.form_id,
+                        target_form_id=tgt_form_id,
+                        source_slot_ids=(slot.slot_id,),
+                        target_slot_ids=(),
+                        note=f"{slot.symbol} > Ø",
+                    )
                 )
-            )
 
         if not deleted_ids:
             return base_form, (), False
@@ -1686,24 +1832,6 @@ def apply_rule_to_form(
                 and _matches_target(slot.symbol, rule.target_predicate, rule.target_symbols)
                 and _matches_context_and_position(base_form, idx, rule, syl_map, cuts)
             )
-            if matched and rule.enforce_hard_pronounceability:
-                d_start, d_end = _domain_bounds_for_index(idx, n_slots, cuts)
-                prev_dom_syms = [s.symbol for s in new_slots_list if dom_ids[idx] == dom]
-                # Build exact domain symbol sequence with current progressive insertions + remaining slots.
-                dom_prefix = [
-                    s.symbol
-                    for k_prev in range(d_start, idx)
-                    for new_k in old_to_new.get(k_prev, ())
-                    for s in (new_slots_list[new_k],)
-                ]
-                dom_suffix = [slots[k_rem].symbol for k_rem in range(idx, d_end)]
-                prev_dom_syms = dom_prefix + dom_suffix
-                if rule.insert_side == "before":
-                    cand_dom_syms = dom_prefix + [ins_sym] + dom_suffix
-                else:
-                    cand_dom_syms = dom_prefix + [slot.symbol, ins_sym] + dom_suffix[1:]
-                if _violates_hard_pronounceability(prev_dom_syms, cand_dom_syms, gram):
-                    matched = False
             if matched and rule.insert_side == "before":
                 ins_id = _fresh_slot_id(f"{slot.slot_id}_ins", used_slot_ids)
                 ins_slot = SegSlot(
@@ -2218,18 +2346,6 @@ def apply_rule_to_form(
             ):
                 s_a = slots[idx]
                 s_b = slots[idx + 1]
-                if rule.enforce_hard_pronounceability:
-                    d_start, d_end = _domain_bounds_for_index(idx, n_slots, cuts)
-                    prev_dom_syms = [new_slots[k].symbol for k in range(d_start, d_end)]
-                    cand_dom_syms = list(prev_dom_syms)
-                    rel_i = idx - d_start
-                    cand_dom_syms[rel_i], cand_dom_syms[rel_i + 1] = (
-                        cand_dom_syms[rel_i + 1],
-                        cand_dom_syms[rel_i],
-                    )
-                    if _violates_hard_pronounceability(prev_dom_syms, cand_dom_syms, gram):
-                        idx += 1
-                        continue
                 new_slots[idx] = s_b
                 new_slots[idx + 1] = s_a
                 changed = True
@@ -3744,6 +3860,21 @@ def _has_homorganic_consonant_context(
     return False
 
 
+def _is_palatal_or_palatalized_consonant(sym: str) -> bool:
+    """Return True iff ``sym`` is a consonantal palatal, alveolopalatal, or palatalized segment.
+
+    Covers ``ɲ, c, ɟ, ʎ, ç, ʝ, tɕ, dʑ, ɕ, ʑ, Cʲ`` (and length/phonation variants) while
+    excluding glides ``j/ɥ`` (``consonantal == '-'``) and plain coronals/velars ``n, ŋ, ɳ``.
+    """
+    fv = _fast_fv(sym)
+    if fv["syllabic"] != "-" or fv["consonantal"] != "+":
+        return False
+    return (
+        "ʲ" in sym
+        or (fv["dorsal"] == "+" and fv["back"] == "-" and fv["high"] == "+")
+    )
+
+
 def _is_palatalization_jump(src: str, dst: str) -> bool:
     """Return True iff ``src -> dst`` is a non-palatal velar/coronal palatalization jump."""
     fv_s = _fast_fv(src)
@@ -4217,6 +4348,8 @@ def is_articulatory_step_plausible(
                 or _pred_is_place_specific_consonant(adj_left)
                 or _pred_specifies_vowel_quality(adj_right)
                 or _pred_specifies_vowel_quality(adj_left)
+                or any(_pred_specifies_vowel_quality(p) for p in rps)
+                or any(_pred_specifies_vowel_quality(p) for p in lps)
             )
             if generic_c_ctx and not has_specific_trigger:
                 return False
@@ -4508,6 +4641,21 @@ def is_articulatory_step_plausible(
     ):
         return False
 
+    # 11c. Iter-7 SP4.1: Ban long-vowel fronting (`back: '+'/'0' -> '-'`, e.g. {aː, ɯː} > {æː, iː})
+    #      when `@unstressed` is the SOLE conditioning context AND output remains `+long`;
+    #      triggered umlaut/harmony (`_ C i`, `_ i`) and shortening reductions (`aː > æ / ə`) stay open!
+    if (
+        op_val is RuleOperation.SUBSTITUTE
+        and fv_s["syllabic"] == "+"
+        and fv_d["syllabic"] == "+"
+        and fv_s["back"] != "-"
+        and fv_d["back"] == "-"
+        and fv_d["long"] == "+"
+        and is_unstressed
+        and not (lp or rp or lps or rps)
+    ):
+        return False
+
     # 12. Ban w > b/p before front vowels (and non-initial w > b/p), w > β/v before front, and #ŋ > ʎ/l.
     if s_can == "w" and d_can in ("b", "p"):
         if is_front_trigger or not is_word_initial:
@@ -4641,6 +4789,9 @@ def is_articulatory_step_plausible(
 
     # 19. Labial nasal place neutralization (m > n, m > ŋ) restricted to word-final/coda or
     #     adjacent homorganic consonant trigger (bans #m > #n and unconditioned m > ŋ; #286 RCA.6).
+    #     Iter-7 SP4.3: Palatal nasal target (m > ɲ) requires a front/palatal trigger or homorganic
+    #     palatal consonant (never bare `_ #` or `@coda`), keeping `m > n / _ #`, `m > ŋ / _ #`,
+    #     and `m > ɲ / _ i` legal!
     if (
         fv_s["syllabic"] == "-"
         and fv_s["sonorant"] == "+"
@@ -4651,11 +4802,42 @@ def is_articulatory_step_plausible(
         and fv_d["nasal"] == "+"
         and fv_d["labial"] != "+"
     ):
-        if not (
+        if _is_palatal_or_palatalized_consonant(d_can):
+            if not (
+                is_front_trigger
+                or _has_homorganic_consonant_context(d_can, lp, rp, lps, rps)
+            ):
+                return False
+        elif not (
             is_wf_or_coda
             or _has_homorganic_consonant_context(d_can, lp, rp, lps, rps)
         ):
             return False
+
+    # 19b. Iter-7 SP4.3: Block spontaneous consonant -> palatal/alveolopalatal/palatalized
+    #      (ɲ, c, ɟ, ʎ, ç, ʝ, tɕ, dʑ, ɕ, ʑ, Cʲ) when conditioned SOLELY on word-final `_ #`
+    #      with zero front-vowel/glide trigger (keeping `_ i #`, `i _ #`, and already-palatal
+    #      inputs like `ɟ > c / _ #` open!).
+    is_solely_word_final = (
+        (eff_pos == "word_final" and not lp and not rp and not lps and not rps)
+        or (
+            eff_pos in ("any", "word_final")
+            and not lp
+            and not lps
+            and not rp
+            and bool(rps)
+            and all(p.get("_boundary") == "#" for p in rps)
+        )
+    )
+    if (
+        op_val is RuleOperation.SUBSTITUTE
+        and fv_s["syllabic"] == "-"
+        and not _is_palatal_or_palatalized_consonant(s_can)
+        and _is_palatal_or_palatalized_consonant(d_can)
+        and is_solely_word_final
+        and not is_front_trigger
+    ):
+        return False
 
     # 20. Consonant labialization ([-round] > [+round], e.g. k > kʷ, consonantal='+') in SUBSTITUTE
     #     requires an adjacent [+round] vowel/glide trigger (never generic _ $CONSONANT) and cannot apply
@@ -5908,11 +6090,7 @@ def _evaluate_candidate_homeostasis_and_info(
             and any(_fast_fv(s)["syllabic"] == "+" for s in rule.target_symbols)
         )
     )
-    unguarded_del_rule = (
-        replace(rule, enforce_hard_pronounceability=False)
-        if check_cons_del_vvv and rule.enforce_hard_pronounceability
-        else rule
-    )
+    unguarded_del_rule = rule
     del_site_stats: dict[str, int] = {
         "raw_matched_sites": 0,
         "hidden_blocked_sites": 0,
@@ -5928,6 +6106,40 @@ def _evaluate_candidate_homeostasis_and_info(
         rule.operation is RuleOperation.SPLIT
         and rule.split_outputs is not None
         and all(_fast_fv(sym)["syllabic"] == "-" for sym in rule.split_outputs)
+    )
+    check_hard_pronounce = bool(
+        rule.enforce_hard_pronounceability
+        and (
+            rule.operation in (RuleOperation.DELETE, RuleOperation.EPENTHESIS, RuleOperation.METATHESIS)
+            or (
+                rule.operation is RuleOperation.SUBSTITUTE
+                and (
+                    not rule.explicit_mapping
+                    or any(v in LARYNGEAL_SYMBOLS for v in rule.explicit_mapping.values())
+                    or rule.feature_delta.get("syllabic") == "-"
+                    or any(
+                        _fast_fv(s)["syllabic"] == "+" and _fast_fv(d)["syllabic"] == "-"
+                        for s, d in rule.explicit_mapping.items()
+                    )
+                )
+            )
+        )
+    )
+    check_split_mono_vvv = (
+        rule.operation is RuleOperation.SPLIT
+        and (
+            (
+                rule.split_outputs is not None
+                and sum(1 for sym in rule.split_outputs if _fast_fv(sym)["syllabic"] == "+") >= 2
+            )
+            or (
+                rule.split_outputs is None
+                and (
+                    rule.target_predicate.get("syllabic") == "+"
+                    or any(_fast_fv(s)["syllabic"] == "+" for s in rule.target_symbols)
+                )
+            )
+        )
     )
     check_initial_geminate = (
         not grammar.allow_initial_geminates
@@ -5979,6 +6191,14 @@ def _evaluate_candidate_homeostasis_and_info(
             )
             if find_phonotactic_violations(form_out.slots, form_out.boundaries, check_g):
                 return "split_cluster_arity"
+        if check_split_mono_vvv and _creates_monomorphemic_vvv(form_in, form_out):
+            return "split_creates_monomorphemic_vvv"
+        if check_hard_pronounce and _form_transition_violates_hard_pronounceability(
+            form_in, form_out, grammar, operation=rule.operation
+        ):
+            if is_del_rule:
+                return "delete_site_block_rate_exceeded"
+            return "hard_pronounceability_violation"
         if check_sub_lab_w and _rule_creates_labialized_before_w(form_in, form_out):
             return "substitute_creates_labialized_before_w"
         if is_vowel_del_rule and _vowel_delete_empties_root_morph(form_in, form_out):
@@ -6014,18 +6234,7 @@ def _evaluate_candidate_homeostasis_and_info(
                         return "sinosphere_illegal_apocope_coda"
         return None
 
-    def _check_form_cons_del_vvv(form_in: WordForm) -> str | None:
-        raw_new_form, _, raw_changed = apply_rule_to_form(
-            form_in,
-            unguarded_del_rule,
-            grammar=grammar,
-            prosody_cfg=config.prosody_tone,
-            tone_map=tmap,
-            _skip_pre_syllabify=bool(form_in.syllables),
-            _skip_post_syllabify=True,
-        )
-        if not raw_changed:
-            return None
+    def _check_form_cons_del_vvv(form_in: WordForm, raw_new_form: WordForm) -> str | None:
         old_dom_ids = _prosodic_domain_ids(form_in)
         new_dom_ids = _prosodic_domain_ids(raw_new_form)
         old_by_dom: dict[int, list[str]] = {}
@@ -6048,11 +6257,6 @@ def _evaluate_candidate_homeostasis_and_info(
     seen_form_ids: set[str] = set()
     for form in forms:
         seen_form_ids.add(form.form_id)
-        if check_cons_del_vvv:
-            vvv_err = _check_form_cons_del_vvv(form)
-            if vvv_err is not None:
-                return _reject(vvv_err, affected, len(inventory.consonants), len(inventory.vowels))
-
         new_form, _, changed = apply_rule_to_form(
             form,
             rule,
@@ -6061,9 +6265,14 @@ def _evaluate_candidate_homeostasis_and_info(
             tone_map=tmap,
             _skip_pre_syllabify=bool(form.syllables),
             _skip_post_syllabify=True,
+            _emit_edges=False,
             _delete_site_stats_out=(del_site_stats if is_del_rule else None),
         )
         if changed:
+            if check_cons_del_vvv:
+                vvv_err = _check_form_cons_del_vvv(form, new_form)
+                if vvv_err is not None:
+                    return _reject(vvv_err, affected, len(inventory.consonants), len(inventory.vowels))
             affected += 1
             guard_err = _check_form_structural_guards(form, new_form)
             if guard_err is not None:
@@ -6100,10 +6309,6 @@ def _evaluate_candidate_homeostasis_and_info(
             if extra_form.form_id in seen_form_ids:
                 continue
             seen_form_ids.add(extra_form.form_id)
-            if check_cons_del_vvv:
-                vvv_err = _check_form_cons_del_vvv(extra_form)
-                if vvv_err is not None:
-                    return _reject(vvv_err, affected, len(inventory.consonants), len(inventory.vowels))
             extra_new, _, extra_changed = apply_rule_to_form(
                 extra_form,
                 rule,
@@ -6112,9 +6317,14 @@ def _evaluate_candidate_homeostasis_and_info(
                 tone_map=tmap,
                 _skip_pre_syllabify=bool(extra_form.syllables),
                 _skip_post_syllabify=True,
+                _emit_edges=False,
                 _delete_site_stats_out=(del_site_stats if is_del_rule else None),
             )
             if extra_changed:
+                if check_cons_del_vvv:
+                    vvv_err = _check_form_cons_del_vvv(extra_form, extra_new)
+                    if vvv_err is not None:
+                        return _reject(vvv_err, affected, len(inventory.consonants), len(inventory.vowels))
                 guard_err = _check_form_structural_guards(extra_form, extra_new)
                 if guard_err is not None:
                     return _reject(guard_err, affected, len(inventory.consonants), len(inventory.vowels))
@@ -8363,6 +8573,17 @@ def _is_valid_martinet_consonant_push_escape(src_a: str, dst_b: str, esc_c: str)
     ):
         return False
 
+    # Iter-7 SP4.2: When COR <-> DOR (or any cross-articulator jump) is considered on the
+    # Martinet push-escape path, forbid jumping into a marked retroflex (e.g. ŋ > ɳ),
+    # while keeping Hawaiian t > k and same-articulator retroflexion t > ʈ untouched!
+    if (
+        place_b != place_c
+        and fv_c["coronal"] == "+"
+        and fv_c["anterior"] == "-"
+        and fv_c["distributed"] == "-"
+    ):
+        return False
+
     is_aspirate_spirantization = (
         fv_b["continuant"] == "-"
         and fv_b["spread_glottis"] == "+"
@@ -10091,6 +10312,79 @@ def adapt_rule_for_recipient_branch(
                     return None
     if _rule_plausibility_and_context_multiplier(adapted_candidate, recipient_inventory, config=config) <= 0.0:
         return None
+
+    # Iter-7 SP2 & SP3: Proposal/areal-acceptance checks on recipient_forms U candidate_forms
+    # for hard pronounceability (tautomorphemic only; heteromorphemic C_i - C_i stays legal!)
+    # and vowel-breaking SPLIT monomorphemic VVV+ prevention.
+    is_vowel_breaking_split_ad = (
+        op is RuleOperation.SPLIT
+        and (
+            (
+                adapted_candidate.split_outputs is not None
+                and sum(1 for sym in adapted_candidate.split_outputs if _fast_fv(sym)["syllabic"] == "+") >= 2
+            )
+            or (
+                adapted_candidate.split_outputs is None
+                and (
+                    adapted_candidate.target_predicate.get("syllabic") == "+"
+                    or any(_fast_fv(s)["syllabic"] == "+" for s in adapted_candidate.target_symbols)
+                )
+            )
+        )
+    )
+    needs_hp_check_ad = bool(
+        adapted_candidate.enforce_hard_pronounceability
+        and (
+            op in (RuleOperation.DELETE, RuleOperation.EPENTHESIS, RuleOperation.METATHESIS)
+            or (
+                op is RuleOperation.SUBSTITUTE
+                and (
+                    not adapted_candidate.explicit_mapping
+                    or any(v in LARYNGEAL_SYMBOLS for v in adapted_candidate.explicit_mapping.values())
+                    or adapted_candidate.feature_delta.get("syllabic") == "-"
+                    or any(
+                        _fast_fv(s)["syllabic"] == "+" and _fast_fv(d)["syllabic"] == "-"
+                        for s, d in adapted_candidate.explicit_mapping.items()
+                    )
+                )
+            )
+        )
+    )
+    if (is_vowel_breaking_split_ad or needs_hp_check_ad) and (recipient_forms or candidate_forms):
+        tmap_hp = recipient_inventory.copy_tone_map()
+        gram_hp = SyllabificationGrammar()
+        seen_hp_ids: set[str] = set()
+        for rf in (*(recipient_forms or ()), *(candidate_forms or ())):
+            if rf.form_id in seen_hp_ids:
+                continue
+            seen_hp_ids.add(rf.form_id)
+            nf_hp, _, ch_hp = apply_rule_to_form(
+                rf,
+                adapted_candidate,
+                grammar=gram_hp,
+                prosody_cfg=config.prosody_tone,
+                tone_map=tmap_hp,
+                _skip_pre_syllabify=bool(rf.syllables),
+                _skip_post_syllabify=True,
+                _emit_edges=False,
+            )
+            if not ch_hp:
+                continue
+            if is_vowel_breaking_split_ad and _creates_monomorphemic_vvv(rf, nf_hp):
+                return None
+            if needs_hp_check_ad and _form_transition_violates_hard_pronounceability(
+                rf, nf_hp, gram_hp, operation=op
+            ):
+                return None
+    elif is_vowel_breaking_split_ad and lexical_words:
+        t_set_sp = set(matching_targets)
+        for w in lexical_words:
+            for w_i, raw_sym in enumerate(w):
+                if _fast_canon(raw_sym) in t_set_sp:
+                    left_v = w_i > 0 and _fast_fv(_fast_canon(w[w_i - 1]))["syllabic"] == "+"
+                    right_v = w_i + 1 < len(w) and _fast_fv(_fast_canon(w[w_i + 1]))["syllabic"] == "+"
+                    if left_v or right_v:
+                        return None
 
     pre_c = recipient_inventory.consonant_set
     pre_v = recipient_inventory.vowel_set

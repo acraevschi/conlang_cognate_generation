@@ -1004,7 +1004,9 @@ def test_rules_feature_blending_coalesce_glide_formation_and_epenthesis_uncapped
     out_ep, _, ch_ep = apply_rule_to_form(long_word, anap_rule)
     assert ch_ep and len(out_ep.slots) == 10
 
-    # SUBSTITUTE hard-pronounceability guard blocks creating adjacent double laryngeals (hh, hʔ, ʔh, ʔʔ).
+    # Iter-7 SP2: Hard-pronounceability double-laryngeal guard is enforced strictly at
+    # candidate-proposal time (zero silent per-form skips inside apply_rule_to_form for 100%
+    # ForwardRuleEngine parity), rejecting tautomorphemic k > h next to ʔ while allowing safe forms.
     r_k_to_h = ExecutableSoundRule(
         rule_id="R_K_TO_H",
         rule_family=RuleFamily.LENITION,
@@ -1013,10 +1015,28 @@ def test_rules_feature_blending_coalesce_glide_formation_and_epenthesis_uncapped
         target_symbols=("k",),
         explicit_mapping={"k": "h"},
     )
-    out_lar, _, ch_lar = apply_rule_to_form(_make_word(("s", "a", "k", "ʔ", "u")), r_k_to_h)
-    assert not ch_lar and tuple(s.symbol for s in out_lar.slots) == ("s", "a", "k", "ʔ", "u")
-    out_ok, _, ch_ok = apply_rule_to_form(_make_word(("s", "a", "k", "a")), r_k_to_h)
+    w_tauto_lar = _make_word(("s", "a", "k", "ʔ", "u"), form_id="F_TLAR")
+    w_safe_k = _make_word(("s", "a", "k", "a"), form_id="F_SAFE")
+    out_lar, _, ch_lar = apply_rule_to_form(w_tauto_lar, r_k_to_h)
+    assert ch_lar and tuple(s.symbol for s in out_lar.slots) == ("s", "a", "h", "ʔ", "u")
+    out_ok, _, ch_ok = apply_rule_to_form(w_safe_k, r_k_to_h)
     assert ch_ok and tuple(s.symbol for s in out_ok.slots) == ("s", "a", "h", "a")
+    inv_kh = PhonemeInventory(
+        consonants=("p", "t", "k", "b", "d", "g", "m", "n", "s", "h", "ʔ", "l"),
+        vowels=("a", "e", "i", "o", "u"),
+    )
+    cfg_kh = SimulationConfig.from_preset(PresetName.STANDARD, seed=803)
+    gram_kh = SyllabificationGrammar(max_onset=2, max_coda=1)
+    hist_kh: dict[str, int] = {}
+    ok_kh, *_ = _evaluate_candidate_homeostasis_and_info(
+        r_k_to_h,
+        inv_kh,
+        [w_safe_k, w_tauto_lar],
+        cfg_kh,
+        gram_kh,
+        rejection_histogram=hist_kh,
+    )
+    assert ok_kh is False and hist_kh.get("hard_pronounceability_violation", 0) == 1
 
 
 # ---------------------------------------------------------------------------

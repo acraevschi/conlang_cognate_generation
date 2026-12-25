@@ -519,6 +519,19 @@ def _validate_iter3_truth_invariants(
                 f"node_tone_realizations: {undeclared_tone_hits[:8]}"
             )
 
+        # Iter-7 SP1 invariant: ToneDomain.SYLLABLE_PRIVATIVE is reserved strictly for <=1 overt
+        # non-empty contour (genuine H-vs-Ø privative systems); >=2 overt contours must use an
+        # equipollent domain (never syllable_privative).
+        for nid, dom in sorted(proto_lex_truth.node_tone_domains.items()):
+            if str(dom) == "syllable_privative":
+                tmap_node = proto_lex_truth.node_tone_realizations.get(nid, {})
+                overt_node = sum(1 for v in tmap_node.values() if str(v).strip())
+                if overt_node >= 2:
+                    errors.append(
+                        f"Node {nid} declares tone_domain='syllable_privative' with {overt_node} "
+                        f"overt contours ({tmap_node}); >=2 overt contours must use an equipollent domain."
+                    )
+
     # ------------------------------------------------------------------
     # (b) Exact pre-fieldwork inventory accounting (0 missing / 0 phantom)
     # ------------------------------------------------------------------

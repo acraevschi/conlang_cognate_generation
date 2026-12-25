@@ -231,12 +231,17 @@ class PhonemeInventory:
                     regime = ToneRegime.SIMPLE
                 else:
                     regime = ToneRegime.COMPLEX
+            overt_tone_count = sum(1 for v in norm_tone_map.values() if str(v).strip())
             if domain is ToneDomain.NONE:
                 domain = (
                     ToneDomain.SYLLABLE_PRIVATIVE
-                    if regime is ToneRegime.SIMPLE
+                    if (regime is ToneRegime.SIMPLE and overt_tone_count <= 1)
                     else ToneDomain.OMNISYLLABIC_CONTOUR
                 )
+            elif domain is ToneDomain.SYLLABLE_PRIVATIVE and overt_tone_count >= 2:
+                # Iter-7 SP1: Reserve SYLLABLE_PRIVATIVE strictly for genuine <=1 overt contour
+                # H-vs-Ø systems; >=2 overt non-empty contours use equipollent syllable domain.
+                domain = ToneDomain.OMNISYLLABIC_CONTOUR
         else:
             regime = ToneRegime.ATONAL
             domain = ToneDomain.NONE
@@ -1394,13 +1399,21 @@ def sample_proto_inventory(
                 tone_categories = ("H", "L", "HL", "LH")
                 tone_realization_map = {"H": "⁵⁵", "L": "²¹", "HL": "⁵¹", "LH": "¹⁵"}
         else:
-            # Privative H/Ø (70%) or equipollent H/L (30%) for WORD_CULMINATIVE / SYLLABLE_PRIVATIVE.
+            # Privative H/Ø (70%) or equipollent H/L (30%) for WORD_CULMINATIVE / syllable-tone.
             if float(rng.random()) < 0.70:
                 tone_categories = ("H",)
                 tone_realization_map = {"H": high_chao}
             else:
                 tone_categories = ("H", "L")
                 tone_realization_map = {"H": high_chao, "L": low_chao}
+        # Iter-7 SP1: Whenever a syllable-tone system has >= 2 overt non-empty surface contours
+        # (e.g. {"H": "⁵⁵", "L": "¹¹"}), assign equipollent OMNISYLLABIC_CONTOUR rather than
+        # SYLLABLE_PRIVATIVE (reserved strictly for genuine <=1 overt-tone H-vs-Ø systems).
+        if (
+            tone_domain is ToneDomain.SYLLABLE_PRIVATIVE
+            and sum(1 for v in tone_realization_map.values() if str(v).strip()) >= 2
+        ):
+            tone_domain = ToneDomain.OMNISYLLABIC_CONTOUR
 
     elif tone_regime is ToneRegime.COMPLEX:
         if t_cfg.initial_tone_domain is not None and t_cfg.initial_tone_domain is not ToneDomain.NONE:

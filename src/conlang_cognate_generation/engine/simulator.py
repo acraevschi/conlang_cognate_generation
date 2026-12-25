@@ -29,12 +29,15 @@ from dataclasses import dataclass, field, replace
 import hashlib
 import inspect
 import json
+import logging
 import math
 from pathlib import Path
 import re
 from typing import Any, Literal
 
 import numpy as np
+
+_logger = logging.getLogger(__name__)
 
 from conlang_cognate_generation.export.cldf_writer import (
     BlindExportMaps,
@@ -148,6 +151,8 @@ from conlang_cognate_generation.phonology.rules import (
     ExecutableSoundRule,
     RuleOperation,
     _check_homeostasis_and_activity,
+    _creates_monomorphemic_vvv,
+    _form_transition_violates_hard_pronounceability,
     adapt_rule_for_recipient_branch,
     apply_rule_to_form,
     compile_phoneme_classes_file,
@@ -2596,20 +2601,6 @@ def _fast_apply_substitute_sim(
             continue
         if r_pred and (right_sym is None or not _fast_fv(right_sym).matches(r_pred)):
             continue
-        if (
-            rule.enforce_hard_pronounceability
-            and new_sym in LARYNGEAL_SYMBOLS
-            and sym not in LARYNGEAL_SYMBOLS
-            and (
-                (
-                    idx > 0
-                    and (new_slots[idx - 1].symbol if new_slots is not None else slots[idx - 1].symbol)
-                    in LARYNGEAL_SYMBOLS
-                )
-                or (idx + 1 < n and slots[idx + 1].symbol in LARYNGEAL_SYMBOLS)
-            )
-        ):
-            continue
 
         old_fv = _fast_fv(sym)
         new_fv = _fast_fv(new_sym)
@@ -4362,6 +4353,55 @@ def _run_track_a_vertical_spine(
         ):
             st.rejection_reasons["hard:delete_empties_root_morph_vowels"] += 1
             return False, "delete_empties_root_morph_vowels"
+        # Iter-7 SP2 & SP3: Proposal-time hard-pronounceability check (tautomorphemic only;
+        # heteromorphemic C_i - C_i stays legal!) and vowel-breaking SPLIT monomorphemic VVV+ check.
+        check_hp_branch = bool(
+            dry_aff_fids
+            and rule.enforce_hard_pronounceability
+            and (
+                rule.operation
+                in (RuleOperation.DELETE, RuleOperation.EPENTHESIS, RuleOperation.METATHESIS)
+                or (
+                    rule.operation is RuleOperation.SUBSTITUTE
+                    and (
+                        not rule.explicit_mapping
+                        or any(v in LARYNGEAL_SYMBOLS for v in rule.explicit_mapping.values())
+                        or rule.feature_delta.get("syllabic") == "-"
+                        or any(
+                            _fast_fv(s)["syllabic"] == "+" and _fast_fv(d)["syllabic"] == "-"
+                            for s, d in rule.explicit_mapping.items()
+                        )
+                    )
+                )
+            )
+        )
+        check_split_vvv_branch = bool(dry_aff_fids and rule.operation is RuleOperation.SPLIT)
+        if check_hp_branch or check_split_vvv_branch:
+            aff_fid_set = set(dry_aff_fids)
+            for cid_h, post_ent_h in dry_core.items():
+                pre_ent_h = st.core_lexicon.get(cid_h)
+                if pre_ent_h is None:
+                    continue
+                pairs_h: list[tuple[WordForm, WordForm]] = [
+                    (pf_h, qf_h)
+                    for pf_h, qf_h in zip(pre_ent_h.citation_forms, post_ent_h.citation_forms)
+                    if qf_h.form_id in aff_fid_set
+                ]
+                if pre_ent_h.paradigm is not None and post_ent_h.paradigm is not None:
+                    post_cells_h = {c.cell_id: c.form for c in post_ent_h.paradigm.cells}
+                    for pre_c_h in pre_ent_h.paradigm.cells:
+                        post_cf_h = post_cells_h.get(pre_c_h.cell_id)
+                        if post_cf_h is not None and post_cf_h.form_id in aff_fid_set:
+                            pairs_h.append((pre_c_h.form, post_cf_h))
+                for pre_f_h, post_f_h in pairs_h:
+                    if check_split_vvv_branch and _creates_monomorphemic_vvv(pre_f_h, post_f_h):
+                        st.rejection_reasons["hard:split_creates_monomorphemic_vvv"] += 1
+                        return False, "split_creates_monomorphemic_vvv"
+                    if check_hp_branch and _form_transition_violates_hard_pronounceability(
+                        pre_f_h, post_f_h, st.grammar, operation=rule.operation
+                    ):
+                        st.rejection_reasons["hard:hard_pronounceability_violation"] += 1
+                        return False, "hard_pronounceability_violation"
         if (
             rule.operation is RuleOperation.EPENTHESIS
             and rule.insert_symbol is not None
@@ -4486,11 +4526,29 @@ def _run_track_a_vertical_spine(
             RuleOperation.TONOGENESIS_CODA,
             RuleOperation.REGISTROGENESIS_ONSET,
         )
-        # Rule observability gate (#241 C5): reject pool-only rules that affect 0 slots in
-        # core_lexicon or live paradigm cells so branch_rules.json never records unobservable rules.
-        if not is_tono_rule and not aff_fids:
-            st.rejection_reasons["unobservable_zero_core_cell_slots"] += 1
-            return False
+        # Rule observability gate (#241 C5 / Iter-7 SP2): reject vacuous 0-hit rules in
+        # core_lexicon + live paradigm cells so branch_rules.json never records 0-hit rules.
+        if not aff_fids:
+            if not is_tono_rule:
+                st.rejection_reasons["unobservable_zero_core_cell_slots"] += 1
+                _logger.info(
+                    "SP2: Dropped 0-hit sound rule %s on branch %s in Track A",
+                    rule.rule_id,
+                    bid,
+                )
+                return False
+            if post_tone_inv is None or (
+                post_tone_inv.tone_realization_map == st.inventory.tone_realization_map
+                and post_tone_inv.tone_regime == st.inventory.tone_regime
+                and post_tone_inv.tone_domain == st.inventory.tone_domain
+            ):
+                st.rejection_reasons["unobservable_zero_core_cell_slots"] += 1
+                _logger.info(
+                    "SP2: Dropped 0-hit tonogenesis rule %s on branch %s in Track A",
+                    rule.rule_id,
+                    bid,
+                )
+                return False
 
         t_ev = _next_monotonic_time(st, t_ev)
 
@@ -6637,6 +6695,7 @@ def _replay_chronological(
     pre_fieldwork_node_core_out: dict[str, dict[str, LexemeEntry]] | None = None,
     realized_node_grammar_out: dict[str, SyllabificationGrammar] | None = None,
     node_promoted_core_out: dict[str, set[str]] | None = None,
+    dropped_zero_hit_rules_out: dict[str, list[str]] | None = None,
 ) -> tuple[
     dict[str, dict[str, LexemeEntry]],
     dict[str, PhonemeInventory],
@@ -6798,6 +6857,17 @@ def _replay_chronological(
                             extension_cids_out=ext_cids_rep,
                         )
                     )
+                    # Iter-7 SP2: Drop vacuous 0-hit sound rules on Track-C replay so exported
+                    # branch_rules.json / events.json / rule_extensions.json contain zero 0-hit rules.
+                    if not is_tono and not aff_fids:
+                        _logger.info(
+                            "SP2: Dropped 0-hit sound rule %s on branch %s during Track-C replay",
+                            act.rule.rule_id,
+                            bid,
+                        )
+                        if dropped_zero_hit_rules_out is not None:
+                            dropped_zero_hit_rules_out.setdefault(bid, []).append(act.rule.rule_id)
+                        continue
                     if record_truth and ext_triples_rep is not None and ext_cids_rep is not None:
                         all_rule_extensions.append(
                             RuleExtensionRecord(
@@ -8271,6 +8341,7 @@ def simulate_family(
     clean_export_node_inv: dict[str, PhonemeInventory]
     pre_fieldwork_node_core: dict[str, dict[str, LexemeEntry]] = {}
     realized_node_grammar: dict[str, SyllabificationGrammar] = dict(track_a_node_grammar)
+    dropped_zero_hit_rules: dict[str, list[str]] = {}
 
     if not is_borrowing and not is_noisy:
         realized_node_core = track_a_node_core
@@ -8320,6 +8391,7 @@ def simulate_family(
             rule_extensions_out=realized_rule_extensions,
             pre_fieldwork_node_core_out=pre_fieldwork_node_core,
             realized_node_grammar_out=realized_node_grammar,
+            dropped_zero_hit_rules_out=dropped_zero_hit_rules,
         )
         clean_export_node_core = realized_node_core
         clean_export_node_inv = realized_node_inv
@@ -8354,6 +8426,7 @@ def simulate_family(
             rule_extensions_out=realized_rule_extensions,
             pre_fieldwork_node_core_out=pre_fieldwork_node_core,
             realized_node_grammar_out=realized_node_grammar,
+            dropped_zero_hit_rules_out=dropped_zero_hit_rules,
         )
         clean_export_node_core = track_a_node_core
         clean_export_node_inv = track_a_node_inv
@@ -8417,6 +8490,7 @@ def simulate_family(
             rule_extensions_out=realized_rule_extensions,
             pre_fieldwork_node_core_out=pre_fieldwork_node_core,
             realized_node_grammar_out=realized_node_grammar,
+            dropped_zero_hit_rules_out=dropped_zero_hit_rules,
         )
         if config.oracle.enabled and config.oracle.compute_level_ii:
             lf_node_core, _, _, _, _ = _replay_chronological(
@@ -8502,9 +8576,46 @@ def simulate_family(
 
     leaf_forms = _collect_leaf_forms(realized_node_core, phylogeny)
 
+    # Iter-7 SP2: Filter out any 0-hit vacuous sound rules dropped during Track-C replay
+    # (and defensively any non-tonogenesis rule with realized affected_form_count == 0)
+    # so branch_rules.json / events.json / rule_extensions.json stay 100% synced and 0-hit free!
+    dropped_rule_keys: set[tuple[str, str]] = {
+        (bid, rid)
+        for bid, rids in dropped_zero_hit_rules.items()
+        for rid in rids
+    }
+    for ev in realized_events:
+        if ev.rule_id is not None and ev.event_kind == "sound_change":
+            raw_aff = ev.details.get("affected_form_count")
+            eff_aff = (
+                int(raw_aff)
+                if isinstance(raw_aff, int) and not isinstance(raw_aff, bool)
+                else len(ev.affected_form_ids)
+            )
+            if eff_aff <= 0:
+                dropped_rule_keys.add((ev.branch_id, ev.rule_id))
+                if ev.rule_id not in dropped_zero_hit_rules.get(ev.branch_id, ()):
+                    dropped_zero_hit_rules.setdefault(ev.branch_id, []).append(ev.rule_id)
+
+    if dropped_rule_keys:
+        realized_events = [
+            ev
+            for ev in realized_events
+            if not (ev.rule_id is not None and (ev.branch_id, ev.rule_id) in dropped_rule_keys)
+        ]
+        realized_rule_extensions = [
+            rext
+            for rext in realized_rule_extensions
+            if (rext.branch_id, rext.rule_id) not in dropped_rule_keys
+        ]
+
     # Executable rules & family-wide phoneme classes.
     executable_rules_by_branch: dict[str, tuple[ExecutableSoundRule, ...]] = {
-        edge.branch_id: branch_records[edge.branch_id].executable_rules
+        edge.branch_id: tuple(
+            r
+            for r in branch_records[edge.branch_id].executable_rules
+            if (edge.branch_id, r.rule_id) not in dropped_rule_keys
+        )
         for edge in phylogeny.preorder_edges()
     }
     all_exec_rules: list[ExecutableSoundRule] = [
@@ -8516,6 +8627,7 @@ def simulate_family(
         rt
         for edge in phylogeny.preorder_edges()
         for rt in branch_records[edge.branch_id].rule_truths
+        if (edge.branch_id, rt.rule_id) not in dropped_rule_keys
     ]
 
     # Iter-5 RCD.4a: Include every segmental token observed in leaf forms & leaf paradigms
@@ -8624,12 +8736,23 @@ def simulate_family(
         all_tail_events.extend(rec_t.tail_events)
         hard_rej = sum(v for k, v in rec_t.rejection_reasons.items() if not k.startswith("soft_tail:"))
         soft_rej = sum(v for k, v in rec_t.rejection_reasons.items() if k.startswith("soft_tail:"))
+        dropped_for_b = tuple(dropped_zero_hit_rules.get(edge.branch_id, ()))
+        rej_hist_b = dict(sorted(rec_t.rejection_reasons.items()))
+        if dropped_for_b:
+            rej_hist_b["dropped_zero_hit_track_c"] = len(dropped_for_b)
         branch_diags[edge.branch_id] = {
-            "num_rules": len(rec_t.executable_rules),
-            "rule_family_entropy": _rule_family_shannon_entropy(rec_t.executable_rules),
+            "num_rules": len(executable_rules_by_branch[edge.branch_id]),
+            "rule_family_entropy": _rule_family_shannon_entropy(
+                executable_rules_by_branch[edge.branch_id]
+            ),
             "hard_rejections": int(hard_rej),
             "soft_rejections": int(soft_rej),
-            "rejection_histogram": dict(sorted(rec_t.rejection_reasons.items())),
+            "rejection_histogram": rej_hist_b,
+            **(
+                {"dropped_zero_hit_rules": list(dropped_for_b)}
+                if dropped_for_b
+                else {}
+            ),
         }
 
     # Iter-5 RCD.4b: Compute leaf_tail_tags[leaf_id] strictly from each leaf's FINAL

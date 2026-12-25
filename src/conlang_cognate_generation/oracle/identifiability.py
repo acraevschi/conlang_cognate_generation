@@ -761,20 +761,6 @@ def _fast_apply_substitute(
             continue
         if r_pred and (right_sym is None or not _fast_fv(right_sym).matches(r_pred)):
             continue
-        if (
-            rule.enforce_hard_pronounceability
-            and new_sym in LARYNGEAL_SYMBOLS
-            and sym not in LARYNGEAL_SYMBOLS
-            and (
-                (
-                    idx > 0
-                    and (new_slots[idx - 1].symbol if new_slots is not None else slots[idx - 1].symbol)
-                    in LARYNGEAL_SYMBOLS
-                )
-                or (idx + 1 < n and slots[idx + 1].symbol in LARYNGEAL_SYMBOLS)
-            )
-        ):
-            continue
 
         old_fv = _fast_fv(sym)
         new_fv = _fast_fv(new_sym)

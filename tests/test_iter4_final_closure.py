@@ -252,15 +252,16 @@ def test_b1_candidate_level_vvv_zero_c_block_rate_and_defense_in_depth() -> None
         min_domain_slots_after=2,
     )
 
-    # 1. Defense-in-depth in apply_rule_to_form: blocks VVV+ (p a h e i) and >=2-syl 0-C (a h a),
-    #    allows clean hiatus (p a h a -> p a a) and 1-syl initial loss (h a -> a).
+    # 1. Iter-7 SP2: apply_rule_to_form applies accepted rules regularly with ZERO silent
+    #    per-form skips (100% ForwardRuleEngine parity); VVV+ / 0-C / antigemination rejection
+    #    is enforced strictly at candidate-proposal & areal-acceptance time (Section 2-4 below).
     w_vvv = _make_word(("p", "a", "h", "e", "i"), form_id="F1")
     out_vvv, _, ch_vvv = apply_rule_to_form(w_vvv, r_del_h_iv, grammar=gram)
-    assert ch_vvv is False and tuple(s.symbol for s in out_vvv.slots) == ("p", "a", "h", "e", "i")
+    assert ch_vvv is True and tuple(s.symbol for s in out_vvv.slots) == ("p", "a", "e", "i")
 
     w_zero_c = _make_word(("a", "h", "a"), form_id="F2")
     out_zc, _, ch_zc = apply_rule_to_form(w_zero_c, r_del_h_iv, grammar=gram)
-    assert ch_zc is False and tuple(s.symbol for s in out_zc.slots) == ("a", "h", "a")
+    assert ch_zc is True and tuple(s.symbol for s in out_zc.slots) == ("a", "a")
 
     w_ok = _make_word(("p", "a", "h", "a"), form_id="F3")
     out_ok, _, ch_ok = apply_rule_to_form(w_ok, r_del_h_iv, grammar=gram)

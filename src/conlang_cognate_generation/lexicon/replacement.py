@@ -57,6 +57,7 @@ from conlang_cognate_generation.phonology.phonotactics import (
 from conlang_cognate_generation.phonology.prosody import (
     chao_to_targets,
     is_chao_tone_token,
+    is_true_privative_zero_tone_system,
 )
 from conlang_cognate_generation.phonology.syllable import (
     DEFAULT_MEDIAL_GLIDES,
@@ -1449,6 +1450,12 @@ def replace_single_concept(
     eff_domain = tone_domain
     if eff_domain is None and inventory is not None:
         eff_domain = getattr(inventory, "tone_domain", None)
+    if (
+        eff_domain is ToneDomain.SYLLABLE_PRIVATIVE
+        and eff_tone_map
+        and not is_true_privative_zero_tone_system(eff_domain, eff_tone_map)
+    ):
+        eff_domain = ToneDomain.OMNISYLLABIC_CONTOUR
     eff_policy = affix_tone_policy
     if eff_policy is None and inventory is not None:
         eff_policy = getattr(inventory, "affix_tone_policy", None)

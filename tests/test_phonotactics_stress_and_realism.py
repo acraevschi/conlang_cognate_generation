@@ -645,7 +645,10 @@ def test_b1_blind_cc_vowel_delete_and_heldout_seeds_3101_to_3404() -> None:
             new_v = sum(1 for s in out.slots if get_feature_vector(s.symbol)["syllabic"] == "+")
             assert old_v - new_v <= 1
             out_str = "".join(s.symbol for s in out.slots)
-            assert out_str not in ("atkta", "hmnopi", "bmɲe", "mlral", "ptkata")
+            # Single-site deletion prevents multi-vowel collapse ("atkta", "bmɲe", "mlral", "ptkata");
+            # Iter-7 SP2 evaluates #hmn- onset hard pronounceability at candidate-proposal time
+            # rather than silently skipping `h a m n o p i` inside apply_rule_to_form.
+            assert out_str not in ("atkta", "bmɲe", "mlral", "ptkata")
             # Primary stressed vowel must never be deleted by an unanchored medial C_C rule
             if ss != "none" and st_idx_before is not None:
                 st_sid = next(

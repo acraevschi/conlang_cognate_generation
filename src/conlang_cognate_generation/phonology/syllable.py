@@ -551,7 +551,7 @@ def _syllabify_domain(
 
 _OBJ_NEW = object.__new__
 _OBJ_SETATTR = object.__setattr__
-_DERIVED_SYL_FIELDS: frozenset[str] = frozenset(DerivedSyllable.model_fields.keys())
+_DERIVED_SYL_FIELDS_SET: set[str] = set(DerivedSyllable.model_fields.keys())
 
 
 def _fast_derived_syllable(
@@ -580,7 +580,7 @@ def _fast_derived_syllable(
             "heavy": heavy,
         },
     )
-    _OBJ_SETATTR(m, "__pydantic_fields_set__", set(_DERIVED_SYL_FIELDS))
+    _OBJ_SETATTR(m, "__pydantic_fields_set__", _DERIVED_SYL_FIELDS_SET.copy())
     _OBJ_SETATTR(m, "__pydantic_extra__", None)
     _OBJ_SETATTR(m, "__pydantic_private__", None)
     return m

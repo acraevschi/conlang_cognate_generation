@@ -36,7 +36,10 @@ from conlang_cognate_generation.phonology.phonotactics import (
     PhonotacticSampler,
     is_coda_consonant_licensed,
 )
-from conlang_cognate_generation.phonology.prosody import chao_to_targets
+from conlang_cognate_generation.phonology.prosody import (
+    chao_to_targets,
+    is_true_privative_zero_tone_system,
+)
 from conlang_cognate_generation.phonology.syllable import (
     SyllabificationGrammar,
     find_phonotactic_violations,
@@ -468,6 +471,18 @@ def generate_phonotactic_segments(
             out.append(sym)
         elif kind == "V":
             sym = clean_v[int(rng.choice(len(clean_v), p=v_weights[pos]))]
+            # Iter-7 SP3: Avoid monomorphemic same-base-quality vowel hiatus (V_i V_i, V_iː V_i, V_i V_iː)
+            # whenever >= 2 distinct base vowel qualities exist in the inventory.
+            if out and get_feature_vector(out[-1])["syllabic"] == "+":
+                prev_base_v = out[-1].replace("ː", "")
+                if sym.replace("ː", "") == prev_base_v and len({v.replace("ː", "") for v in clean_v}) >= 2:
+                    alt_w = v_weights[pos].copy()
+                    for vi, v_cand in enumerate(clean_v):
+                        if v_cand.replace("ː", "") == prev_base_v:
+                            alt_w[vi] = 0.0
+                    if float(alt_w.sum()) > 0.0:
+                        alt_w /= float(alt_w.sum())
+                        sym = clean_v[int(rng.choice(len(clean_v), p=alt_w))]
             out.append(sym)
         else:
             raise ValueError(f"Unsupported CV skeleton symbol {kind!r} in {skeleton!r}")
@@ -541,7 +556,9 @@ def _is_privative_tone_system(
     overt_count = sum(1 for v in tone_realization_map.values() if str(v).strip())
     if overt_count > 1:
         return False
-    if tone_domain in (ToneDomain.SYLLABLE_PRIVATIVE, ToneDomain.WORD_CULMINATIVE):
+    if is_true_privative_zero_tone_system(tone_domain, tone_realization_map):
+        return True
+    if tone_domain is ToneDomain.WORD_CULMINATIVE:
         return True
     if len(smooth_cats) == 1 and smooth_cats[0] == "H":
         return True
@@ -728,6 +745,11 @@ def _resolve_root_tone_plan(
                 tmap = {"H": ("H",), "L": ("L",), "HL": ("H", "L"), "LH": ("L", "H")}
         else:
             rmap, tmap = _build_initial_tone_inventory(prosody_config)
+        if (
+            domain is ToneDomain.SYLLABLE_PRIVATIVE
+            and not is_true_privative_zero_tone_system(domain, rmap)
+        ):
+            domain = ToneDomain.OMNISYLLABIC_CONTOUR
         return regime, domain, policy, sandhi, (), rmap, tmap
 
     # ToneRegime.COMPLEX
@@ -836,6 +858,11 @@ def build_stem_word_form(
         eff_domain = (
             ToneDomain.WORD_CULMINATIVE if len(eff_tone_map) <= 2 else ToneDomain.OMNISYLLABIC_CONTOUR
         )
+    if (
+        eff_domain is ToneDomain.SYLLABLE_PRIVATIVE
+        and not is_true_privative_zero_tone_system(eff_domain, eff_tone_map)
+    ):
+        eff_domain = ToneDomain.OMNISYLLABIC_CONTOUR
 
     base_form = WordForm(
         form_id=validate_safe_identifier(form_id, field_name="form_id"),
@@ -985,9 +1012,7 @@ def build_stem_word_form(
             for m_pos, syl_i in enumerate(eligible_indices):
                 _emit_tone(m_pos, syl_infos[syl_i][0], tgts, chao, cat)
 
-    elif eff_domain is ToneDomain.SYLLABLE_PRIVATIVE and _is_privative_tone_system(
-        smooth_cats, eff_tone_map, eff_domain
-    ):
+    elif is_true_privative_zero_tone_system(eff_domain, eff_tone_map):
         h_cat = _pick_high_tone_category(smooth_cats, eff_tone_map)
         h_chao = eff_tone_map[h_cat]
         h_tgts = _resolve_targets_for_cat(h_cat, eff_tone_map, tone_targets_map)
@@ -2262,20 +2287,33 @@ def _apply_initial_clics3_links(
                     available_consonants=clean_c,
                     syllabify_fn=syllabify_fn,
                 )
-                # Reject any residual VVV triphthong or identical V_i V_i hiatus at N00.
+                # Reject any residual VVV triphthong, identical V_i V_i hiatus, or monomorphemic
+                # same-base-quality V_i(ː) V_i(ː) hiatus (e.g. oː o) at N00.
                 v_run = 0
                 has_bad_hiatus = False
                 prev_sym_h: str | None = None
+                prev_mid_h: str | None = None
                 for sl_h in cand_form.slots:
                     if get_feature_vector(sl_h.symbol)["syllabic"] == "+":
                         v_run += 1
-                        if v_run >= 3 or (prev_sym_h is not None and prev_sym_h == sl_h.symbol):
+                        if v_run >= 3 or (
+                            prev_sym_h is not None
+                            and (
+                                prev_sym_h == sl_h.symbol
+                                or (
+                                    prev_mid_h == sl_h.morph_id
+                                    and prev_sym_h.replace("ː", "") == sl_h.symbol.replace("ː", "")
+                                )
+                            )
+                        ):
                             has_bad_hiatus = True
                             break
                         prev_sym_h = sl_h.symbol
+                        prev_mid_h = sl_h.morph_id
                     else:
                         v_run = 0
                         prev_sym_h = None
+                        prev_mid_h = None
                 if has_bad_hiatus:
                     continue
                 if grammar is not None and find_phonotactic_violations(

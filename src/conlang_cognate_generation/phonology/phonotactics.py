@@ -1265,11 +1265,15 @@ class PhonotacticSampler:
             # Apply donor structural licensing masks on CC & VV matrices.
             hard_zero_mask = np.zeros((nr, nc), dtype=bool)
             if ctx == "VV":
-                # Ban identical root hiatus (V_i V_i) across all presets when >= 2 vowels exist.
+                # Ban identical root hiatus (V_i V_i) AND same-base-quality bimodal V_iː V_i / V_i V_iː
+                # hiatus (Iter-7 SP3: e.g. oː o) inside a single root morph whenever >= 2 distinct base
+                # vowel qualities exist.
                 if nr > 1 and nc > 1:
+                    n_base_col_v = len({sc.replace("ː", "") for sc in col_syms})
                     for i_r, sr in enumerate(row_syms):
+                        sr_base = sr.replace("ː", "")
                         for j_c, sc in enumerate(col_syms):
-                            if sr == sc:
+                            if sr == sc or (n_base_col_v >= 2 and sr_base == sc.replace("ː", "")):
                                 hard_zero_mask[i_r, j_c] = True
             elif ctx in ("onset_CC", "medial_CC", "coda_CC"):
                 has_glides = any(s in DEFAULT_MEDIAL_GLIDES for s in col_syms)
@@ -1770,6 +1774,14 @@ class PhonotacticSampler:
                     # Ban adjacent identical consonants AND identical root hiatus V_i V_i (when >= 2 vowels).
                     if not is_v or self.n_v >= 2:
                         return True
+                elif (
+                    is_v
+                    and (BIPA_INVENTORY.get(b) or get_feature_vector(b))["syllabic"] == "+"
+                    and a.replace("ː", "") == b.replace("ː", "")
+                    and len({v.replace("ː", "") for v in self.vowels}) >= 2
+                ):
+                    # Iter-7 SP3: Ban monomorphemic same-base-quality V_iː V_i / V_i V_iː hiatus (e.g. oː o).
+                    return True
                 if a in LARYNGEAL_SYMBOLS and b in LARYNGEAL_SYMBOLS:
                     return True
         tmp_slots = [

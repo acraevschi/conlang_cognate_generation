@@ -35,7 +35,11 @@ from conlang_cognate_generation.phonology.features import (
     parse_chao_tone,
     validate_bipa_token,
 )
-from conlang_cognate_generation.phonology.prosody import chao_to_targets
+from conlang_cognate_generation.phonology.prosody import (
+    chao_to_targets,
+    is_equipollent_syllable_tone_system,
+    is_true_privative_zero_tone_system,
+)
 from conlang_cognate_generation.phonology.syllable import (
     SyllabificationGrammar,
     find_phonotactic_violations,
@@ -269,13 +273,12 @@ def _is_omnisyllabic_tonal_context(
         return False
     if tone_domain is ToneDomain.NONE:
         return False
-    if tone_domain is ToneDomain.OMNISYLLABIC_CONTOUR:
+    if is_equipollent_syllable_tone_system(tone_domain, tone_realization_map):
         return True
     if tone_domain in (
         ToneDomain.WORD_CULMINATIVE,
         ToneDomain.WORD_MELODY,
-        ToneDomain.SYLLABLE_PRIVATIVE,
-    ):
+    ) or is_true_privative_zero_tone_system(tone_domain, tone_realization_map):
         return False
     if not form_tones:
         return False
@@ -727,7 +730,9 @@ def _is_privative_tone_system_par(
     overt_count = sum(1 for v in tone_realization_map.values() if str(v).strip())
     if overt_count > 1:
         return False
-    if tone_domain in (ToneDomain.SYLLABLE_PRIVATIVE, ToneDomain.WORD_CULMINATIVE):
+    if is_true_privative_zero_tone_system(tone_domain, tone_realization_map):
+        return True
+    if tone_domain is ToneDomain.WORD_CULMINATIVE:
         return True
     return len(tone_realization_map) == 1 and "H" in tone_realization_map
 

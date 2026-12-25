@@ -269,13 +269,19 @@ def is_chao_tone_token(token: str) -> bool:
     return token in _ALL_CHAO_TONES_SET
 
 
+_CHAO_PARSED_MAP: Final[dict[str, tuple[int, ...]]] = {
+    tok: tuple(_CHAO_TO_INT[ch] for ch in tok) for tok in _ALL_CHAO_TONES_TUPLE
+}
+
+
 def parse_chao_tone(token: str) -> tuple[int, ...]:
     """Parse a standalone superscript Chao tone token into integer levels (1..5)."""
-    if not is_chao_tone_token(token):
+    parsed = _CHAO_PARSED_MAP.get(token)
+    if parsed is None:
         raise ValueError(
             f"Invalid Chao tone token {token!r}: expected 1–3 superscript digits from {CHAO_DIGITS!r}"
         )
-    return tuple(_CHAO_TO_INT[ch] for ch in token)
+    return parsed
 
 
 def format_chao_tone(levels: Sequence[int]) -> str:
@@ -1077,6 +1083,9 @@ EXOTIC_SYNTHESIS_BANNED_TARGETS: Final[frozenset[str]] = frozenset(
 )
 
 
+_EXOTIC_SYNTH_CACHE: dict[tuple[str, str], bool] = {}
+
+
 def is_disallowed_exotic_synthesis(src_symbol: str, dst_symbol: str) -> bool:
     """Return True iff synthesizing ``dst_symbol`` from ``src_symbol`` via generic delta/lift is barred.
 
@@ -1087,6 +1096,17 @@ def is_disallowed_exotic_synthesis(src_symbol: str, dst_symbol: str) -> bool:
     - Never synthesize exotic trills/velar laterals (``ʙ, ʀ, ʟ``), aspirated fricatives
       (``sʰ, zʰ, ...``), or prenasalized fricatives (``ⁿs, ⁿz, ᵐf, ᵑx, ...``).
     """
+    cache_key = (src_symbol, dst_symbol)
+    cached = _EXOTIC_SYNTH_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    res = _is_disallowed_exotic_synthesis_uncached(src_symbol, dst_symbol)
+    if len(_EXOTIC_SYNTH_CACHE) < 32768:
+        _EXOTIC_SYNTH_CACHE[cache_key] = res
+    return res
+
+
+def _is_disallowed_exotic_synthesis_uncached(src_symbol: str, dst_symbol: str) -> bool:
     src_can = src_symbol if (type(src_symbol) is str and src_symbol in BIPA_INVENTORY) else canonicalize_bipa_token(src_symbol)
     dst_can = dst_symbol if (type(dst_symbol) is str and dst_symbol in BIPA_INVENTORY) else canonicalize_bipa_token(dst_symbol)
     if src_can == dst_can:

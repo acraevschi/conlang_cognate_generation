@@ -40,7 +40,11 @@ from conlang_cognate_generation.phonology.features import (
     validate_bipa_token,
 )
 from conlang_cognate_generation.phonology.phonotactics import SINOSPHERE_ALLOWED_CODAS
-from conlang_cognate_generation.phonology.prosody import chao_to_targets
+from conlang_cognate_generation.phonology.prosody import (
+    chao_to_targets,
+    is_equipollent_syllable_tone_system,
+    is_true_privative_zero_tone_system,
+)
 from conlang_cognate_generation.phonology.syllable import (
     SyllabificationGrammar,
     find_phonotactic_violations,
@@ -372,7 +376,7 @@ def _dock_tones_on_fused_toneless_syllables(
     if not eff_checked and inventory is not None:
         eff_checked = tuple(getattr(inventory, "checked_tone_categories", ()) or ())
 
-    if eff_domain is not ToneDomain.OMNISYLLABIC_CONTOUR or not eff_tone_map:
+    if not is_equipollent_syllable_tone_system(eff_domain, eff_tone_map) or not eff_tone_map:
         return tuple(tones), ()
 
     tmp_form = WordForm.model_construct(
@@ -1031,6 +1035,12 @@ def apply_clade_affixation(
     eff_domain: ToneDomain | None = (
         getattr(inventory, "tone_domain", None) if inventory is not None else None
     )
+    if (
+        eff_domain is ToneDomain.SYLLABLE_PRIVATIVE
+        and eff_tone_map
+        and not is_true_privative_zero_tone_system(eff_domain, eff_tone_map)
+    ):
+        eff_domain = ToneDomain.OMNISYLLABIC_CONTOUR
     if affix_tone_policy is not None:
         eff_policy = affix_tone_policy
     elif inventory is not None:
