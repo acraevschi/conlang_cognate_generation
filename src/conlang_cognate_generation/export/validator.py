@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 import csv
+from dataclasses import replace as dc_replace
 import json
 import logging
 from pathlib import Path
@@ -24,12 +25,15 @@ from conlang_cognate_generation.export.cldf_writer import (
 )
 from conlang_cognate_generation.phonology.features import (
     canonicalize_bipa_token,
+    get_feature_vector,
     is_boundary_token,
     is_chao_tone_token,
     is_known_bipa_segment,
 )
+from conlang_cognate_generation.phonology.phonotactics import SINOSPHERE_ALLOWED_CODAS
 from conlang_cognate_generation.phonology.prosody import (
     _overt_affix_morph_ids,
+    is_checked_syllable,
     is_equipollent_syllable_tone_system,
 )
 from conlang_cognate_generation.phonology.syllable import (
@@ -414,6 +418,8 @@ def _validate_iter3_truth_invariants(
     paradigm_csv_rows: Sequence[tuple[str, str, list[str]]] = (),
     branch_rules_truth: BranchRulesTruthFile | None = None,
     tail_events_truth: TypologyTailEventsTruthFile | None = None,
+    allowed_codas: Collection[str] | None = None,
+    cldf_leaf_rows: Sequence[tuple[str, str, str, list[str]]] = (),
 ) -> None:
     """Validate Iter-3 phonological, tonal, inventory, and phonotactic truth invariants.
 
@@ -761,6 +767,188 @@ def _validate_iter3_truth_invariants(
                 f"Found {len(equipollent_toneless_hits)} toneless non-exempt syllable(s) in "
                 f"equipollent tonal paradigms_truth: {equipollent_toneless_hits[:8]}"
             )
+
+    # ------------------------------------------------------------------
+    # (c3) Iter-15 SP-Iter15: Checked-tone syllable licensing & coda whitelist
+    # ------------------------------------------------------------------
+    if not is_golden_fixture:
+        allowed_codas_set: frozenset[str] | None = (
+            frozenset(canonicalize_bipa_token(c) for c in allowed_codas)
+            if allowed_codas is not None
+            else None
+        )
+        exclusive_checked_by_node: dict[str, set[str]] = {}
+        exclusive_smooth_by_node: dict[str, set[str]] = {}
+        if check_tones:
+            for nid_t, tmap_t in proto_lex_truth.node_tone_realizations.items():
+                if not tmap_t:
+                    continue
+                cfg_t = proto_lex_truth.node_tone_constraint_configs.get(nid_t) or {}
+                checked_cats_t = {
+                    str(c) for c in (cfg_t.get("checked_tone_categories") or ())
+                }
+                if not checked_cats_t:
+                    continue
+                smooth_cats_t = {
+                    str(c) for c in tmap_t if str(c) not in checked_cats_t
+                }
+                if not smooth_cats_t:
+                    continue
+                checked_chao_t = {
+                    unicodedata.normalize("NFC", str(ch))
+                    for ch in (cfg_t.get("checked_chao_tones") or ())
+                    if is_chao_tone_token(unicodedata.normalize("NFC", str(ch)))
+                } | {
+                    unicodedata.normalize("NFC", str(tmap_t[c]))
+                    for c in checked_cats_t
+                    if c in tmap_t
+                    and is_chao_tone_token(unicodedata.normalize("NFC", str(tmap_t[c])))
+                }
+                smooth_chao_t = {
+                    unicodedata.normalize("NFC", str(tmap_t[c]))
+                    for c in smooth_cats_t
+                    if c in tmap_t
+                    and is_chao_tone_token(unicodedata.normalize("NFC", str(tmap_t[c])))
+                }
+                excl_chk = checked_chao_t - smooth_chao_t
+                excl_sm = smooth_chao_t - checked_chao_t
+                if excl_chk or excl_sm:
+                    exclusive_checked_by_node[nid_t] = excl_chk
+                    exclusive_smooth_by_node[nid_t] = excl_sm
+
+        if exclusive_checked_by_node or exclusive_smooth_by_node or allowed_codas_set is not None:
+            checked_tone_viols: list[str] = []
+            illicit_coda_viols: list[str] = []
+            seen_c3_rows: set[tuple[str, str, tuple[str, ...]]] = set()
+
+            def _scan_leaf_tokens_c3(
+                nid_c3: str,
+                fid_display: str,
+                raw_fid_key: str,
+                toks_c3: Sequence[str],
+            ) -> None:
+                row_key = (nid_c3, raw_fid_key, tuple(toks_c3))
+                if row_key in seen_c3_rows:
+                    return
+                seen_c3_rows.add(row_key)
+                excl_chk = exclusive_checked_by_node.get(nid_c3)
+                excl_sm = exclusive_smooth_by_node.get(nid_c3)
+                if excl_chk is None and excl_sm is None and allowed_codas_set is None:
+                    return
+                for k_idx, tok_raw in enumerate(toks_c3):
+                    tok_n = unicodedata.normalize("NFC", tok_raw)
+                    if not is_chao_tone_token(tok_n) or k_idx == 0:
+                        continue
+                    prev_raw = unicodedata.normalize("NFC", toks_c3[k_idx - 1]).lstrip("ˈˌ")
+                    if not prev_raw or is_boundary_token(prev_raw) or is_chao_tone_token(prev_raw):
+                        continue
+                    prev_sym = (
+                        canonicalize_bipa_token(prev_raw)
+                        if is_known_bipa_segment(prev_raw)
+                        else prev_raw
+                    )
+                    if not is_known_bipa_segment(prev_sym):
+                        continue
+                    fv_prev = get_feature_vector(prev_sym)
+                    is_coda_c = fv_prev["syllabic"] == "-"
+                    is_chk_syl = is_coda_c and (
+                        prev_sym == "ʔ"
+                        or (fv_prev["sonorant"] == "-" and fv_prev["continuant"] == "-")
+                    )
+                    if excl_chk is not None and not is_chk_syl and tok_n in excl_chk:
+                        checked_tone_viols.append(
+                            f"{nid_c3}/{fid_display}:smooth({prev_sym})+checked_tone({tok_n})"
+                        )
+                    elif excl_sm is not None and is_chk_syl and tok_n in excl_sm:
+                        checked_tone_viols.append(
+                            f"{nid_c3}/{fid_display}:checked({prev_sym})+smooth_tone({tok_n})"
+                        )
+                    if (
+                        allowed_codas_set is not None
+                        and is_coda_c
+                        and prev_sym not in allowed_codas_set
+                    ):
+                        illicit_coda_viols.append(f"{nid_c3}/{fid_display}:coda({prev_sym})")
+
+            for nid_c3, disp_fid_c3, raw_fid_c3, toks_c3 in cldf_leaf_rows:
+                _scan_leaf_tokens_c3(nid_c3, disp_fid_c3, raw_fid_c3, toks_c3)
+            for nid_c3, fid_c3, toks_c3, _is_fw_c3, _has_n_c3 in leaf_form_rows:
+                _scan_leaf_tokens_c3(nid_c3, fid_c3, fid_c3, toks_c3)
+
+            if paradigms_truth is not None:
+                for par in paradigms_truth.paradigms:
+                    nid_p = par.variety_id
+                    excl_chk = exclusive_checked_by_node.get(nid_p)
+                    excl_sm = exclusive_smooth_by_node.get(nid_p)
+                    if excl_chk is None and excl_sm is None and allowed_codas_set is None:
+                        continue
+                    gram_p = gram_by_node.get(nid_p)
+                    gram_p_son = (
+                        dc_replace(gram_p, sonority_sequencing=True)
+                        if gram_p is not None
+                        else None
+                    )
+                    for cell in par.cells:
+                        cf = cell.form
+                        syl_cf = cf if cf.syllables else syllabify_word(cf, grammar=gram_p_son)
+                        if not syl_cf.syllables:
+                            continue
+                        slot_by_id_p = {s.slot_id: s for s in syl_cf.slots}
+                        tone_by_tid_p = {
+                            t.tone_id: t for t in syl_cf.tones if t.surface_chao is not None
+                        }
+                        tone_by_nuc_p = {
+                            t.docked_nucleus_slot_id: t
+                            for t in syl_cf.tones
+                            if t.docked_nucleus_slot_id is not None and t.surface_chao is not None
+                        }
+                        for syl in syl_cf.syllables:
+                            is_chk_syl = is_checked_syllable(syl, slot_by_id_p)
+                            t_obj = (
+                                tone_by_tid_p.get(syl.tone_id)
+                                if syl.tone_id is not None
+                                else None
+                            )
+                            if t_obj is None and syl.nucleus_slot_ids:
+                                t_obj = tone_by_nuc_p.get(syl.nucleus_slot_ids[0])
+                            if t_obj is not None and t_obj.surface_chao is not None:
+                                ch_n = unicodedata.normalize("NFC", t_obj.surface_chao)
+                                if excl_chk is not None and not is_chk_syl and ch_n in excl_chk:
+                                    checked_tone_viols.append(
+                                        f"paradigm:{nid_p}/{cf.form_id}:syl{syl.syllable_index}:"
+                                        f"smooth+checked_tone({ch_n})"
+                                    )
+                                elif excl_sm is not None and is_chk_syl and ch_n in excl_sm:
+                                    checked_tone_viols.append(
+                                        f"paradigm:{nid_p}/{cf.form_id}:syl{syl.syllable_index}:"
+                                        f"checked+smooth_tone({ch_n})"
+                                    )
+                            if allowed_codas_set is not None:
+                                for c_sid in syl.coda_slot_ids:
+                                    c_slot = slot_by_id_p.get(c_sid)
+                                    if c_slot is None:
+                                        continue
+                                    c_sym = canonicalize_bipa_token(c_slot.symbol)
+                                    if (
+                                        is_known_bipa_segment(c_sym)
+                                        and get_feature_vector(c_sym)["syllabic"] == "-"
+                                        and c_sym not in allowed_codas_set
+                                    ):
+                                        illicit_coda_viols.append(
+                                            f"paradigm:{nid_p}/{cf.form_id}:syl{syl.syllable_index}:"
+                                            f"coda({c_sym})"
+                                        )
+
+            if checked_tone_viols:
+                errors.append(
+                    f"Found {len(checked_tone_viols)} checked-tone syllable licensing "
+                    f"violation(s): {checked_tone_viols[:8]}"
+                )
+            if illicit_coda_viols:
+                errors.append(
+                    f"Found {len(illicit_coda_viols)} illicit coda consonant(s) outside "
+                    f"allowed_codas: {illicit_coda_viols[:8]}"
+                )
 
     # ------------------------------------------------------------------
     # (d) Iter-8 SP-Bug2: Zero dangling areal_source_rule_id or tail-event rule_ids
@@ -1189,6 +1377,7 @@ def validate_bundle(
         blind_rules_obj: BranchRulesTruthFile | None = None
         blind_tail_obj: TypologyTailEventsTruthFile | None = None
         blind_is_golden = False
+        blind_preset = ""
         if require_truth:
             if not truth_dir.is_dir():
                 errors.append(f"Missing required truth/ directory in blind leaf bundle: {truth_dir}")
@@ -1200,7 +1389,8 @@ def validate_bundle(
                         gm = GenerationManifest.model_validate_json(
                             gen_manifest_path.read_text(encoding="utf-8")
                         )
-                        blind_is_golden = str(getattr(gm.preset, "value", gm.preset)) == "golden_fixture"
+                        blind_preset = str(getattr(gm.preset, "value", gm.preset))
+                        blind_is_golden = blind_preset == "golden_fixture"
                         if family_id is not None and gm.family_id != family_id:
                             errors.append(
                                 f"truth/generation_manifest.json family_id {gm.family_id!r} != "
@@ -1387,12 +1577,15 @@ def validate_bundle(
                                     )
 
                 # Iter-3 invariants (a) closed tones, (b) pre-fieldwork inventory exactness,
-                # and (c) clean truth form/cell max_onset/max_coda compliance.
+                # (c) clean truth form/cell max_onset/max_coda compliance, and (c3) checked-tone
+                # syllable licensing & Sinosphere coda whitelist.
                 blind_leaf_rows: list[tuple[str, str, list[str], bool, bool]] = []
+                fl_blind_to_raw_leaf: dict[str, str] = {}
                 fl_path = cldf_truth_dir / "forms_loans.csv"
                 if fl_path.is_file():
                     with fl_path.open("r", encoding="utf-8", newline="") as fh:
                         for row in csv.DictReader(fh):
+                            blind_lid_r = str(row.get("Language_ID") or "").strip()
                             raw_lid = str(row.get("Raw_Language_ID") or "").strip()
                             raw_fid = str(row.get("Raw_Form_ID") or "").strip()
                             toks_r = str(row.get("Segments") or "").split()
@@ -1403,8 +1596,43 @@ def validate_bundle(
                             )
                             has_n = _is_truthy_loan(row.get("Has_Noise"))
                             is_fw_row = ("fieldwork" in n_ch) or (has_n and not n_ch)
+                            if blind_lid_r and raw_lid:
+                                fl_blind_to_raw_leaf[blind_lid_r] = raw_lid
                             if raw_lid and raw_fid:
                                 blind_leaf_rows.append((raw_lid, raw_fid, toks_r, is_fw_row, has_n))
+                blind_to_truth_leaf: dict[str, str] = {}
+                blind_leaf_map_file = truth_dir / "blind_leaf_id_map.json"
+                if blind_leaf_map_file.is_file():
+                    try:
+                        raw_blm = json.loads(blind_leaf_map_file.read_text(encoding="utf-8"))
+                        if isinstance(raw_blm, dict):
+                            blind_to_truth_leaf.update(
+                                {str(k): str(v) for k, v in raw_blm.items()}
+                            )
+                    except Exception:
+                        pass
+                if blind_proto_obj is not None and blind_proto_obj.blind_leaf_id_map:
+                    blind_to_truth_leaf.update(blind_proto_obj.blind_leaf_id_map)
+                for b_lid_k, r_lid_v in fl_blind_to_raw_leaf.items():
+                    blind_to_truth_leaf.setdefault(b_lid_k, r_lid_v)
+                solver_cldf_leaf_rows: list[tuple[str, str, str, list[str]]] = []
+                if solver_forms_csv.is_file():
+                    b2r_fid = (
+                        blind_proto_obj.blind_form_id_map
+                        if blind_proto_obj is not None
+                        else {}
+                    )
+                    with solver_forms_csv.open("r", encoding="utf-8", newline="") as fh:
+                        for srow in csv.DictReader(fh):
+                            s_lid = str(srow.get("Language_ID") or "").strip()
+                            s_fid = str(srow.get("ID") or "").strip()
+                            s_toks = str(srow.get("Segments") or "").split()
+                            if s_lid and s_fid and s_toks:
+                                truth_lid = blind_to_truth_leaf.get(s_lid, s_lid)
+                                raw_fid_s = b2r_fid.get(s_fid, s_fid)
+                                solver_cldf_leaf_rows.append(
+                                    (truth_lid, s_fid, raw_fid_s, s_toks)
+                                )
                 blind_par_csv_rows: list[tuple[str, str, list[str]]] = []
                 solver_par_csv = root / "solver_input" / "cldf" / "paradigms.csv"
                 truth_par_ety = cldf_truth_dir / "paradigms_etymons.csv"
@@ -1437,6 +1665,10 @@ def validate_bundle(
                     paradigm_csv_rows=blind_par_csv_rows,
                     branch_rules_truth=blind_rules_obj,
                     tail_events_truth=blind_tail_obj,
+                    allowed_codas=(
+                        SINOSPHERE_ALLOWED_CODAS if blind_preset == "tonal_sinosphere" else None
+                    ),
+                    cldf_leaf_rows=solver_cldf_leaf_rows,
                 )
 
         if family_id is not None and root.name != family_id:
@@ -2480,14 +2712,33 @@ def validate_bundle(
                         cf.has_noise and not cf.noise_channels
                     )
                     std_par_meta[cf.form_id] = (is_fw_c, bool(cf.has_noise))
+        std_blind_to_truth_leaf: dict[str, str] = {}
+        std_blm_file = root / truth_rel / "blind_leaf_id_map.json"
+        if std_blm_file.is_file():
+            try:
+                raw_std_blm = json.loads(std_blm_file.read_text(encoding="utf-8"))
+                if isinstance(raw_std_blm, dict):
+                    std_blind_to_truth_leaf.update(
+                        {str(k): str(v) for k, v in raw_std_blm.items()}
+                    )
+            except Exception:
+                pass
+        if proto_lex_truth.blind_leaf_id_map:
+            std_blind_to_truth_leaf.update(proto_lex_truth.blind_leaf_id_map)
         std_leaf_rows: list[tuple[str, str, list[str], bool, bool]] = []
         if "form_segments" in locals() and "form_lang_ids" in locals():
             for fid_s, segs_s in form_segments.items():
                 lid_s = form_lang_ids.get(fid_s, "")
+                raw_lid_s = std_blind_to_truth_leaf.get(lid_s, lid_s)
                 raw_fid_s = proto_lex_truth.blind_form_id_map.get(fid_s, fid_s)
                 is_fw_s, has_n_s = std_par_meta.get(raw_fid_s, (False, False))
-                if lid_s and raw_fid_s:
-                    std_leaf_rows.append((lid_s, raw_fid_s, segs_s, is_fw_s, has_n_s))
+                if raw_lid_s and raw_fid_s:
+                    std_leaf_rows.append((raw_lid_s, raw_fid_s, segs_s, is_fw_s, has_n_s))
+        std_preset = (
+            str(getattr(manifest.preset, "value", manifest.preset))
+            if manifest is not None
+            else ""
+        )
         _validate_iter3_truth_invariants(
             proto_lex_truth=proto_lex_truth,
             paradigms_truth=paradigms_truth,
@@ -2495,13 +2746,13 @@ def validate_bundle(
             traces_truth=traces_truth,
             leaf_form_rows=std_leaf_rows,
             errors=errors,
-            is_golden_fixture=(
-                manifest is not None
-                and str(getattr(manifest.preset, "value", manifest.preset)) == "golden_fixture"
-            ),
+            is_golden_fixture=(std_preset == "golden_fixture"),
             paradigm_csv_rows=std_par_csv_rows if "std_par_csv_rows" in locals() else (),
             branch_rules_truth=branch_rules_truth,
             tail_events_truth=tail_events_truth,
+            allowed_codas=(
+                SINOSPHERE_ALLOWED_CODAS if std_preset == "tonal_sinosphere" else None
+            ),
         )
 
     return BundleValidationReport(

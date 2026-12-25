@@ -13,7 +13,7 @@ from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 import hashlib
 import math
-from typing import Final, Literal
+from typing import Any, Final, Literal
 
 import numpy as np
 
@@ -40,6 +40,7 @@ from conlang_cognate_generation.phonology.features import (
 from conlang_cognate_generation.phonology.phonotactics import LARYNGEAL_SYMBOLS
 from conlang_cognate_generation.phonology.prosody import (
     chao_to_targets,
+    is_checked_syllable,
     is_true_privative_zero_tone_system,
 )
 from conlang_cognate_generation.phonology.syllable import (
@@ -831,6 +832,77 @@ def _count_hiatus_pairs(slots_seq: Sequence[SegSlot]) -> int:
     )
 
 
+def _is_checked_coda_segment(sym: str) -> bool:
+    """Return True iff ``sym`` is a checked-coda segment (glottal stop ``ʔ`` or ``[-son, -cont]``)."""
+    canon = canonicalize_bipa_token(sym)
+    if canon == "ʔ":
+        return True
+    fv = get_feature_vector(canon)
+    return fv["syllabic"] == "-" and fv["sonorant"] == "-" and fv["continuant"] == "-"
+
+
+def _tonal_syllable_profile(
+    slots: Sequence[SegSlot],
+    boundaries: Sequence[Any],
+    grammar: SyllabificationGrammar | None,
+    allowed_codas: Collection[str] | None,
+) -> tuple[tuple[bool, ...], int]:
+    """Return ``(checked_profile, n_bad_codas)`` for ``slots`` syllabified under ``grammar``."""
+    tmp_form = WordForm.model_construct(
+        form_id="F_TONAL_CHK",
+        variety_id="N00",
+        concept_id="C0",
+        cell_id="citation",
+        slots=tuple(slots),
+        boundaries=tuple(boundaries),
+        morphs=(),
+        tones=(),
+        syllables=(),
+        etymon_id="E0",
+    )
+    syl_form = (
+        syllabify_word(tmp_form, grammar=grammar)
+        if grammar is not None
+        else syllabify_word(tmp_form)
+    )
+    by_id = {s.slot_id: s for s in syl_form.slots}
+    checked_profile = tuple(is_checked_syllable(syl, by_id) for syl in syl_form.syllables)
+    n_bad_codas = 0
+    if allowed_codas is not None:
+        allowed_set = {canonicalize_bipa_token(c) for c in allowed_codas}
+        for syl in syl_form.syllables:
+            for sid in syl.coda_slot_ids:
+                sym = canonicalize_bipa_token(by_id[sid].symbol)
+                if get_feature_vector(sym)["syllabic"] == "-" and sym not in allowed_set:
+                    n_bad_codas += 1
+    return checked_profile, n_bad_codas
+
+
+def _breaks_tonal_syllable_licensing(
+    orig_slots: Sequence[SegSlot],
+    cand_slots: Sequence[SegSlot],
+    boundaries: Sequence[Any],
+    grammar: SyllabificationGrammar | None,
+    *,
+    allowed_codas: Collection[str] | None,
+    checked_active: bool,
+) -> bool:
+    """Return True if ``cand_slots`` introduces illicit codas or alters checked-syllable licensing."""
+    if allowed_codas is None and not checked_active:
+        return False
+    orig_checked, orig_bad_codas = _tonal_syllable_profile(
+        orig_slots, boundaries, grammar, allowed_codas
+    )
+    cand_checked, cand_bad_codas = _tonal_syllable_profile(
+        cand_slots, boundaries, grammar, allowed_codas
+    )
+    if cand_bad_codas > orig_bad_codas:
+        return True
+    if checked_active and cand_checked != orig_checked:
+        return True
+    return False
+
+
 def _has_metathesis_phonotactic_violation(
     cand_slots: Sequence[SegSlot],
     boundaries: Sequence[Any],
@@ -930,11 +1002,14 @@ def _apply_stem_mutation_to_form(
     op_desc: tuple[str, int, str, str],
     grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
+    allowed_codas: Collection[str] | None = None,
+    checked_tone_categories: Collection[str] = (),
 ) -> tuple[WordForm, tuple[str, ...], tuple[str, ...]] | None:
     """Apply a stem-relative sporadic mutation descriptor cleanly to a paradigm cell form."""
     op_type, rel_idx, exp_sym_a, arg_b = op_desc
     stem_idxs = _stem_slot_indices(form)
     slots = list(form.slots)
+    checked_active = bool(checked_tone_categories) and bool(form.tones)
     safe_fid = sanitize_id_fragment(new_form_id)
     merged_channels = tuple(
         ch for ch in ("diffusion", "sporadic", "fieldwork")
@@ -951,6 +1026,15 @@ def _apply_stem_mutation_to_form(
         new_sid = f"S_{safe_fid}_sp_{abs_idx}"
         slots[abs_idx] = old_slot.model_copy(update={"slot_id": new_sid, "symbol": arg_b})
         if grammar is not None and find_phonotactic_violations(slots, form.boundaries, grammar):
+            return None
+        if _breaks_tonal_syllable_licensing(
+            form.slots,
+            slots,
+            form.boundaries,
+            grammar,
+            allowed_codas=allowed_codas,
+            checked_active=checked_active,
+        ):
             return None
         new_tones = tuple(
             t.model_copy(update={"docked_nucleus_slot_id": new_sid})
@@ -1003,6 +1087,15 @@ def _apply_stem_mutation_to_form(
         slots[pos] = s_right.model_copy(update={"slot_id": new_left_id})
         slots[pos + 1] = s_left.model_copy(update={"slot_id": new_right_id})
         if _has_metathesis_phonotactic_violation(slots, form.boundaries, grammar):
+            return None
+        if _breaks_tonal_syllable_licensing(
+            form.slots,
+            slots,
+            form.boundaries,
+            grammar,
+            allowed_codas=allowed_codas,
+            checked_active=checked_active,
+        ):
             return None
         remap = {s_right.slot_id: new_left_id, s_left.slot_id: new_right_id}
         new_tones = tuple(
@@ -1058,6 +1151,8 @@ def _mutate_form_sporadically(
     kind: Literal["metathesis", "liquid_dissimilation", "auto"] = "auto",
     grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
+    allowed_codas: Collection[str] | None = None,
+    checked_tone_categories: Collection[str] = (),
 ) -> tuple[WordForm, str, tuple[str, ...], tuple[str, ...], tuple[str, int, str, str]] | None:
     """Apply sporadic stem dissimilation, distant assimilation, or non-hiatus CC/liquid metathesis.
 
@@ -1073,6 +1168,7 @@ def _mutate_form_sporadically(
     stem_idx_set = set(stem_idxs)
     abs_to_rel = {abs_i: rel_i for rel_i, abs_i in enumerate(stem_idxs)}
     orig_hiatus = _count_hiatus_pairs(slots)
+    checked_active = bool(checked_tone_categories) and bool(form.tones)
     clean_inv = tuple(
         sorted({canonicalize_bipa_token(s) for s in inventory if is_known_bipa_segment(s)})
     ) if inventory is not None else ()
@@ -1113,6 +1209,15 @@ def _mutate_form_sporadically(
         if _count_hiatus_pairs(cand_slots) > orig_hiatus:
             return False
         if grammar is not None and find_phonotactic_violations(cand_slots, form.boundaries, grammar):
+            return False
+        if _breaks_tonal_syllable_licensing(
+            slots,
+            cand_slots,
+            form.boundaries,
+            grammar,
+            allowed_codas=allowed_codas,
+            checked_active=checked_active,
+        ):
             return False
         return True
 
@@ -1311,6 +1416,8 @@ def _mutate_form_sporadically(
         op_desc=op_desc,
         grammar=grammar,
         syllabify_fn=syllabify_fn,
+        allowed_codas=allowed_codas,
+        checked_tone_categories=checked_tone_categories,
     )
     if applied is None:
         return None
@@ -1332,6 +1439,8 @@ def apply_sporadic_branch_mutation(
     target_concept_ids: Sequence[str] | None = None,
     grammar: SyllabificationGrammar | None = None,
     syllabify_fn: SyllabifyFn | None = None,
+    allowed_codas: Collection[str] | None = None,
+    checked_tone_categories: Collection[str] = (),
 ) -> NoiseApplicationResult:
     """Apply rare sporadic branch mutations (metathesis / liquid dissimilation).
 
@@ -1377,6 +1486,8 @@ def apply_sporadic_branch_mutation(
             kind=kind,
             grammar=grammar,
             syllabify_fn=syllabify_fn,
+            allowed_codas=allowed_codas,
+            checked_tone_categories=checked_tone_categories,
         )
         if res is None:
             continue
@@ -1400,6 +1511,8 @@ def apply_sporadic_branch_mutation(
                         op_desc=op_desc,
                         grammar=grammar,
                         syllabify_fn=syllabify_fn,
+                        allowed_codas=allowed_codas,
+                        checked_tone_categories=checked_tone_categories,
                     )
                     if cell_mut is not None:
                         c_form_mut, c_src, c_tgt = cell_mut
@@ -1473,9 +1586,18 @@ def apply_sporadic_branch_mutation(
     )
 
 
-def _coda_slot_ids_for_form(form: WordForm) -> set[str]:
+def _coda_slot_ids_for_form(
+    form: WordForm,
+    *,
+    syllabify_fn: SyllabifyFn | None = None,
+) -> set[str]:
     """Return slot IDs standing in syllable coda position."""
-    syl_form = form if form.syllables else syllabify_word(form)
+    if form.syllables:
+        syl_form = form
+    elif syllabify_fn is not None:
+        syl_form = syllabify_fn(form)
+    else:
+        syl_form = syllabify_word(form)
     out: set[str] = set()
     for syl in syl_form.syllables:
         out.update(syl.coda_slot_ids)
@@ -1572,8 +1694,13 @@ def _apply_transcription_slip_to_form(
             )
 
     # Segmental Miller-Nicely perceptual confusion: strictly single-dimension, in-inventory,
-    # and licensed in coda position when allowed_codas is active (e.g. TONAL_SINOSPHERE).
-    coda_sids = _coda_slot_ids_for_form(form) if allowed_codas is not None else set()
+    # and licensed in coda position when allowed_codas or checked-tone licensing is active.
+    checked_active = bool(checked_tone_categories) and bool(form.tones)
+    coda_sids = (
+        _coda_slot_ids_for_form(form, syllabify_fn=syllabify_fn)
+        if (allowed_codas is not None or checked_active)
+        else set()
+    )
     eligible_slots: list[tuple[int, Collection[str] | None, list[str]]] = []
     if inventory is not None:
         for idx, sl in enumerate(form.slots):
@@ -1585,6 +1712,11 @@ def _apply_transcription_slip_to_form(
             neigh = _valid_in_inventory_miller_nicely_neighbors(
                 sl.symbol, inventory, allowed_targets=slot_allowed
             )
+            if checked_active and is_coda_c and neigh:
+                orig_is_checked = _is_checked_coda_segment(sl.symbol)
+                neigh = [
+                    cand for cand in neigh if _is_checked_coda_segment(cand) == orig_is_checked
+                ]
             if neigh:
                 eligible_slots.append((idx, slot_allowed, neigh))
 
@@ -1620,6 +1752,13 @@ def _apply_transcription_slip_to_form(
             allowed_targets=(allowed_codas if is_coda_c else None),
         )
         if confused_sym == old_slot.symbol:
+            return None
+        if (
+            checked_active
+            and is_coda_c
+            and _is_checked_coda_segment(confused_sym)
+            != _is_checked_coda_segment(old_slot.symbol)
+        ):
             return None
     new_sid = f"S_{safe_fid}_ns_{slot_idx}"
 

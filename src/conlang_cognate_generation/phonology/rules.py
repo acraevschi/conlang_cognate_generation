@@ -7092,6 +7092,35 @@ def _evaluate_candidate_homeostasis_and_info(
         config.preset is PresetName.TONAL_SINOSPHERE
         and rule.operation is RuleOperation.SUBSTITUTE
     )
+    if (
+        check_sino_sub_coda
+        and rule.syllable_position == "any"
+        and not rule.right_context_predicate
+        and not rule.right_context_predicates
+        and not _is_word_initial_ctx(rule.syllable_position, rule.left_context_predicates)
+        and not (
+            rule.left_context_predicate and rule.left_context_predicate.get("_boundary") == "#"
+        )
+    ):
+        for sym_sc in inventory.consonants:
+            c_sc = _fast_canon(sym_sc)
+            if c_sc not in SINOSPHERE_ALLOWED_CODAS:
+                continue
+            if not _matches_target(c_sc, rule.target_predicate, rule.target_symbols):
+                continue
+            out_sc = _resolve_substitute_symbol(c_sc, rule)
+            if (
+                out_sc is not None
+                and out_sc != c_sc
+                and _fast_fv(out_sc)["syllabic"] == "-"
+                and out_sc not in SINOSPHERE_ALLOWED_CODAS
+            ):
+                return _reject(
+                    "sinosphere_illegal_substitute_coda",
+                    affected,
+                    len(inventory.consonants),
+                    len(inventory.vowels),
+                )
     check_sub_lab_w = rule.operation is RuleOperation.SUBSTITUTE and (
         rule.feature_delta.get("round") == "+"
         or any(_is_labialized_consonant(v) for v in rule.explicit_mapping.values() if is_known_bipa_segment(v))

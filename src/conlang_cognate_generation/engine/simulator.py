@@ -8509,6 +8509,12 @@ def _replay_chronological(
                     inventory=att_c_sp + att_v_sp,
                     grammar=st.grammar,
                     syllabify_fn=_end_syllabify,
+                    allowed_codas=(
+                        SINOSPHERE_ALLOWED_CODAS
+                        if config.preset is PresetName.TONAL_SINOSPHERE
+                        else None
+                    ),
+                    checked_tone_categories=st.inventory.checked_tone_categories,
                 )
                 if sp_res.affected_concept_ids:
                     st.core_lexicon = dict(sp_res.lexemes)
