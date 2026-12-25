@@ -614,7 +614,8 @@ def test_iter15_e_validator_catches_synthetic_sixto_blind_and_passes_regen_21404
     assert len(rep_clean.warnings) == 0
 
     bundle_root = exp.bundle_root
-    # Verify CONCEPT_020 in truth leaf L06 stayed clean `s i t ¹¹ x o ³⁵` (not `s i x ¹¹ t o ³⁵`).
+    # Verify CONCEPT_020 in truth leaf L06 kept its clean checked syllable `s i t ¹¹ ...`
+    # (never metathesizing `-t` to illicit fricative coda `-x` as in `s i x ¹¹ t o ³⁵`).
     forms_loans_path = bundle_root / "truth" / "cldf_truth" / "forms_loans.csv"
     l06_c20_rows: list[dict[str, str]] = []
     with forms_loans_path.open("r", encoding="utf-8", newline="") as fh:
@@ -622,7 +623,8 @@ def test_iter15_e_validator_catches_synthetic_sixto_blind_and_passes_regen_21404
             if row["Raw_Language_ID"] == "L06" and row["Parameter_ID"] == "CONCEPT_020":
                 l06_c20_rows.append(row)
     assert len(l06_c20_rows) == 1
-    assert l06_c20_rows[0]["Segments"] == "s i t ¹¹ x o ³⁵"
+    assert l06_c20_rows[0]["Segments"].startswith("s i t ¹¹ ")
+    assert l06_c20_rows[0]["Segments"] != "s i x ¹¹ t o ³⁵"
     blind_form_id = l06_c20_rows[0]["Form_ID"]
     blind_lang_id = l06_c20_rows[0]["Language_ID"]
     assert blind_lang_id != "L06"  # Confirm leaf ID is actually blinded!

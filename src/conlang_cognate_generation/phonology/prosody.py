@@ -4622,6 +4622,9 @@ def resolve_floating_tones_on_deletion(
     tone_map: Mapping[str, str] | None = None,
     boundaries_before: Sequence[BoundarySlot] = (),
     morphs_before: Sequence[Morph] = (),
+    prev_syllables: Sequence[DerivedSyllable] = (),
+    lexical_stress_slot_id: str | None = None,
+    lexical_stress_syllable_index: int | None = None,
     respect_compound_boundary: bool = True,
     inventory: PhonemeInventory | None = None,
     grammar: SyllabificationGrammar | None = None,
@@ -4713,17 +4716,22 @@ def resolve_floating_tones_on_deletion(
             else Morph(morph_id=mid, etymon_id=f"ETY_{mid}", role=MorphRole.ROOT)
             for mid in morph_ids
         )
+        temp_base = WordForm(
+            form_id=target_form_id,
+            variety_id="V0",
+            concept_id="C0",
+            slots=tuple(surviving_slots),
+            boundaries=surv_bounds,
+            morphs=temp_morphs,
+            tones=(),
+            lexical_stress_slot_id=lexical_stress_slot_id,
+            lexical_stress_syllable_index=lexical_stress_syllable_index,
+            etymon_id="ETY_0",
+        )
+        if prev_syllables:
+            temp_base = temp_base.model_copy(update={"syllables": tuple(prev_syllables)})
         temp_form_for_constraints = syllabify_word(
-            WordForm(
-                form_id=target_form_id,
-                variety_id="V0",
-                concept_id="C0",
-                slots=tuple(surviving_slots),
-                boundaries=surv_bounds,
-                morphs=temp_morphs,
-                tones=(),
-                etymon_id="ETY_0",
-            ),
+            temp_base,
             grammar=grammar,
             stress_system=prosody_cfg.stress_system,
         )

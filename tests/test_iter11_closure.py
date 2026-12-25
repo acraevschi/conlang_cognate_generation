@@ -1192,18 +1192,24 @@ def test_iter11b_retained_synonym_form_id_demotion_and_tdrift_seed_18404(tmp_pat
     ev_data = json.loads(ev_path.read_text(encoding="utf-8"))
     tr_data = json.loads(tr_path.read_text(encoding="utf-8"))
 
-    # Confirm step-45 EVT_TDRIFT on N00->L06 records the demoted synonym's _syn1 form_id (never _citation!).
-    ev_45 = next(
-        ev for ev in ev_data["events"] if ev["event_id"] == "EVT_TDRIFT_N00_to_L06_0045"
+    # Confirm the D1->D2 merger EVT_TDRIFT on N00->L06 records the demoted synonym's _syn1 form_id (never _citation!).
+    ev_merger = next(
+        ev
+        for ev in ev_data["events"]
+        if ev["branch_id"] == "N00->L06"
+        and ev["event_id"].startswith("EVT_TDRIFT_")
+        and ev.get("details", {}).get("merged_from") == "D1"
+        and ev.get("details", {}).get("merged_into") == "D2"
     )
-    assert "F_L06_CONCEPT_074_syn1" in ev_45["affected_form_ids"]
-    assert "F_L06_CONCEPT_074_citation" not in ev_45["affected_form_ids"]
-    tr_45_c74 = [
+    merger_ev_id = ev_merger["event_id"]
+    assert "F_L06_CONCEPT_074_syn1" in ev_merger["affected_form_ids"]
+    assert "F_L06_CONCEPT_074_citation" not in ev_merger["affected_form_ids"]
+    tr_merger_c74 = [
         e
         for e in tr_data["edges"]
-        if e["event_id"] == "EVT_TDRIFT_N00_to_L06_0045" and "CONCEPT_074" in e["target_form_id"]
+        if e["event_id"] == merger_ev_id and "CONCEPT_074" in e["target_form_id"]
     ]
-    assert tr_45_c74 and all(e["target_form_id"] == "F_L06_CONCEPT_074_syn1" for e in tr_45_c74)
+    assert tr_merger_c74 and all(e["target_form_id"] == "F_L06_CONCEPT_074_syn1" for e in tr_merger_c74)
 
     # (c) Validator still catches a pre-canonicalization mid-branch primary form (`_cmpd*`)
     # contradicting a logged EVT_TDRIFT merger surface_chao (zero false negatives!).
@@ -1216,14 +1222,14 @@ def test_iter11b_retained_synonym_form_id_demotion_and_tdrift_seed_18404(tmp_pat
         ev_mut = json.loads(orig_ev_text)
         tr_mut = json.loads(orig_tr_text)
         for ev in ev_mut["events"]:
-            if ev["event_id"] == "EVT_TDRIFT_N00_to_L06_0045":
+            if ev["event_id"] == merger_ev_id:
                 ev["affected_form_ids"].append("F_L06_CONCEPT_074_cmpd9_citation")
                 break
         tr_mut["edges"].append(
             {
                 "edge_id": "E_TEST_MIDBRANCH_FAKE_TDRIFT",
                 "branch_id": "N00->L06",
-                "event_id": "EVT_TDRIFT_N00_to_L06_0045",
+                "event_id": merger_ev_id,
                 "tag": "SUB",
                 "source_form_id": "F_L06_CONCEPT_074_cmpd9_citation",
                 "target_form_id": "F_L06_CONCEPT_074_cmpd9_citation",

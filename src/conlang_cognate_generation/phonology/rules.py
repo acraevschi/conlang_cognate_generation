@@ -1949,6 +1949,9 @@ def apply_rule_to_form(
                 tone_map=tmap,
                 boundaries_before=base_form.boundaries,
                 morphs_before=base_form.morphs,
+                prev_syllables=base_form.syllables,
+                lexical_stress_slot_id=base_form.lexical_stress_slot_id,
+                lexical_stress_syllable_index=base_form.lexical_stress_syllable_index,
                 respect_compound_boundary=True,
                 inventory=inventory,
                 grammar=gram,
@@ -2182,6 +2185,9 @@ def apply_rule_to_form(
             tone_map=tmap,
             boundaries_before=base_form.boundaries,
             morphs_before=base_form.morphs,
+            prev_syllables=base_form.syllables,
+            lexical_stress_slot_id=base_form.lexical_stress_slot_id,
+            lexical_stress_syllable_index=base_form.lexical_stress_syllable_index,
             respect_compound_boundary=True,
             inventory=inventory,
             grammar=gram,
@@ -2605,6 +2611,13 @@ def apply_rule_to_form(
                     working_tones_by_slot[right_id] = t_right
                     consonant_coal_deleted_ids.add(right_id)
 
+        new_lex_stress_sid = base_form.lexical_stress_slot_id
+        if new_lex_stress_sid is not None:
+            for _, left_id, right_id, new_slot, coal_is_v in coalesced_pairs:
+                if new_lex_stress_sid in (left_id, right_id):
+                    new_lex_stress_sid = new_slot.slot_id if coal_is_v else None
+                    break
+
         if consonant_coal_deleted_ids:
             final_tones, redock_edges = resolve_floating_tones_on_deletion(
                 slots_before=ref_slots_before,
@@ -2615,6 +2628,9 @@ def apply_rule_to_form(
                 tone_map=tmap,
                 boundaries_before=base_form.boundaries,
                 morphs_before=base_form.morphs,
+                prev_syllables=base_form.syllables,
+                lexical_stress_slot_id=new_lex_stress_sid,
+                lexical_stress_syllable_index=base_form.lexical_stress_syllable_index,
                 respect_compound_boundary=True,
                 inventory=inventory,
                 grammar=gram,
@@ -2633,13 +2649,6 @@ def apply_rule_to_form(
                 [working_tones_by_slot[s.slot_id] for s in new_slots_list if s.slot_id in working_tones_by_slot]
                 + unattached_tones
             )
-
-        new_lex_stress_sid = base_form.lexical_stress_slot_id
-        if new_lex_stress_sid is not None:
-            for _, left_id, right_id, new_slot, coal_is_v in coalesced_pairs:
-                if new_lex_stress_sid in (left_id, right_id):
-                    new_lex_stress_sid = new_slot.slot_id if coal_is_v else None
-                    break
 
         updated = base_form.model_copy(
             update={
@@ -4961,6 +4970,20 @@ def _is_anti_assimilatory_before_front_vowel(
         and "ʲ" not in dst
     ):
         return True
+    # 7. Iter-16 SP-16.4 (4b): Ban coronal sibilant fricative -> non-strident dental/coronal
+    #    ({s, z} > {θ, ð}) specifically conditioned on `_ $FRONT_VOWEL` outside intervocalic
+    #    `V _ V`, while preserving Castilian affricate `ts/dz > θ/ð`, unconditioned ceceo `s > θ`,
+    #    and intervocalic `V _ i` lenition.
+    if (
+        not is_iv
+        and fv_s["sonorant"] == "-"
+        and fv_s["continuant"] == "+"
+        and fv_s["coronal"] == "+"
+        and fv_s["strident"] == "+"
+        and fv_d["coronal"] == "+"
+        and fv_d["strident"] != "+"
+    ):
+        return True
     return False
 
 
@@ -5109,6 +5132,28 @@ def is_articulatory_step_plausible(
         ):
             return False
 
+    # 0e. Iter-16 SP-16.3: Block coda and preconsonantal stop/affricate post-aspiration
+    #     (`t > tʰ / _ $CONSONANT`, `t > tʰ / _ #`), keeping `# _`, `@onset`, `@stressed`,
+    #     unconditioned series shifts, `_ V`, `_ h`, `# t r > # tʰ r`, and `COALESCE t + h > tʰ` legal.
+    if (
+        op_val is RuleOperation.SUBSTITUTE
+        and fv_s["syllabic"] == "-"
+        and fv_d["consonantal"] == "+"
+        and fv_d["continuant"] == "-"
+        and fv_s["spread_glottis"] != "+"
+        and fv_d["spread_glottis"] == "+"
+    ):
+        if is_wf_or_coda:
+            return False
+        if bool(adj_right) and adj_right.get("syllabic") == "-":
+            right_is_sg = adj_right.get("spread_glottis") == "+"
+            is_onset_sonorant_cluster = (
+                (is_word_initial or eff_pos == "onset")
+                and adj_right.get("sonorant") == "+"
+            )
+            if not (right_is_sg or is_onset_sonorant_cluster):
+                return False
+
     # 1. Ban sibilant stopping / affrication (s > t/ts, ʃ > ʈ/tʃ, z > d/dz) EVERYWHERE except post-nasal (N _).
     if (
         fv_s["syllabic"] == "-"
@@ -5158,6 +5203,31 @@ def is_articulatory_step_plausible(
         and (fv_d["strident"] == "+" or fv_d["delayed_release"] == "+")
     ):
         if not is_front_trigger:
+            return False
+
+    # 4b. Iter-16 SP-16.2: Non-palatalized labial obstruent -> coronal strident/affricate/[-anterior]
+    #     obstruent (e.g. `p > ʃ / _ #`) STRICTLY requires a FOLLOWING front/palatal trigger
+    #     (`_pred_is_front_or_palatal_trigger(adj_right)`, never a left trigger). Keeps Tswana/Romanian
+    #     `p > tʃ / _ i`, palatalized `pʲ > tʃ / ʃ`, `COALESCE p + j > tʃ / ʃ`, coda `-p > -t`, `pt > tt`,
+    #     and `f > θ` untouched.
+    if (
+        op_val is not RuleOperation.COALESCE
+        and fv_s["syllabic"] == "-"
+        and fv_s["sonorant"] == "-"
+        and fv_s["labial"] == "+"
+        and fv_s["coronal"] != "+"
+        and "ʲ" not in s_can
+        and fv_d["syllabic"] == "-"
+        and fv_d["sonorant"] == "-"
+        and fv_d["coronal"] == "+"
+        and fv_d["labial"] != "+"
+        and (
+            fv_d["strident"] == "+"
+            or fv_d["delayed_release"] == "+"
+            or fv_d["anterior"] == "-"
+        )
+    ):
+        if not _pred_is_front_or_palatal_trigger(adj_right):
             return False
 
     # Also enforce front/palatal trigger on all palatalization jumps
@@ -5428,11 +5498,12 @@ def is_articulatory_step_plausible(
     ):
         return False
 
-    # 11d. Iter-11 SP-A2: Ban consonant fortition (`[-syllabic, +sonorant] -> [-sonorant]` and
-    #      `[-syllabic, +continuant] -> [-continuant]`, e.g. `r > d`, `j > dʒ`, `ð > d`, `β > b`)
-    #      when `@unstressed` is the SOLE conditioning environment (no left/right segmental trigger
-    #      and no word/syllable edge `#` / `@onset` / `@coda`). Keep triggered fortition (`N _`),
-    #      `@stressed` / `# _` fortition, and coda/final devoicing 100% legal!
+    # 11d. Iter-11 SP-A2 + Iter-16 SP-16.4 (4a): Ban consonant fortition (`[-syllabic, +sonorant] -> [-sonorant]`,
+    #      `[-syllabic, +continuant] -> [-continuant]`, and strident genesis `[-strident] -> [+strident]`,
+    #      e.g. `r > d`, `j > dʒ`, `ð > d`, `β > b`, `β > v`) when `@unstressed` is the SOLE conditioning
+    #      environment (no left/right segmental trigger and no word/syllable edge `#` / `@onset` / `@coda`).
+    #      Keep Verner `s > z` / `θ > ð`, triggered fortition (`N _`), unconditioned/`#_`/`@stressed` `β > v`,
+    #      and coda/final devoicing 100% legal!
     if (
         op_val is RuleOperation.SUBSTITUTE
         and fv_s["syllabic"] == "-"
@@ -5440,6 +5511,7 @@ def is_articulatory_step_plausible(
         and (
             (fv_s["sonorant"] == "+" and fv_d["sonorant"] == "-")
             or (fv_s["continuant"] == "+" and fv_d["continuant"] == "-")
+            or (fv_s["strident"] != "+" and fv_d["strident"] == "+")
         )
         and eff_pos == "unstressed"
         and not (lp or rp or lps or rps)
@@ -5566,6 +5638,29 @@ def is_articulatory_step_plausible(
                 return False
             if not (is_iv or is_post_voc or is_wf_or_coda or _pred_is_voiced_consonant(adj_right)):
                 return False
+
+    # 16b. Iter-16 SP-16.4 (Q5a): Voiceless coronal oral plosive rhotacism (`t, tʰ > ɾ/r`) requires
+    #      medial/post-vocalic/coda/pre-voiced-C lenition context (American English V_V flapping),
+    #      banning `# _`, bare `@onset`, unconditioned, and pre-voiceless-C; voiced `d > ɾ/r` stays
+    #      open everywhere (Austronesian `*d > r`).
+    if (
+        fv_s["syllabic"] == "-"
+        and fv_s["sonorant"] == "-"
+        and fv_s["continuant"] == "-"
+        and fv_s["delayed_release"] != "+"
+        and fv_s["voice"] == "-"
+        and fv_s["coronal"] == "+"
+        and _is_voiced_rhotic(d_can)
+    ):
+        right_is_vless_c = (
+            bool(adj_right)
+            and adj_right.get("syllabic") == "-"
+            and adj_right.get("voice") == "-"
+        )
+        if is_word_initial or right_is_vless_c:
+            return False
+        if not (is_iv or is_post_voc or is_wf_or_coda or _pred_is_voiced_consonant(adj_right)):
+            return False
 
     # 17. Nasal -> oral obstruent fricative & trill/tap -> labiovelar glide bans (#286 RCA.4):
     #     - Ban 1-step nasal -> oral fricative (ŋ > ɣ, n > z), keeping Irish lenition m > v/β/β̃/ṽ / V_V
@@ -5731,6 +5826,29 @@ def is_articulatory_step_plausible(
             or _pred_is_voiceless_consonant(adj_right)
         )
         if (_pred_is_vowel_any(adj_left) or _pred_is_vowel_any(adj_right)) and not has_explicit_devoicing_env:
+            return False
+
+    # 21b. Iter-16 SP-16.4 (4c): Seam between #7b and #21 — voiced consonantal sonorant
+    #      ({r, ɾ, l, m, n, ...}, excluding glides j/w which have consonantal='-') -> voiceless
+    #      obstruent requires an adjacent voiceless/aspirated consonant OR word-final/coda
+    #      neutralization (`is_wf_or_coda`), exempting lateral-to-lateral (Welsh `#l > #ɬ`, `l > ɬ`).
+    if (
+        fv_s["syllabic"] == "-"
+        and fv_s["consonantal"] == "+"
+        and fv_s["sonorant"] == "+"
+        and fv_s["voice"] == "+"
+        and fv_d["syllabic"] == "-"
+        and fv_d["sonorant"] == "-"
+        and fv_d["voice"] == "-"
+        and not (fv_s["lateral"] == "+" and fv_d["lateral"] == "+")
+    ):
+        has_voiceless_or_asp_ctx = any(
+            bool(ctx)
+            and ctx.get("syllabic") == "-"
+            and (ctx.get("voice") == "-" or ctx.get("spread_glottis") == "+")
+            for ctx in (adj_left, adj_right)
+        )
+        if not (has_voiceless_or_asp_ctx or is_wf_or_coda):
             return False
 
     # 22. Iter-14 SP-3.1: Ban 1-step non-coronal oral stop (p, pʰ, b, k, kʰ, g, q, ...) ->
