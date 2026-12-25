@@ -89,6 +89,7 @@ from conlang_cognate_generation.phonology.features import (
     STANDARD_NATURAL_CLASSES,
 )
 from conlang_cognate_generation.phonology.inventory import PhonemeInventory
+from conlang_cognate_generation.phonology.prosody import build_tone_constraint_config
 from conlang_cognate_generation.phonology.rules import (
     ExecutableSoundRule,
     RuleOperation,
@@ -785,6 +786,8 @@ def _apply_rule_to_lexicons(
         operation=rule.operation.value,
         affected_concept_ids=tuple(dict.fromkeys(ext_cids)),
         extension_triples=tuple(ext_triples),
+        citation_affected_concept_ids=tuple(sorted(set(ext_cids))),
+        citation_extension_triples=tuple(dict.fromkeys(ext_triples)),
     )
     return new_core, new_pool, rule_truth, event, tuple(all_edges), rule_ext
 
@@ -1610,6 +1613,10 @@ def build_golden_fixture_bundle(
         node_tone_domains={
             nid: inv.tone_domain
             for nid, inv in node_inventories.items()
+        },
+        node_tone_constraint_configs={
+            nid: build_tone_constraint_config(inv, config.prosody_tone)
+            for nid, inv in sorted(node_inventories.items())
         },
     )
     branch_rules = BranchRulesTruthFile(

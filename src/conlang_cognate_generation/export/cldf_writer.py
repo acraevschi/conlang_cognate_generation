@@ -615,6 +615,7 @@ def write_cldf_wordlist(
     proto_lexicons: ProtoLexiconTruthFile | None = None,
     blind_maps: BlindExportMaps | None = None,
     leaf_stress_transcribed: Mapping[str, bool] | None = None,
+    compact_json: bool = False,
 ) -> CLDFExportResult:
     """Write a complete ``pycldf``-valid CLDF Wordlist and Newick files under ``bundle_root``.
 
@@ -986,6 +987,12 @@ def write_cldf_wordlist(
     tree_scoped_path.write_text(scoped_newick + "\n", encoding="utf-8")
 
     metadata_path = cldf_dir / "Wordlist-metadata.json"
+    if compact_json and metadata_path.is_file():
+        meta_obj = json.loads(metadata_path.read_text(encoding="utf-8"))
+        metadata_path.write_text(
+            json.dumps(meta_obj, separators=(",", ":"), ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
     cldf_files = tuple(sorted(p.name for p in cldf_dir.iterdir() if p.is_file()))
     dataset_sha = compute_cldf_dataset_sha256(cldf_dir)
 

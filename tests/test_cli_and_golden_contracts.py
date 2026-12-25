@@ -612,13 +612,17 @@ def _assert_downstream_bundle_contract(bundle_root: Path, family_id: str) -> Non
         assert "!" not in rule.dsl_projection
         for ref_cid in rule.referenced_class_ids:
             assert ref_cid in parser_map, f"Referenced ${ref_cid} missing from phoneme_classes.json"
-        # Concrete non-epenthesis rules (including $CLASS_ID environments like `k > tʃ / _ $FRONT_VOWEL`)
-        # must parse directly in downstream parse_rule(..., phoneme_class_mode="file"), while
-        # B2.2 feature-bracket rules (e.g. `[-syllabic, +voice]`, `[+continuant, -syllabic]`)
-        # must parse cleanly via ForwardRuleEngine (`parse_forward_rule`).
+        # Concrete non-epenthesis, non-prosodic rules (including $CLASS_ID environments like
+        # `k > tʃ / _ $FRONT_VOWEL`) must parse directly in downstream parse_rule(...,
+        # phoneme_class_mode="file"), while B2.2 feature-bracket rules (`[-syllabic, +voice]`)
+        # and CR-B3/CR-B4 prosodic/tonal rules (`@stressed`, `@coda`, `TONOGENESIS_CODA:`,
+        # `REGISTROGENESIS_ONSET:`) must parse cleanly via ForwardRuleEngine (`parse_forward_rule`).
         lhs_rhs = rule.dsl_projection.split("/", 1)[0]
         if (
             "[" not in rule.dsl_projection
+            and "@" not in rule.dsl_projection
+            and "&" not in rule.dsl_projection
+            and ":" not in lhs_rhs
             and "$" not in lhs_rhs
             and "{" not in lhs_rhs
             and not lhs_rhs.lstrip().startswith(("Ø", "∅"))
@@ -631,7 +635,7 @@ def _assert_downstream_bundle_contract(bundle_root: Path, family_id: str) -> Non
             )
             assert parsed.rule_id == rule.rule_id
             parsed_count += 1
-        elif "[" in rule.dsl_projection:
+        elif "[" in rule.dsl_projection or "@" in rule.dsl_projection:
             parsed_fwd = cr_forward_engine.parse_forward_rule(
                 rule.dsl_projection,
                 rule_id=rule.rule_id,

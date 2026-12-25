@@ -69,6 +69,7 @@ from conlang_cognate_generation.phonology.prosody import (
     apply_intraword_tone_constraints,
     apply_onset_registrogenesis_to_form,
     build_registrogenesis_onset_mapping,
+    build_registrogenesis_tone_split_maps,
     build_stage1_tone_map,
     build_stage2_tone_map,
     chao_to_targets,
@@ -794,6 +795,110 @@ def _matches_context_and_position(
     return False
 
 
+_CONSONANT_NASAL_LARYNGEAL_BLOCKLIST: Final[frozenset[str]] = frozenset(
+    {"ʔ", "h", "ɦ", "ħ", "ʕ", "ʜ", "ʢ", "ʡ"}
+)
+_VOICED_TO_VOICELESS_NASAL: Final[dict[str, str]] = {
+    "m": "m̥",
+    "n": "n̥",
+    "ɳ": "ɳ̥",
+    "ɲ": "ɲ̊",
+    "ŋ": "ŋ̊",
+}
+
+
+def _normalize_consonant_nasal_delta(
+    delta: Mapping[str, FeatureValue],
+) -> dict[str, FeatureValue]:
+    """Normalize any consonant ``nasal:'+'`` assimilation delta to full nasal-stop features (SP-A1).
+
+    Prevents incomplete priors (e.g. ``{nasal+, sonorant+, strident0}`` or bare ``{nasal+}``)
+    from turning voiceless obstruents into voiceless nasals (``t > n̥``) or prenasalized
+    affricates (``tɕ > ⁿtɕ``). Preserves explicit ``voice:'-'`` only when requested by a
+    voiceless-nasal trigger (still validated by ``is_articulatory_step_plausible``).
+    """
+    out: dict[str, FeatureValue] = dict(delta)
+    if out.get("nasal") != "+" or out.get("syllabic") == "+":
+        return out
+    out["nasal"] = "+"
+    out["sonorant"] = "+"
+    out["continuant"] = "-"
+    out["delayed_release"] = "0"
+    out["strident"] = "0"
+    out["lateral"] = "-"
+    if out.get("voice") != "-":
+        out["voice"] = "+"
+    return out
+
+
+def _resolve_consonant_nasal_target(
+    canon: str,
+    delta: Mapping[str, FeatureValue],
+) -> str | None:
+    """Resolve a place-preserving nasal stop for oral consonant ``canon`` under ``nasal:'+'`` (SP-A1).
+
+    Place mapping:
+    - postalveolar / alveolo-palatal / palatal (``ʃ, ʒ, tʃ, dʒ, ɕ, ʑ, tɕ, dʑ, c, ɟ, ç, ʝ, j, ʎ``) -> ``ɲ``
+    - plain alveolar / dental coronal (``t, d, s, z, ts, dz, θ, ð, l, r, ɾ``) -> ``n``
+    - true retroflex (``ʈ, ɖ, ʂ, ʐ, ɽ, ɭ, ɻ``) -> ``ɳ``
+    - labial (``p, b, ɸ, β, f, v, pf, w``) -> ``m``
+    - velar / dorsal (``k, g, x, ɣ``) -> ``ŋ``
+    - uvular (``q, ɢ, χ, ʁ``) -> ``ɴ`` (fallback ``ŋ`` if ``ɴ`` disallowed; never ``ɳ``)
+    - laryngeals / pharyngeals (``ʔ, h, ɦ, ħ, ʕ``) -> ``None`` (invalid targets)
+    """
+    fv_s = _fast_fv(canon)
+    if fv_s["syllabic"] != "-" or fv_s["nasal"] == "+":
+        return None
+    if (
+        canon in _CONSONANT_NASAL_LARYNGEAL_BLOCKLIST
+        or (fv_s["consonantal"] == "-" and fv_s["sonorant"] == "-")
+        or fv_s["pharyngeal"] == "+"
+    ):
+        return None
+
+    norm = _normalize_consonant_nasal_delta(delta)
+    base: str | None = None
+    if fv_s["coronal"] == "+":
+        if fv_s["anterior"] == "+":
+            base = "n"
+        elif fv_s["distributed"] == "-":
+            base = "ɳ"
+        else:
+            base = "ɲ"
+    elif fv_s["labial"] == "+":
+        base = "m"
+    elif fv_s["dorsal"] == "+":
+        if fv_s["high"] == "+" and fv_s["back"] == "-":
+            base = "ɲ"
+        elif fv_s["high"] == "-" and fv_s["back"] == "+":
+            base = (
+                "ɴ"
+                if ("ɴ" in BIPA_INVENTORY and not is_disallowed_exotic_synthesis(canon, "ɴ"))
+                else "ŋ"
+            )
+        else:
+            base = "ŋ"
+    if base is None:
+        return None
+
+    if norm.get("voice") == "-":
+        vless = _VOICED_TO_VOICELESS_NASAL.get(base)
+        if vless is None or vless not in BIPA_INVENTORY:
+            return None
+        target = vless
+    else:
+        target = base
+
+    if (fv_s["long"] == "+" and norm.get("long") != "-") or norm.get("long") == "+":
+        long_cand = f"{target}ː"
+        if long_cand in BIPA_INVENTORY and not is_disallowed_exotic_synthesis(canon, long_cand):
+            target = long_cand
+
+    if target == canon or is_disallowed_exotic_synthesis(canon, target):
+        return None
+    return target
+
+
 def _resolve_substitute_symbol(symbol: str, rule: ExecutableSoundRule) -> str | None:
     """Deterministically resolve the target BIPA symbol for 1-to-1 substitution.
 
@@ -806,13 +911,22 @@ def _resolve_substitute_symbol(symbol: str, rule: ExecutableSoundRule) -> str | 
         return rule.explicit_mapping.get(canon, canon)
     if not rule.feature_delta:
         return None
-    exact = apply_feature_delta(canon, rule.feature_delta, allow_nearest_fallback=False)
+    fv = _fast_fv(canon)
+    eff_delta = rule.feature_delta
+    if (
+        fv["syllabic"] == "-"
+        and eff_delta.get("nasal") == "+"
+        and eff_delta.get("syllabic") != "+"
+    ):
+        if fv["nasal"] != "+" and all(pf not in eff_delta for pf in _MAJOR_PLACE_FEATURES):
+            return _resolve_consonant_nasal_target(canon, eff_delta)
+        eff_delta = _normalize_consonant_nasal_delta(eff_delta)
+    exact = apply_feature_delta(canon, eff_delta, allow_nearest_fallback=False)
     if exact is not None:
         return exact
     if not rule.allow_nearest_fallback:
         return None
-    fv = _fast_fv(canon)
-    updated = fv.with_updates(rule.feature_delta)
+    updated = fv.with_updates(eff_delta)
     # Constrain nearest fallback to preserve syllabic polarity unless syllabic was changed.
     pool = _ALL_VOWELS if updated["syllabic"] == "+" else _ALL_CONSONANTS
     return nearest_bipa_segment(updated, candidates=pool)
@@ -937,30 +1051,116 @@ def _select_default_active_tone(
     return "A", fallback_chao
 
 
+def _tone_mutation_edges(
+    before_tones: Sequence[ToneAuto],
+    after_tones: Sequence[ToneAuto],
+    *,
+    slots: Sequence[SegSlot],
+    branch_id: str,
+    event_id: str,
+    source_form_id: str,
+    target_form_id: str,
+    edge_counter_start: int = 0,
+    note_prefix: str = "post-rule tone reconciliation",
+) -> tuple[DerivationEdge, ...]:
+    """Emit deterministic ``DerivationEdge``s for every docked tone mutation between two tone tuples."""
+    before_by_nuc = {
+        t.docked_nucleus_slot_id: t
+        for t in before_tones
+        if t.docked_nucleus_slot_id is not None
+    }
+    after_by_nuc = {
+        t.docked_nucleus_slot_id: t
+        for t in after_tones
+        if t.docked_nucleus_slot_id is not None
+    }
+    edges: list[DerivationEdge] = []
+    e_idx = edge_counter_start
+    for s in slots:
+        sid = s.slot_id
+        old_t = before_by_nuc.get(sid)
+        new_t = after_by_nuc.get(sid)
+        if old_t is None and new_t is not None:
+            edges.append(
+                DerivationEdge(
+                    edge_id=f"{event_id}_e{e_idx:04d}",
+                    branch_id=branch_id,
+                    event_id=event_id,
+                    tag=EdgeTag.INS,
+                    source_form_id=source_form_id,
+                    target_form_id=target_form_id,
+                    target_slot_ids=(sid,),
+                    target_tone_ids=(new_t.tone_id,),
+                    note=f"{note_prefix}: assigned {new_t.tone_category} ({new_t.surface_chao})",
+                )
+            )
+            e_idx += 1
+        elif old_t is not None and new_t is None:
+            edges.append(
+                DerivationEdge(
+                    edge_id=f"{event_id}_e{e_idx:04d}",
+                    branch_id=branch_id,
+                    event_id=event_id,
+                    tag=EdgeTag.DEL,
+                    source_form_id=source_form_id,
+                    target_form_id=target_form_id,
+                    source_slot_ids=(sid,),
+                    source_tone_ids=(old_t.tone_id,),
+                    target_tone_ids=(),
+                    note=f"{note_prefix}: neutralised ({old_t.surface_chao})",
+                )
+            )
+            e_idx += 1
+        elif old_t is not None and new_t is not None and old_t != new_t:
+            edges.append(
+                DerivationEdge(
+                    edge_id=f"{event_id}_e{e_idx:04d}",
+                    branch_id=branch_id,
+                    event_id=event_id,
+                    tag=EdgeTag.SUB,
+                    source_form_id=source_form_id,
+                    target_form_id=target_form_id,
+                    source_slot_ids=(sid,),
+                    target_slot_ids=(sid,),
+                    source_tone_ids=(old_t.tone_id,),
+                    target_tone_ids=(new_t.tone_id,),
+                    note=f"{note_prefix}: {old_t.surface_chao} > {new_t.surface_chao}",
+                )
+            )
+            e_idx += 1
+    return tuple(edges)
+
+
 def _reconcile_post_rule_tones(
     updated: WordForm,
     *,
     tmap: Mapping[str, str],
     prosody_cfg: ProsodyToneConfig,
     inventory: PhonemeInventory | None,
-) -> WordForm:
+    emit_edges: bool = False,
+    branch_id: str = "branch",
+    event_id: str = "ev_reconcile",
+    source_form_id: str | None = None,
+    target_form_id: str | None = None,
+    edge_counter_start: int = 0,
+) -> tuple[WordForm, tuple[DerivationEdge, ...]]:
     """Apply entering-tone redistribution and closed-inventory tone reconciliation after a rule."""
     if not updated.tones or not updated.syllables:
-        return updated
+        return updated, ()
     eff_tmap: Mapping[str, str] = (
         inventory.tone_realization_map
         if (inventory is not None and inventory.is_tonal and inventory.tone_realization_map)
         else tmap
     )
     if not eff_tmap:
-        return updated
+        return updated, ()
     has_checked_cat = any(
         k in ("D", "D1", "D2", "DL", "DS", "D1L", "D1S", "D2L", "D2S")
         for k in eff_tmap
     )
     if inventory is None and not has_checked_cat:
-        return updated
-    return reconcile_checked_tones_on_form(
+        return updated, ()
+    reconciled = reconcile_checked_tones_on_form(
         updated,
         tone_realization_map=eff_tmap,
         checked_tone_categories=(
@@ -972,6 +1172,20 @@ def _reconcile_post_rule_tones(
         tone_domain=(inventory.tone_domain if inventory is not None else None),
         max_targets=int(prosody_cfg.max_targets_per_tbu),
     )
+    if emit_edges and reconciled.tones != updated.tones:
+        rec_edges = _tone_mutation_edges(
+            updated.tones,
+            reconciled.tones,
+            slots=reconciled.slots,
+            branch_id=branch_id,
+            event_id=event_id,
+            source_form_id=source_form_id or updated.form_id,
+            target_form_id=target_form_id or reconciled.form_id,
+            edge_counter_start=edge_counter_start,
+            note_prefix="checked-tone reconciliation",
+        )
+        return reconciled, rec_edges
+    return reconciled, ()
 
 
 def _dock_tones_on_new_nuclei(
@@ -983,7 +1197,13 @@ def _dock_tones_on_new_nuclei(
     prosody_cfg: ProsodyToneConfig,
     grammar: SyllabificationGrammar,
     inventory: PhonemeInventory | None = None,
-) -> WordForm:
+    emit_edges: bool = False,
+    branch_id: str = "branch",
+    event_id: str = "ev_dock",
+    source_form_id: str | None = None,
+    target_form_id: str | None = None,
+    edge_counter_start: int = 0,
+) -> tuple[WordForm, tuple[DerivationEdge, ...]]:
     """Domain-aware docking of a default lexical tone ONLY on newly created vowel nuclei.
 
     Never overwrites or stamps pre-existing untoned syllables (fixing S2):
@@ -992,24 +1212,39 @@ def _dock_tones_on_new_nuclei(
       before internal ``+`` compound boundaries and epenthetic ``ə`` nuclei, never
       leaving a toneless root/stem syllable).
     - Respects ``AffixTonePolicy.TONELESS`` for affix morphs when ``inventory`` is supplied.
-    - Runs ``apply_intraword_tone_constraints`` when ``inventory`` is provided and tonal.
+    - Runs ``apply_intraword_tone_constraints`` when ``inventory`` is provided and tonal,
+      emitting lossless ``DerivationEdge``s whenever ``emit_edges=True`` (SP-A3).
     """
     if not new_vowel_slot_ids:
-        return form
+        return form, ()
+
+    src_fid = source_form_id or form.form_id
+    tgt_fid = target_form_id or form.form_id
+    e_idx = edge_counter_start
+    out_edges: list[DerivationEdge] = []
 
     eff_tmap: Mapping[str, str] = (
         inventory.tone_realization_map if (inventory is not None and inventory.tone_realization_map) else tone_map
     )
     if not _is_omnisyllabic_tone_system(inventory, eff_tmap, base_tones):
         if inventory is not None and inventory.is_tonal:
-            constrained, _ = apply_intraword_tone_constraints(
-                form, inventory, prosody_cfg, grammar=grammar, emit_edges=False
+            constrained, c_edges = apply_intraword_tone_constraints(
+                form,
+                inventory,
+                prosody_cfg,
+                grammar=grammar,
+                emit_edges=emit_edges,
+                branch_id=branch_id,
+                event_id=event_id,
+                source_form_id=src_fid,
+                target_form_id=tgt_fid,
+                edge_counter_start=e_idx,
             )
-            return constrained
-        return form
+            return constrained, c_edges
+        return form, ()
 
     if not form.syllables:
-        return form
+        return form, ()
 
     slot_by_id: dict[str, SegSlot] = {s.slot_id: s for s in form.slots}
     morph_role_by_id: dict[str, MorphRole] = {m.morph_id: m.role for m in form.morphs}
@@ -1061,12 +1296,42 @@ def _dock_tones_on_new_nuclei(
         ordered.extend(unattached)
         updated = form.model_copy(update={"tones": tuple(ordered)})
         updated = syllabify_word(updated, grammar=grammar, stress_system=prosody_cfg.stress_system)
+        if emit_edges:
+            for s in updated.slots:
+                if s.slot_id in added_tones:
+                    nt = added_tones[s.slot_id]
+                    out_edges.append(
+                        DerivationEdge(
+                            edge_id=f"{event_id}_e{e_idx:04d}",
+                            branch_id=branch_id,
+                            event_id=event_id,
+                            tag=EdgeTag.INS,
+                            source_form_id=src_fid,
+                            target_form_id=tgt_fid,
+                            target_slot_ids=(s.slot_id,),
+                            target_tone_ids=(nt.tone_id,),
+                            note=f"new nucleus default tone {nt.tone_category} ({nt.surface_chao})",
+                        )
+                    )
+                    e_idx += 1
 
     if inventory is not None and inventory.is_tonal:
-        updated, _ = apply_intraword_tone_constraints(
-            updated, inventory, prosody_cfg, grammar=grammar, emit_edges=False
+        updated, c_edges = apply_intraword_tone_constraints(
+            updated,
+            inventory,
+            prosody_cfg,
+            grammar=grammar,
+            emit_edges=emit_edges,
+            branch_id=branch_id,
+            event_id=event_id,
+            source_form_id=src_fid,
+            target_form_id=tgt_fid,
+            edge_counter_start=e_idx,
         )
-    return updated
+        if emit_edges and c_edges:
+            out_edges.extend(c_edges)
+            e_idx += len(c_edges)
+    return updated, tuple(out_edges)
 
 
 def resolve_vowel_harmony_target(
@@ -1454,6 +1719,7 @@ def apply_rule_to_form(
             branch_id=branch_id,
             event_id=ev_id,
             target_form_id=tgt_form_id,
+            emit_edges=_emit_edges,
         )
 
     if rule.operation is RuleOperation.REGISTROGENESIS_ONSET:
@@ -1481,6 +1747,7 @@ def apply_rule_to_form(
             branch_id=branch_id,
             event_id=ev_id,
             target_form_id=tgt_form_id,
+            emit_edges=_emit_edges,
         )
 
     slots = list(base_form.slots)
@@ -1593,16 +1860,18 @@ def apply_rule_to_form(
                 source_form_id=form.form_id,
                 target_form_id=tgt_form_id,
                 edge_counter_start=edge_idx,
+                emit_edges=_emit_edges,
             )
-            if _emit_edges:
+            if _emit_edges and redock_edges:
                 edges.extend(redock_edges)
+                edge_idx += len(redock_edges)
         updated = _clone_form_rules(
             base_form, form_id=tgt_form_id, slots=tuple(new_slots), tones=new_tones
         )
         if not _skip_post_syllabify:
             updated = syllabify_word(updated, grammar=gram, stress_system=p_cfg.stress_system)
             if vocalized_ids and (base_form.tones or (inventory is not None and inventory.is_tonal)):
-                updated = _dock_tones_on_new_nuclei(
+                updated, dock_edges = _dock_tones_on_new_nuclei(
                     updated,
                     vocalized_ids,
                     base_tones=base_form.tones,
@@ -1610,10 +1879,31 @@ def apply_rule_to_form(
                     prosody_cfg=p_cfg,
                     grammar=gram,
                     inventory=inventory,
+                    emit_edges=_emit_edges,
+                    branch_id=branch_id,
+                    event_id=ev_id,
+                    source_form_id=form.form_id,
+                    target_form_id=tgt_form_id,
+                    edge_counter_start=edge_idx,
                 )
-            updated = _reconcile_post_rule_tones(
-                updated, tmap=tmap, prosody_cfg=p_cfg, inventory=inventory
+                if _emit_edges and dock_edges:
+                    edges.extend(dock_edges)
+                    edge_idx += len(dock_edges)
+            updated, rec_edges = _reconcile_post_rule_tones(
+                updated,
+                tmap=tmap,
+                prosody_cfg=p_cfg,
+                inventory=inventory,
+                emit_edges=_emit_edges,
+                branch_id=branch_id,
+                event_id=ev_id,
+                source_form_id=form.form_id,
+                target_form_id=tgt_form_id,
+                edge_counter_start=edge_idx,
             )
+            if _emit_edges and rec_edges:
+                edges.extend(rec_edges)
+                edge_idx += len(rec_edges)
         return updated, tuple(edges), True
 
     # --- 2. VOWEL_HARMONY (unidirectional transparent-neutral or legacy bidirectional) ---
@@ -1801,8 +2091,11 @@ def apply_rule_to_form(
             source_form_id=form.form_id,
             target_form_id=tgt_form_id,
             edge_counter_start=edge_idx,
+            emit_edges=_emit_edges,
         )
-        edges.extend(redock_edges)
+        if _emit_edges and redock_edges:
+            edges.extend(redock_edges)
+            edge_idx += len(redock_edges)
 
         updated = base_form.model_copy(
             update={
@@ -1814,9 +2107,21 @@ def apply_rule_to_form(
         )
         if not _skip_post_syllabify:
             updated = syllabify_word(updated, grammar=gram, stress_system=p_cfg.stress_system)
-            updated = _reconcile_post_rule_tones(
-                updated, tmap=tmap, prosody_cfg=p_cfg, inventory=inventory
+            updated, rec_edges = _reconcile_post_rule_tones(
+                updated,
+                tmap=tmap,
+                prosody_cfg=p_cfg,
+                inventory=inventory,
+                emit_edges=_emit_edges,
+                branch_id=branch_id,
+                event_id=ev_id,
+                source_form_id=form.form_id,
+                target_form_id=tgt_form_id,
+                edge_counter_start=edge_idx,
             )
+            if _emit_edges and rec_edges:
+                edges.extend(rec_edges)
+                edge_idx += len(rec_edges)
         return updated, tuple(edges), True
 
     # --- 4. EPENTHESIS (0-to-1) ---
@@ -1931,7 +2236,7 @@ def apply_rule_to_form(
         if inserted_vowel_ids and (
             base_form.tones or tmap or (inventory is not None and inventory.is_tonal)
         ):
-            updated = _dock_tones_on_new_nuclei(
+            updated, dock_edges = _dock_tones_on_new_nuclei(
                 updated,
                 inserted_vowel_ids,
                 base_tones=base_form.tones,
@@ -1939,10 +2244,31 @@ def apply_rule_to_form(
                 prosody_cfg=p_cfg,
                 grammar=gram,
                 inventory=inventory,
+                emit_edges=_emit_edges,
+                branch_id=branch_id,
+                event_id=ev_id,
+                source_form_id=form.form_id,
+                target_form_id=tgt_form_id,
+                edge_counter_start=edge_idx,
             )
-        updated = _reconcile_post_rule_tones(
-            updated, tmap=tmap, prosody_cfg=p_cfg, inventory=inventory
+            if _emit_edges and dock_edges:
+                edges.extend(dock_edges)
+                edge_idx += len(dock_edges)
+        updated, rec_edges = _reconcile_post_rule_tones(
+            updated,
+            tmap=tmap,
+            prosody_cfg=p_cfg,
+            inventory=inventory,
+            emit_edges=_emit_edges,
+            branch_id=branch_id,
+            event_id=ev_id,
+            source_form_id=form.form_id,
+            target_form_id=tgt_form_id,
+            edge_counter_start=edge_idx,
         )
+        if _emit_edges and rec_edges:
+            edges.extend(rec_edges)
+            edge_idx += len(rec_edges)
         return updated, tuple(edges), True
 
     # --- 5. COALESCE (2-to-1) ---
@@ -2196,8 +2522,11 @@ def apply_rule_to_form(
                 source_form_id=form.form_id,
                 target_form_id=tgt_form_id,
                 edge_counter_start=edge_idx,
+                emit_edges=_emit_edges,
             )
-            edges.extend(redock_edges)
+            if _emit_edges and redock_edges:
+                edges.extend(redock_edges)
+                edge_idx += len(redock_edges)
         else:
             final_tones = tuple(
                 [working_tones_by_slot[s.slot_id] for s in new_slots_list if s.slot_id in working_tones_by_slot]
@@ -2221,9 +2550,21 @@ def apply_rule_to_form(
             }
         )
         updated = syllabify_word(updated, grammar=gram, stress_system=p_cfg.stress_system)
-        updated = _reconcile_post_rule_tones(
-            updated, tmap=tmap, prosody_cfg=p_cfg, inventory=inventory
+        updated, rec_edges = _reconcile_post_rule_tones(
+            updated,
+            tmap=tmap,
+            prosody_cfg=p_cfg,
+            inventory=inventory,
+            emit_edges=_emit_edges,
+            branch_id=branch_id,
+            event_id=ev_id,
+            source_form_id=form.form_id,
+            target_form_id=tgt_form_id,
+            edge_counter_start=edge_idx,
         )
+        if _emit_edges and rec_edges:
+            edges.extend(rec_edges)
+            edge_idx += len(rec_edges)
         return updated, tuple(edges), True
 
     # --- 6. SPLIT (1-to-2 breaking / diphthongization) ---
@@ -2328,7 +2669,7 @@ def apply_rule_to_form(
         )
         updated = syllabify_word(updated, grammar=gram, stress_system=p_cfg.stress_system)
         if split_new_vowel_ids and (base_form.tones or (inventory is not None and inventory.is_tonal)):
-            updated = _dock_tones_on_new_nuclei(
+            updated, dock_edges = _dock_tones_on_new_nuclei(
                 updated,
                 split_new_vowel_ids,
                 base_tones=base_form.tones,
@@ -2336,10 +2677,31 @@ def apply_rule_to_form(
                 prosody_cfg=p_cfg,
                 grammar=gram,
                 inventory=inventory,
+                emit_edges=_emit_edges,
+                branch_id=branch_id,
+                event_id=ev_id,
+                source_form_id=form.form_id,
+                target_form_id=tgt_form_id,
+                edge_counter_start=edge_idx,
             )
-        updated = _reconcile_post_rule_tones(
-            updated, tmap=tmap, prosody_cfg=p_cfg, inventory=inventory
+            if _emit_edges and dock_edges:
+                edges.extend(dock_edges)
+                edge_idx += len(dock_edges)
+        updated, rec_edges = _reconcile_post_rule_tones(
+            updated,
+            tmap=tmap,
+            prosody_cfg=p_cfg,
+            inventory=inventory,
+            emit_edges=_emit_edges,
+            branch_id=branch_id,
+            event_id=ev_id,
+            source_form_id=form.form_id,
+            target_form_id=tgt_form_id,
+            edge_counter_start=edge_idx,
         )
+        if _emit_edges and rec_edges:
+            edges.extend(rec_edges)
+            edge_idx += len(rec_edges)
         return updated, tuple(edges), True
 
     # --- 7. METATHESIS (2-to-2 within same morpheme) ---
@@ -2385,9 +2747,21 @@ def apply_rule_to_form(
             return base_form, (), False
         updated = base_form.model_copy(update={"form_id": tgt_form_id, "slots": tuple(new_slots)})
         updated = syllabify_word(updated, grammar=gram, stress_system=p_cfg.stress_system)
-        updated = _reconcile_post_rule_tones(
-            updated, tmap=tmap, prosody_cfg=p_cfg, inventory=inventory
+        updated, rec_edges = _reconcile_post_rule_tones(
+            updated,
+            tmap=tmap,
+            prosody_cfg=p_cfg,
+            inventory=inventory,
+            emit_edges=_emit_edges,
+            branch_id=branch_id,
+            event_id=ev_id,
+            source_form_id=form.form_id,
+            target_form_id=tgt_form_id,
+            edge_counter_start=edge_idx,
         )
+        if _emit_edges and rec_edges:
+            edges.extend(rec_edges)
+            edge_idx += len(rec_edges)
         return updated, tuple(edges), True
 
     # --- 8. COMPENSATORY_LENGTHENING (V C > Vː Ø, emitting COMP_LEN + DEL) ---
@@ -2506,9 +2880,21 @@ def apply_rule_to_form(
             }
         )
         updated = syllabify_word(updated, grammar=gram, stress_system=p_cfg.stress_system)
-        updated = _reconcile_post_rule_tones(
-            updated, tmap=tmap, prosody_cfg=p_cfg, inventory=inventory
+        updated, rec_edges = _reconcile_post_rule_tones(
+            updated,
+            tmap=tmap,
+            prosody_cfg=p_cfg,
+            inventory=inventory,
+            emit_edges=_emit_edges,
+            branch_id=branch_id,
+            event_id=ev_id,
+            source_form_id=form.form_id,
+            target_form_id=tgt_form_id,
+            edge_counter_start=edge_idx,
         )
+        if _emit_edges and rec_edges:
+            edges.extend(rec_edges)
+            edge_idx += len(rec_edges)
         return updated, tuple(edges), True
 
     raise ValueError(f"Unsupported RuleOperation: {rule.operation!r}")
@@ -4763,6 +5149,33 @@ def is_articulatory_step_plausible(
             if not has_existing_asp_or_breathy_stop:
                 return False
 
+    # 7d. Iter-11 SP-A1: Reject oral-consonant -> voiceless nasal ([-nasal] -> [+nasal, -voice],
+    #     e.g. t > n̥, ts > n̥, tʃ > ɳ̥) unless the conditioning trigger is explicitly a voiceless nasal
+    #     ([+nasal, -voice]). Existing nasal devoicing ([+nasal, +voice] -> [+nasal, -voice],
+    #     e.g. m > m̥ / _ #) stays 100% legal! Also reject laryngeal/pharyngeal -> oral nasal stop.
+    if (
+        fv_s["syllabic"] == "-"
+        and fv_s["nasal"] == "-"
+        and fv_d["syllabic"] == "-"
+        and fv_d["nasal"] == "+"
+    ):
+        if (
+            s_can in _CONSONANT_NASAL_LARYNGEAL_BLOCKLIST
+            or (fv_s["consonantal"] == "-" and fv_s["sonorant"] == "-")
+            or fv_s["pharyngeal"] == "+"
+        ):
+            return False
+        if fv_d["voice"] == "-":
+            has_voiceless_nasal_trigger = any(
+                bool(ctx)
+                and ctx.get("syllabic") == "-"
+                and ctx.get("nasal") == "+"
+                and ctx.get("voice") == "-"
+                for ctx in (adj_left, adj_right)
+            )
+            if not has_voiceless_nasal_trigger:
+                return False
+
     # 8. Spontaneous ejection (C[-cg] > Cʼ) & implosive-to-ejective devoicing (ɓ > pʼ, ɗ > tʼ).
     if fv_d["airstream"] == "+" and fv_d["voice"] == "-":
         if not (fv_s["airstream"] == "+" and fv_s["voice"] == "-"):
@@ -4859,6 +5272,24 @@ def is_articulatory_step_plausible(
         and fv_d["back"] == "-"
         and fv_d["long"] == "+"
         and is_unstressed
+        and not (lp or rp or lps or rps)
+    ):
+        return False
+
+    # 11d. Iter-11 SP-A2: Ban consonant fortition (`[-syllabic, +sonorant] -> [-sonorant]` and
+    #      `[-syllabic, +continuant] -> [-continuant]`, e.g. `r > d`, `j > dʒ`, `ð > d`, `β > b`)
+    #      when `@unstressed` is the SOLE conditioning environment (no left/right segmental trigger
+    #      and no word/syllable edge `#` / `@onset` / `@coda`). Keep triggered fortition (`N _`),
+    #      `@stressed` / `# _` fortition, and coda/final devoicing 100% legal!
+    if (
+        op_val is RuleOperation.SUBSTITUTE
+        and fv_s["syllabic"] == "-"
+        and fv_d["syllabic"] == "-"
+        and (
+            (fv_s["sonorant"] == "+" and fv_d["sonorant"] == "-")
+            or (fv_s["continuant"] == "+" and fv_d["continuant"] == "-")
+        )
+        and eff_pos == "unstressed"
         and not (lp or rp or lps or rps)
     ):
         return False
@@ -5624,8 +6055,19 @@ def _rule_plausibility_and_context_multiplier(
         if right_is_obs or pos == "coda":
             return 0.0
 
-    # (c) Forbid unstressed vowel peripheralization (ə -> e / @unstressed) or unstressed lengthening.
+    # (c) Forbid unstressed vowel peripheralization (ə -> e / @unstressed), unstressed lengthening,
+    #     and `@unstressed`-only predicate consonant fortition (Iter-11 SP-A2).
     if pos == "unstressed":
+        if (
+            not pairs
+            and not (lp or rp or lps or rps)
+            and rule.target_predicate.get("syllabic") != "+"
+            and (
+                rule.feature_delta.get("sonorant") == "-"
+                or rule.feature_delta.get("continuant") == "-"
+            )
+        ):
+            return 0.0
         if rule.feature_delta.get("long") == "+" or any(
             _fast_fv(s)["syllabic"] == "+"
             and _fast_fv(s)["long"] == "-"
@@ -5917,10 +6359,24 @@ def _resolve_series_delta_mapping(
             # (d) Stop -> lateral/rhotic shifts may ONLY apply to coronal stops (never b>ʙ, g>ʀ, g>ʟ).
             elif is_liquid_rhotic_delta and _is_oral_plosive(sym) and sym not in _CORONAL_STOPS_FOR_LIQUID_LIFT:
                 out = None
+            # (e) Iter-11 SP-A1: Consonant nasal-assimilation delta normalization & place preservation.
+            elif (
+                src_syl == "-"
+                and delta.get("nasal") == "+"
+                and delta.get("syllabic") != "+"
+                and fv_s["nasal"] != "+"
+                and preserves_major_place
+            ):
+                out = _resolve_consonant_nasal_target(sym, delta)
             else:
-                out = apply_feature_delta(sym, delta, allow_nearest_fallback=False)
+                eff_series_delta = (
+                    _normalize_consonant_nasal_delta(delta)
+                    if (src_syl == "-" and delta.get("nasal") == "+" and delta.get("syllabic") != "+")
+                    else delta
+                )
+                out = apply_feature_delta(sym, eff_series_delta, allow_nearest_fallback=False)
                 if out is None and allow_place_preserving_fallback and preserves_major_place:
-                    target_fv = fv_s.with_updates(delta)
+                    target_fv = fv_s.with_updates(eff_series_delta)
                     pool = _ALL_VOWELS if src_syl == "+" else _ALL_CONSONANTS
                     best_sym: str | None = None
                     best_dist = 0.055
@@ -5931,7 +6387,7 @@ def _resolve_series_delta_mapping(
                             continue
                         fv_c = BIPA_INVENTORY[cand]
                         # (b) Require fallback candidate to strictly match delta (no bogus a>æ / p>pː / ʔ>ʔː).
-                        if not fv_c.matches(delta):
+                        if not fv_c.matches(eff_series_delta):
                             continue
                         if any(fv_c[pf] != fv_s[pf] for pf in _MAJOR_PLACE_FEATURES):
                             continue
@@ -5943,14 +6399,14 @@ def _resolve_series_delta_mapping(
                 if out in _EXOTIC_MODIFIED_LARYNGEALS:
                     # Map debuccalized kʷ/kː -> ʔ or h when consistent with delta, else skip (B2.3).
                     cand_lar = "ʔ" if _fast_fv(out)["continuant"] == "-" else "h"
-                    out = cand_lar if (sym != cand_lar and _fast_fv(cand_lar).matches(delta)) else None
+                    out = cand_lar if (sym != cand_lar and _fast_fv(cand_lar).matches(eff_series_delta)) else None
                 elif out == "əː":
                     # Never synthesize long schwa əː: unstressed reduction yields short ə (if matching delta);
                     # lengthening skips ə.
-                    if delta.get("long") == "+":
+                    if eff_series_delta.get("long") == "+":
                         out = None
                     else:
-                        out = "ə" if (sym != "ə" and _fast_fv("ə").matches(delta)) else None
+                        out = "ə" if (sym != "ə" and _fast_fv("ə").matches(eff_series_delta)) else None
                 if out is not None and (
                     out == sym
                     or _fast_fv(out)["syllabic"] != src_syl
@@ -9575,6 +10031,10 @@ def sample_next_sound_rule(
     fam_probs = fam_arr / fam_arr.sum()
 
     # Precompute attested consonants, vowels, counts, unique surfaces, UP tails, and structural state once per step.
+    # Iter-11 SP-A4: Keep pre_counts, unique_words, up_tails, and primary pre_c/pre_v strictly over
+    # primary `forms` (for lexical homeostasis statistics), while building `live_c`, `live_v`, and
+    # `active_segs_for_dsl_t` over `forms ∪ candidate_forms` so segments attested exclusively in
+    # synonyms (`citation_forms[1:]`) or non-citation paradigm cells are ALWAYS included in rule compilation!
     pre_c_set: set[str] = set()
     pre_v_set: set[str] = set()
     pre_counts: dict[str, int] = {}
@@ -9591,13 +10051,28 @@ def sample_next_sound_rule(
                 pre_c_set.add(sym)
         unique_words_dict[tuple(w_syms)] = None
 
+    all_attested_c_set: set[str] = set(pre_c_set)
+    all_attested_v_set: set[str] = set(pre_v_set)
+    if candidate_forms is not None:
+        for f_cand in candidate_forms:
+            for s_cand in f_cand.slots:
+                sym_cand = _fast_canon(s_cand.symbol)
+                if _fast_fv(sym_cand)["syllabic"] == "+":
+                    all_attested_v_set.add(sym_cand)
+                else:
+                    all_attested_c_set.add(sym_cand)
+
     pre_c_frozen = frozenset(pre_c_set)
     pre_v_frozen = frozenset(pre_v_set)
+    all_attested_c_frozen = frozenset(all_attested_c_set)
+    all_attested_v_frozen = frozenset(all_attested_v_set)
     unique_words = list(unique_words_dict.keys())
     pre_unique_count = len(unique_words)
     up_tails = _compute_uniqueness_point_tails(unique_words)
-    live_c = sorted(inventory.consonant_set & pre_c_frozen) or list(inventory.consonants)
-    live_v = sorted(inventory.vowel_set & pre_v_frozen) or list(inventory.vowels)
+    all_active_c_set = frozenset(inventory.all_active_consonants)
+    all_active_v_set = frozenset(inventory.all_active_vowels)
+    live_c = sorted(all_active_c_set & all_attested_c_frozen) or list(inventory.all_active_consonants)
+    live_v = sorted(all_active_v_set & all_attested_v_frozen) or list(inventory.all_active_vowels)
     gap_segments = _compute_series_gap_segments((*live_c, *live_v))
     live_c_set = set(live_c)
     has_palatal_no_affricate = (
@@ -9605,9 +10080,9 @@ def sample_next_sound_rule(
         and not bool(live_c_set & _POSTALVEOLAR_AFFRICATES)
     )
 
-    # B5.1 + #277 Q2: Precompute same-branch executed rule signatures for duplicate/redundancy gating.
+    # B5.1 + #277 Q2 + Iter-11 SP-A4: Precompute same-branch executed rule signatures over full attested union.
     active_segs_for_dsl_t = tuple(
-        sorted(inventory.active_segment_set | pre_c_frozen | pre_v_frozen)
+        sorted(inventory.active_segment_set | all_attested_c_frozen | all_attested_v_frozen)
     )
     prior_dsl_last_idx: dict[tuple[RuleOperation, str], int] = {}
     last_anaptyxis_idx = -1
@@ -11259,11 +11734,26 @@ def compile_rule_dsl_projection(
     *,
     syllable_grammar: SyllabificationGrammar | None = None,
     tone_map: Mapping[str, str] | None = None,
+    affix_tone_policy: AffixTonePolicy | str | None = None,
+    pre_tone_map: Mapping[str, str] | None = None,
+    pre_checked_tone_categories: Sequence[str] | None = None,
+    pre_tone_regime: ToneRegime | None = None,
+    post_tone_regime: ToneRegime | None = None,
+    post_tone_domain: ToneDomain | None = None,
+    max_targets_per_tbu: int = 3,
 ) -> tuple[str, tuple[str, ...]]:
     """Compile an ``ExecutableSoundRule`` into ``(dsl_projection, referenced_class_ids)``."""
     refs: list[str] = []
     env_str, env_refs = _format_dsl_environment(
         rule, inventory_segments=inventory_segments, syllable_grammar=syllable_grammar
+    )
+    eff_affix_policy_str = (
+        affix_tone_policy.value
+        if isinstance(affix_tone_policy, AffixTonePolicy)
+        else (str(affix_tone_policy).strip().lower() if affix_tone_policy is not None else None)
+    )
+    affix_tone_clause = (
+        " & AFFIX_TONE:=toneless" if eff_affix_policy_str == "toneless" else ""
     )
 
     if rule.operation is RuleOperation.TONOGENESIS_CODA:
@@ -11287,7 +11777,7 @@ def compile_rule_dsl_projection(
             tono_refs = ()
         emitted_tone = _resolve_tonogenesis_coda_dsl_tone(tgt_syms, tone_map=tone_map)
         return (
-            f"TONOGENESIS_CODA: {lhs_t} > Ø{tono_env_str} & TONE:={emitted_tone}",
+            f"TONOGENESIS_CODA: {lhs_t} > Ø{tono_env_str} & TONE:={emitted_tone}{affix_tone_clause}",
             tono_refs,
         )
 
@@ -11312,14 +11802,32 @@ def compile_rule_dsl_projection(
                 aspirate_devoiced=rule.aspirate_devoiced,
             )
         onset_tok = _format_syllable_position_anchor("onset", syllable_grammar)
+        split_clause = ""
+        if pre_tone_map is not None and tone_map:
+            split_h, split_l = build_registrogenesis_tone_split_maps(
+                pre_tone_map=pre_tone_map,
+                post_tone_map=tone_map,
+                pre_checked_tone_categories=pre_checked_tone_categories,
+                pre_tone_regime=pre_tone_regime,
+                post_tone_regime=post_tone_regime,
+                post_tone_domain=post_tone_domain,
+                max_targets=max_targets_per_tbu,
+            )
+            if split_h or split_l:
+                h_body = ",".join(f"{k}>{split_h[k]}" for k in sorted(split_h))
+                l_body = ",".join(f"{k}>{split_l[k]}" for k in sorted(split_l))
+                split_clause = f" & TONE_SPLIT_H:={{{h_body}}} & TONE_SPLIT_L:={{{l_body}}}"
         if reg_map:
             lhs_keys_r = sorted(reg_map.keys())
             rhs_vals_r = [reg_map[k] for k in lhs_keys_r]
             lhs_r = "{" + ", ".join(lhs_keys_r) + "}"
             rhs_r = "{" + ", ".join(rhs_vals_r) + "}"
-            return f"REGISTROGENESIS_ONSET: {lhs_r} > {rhs_r} / _ {onset_tok} & REGISTER:=L", ()
+            return (
+                f"REGISTROGENESIS_ONSET: {lhs_r} > {rhs_r} / _ {onset_tok} & REGISTER:=L{split_clause}{affix_tone_clause}",
+                (),
+            )
         return (
-            f"REGISTROGENESIS_ONSET: $VOICED_OBSTRUENT > $VOICELESS_OBSTRUENT / _ {onset_tok} & REGISTER:=L",
+            f"REGISTROGENESIS_ONSET: $VOICED_OBSTRUENT > $VOICELESS_OBSTRUENT / _ {onset_tok} & REGISTER:=L{split_clause}{affix_tone_clause}",
             ("VOICED_OBSTRUENT", "VOICELESS_OBSTRUENT"),
         )
 
@@ -11625,6 +12133,13 @@ def regenerate_rule_dsl_and_description(
     *,
     syllable_grammar: SyllabificationGrammar | None = None,
     tone_map: Mapping[str, str] | None = None,
+    affix_tone_policy: AffixTonePolicy | str | None = None,
+    pre_tone_map: Mapping[str, str] | None = None,
+    pre_checked_tone_categories: Sequence[str] | None = None,
+    pre_tone_regime: ToneRegime | None = None,
+    post_tone_regime: ToneRegime | None = None,
+    post_tone_domain: ToneDomain | None = None,
+    max_targets_per_tbu: int = 3,
 ) -> tuple[ExecutableSoundRule, str, tuple[str, ...]]:
     """Re-compile ``dsl_projection`` and synchronize ``rule.rule_family`` & ``rule.description``.
 
@@ -11639,6 +12154,13 @@ def regenerate_rule_dsl_and_description(
         inventory_segments=inventory_segments,
         syllable_grammar=syllable_grammar,
         tone_map=tone_map,
+        affix_tone_policy=affix_tone_policy,
+        pre_tone_map=pre_tone_map,
+        pre_checked_tone_categories=pre_checked_tone_categories,
+        pre_tone_regime=pre_tone_regime,
+        post_tone_regime=post_tone_regime,
+        post_tone_domain=post_tone_domain,
+        max_targets_per_tbu=max_targets_per_tbu,
     )
     if rule.operation is RuleOperation.VOWEL_HARMONY:
         h_feat = rule.harmony_feature or "back"
@@ -11666,6 +12188,13 @@ def to_chronological_rule_truth(
     inventory_segments: Iterable[str] | None = None,
     syllable_grammar: SyllabificationGrammar | None = None,
     tone_map: Mapping[str, str] | None = None,
+    affix_tone_policy: AffixTonePolicy | str | None = None,
+    pre_tone_map: Mapping[str, str] | None = None,
+    pre_checked_tone_categories: Sequence[str] | None = None,
+    pre_tone_regime: ToneRegime | None = None,
+    post_tone_regime: ToneRegime | None = None,
+    post_tone_domain: ToneDomain | None = None,
+    max_targets_per_tbu: int = 3,
     areal_source_branch_id: str | None = None,
     areal_source_rule_id: str | None = None,
     linkage_group_id: str | None = None,
@@ -11693,6 +12222,13 @@ def to_chronological_rule_truth(
         inventory_segments=inventory_segments,
         syllable_grammar=syllable_grammar,
         tone_map=tone_map,
+        affix_tone_policy=affix_tone_policy,
+        pre_tone_map=pre_tone_map,
+        pre_checked_tone_categories=pre_checked_tone_categories,
+        pre_tone_regime=pre_tone_regime,
+        post_tone_regime=post_tone_regime,
+        post_tone_domain=post_tone_domain,
+        max_targets_per_tbu=max_targets_per_tbu,
     )
     is_tono = (
         caused_tonogenesis

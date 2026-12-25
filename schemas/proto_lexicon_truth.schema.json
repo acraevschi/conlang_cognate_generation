@@ -452,6 +452,20 @@
       "title": "Node Syllable Grammars",
       "type": "object"
     },
+    "node_tone_constraint_configs": {
+      "additionalProperties": {
+        "additionalProperties": true,
+        "propertyNames": {
+          "minLength": 1
+        },
+        "type": "object"
+      },
+      "propertyNames": {
+        "minLength": 1
+      },
+      "title": "Node Tone Constraint Configs",
+      "type": "object"
+    },
     "node_tone_domains": {
       "additionalProperties": {
         "$ref": "#/$defs/ToneDomain"

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 import csv
 import json
@@ -35,6 +35,7 @@ from conlang_cognate_generation.phonology.syllable import (
 )
 from conlang_cognate_generation.schemas.word_state import (
     BoundarySlot,
+    DerivationEdge,
     Morph,
     MorphRole,
     SegSlot,
@@ -56,6 +57,7 @@ from conlang_cognate_generation.schemas.sidecars import (
     PhonemeClassFile,
     ProtoLexiconTruthFile,
     RuleExtensionsTruthFile,
+    SimulationEventTruth,
     TypologyTailEventsTruthFile,
 )
 
@@ -724,6 +726,152 @@ def _validate_iter3_truth_invariants(
                 errors.append(
                     f"truth/typology_tail_events.json references dropped/unknown rule_id(s) "
                     f"not present in branch_rules.json: {dangling_tail[:8]}"
+                )
+
+    # ------------------------------------------------------------------
+    # (e) Iter-11 SP-A3: Zero duplicate edge_ids & EVT_TDRIFT / tonal edge-trace consistency
+    # ------------------------------------------------------------------
+    if traces_truth is not None and traces_truth.edges:
+        edge_id_counts = Counter(e.edge_id for e in traces_truth.edges)
+        dup_edge_ids = sorted(eid for eid, cnt in edge_id_counts.items() if cnt > 1)
+        if dup_edge_ids:
+            errors.append(
+                f"truth/derivation_traces.json contains {len(dup_edge_ids)} duplicate edge_id(s): "
+                f"{dup_edge_ids[:8]}"
+            )
+
+        if events_truth is not None and not is_golden_fixture:
+            edges_by_ev_and_form: dict[tuple[str, str], list[DerivationEdge]] = defaultdict(list)
+            tone_edges_by_branch_form: dict[tuple[str, str], list[DerivationEdge]] = defaultdict(list)
+            for edge in traces_truth.edges:
+                edges_by_ev_and_form[(edge.event_id, edge.target_form_id)].append(edge)
+                if (
+                    edge.source_tone_ids
+                    or edge.target_tone_ids
+                    or edge.tag.value in ("TRANSPHON", "REDOCK")
+                ):
+                    tone_edges_by_branch_form[(edge.branch_id, edge.target_form_id)].append(edge)
+
+            clean_tones_by_node_form: dict[tuple[str, str], tuple[str, ...]] = {}
+            for pf in proto_lex_truth.proto_forms:
+                pf_tones = tuple(
+                    unicodedata.normalize("NFC", tok)
+                    for tok in pf.tokens
+                    if is_chao_tone_token(unicodedata.normalize("NFC", tok))
+                )
+                clean_tones_by_node_form[(pf.node_id, pf.form_id)] = pf_tones
+            for nid_lf, fid_lf, toks_lf, is_fw_lf, _ in leaf_form_rows:
+                if is_fw_lf or fid_lf in fw_form_ids:
+                    continue
+                lf_tones = tuple(
+                    unicodedata.normalize("NFC", tok)
+                    for tok in toks_lf
+                    if is_chao_tone_token(unicodedata.normalize("NFC", tok))
+                )
+                clean_tones_by_node_form[(nid_lf, fid_lf)] = lf_tones
+                raw_fid_lf = blind_to_raw_fid.get(fid_lf)
+                if raw_fid_lf:
+                    clean_tones_by_node_form[(nid_lf, raw_fid_lf)] = lf_tones
+
+            branch_events_ordered: dict[str, list[SimulationEventTruth]] = defaultdict(list)
+            for ev in events_truth.events:
+                branch_events_ordered[ev.branch_id].append(ev)
+            for b_evs in branch_events_ordered.values():
+                b_evs.sort(key=lambda e: (e.step_order, e.time_from_root_ky, e.event_id))
+
+            tdrift_missing_edges: list[str] = []
+            tdrift_checked_partition_viols: list[str] = []
+            tdrift_unexplained_contradictions: list[str] = []
+
+            for bid_ev, b_evs in branch_events_ordered.items():
+                child_nid = bid_ev.split("->")[-1] if "->" in bid_ev else ""
+                for ev_pos, ev in enumerate(b_evs):
+                    if ev.event_kind != "tone_drift":
+                        continue
+                    for afid in ev.affected_form_ids:
+                        if not edges_by_ev_and_form.get((ev.event_id, afid)):
+                            tdrift_missing_edges.append(f"{ev.event_id}:{afid}")
+
+                    m_from = ev.details.get("merged_from")
+                    m_into = ev.details.get("merged_into")
+                    m_chao = ev.details.get("surface_chao")
+                    if not (isinstance(m_from, str) and isinstance(m_into, str)):
+                        continue
+
+                    raw_rem_chk = ev.details.get("checked_tone_categories")
+                    rem_chk_set = (
+                        {c.strip() for c in str(raw_rem_chk).split(",") if c.strip()}
+                        if isinstance(raw_rem_chk, str) and raw_rem_chk.strip()
+                        else set()
+                    )
+                    m_from_is_chk = m_from == "D" or (
+                        m_from.startswith("D") and len(m_from) >= 2 and m_from[1:].isdigit()
+                    )
+                    m_into_is_chk = m_into in rem_chk_set or (
+                        m_into == "D"
+                        or (m_into.startswith("D") and len(m_into) >= 2 and m_into[1:].isdigit())
+                    )
+                    if m_from_is_chk and not m_into_is_chk and rem_chk_set:
+                        tdrift_checked_partition_viols.append(
+                            f"{ev.event_id}:{m_from}->{m_into}(remaining_checked={sorted(rem_chk_set)})"
+                        )
+
+                    if not (isinstance(m_chao, str) and m_chao.strip() and child_nid):
+                        continue
+                    m_chao_n = unicodedata.normalize("NFC", m_chao.strip())
+                    downstream_evs = b_evs[ev_pos + 1 :]
+                    downstream_ev_ids = {de.event_id for de in downstream_evs}
+                    downstream_replaced_cids: set[str] = set()
+                    downstream_mutated_fids: set[str] = set()
+                    for de in downstream_evs:
+                        if de.event_kind in (
+                            "semantic_shift",
+                            "borrowing",
+                            "tone_loss",
+                            "tone_drift",
+                            "tonogenesis",
+                            "morphology",
+                        ):
+                            downstream_replaced_cids.update(de.affected_concept_ids)
+                            downstream_mutated_fids.update(de.affected_form_ids)
+                    for afid in ev.affected_form_ids:
+                        final_tones = clean_tones_by_node_form.get((child_nid, afid))
+                        if final_tones is None or m_chao_n in final_tones:
+                            continue
+                        if afid in downstream_mutated_fids:
+                            continue
+                        if any(cid_rep in afid for cid_rep in downstream_replaced_cids):
+                            continue
+                        ev_edges_f = edges_by_ev_and_form.get((ev.event_id, afid), ())
+                        had_self_constraint_edge = any(
+                            e.note and ("sandhi/constraint" in e.note or "neutralised" in e.note)
+                            for e in ev_edges_f
+                        )
+                        had_downstream_tone_edge = any(
+                            e.event_id in downstream_ev_ids
+                            for e in tone_edges_by_branch_form.get((bid_ev, afid), ())
+                        )
+                        if not had_self_constraint_edge and not had_downstream_tone_edge:
+                            tdrift_unexplained_contradictions.append(
+                                f"{ev.event_id}:{afid}(expected={m_chao_n},final={final_tones})"
+                            )
+
+            if tdrift_missing_edges:
+                errors.append(
+                    f"Found {len(tdrift_missing_edges)} EVT_TDRIFT affected form(s) with zero "
+                    f"derivation edges: {tdrift_missing_edges[:8]}"
+                )
+            if tdrift_checked_partition_viols:
+                errors.append(
+                    f"Found {len(tdrift_checked_partition_viols)} illegal mixed checked->smooth "
+                    f"EVT_TDRIFT merger(s) leaving active checked categories: "
+                    f"{tdrift_checked_partition_viols[:8]}"
+                )
+            if tdrift_unexplained_contradictions:
+                errors.append(
+                    f"Found {len(tdrift_unexplained_contradictions)} EVT_TDRIFT affected form(s) "
+                    f"contradicting logged merged_into/surface_chao without a logged constraint or "
+                    f"downstream tone edge: {tdrift_unexplained_contradictions[:8]}"
                 )
 
 

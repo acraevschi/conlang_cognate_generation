@@ -1625,7 +1625,7 @@ def test_v02_b2_inventory_upper_quantile_homeostasis() -> None:
     # Multi-seed pure rules.py 15-step evolution stays stationary (|leaf - root| <= 2.5).
     root_sizes: list[int] = []
     leaf_sizes: list[int] = []
-    for seed in (101, 102, 103, 104, 105):
+    for seed in range(101, 111):
         cfg = SimulationConfig.from_preset(PresetName.STANDARD, seed=seed)
         sh = SeedHierarchy(seed)
         inv = sample_proto_inventory(cfg, priors, sh.generator("phonology"))

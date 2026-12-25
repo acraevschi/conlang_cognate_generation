@@ -26,7 +26,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 import math
-from typing import Final, Literal
+from typing import Any, Final, Literal
 
 import numpy as np
 
@@ -1330,9 +1330,14 @@ def apply_intraword_tone_constraints(
     unattached_ids: set[str] = {t.tone_id for t in unattached_tones}
 
     tmap = inventory.tone_realization_map
-    checked_cats = set(inventory.checked_tone_categories) | {
-        c for c in tmap if _is_checked_tone_category_name(c)
-    }
+    checked_cats = set(inventory.checked_tone_categories)
+    if (
+        not checked_cats
+        and inventory.tone_regime is ToneRegime.COMPLEX
+        and not inventory.checked_opening_map
+        and len(tmap) >= 3
+    ):
+        checked_cats = {c for c in tmap if _is_checked_tone_category_name(c)}
     smooth_cats = [c for c in inventory.tone_categories if c not in checked_cats]
     if not smooth_cats:
         smooth_cats = [c for c in tmap if c not in checked_cats]
@@ -2511,6 +2516,7 @@ def apply_coda_tonogenesis_to_form(
     event_id: str = "ev_tono_coda",
     target_form_id: str | None = None,
     edge_counter_start: int = 0,
+    emit_edges: bool = True,
 ) -> tuple[WordForm, tuple[DerivationEdge, ...], bool]:
     """Apply coda-driven tonogenesis to a single ``WordForm`` respecting ``ToneDomain`` & ``AffixTonePolicy``.
 
@@ -2869,7 +2875,7 @@ def apply_coda_tonogenesis_to_form(
         constraint_inv,
         prosody_cfg,
         grammar=grammar,
-        emit_edges=True,
+        emit_edges=emit_edges,
         branch_id=branch_id,
         event_id=event_id,
         source_form_id=form.form_id,
@@ -2877,12 +2883,12 @@ def apply_coda_tonogenesis_to_form(
         edge_counter_start=edge_idx,
         _already_syllabified=True,
     )
-    if constraint_edges:
+    if emit_edges and constraint_edges:
         edges.extend(constraint_edges)
         edge_idx += len(constraint_edges)
     if constrained.tones != updated.tones:
         changed = True
-    return constrained, tuple(edges), changed
+    return constrained, (tuple(edges) if emit_edges else ()), changed
 
 
 def apply_coda_tonogenesis(
@@ -3758,6 +3764,7 @@ def apply_tonoexodus_to_form(
     event_id: str = "ev_tonoexodus",
     target_form_id: str | None = None,
     edge_counter_start: int = 0,
+    emit_edges: bool = True,
 ) -> tuple[WordForm, tuple[DerivationEdge, ...], bool]:
     """Strip all ``ToneAuto``s from ``form`` (tonoexodus), emitting ``EdgeTag.DEL`` per removed tone."""
     tgt_form_id = target_form_id or form.form_id
@@ -3770,26 +3777,27 @@ def apply_tonoexodus_to_form(
         return resyl, (), False
 
     edges: list[DerivationEdge] = []
-    for offset, old_tone in enumerate(form.tones):
-        edges.append(
-            DerivationEdge(
-                edge_id=f"{event_id}_e{edge_counter_start + offset:04d}",
-                branch_id=branch_id,
-                event_id=event_id,
-                tag=EdgeTag.DEL,
-                source_form_id=form.form_id,
-                target_form_id=tgt_form_id,
-                source_slot_ids=(
-                    (old_tone.docked_nucleus_slot_id,)
-                    if old_tone.docked_nucleus_slot_id is not None
-                    else ()
-                ),
-                target_slot_ids=(),
-                source_tone_ids=(old_tone.tone_id,),
-                target_tone_ids=(),
-                note=f"tonoexodus: tone {old_tone.tone_category or ''} ({old_tone.surface_chao or ''}) lost".strip(),
+    if emit_edges:
+        for offset, old_tone in enumerate(form.tones):
+            edges.append(
+                DerivationEdge(
+                    edge_id=f"{event_id}_e{edge_counter_start + offset:04d}",
+                    branch_id=branch_id,
+                    event_id=event_id,
+                    tag=EdgeTag.DEL,
+                    source_form_id=form.form_id,
+                    target_form_id=tgt_form_id,
+                    source_slot_ids=(
+                        (old_tone.docked_nucleus_slot_id,)
+                        if old_tone.docked_nucleus_slot_id is not None
+                        else ()
+                    ),
+                    target_slot_ids=(),
+                    source_tone_ids=(old_tone.tone_id,),
+                    target_tone_ids=(),
+                    note=f"tonoexodus: tone {old_tone.tone_category or ''} ({old_tone.surface_chao or ''}) lost".strip(),
+                )
             )
-        )
 
     cleared = form.model_copy(update={"form_id": tgt_form_id, "tones": ()})
     cleared = syllabify_word(cleared, grammar=grammar, stress_system=stress_system)
@@ -3910,21 +3918,62 @@ def apply_tone_merger(
     local_rng = rng if rng is not None else np.random.default_rng(0)
     tone_map = inventory.copy_tone_map()
     max_t = int(prosody_cfg.max_targets_per_tbu)
-    checked_set = set(inventory.checked_tone_categories)
+    checked_set = set(inventory.checked_tone_categories) & set(cats)
+    smooth_cats_all = [c for c in cats if c not in checked_set]
+    enforce_checked_cap = bool(
+        prosody_cfg.enforce_checked_syllable_licensing
+        or prosody_cfg.enforce_contour_crowding_simplification
+    )
+    checked_compat_smooth: set[str] = set()
+    for sc in smooth_cats_all:
+        ch_sc = tone_map.get(sc, "³³" if max_t >= 2 else "³")
+        if is_chao_tone_token(ch_sc):
+            lvls_sc = parse_chao_tone(ch_sc)
+            if len(lvls_sc) <= 2 and (max(lvls_sc) - min(lvls_sc)) <= 1:
+                checked_compat_smooth.add(sc)
+    has_checked_compat_smooth = bool(checked_compat_smooth)
 
     # Acoustically weighted pair selection (preferring close contours and smooth-smooth / checked-checked).
+    # Iter-11 SP-A3(i):
+    # - When len(checked_set) >= 2, strictly exclude mixed (checked, smooth) pairs at candidate-generation
+    #   time so checked categories (e.g. D1, D2) merge among themselves rather than contradicting
+    #   Pass-1 checked licensing by snapping stop-coda forms back to the surviving checked category.
+    # - When len(checked_set) == 1, mixed (checked, smooth) mergers collapse checked_tone_categories -> ()
+    #   and target checked-compatible (span <= 1) smooth categories when enforced so Pass 1c/Pass 3
+    #   never silently rewrite merged stop-coda forms to a third tone category.
     pair_candidates: list[tuple[str, str]] = []
     pair_weights: list[float] = []
     for i in range(len(cats)):
         for j in range(i + 1, len(cats)):
             c_a, c_b = cats[i], cats[j]
+            same_checked = (c_a in checked_set) == (c_b in checked_set)
+            if len(checked_set) >= 2 and not same_checked:
+                continue
+            if len(checked_set) == 1 and not same_checked and enforce_checked_cap:
+                smooth_c = c_b if c_a in checked_set else c_a
+                if has_checked_compat_smooth:
+                    if smooth_c not in checked_compat_smooth:
+                        continue
+                elif len(smooth_cats_all) >= 2:
+                    continue
             ch_a = tone_map.get(c_a, "³³" if max_t >= 2 else "³")
             ch_b = tone_map.get(c_b, "³³" if max_t >= 2 else "³")
             dist = chao_tone_distance(ch_a, ch_b)
-            same_checked = (c_a in checked_set) == (c_b in checked_set)
             weight = (3.0 if same_checked else 1.0) / (0.15 + dist)
             pair_candidates.append((c_a, c_b))
             pair_weights.append(weight)
+
+    if not pair_candidates:
+        for i in range(len(cats)):
+            for j in range(i + 1, len(cats)):
+                c_a, c_b = cats[i], cats[j]
+                ch_a = tone_map.get(c_a, "³³" if max_t >= 2 else "³")
+                ch_b = tone_map.get(c_b, "³³" if max_t >= 2 else "³")
+                dist = chao_tone_distance(ch_a, ch_b)
+                same_checked = (c_a in checked_set) == (c_b in checked_set)
+                weight = (3.0 if same_checked else 1.0) / (0.15 + dist)
+                pair_candidates.append((c_a, c_b))
+                pair_weights.append(weight)
 
     probs = np.array(pair_weights, dtype=float)
     probs /= probs.sum()
@@ -4084,6 +4133,13 @@ def apply_tone_merger(
         if c_edges:
             edges.extend(c_edges)
             e_idx += len(c_edges)
+        if src_cat in checked_set and not new_checked_cats:
+            # SP-A3(i) invariant: when the sole checked category merges into a smooth category
+            # (collapsing checked_tone_categories to ()), 0 stop-coda forms may snap back to an
+            # extinct checked category during the post-merge constraint pass.
+            assert all(t.tone_category != src_cat for t in constrained.tones), (
+                f"SP-A3 violation: extinct checked tone {src_cat!r} snapped back after merger into {dst_cat!r}"
+            )
         if form_changed or constrained.tones != form.tones:
             affected += 1
         out_forms.append(constrained)
@@ -4434,6 +4490,7 @@ def resolve_floating_tones_on_deletion(
     source_form_id: str = "src",
     target_form_id: str = "tgt",
     edge_counter_start: int = 0,
+    emit_edges: bool = True,
 ) -> tuple[tuple[ToneAuto, ...], tuple[DerivationEdge, ...]]:
     """Inter-syllabic Goldsmith Tonal Stability (``EdgeTag.REDOCK``) on TBU vowel deletion.
 
@@ -4741,42 +4798,219 @@ def resolve_floating_tones_on_deletion(
                 )
                 target_tone_id = primary_fl.tone_id
 
-        for _, fl_tone in assigned_floats:
-            edges.append(
-                DerivationEdge(
-                    edge_id=f"{event_id}_r{edge_idx:04d}",
-                    branch_id=branch_id,
-                    event_id=event_id,
-                    tag=EdgeTag.REDOCK,
-                    source_form_id=source_form_id,
-                    target_form_id=target_form_id,
-                    source_slot_ids=(
-                        (fl_tone.docked_nucleus_slot_id,)
-                        if fl_tone.docked_nucleus_slot_id
-                        else ()
-                    ),
-                    target_slot_ids=(host_slot_id,),
-                    source_tone_ids=(fl_tone.tone_id,),
-                    target_tone_ids=(target_tone_id,),
-                    note=f"Goldsmith floating tone {fl_tone.tone_id} redocked {prosody_cfg.float_dock_direction} onto {host_slot_id}",
+        if emit_edges:
+            for _, fl_tone in assigned_floats:
+                edges.append(
+                    DerivationEdge(
+                        edge_id=f"{event_id}_r{edge_idx:04d}",
+                        branch_id=branch_id,
+                        event_id=event_id,
+                        tag=EdgeTag.REDOCK,
+                        source_form_id=source_form_id,
+                        target_form_id=target_form_id,
+                        source_slot_ids=(
+                            (fl_tone.docked_nucleus_slot_id,)
+                            if fl_tone.docked_nucleus_slot_id
+                            else ()
+                        ),
+                        target_slot_ids=(host_slot_id,),
+                        source_tone_ids=(fl_tone.tone_id,),
+                        target_tone_ids=(target_tone_id,),
+                        note=f"Goldsmith floating tone {fl_tone.tone_id} redocked {prosody_cfg.float_dock_direction} onto {host_slot_id}",
+                    )
                 )
-            )
-            edge_idx += 1
+                edge_idx += 1
 
     ordered_tones = [kept_by_host[s.slot_id] for s in surviving_slots if s.slot_id in kept_by_host]
     final_tones = tuple(ordered_tones + unattached_kept)
 
     if inventory is not None and temp_form_for_constraints is not None and final_tones:
-        constrained_form, _ = apply_intraword_tone_constraints(
+        constrained_form, c_edges = apply_intraword_tone_constraints(
             temp_form_for_constraints.model_copy(update={"tones": final_tones}),
             inventory,
             prosody_cfg,
             grammar=grammar,
-            emit_edges=False,
+            emit_edges=emit_edges,
+            branch_id=branch_id,
+            event_id=event_id,
+            source_form_id=source_form_id,
+            target_form_id=target_form_id,
+            edge_counter_start=edge_idx,
         )
         final_tones = constrained_form.tones
+        if emit_edges and c_edges:
+            edges.extend(c_edges)
+            edge_idx += len(c_edges)
 
     return final_tones, tuple(edges)
+
+
+def build_tone_constraint_config(
+    inventory: PhonemeInventory,
+    prosody_cfg: ProsodyToneConfig,
+) -> dict[str, Any]:
+    """Build the standardized 10-key JSON-serializable tone-constraint config dict (CR-B4)."""
+    tmap = dict(inventory.tone_realization_map) if inventory.is_tonal else {}
+    checked_cats = list(inventory.checked_tone_categories) if inventory.is_tonal else []
+    checked_open_map = (
+        dict(sorted(inventory.checked_opening_map.items()))
+        if inventory.is_tonal
+        else {}
+    )
+    checked_chao_tones = sorted(
+        {
+            str(tmap[c]).strip()
+            for c in checked_cats
+            if c in tmap and str(tmap[c]).strip()
+        }
+    )
+    checked_open_chao_map: dict[str, str] = {}
+    if inventory.is_tonal and tmap:
+        for chk_cat, open_cat in sorted(checked_open_map.items()):
+            chk_chao = str(tmap.get(chk_cat, "")).strip()
+            open_chao = str(tmap.get(open_cat, "")).strip()
+            if chk_chao and open_chao:
+                checked_open_chao_map[chk_chao] = open_chao
+        checked_set_cfg = set(checked_cats)
+        smooth_cats_cfg = [
+            c for c in inventory.tone_categories
+            if c not in checked_set_cfg and str(tmap.get(c, "")).strip()
+        ]
+        fallback_smooth_chao = str(tmap[smooth_cats_cfg[0]]).strip() if smooth_cats_cfg else ""
+        if fallback_smooth_chao:
+            for chk_cat in checked_cats:
+                chk_chao = str(tmap.get(chk_cat, "")).strip()
+                if chk_chao and chk_chao not in checked_open_chao_map:
+                    checked_open_chao_map[chk_chao] = fallback_smooth_chao
+
+    allow_contour_on_checked = not bool(
+        prosody_cfg.enforce_checked_syllable_licensing
+        or prosody_cfg.enforce_contour_crowding_simplification
+    )
+    minor_presyllable_neutral = bool(
+        prosody_cfg.keep_reduced_presyllables_toneless
+        and inventory.is_tonal
+        and not is_equipollent_syllable_tone_system(inventory.tone_domain, tmap)
+    )
+    return {
+        "float_dock_direction": str(prosody_cfg.float_dock_direction),
+        "max_targets_per_tbu": int(prosody_cfg.max_targets_per_tbu),
+        "affix_tone_policy": inventory.affix_tone_policy.value,
+        "sandhi_regime": inventory.sandhi_regime.value if inventory.is_tonal else SandhiRegime.NONE.value,
+        "allow_contour_on_checked": allow_contour_on_checked,
+        "minor_presyllable_neutral": minor_presyllable_neutral,
+        "checked_tone_categories": checked_cats,
+        "checked_opening_map": checked_open_map,
+        "checked_opening_chao_map": dict(sorted(checked_open_chao_map.items())),
+        "checked_chao_tones": checked_chao_tones,
+    }
+
+
+def build_registrogenesis_tone_split_maps(
+    *,
+    pre_tone_map: Mapping[str, str],
+    post_tone_map: Mapping[str, str],
+    pre_checked_tone_categories: Sequence[str] | None = None,
+    pre_tone_regime: ToneRegime | None = None,
+    post_tone_regime: ToneRegime | None = None,
+    post_tone_domain: ToneDomain | None = None,
+    max_targets: int = 3,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Build exact Chao-level ``(tone_split_H, tone_split_L)`` maps for ``REGISTROGENESIS_ONSET`` DSL (CR-B4).
+
+    Matches ``apply_onset_registrogenesis_to_form`` 1-to-1:
+    - ``tone_split_H`` maps each pre-split Chao tone (and ``Ø`` / optional ``Ø@checked``)
+      to its post-split High-register (Series 1 / voiceless-or-implosive-onset) Chao tone.
+    - ``tone_split_L`` maps each pre-split Chao tone (and ``Ø`` / optional ``Ø@checked``)
+      to its post-split Low-register (Series 2 / voiced-onset) Chao tone.
+    - When two pre-split categories share the same surface Chao value and one is a checked
+      category, qualifies the checked entry as ``<chao>@checked``.
+    """
+    clean_pre = {str(k): str(v).strip() for k, v in pre_tone_map.items() if str(v).strip()}
+    clean_post = {str(k): str(v).strip() for k, v in post_tone_map.items() if str(v).strip()}
+    if not clean_post:
+        return {}, {}
+
+    split_h: dict[str, str] = {}
+    split_l: dict[str, str] = {}
+
+    is_denovo_simple = (
+        post_tone_regime is ToneRegime.SIMPLE
+        or (not clean_pre and set(clean_post) <= {"H", "L"})
+    )
+    if is_denovo_simple:
+        h_chao = clean_post.get("H")
+        l_chao = clean_post.get("L")
+        if h_chao:
+            split_h["Ø"] = _ensure_canonical_chao(h_chao, max_targets=max_targets) if max_targets >= 2 else h_chao
+        if l_chao:
+            split_l["Ø"] = _ensure_canonical_chao(l_chao, max_targets=max_targets) if max_targets >= 2 else l_chao
+        elif h_chao:
+            split_l["Ø"] = "Ø"
+        return split_h, split_l
+
+    eff_max_t = int(max_targets)
+
+    def _resolve_target(
+        base_cat: str,
+        old_chao: str | None,
+        *,
+        is_low: bool,
+        is_checked: bool,
+    ) -> str:
+        clean_base = (
+            base_cat[:-1]
+            if (len(base_cat) >= 2 and base_cat[-1] in ("1", "2"))
+            else base_cat
+        )
+        cand = f"{clean_base}{'2' if is_low else '1'}"
+        if cand in clean_post:
+            return _ensure_canonical_chao(clean_post[cand], max_targets=eff_max_t)
+        if base_cat in clean_post:
+            return _ensure_canonical_chao(clean_post[base_cat], max_targets=eff_max_t)
+        snapped = snap_tone_to_active_inventory(
+            cand
+            if cand in DEFAULT_STAGE2_CHAO
+            else (old_chao if old_chao else ("²¹" if is_low else "⁵⁵")),
+            is_checked_syllable=is_checked,
+            tone_realization_map=clean_post,
+            tone_domain=post_tone_domain,
+        )
+        if snapped is not None:
+            return _ensure_canonical_chao(snapped[1], max_targets=eff_max_t)
+        return _ensure_canonical_chao(next(iter(clean_post.values())), max_targets=eff_max_t)
+
+    pre_checked = set(pre_checked_tone_categories or ()) | {
+        c for c in clean_pre if _is_checked_tone_category_name(c)
+    }
+    chao_counts = Counter(clean_pre.values())
+
+    for cat in sorted(clean_pre):
+        old_chao = clean_pre[cat]
+        is_chk = cat in pre_checked
+        key = f"{old_chao}@checked" if (chao_counts[old_chao] > 1 and is_chk) else old_chao
+        split_h[key] = _resolve_target(cat, old_chao, is_low=False, is_checked=is_chk)
+        split_l[key] = _resolve_target(cat, old_chao, is_low=True, is_checked=is_chk)
+
+    # Toneless syllables (Ø) — matches apply_onset_registrogenesis_to_form lines 3297-3312.
+    if (
+        "L1" in clean_post
+        or "L2" in clean_post
+        or pre_tone_regime is ToneRegime.SIMPLE
+    ):
+        default_smooth_base = "L"
+    else:
+        default_smooth_base = "A"
+    split_h["Ø"] = _resolve_target(default_smooth_base, None, is_low=False, is_checked=False)
+    split_l["Ø"] = _resolve_target(default_smooth_base, None, is_low=True, is_checked=False)
+    if "D1" in clean_post or "D2" in clean_post:
+        d_h = _resolve_target("D", None, is_low=False, is_checked=True)
+        d_l = _resolve_target("D", None, is_low=True, is_checked=True)
+        if d_h != split_h["Ø"] or d_l != split_l["Ø"]:
+            split_h["Ø@checked"] = d_h
+            split_l["Ø@checked"] = d_l
+
+    return split_h, split_l
 
 
 def sample_standalone_stress_shift(
@@ -4886,8 +5120,10 @@ __all__ = [
     "apply_tonoexodus",
     "apply_tonoexodus_to_form",
     "build_registrogenesis_onset_mapping",
+    "build_registrogenesis_tone_split_maps",
     "build_stage1_tone_map",
     "build_stage2_tone_map",
+    "build_tone_constraint_config",
     "chao_to_targets",
     "classify_syllable_role",
     "compute_lexical_tone_preconditions",

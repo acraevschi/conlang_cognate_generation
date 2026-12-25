@@ -622,6 +622,9 @@ class ProtoLexiconTruthFile(SynthPhyloModel):
     node_syllable_grammars: dict[NonEmptyStr, dict[NonEmptyStr, bool | int]] = Field(
         default_factory=dict
     )
+    node_tone_constraint_configs: dict[NonEmptyStr, dict[NonEmptyStr, Any]] = Field(
+        default_factory=dict
+    )
     node_marginal_inventories: dict[NonEmptyStr, tuple[NonEmptyStr, ...]] = Field(default_factory=dict)
     blind_leaf_id_map: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
     blind_cognateset_map: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
@@ -670,7 +673,7 @@ class ParadigmTableTruth(SynthPhyloModel):
 
 
 class RuleExtensionRecord(SynthPhyloModel):
-    """Exact non-skipped citation-form extension triples for one ``(branch_id, rule_id)``."""
+    """Exact non-skipped extension triples for one ``(branch_id, rule_id)``."""
 
     branch_id: NonEmptyStr
     rule_id: NonEmptyStr
@@ -678,6 +681,8 @@ class RuleExtensionRecord(SynthPhyloModel):
     operation: NonEmptyStr
     affected_concept_ids: tuple[NonEmptyStr, ...] = ()
     extension_triples: tuple[tuple[NonEmptyStr, NonEmptyStr, NonEmptyStr], ...] = ()
+    citation_affected_concept_ids: tuple[NonEmptyStr, ...] | None = None
+    citation_extension_triples: tuple[tuple[NonEmptyStr, NonEmptyStr, NonEmptyStr], ...] | None = None
 
 
 class RuleExtensionsTruthFile(SynthPhyloModel):

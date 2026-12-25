@@ -2,7 +2,7 @@
   "$defs": {
     "RuleExtensionRecord": {
       "additionalProperties": false,
-      "description": "Exact non-skipped citation-form extension triples for one ``(branch_id, rule_id)``.",
+      "description": "Exact non-skipped extension triples for one ``(branch_id, rule_id)``.",
       "properties": {
         "affected_concept_ids": {
           "default": [],
@@ -17,6 +17,53 @@
           "minLength": 1,
           "title": "Branch Id",
           "type": "string"
+        },
+        "citation_affected_concept_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Citation Affected Concept Ids"
+        },
+        "citation_extension_triples": {
+          "anyOf": [
+            {
+              "items": {
+                "maxItems": 3,
+                "minItems": 3,
+                "prefixItems": [
+                  {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                ],
+                "type": "array"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Citation Extension Triples"
         },
         "extension_triples": {
           "default": [],
