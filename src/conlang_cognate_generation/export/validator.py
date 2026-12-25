@@ -405,6 +405,9 @@ def _validate_iter3_truth_invariants(
     leaf_form_rows: Sequence[tuple[str, str, list[str], bool, bool]],
     errors: list[str],
     is_golden_fixture: bool = False,
+    paradigm_csv_rows: Sequence[tuple[str, str, list[str]]] = (),
+    branch_rules_truth: BranchRulesTruthFile | None = None,
+    tail_events_truth: TypologyTailEventsTruthFile | None = None,
 ) -> None:
     """Validate Iter-3 phonological, tonal, inventory, and phonotactic truth invariants.
 
@@ -584,6 +587,15 @@ def _validate_iter3_truth_invariants(
                 if not is_fw_row:
                     attested_clean_by_node[nid].add(c_tok)
 
+        for p_nid, _p_rid, p_toks in paradigm_csv_rows:
+            leaf_nodes_seen.add(p_nid)
+            for tok in p_toks:
+                s_tok = unicodedata.normalize("NFC", tok).lstrip("ˈˌ")
+                if not s_tok or is_boundary_token(s_tok) or is_chao_tone_token(s_tok):
+                    continue
+                c_tok = canonicalize_bipa_token(s_tok) if is_known_bipa_segment(s_tok) else s_tok
+                attested_all_by_node[p_nid].add(c_tok)
+
         has_any_retained_synonym = bool(
             events_truth is not None
             and any(bool(ev.details.get("retained_synonym")) for ev in events_truth.events)
@@ -605,6 +617,14 @@ def _validate_iter3_truth_invariants(
                 errors.append(
                     f"Node {nid!r} has non-fieldwork attested segment(s) missing from "
                     f"node_inventories U node_marginal_inventories: {missing}"
+                )
+            # Iter-8 SP-Bug5: Strict in-inventory leaf segments across forms.csv,
+            # paradigms.json, and paradigms.csv (including all fieldwork slips!).
+            oov_surface = sorted(attested_all_by_node.get(nid, set()) - declared)
+            if oov_surface:
+                errors.append(
+                    f"Node {nid!r} has exported surface segment(s) outside "
+                    f"node_inventories U node_marginal_inventories: {oov_surface}"
                 )
             extra_expl = fw_replaced_src_by_node.get(nid, set())
             phantom = sorted(declared - attested_all_by_node.get(nid, set()) - extra_expl)
@@ -677,6 +697,34 @@ def _validate_iter3_truth_invariants(
                 f"Found {len(phono_viols)} clean truth form/cell phonotactic violation(s) "
                 f"against node_syllable_grammars: {phono_viols[:8]}"
             )
+
+    # ------------------------------------------------------------------
+    # (d) Iter-8 SP-Bug2: Zero dangling areal_source_rule_id or tail-event rule_ids
+    # ------------------------------------------------------------------
+    if branch_rules_truth is not None:
+        known_rule_ids = {r.rule_id for r in branch_rules_truth.rules}
+        dangling_areal = [
+            f"{r.rule_id}->{r.areal_source_rule_id}"
+            for r in branch_rules_truth.rules
+            if r.areal_source_rule_id is not None and r.areal_source_rule_id not in known_rule_ids
+        ]
+        if dangling_areal:
+            errors.append(
+                f"truth/branch_rules.json has dangling areal_source_rule_id reference(s) "
+                f"not present in branch_rules.json: {dangling_areal[:8]}"
+            )
+        if tail_events_truth is not None:
+            dangling_tail = [
+                f"{tev.branch_id}:{tev.tag}:{rid}"
+                for tev in tail_events_truth.events
+                for rid in tev.rule_ids
+                if rid not in known_rule_ids
+            ]
+            if dangling_tail:
+                errors.append(
+                    f"truth/typology_tail_events.json references dropped/unknown rule_id(s) "
+                    f"not present in branch_rules.json: {dangling_tail[:8]}"
+                )
 
 
 def validate_bundle(
@@ -777,6 +825,8 @@ def validate_bundle(
         blind_paradigms_obj: ParadigmTableTruth | None = None
         blind_traces_obj: DerivationTracesTruthFile | None = None
         blind_proto_obj: ProtoLexiconTruthFile | None = None
+        blind_rules_obj: BranchRulesTruthFile | None = None
+        blind_tail_obj: TypologyTailEventsTruthFile | None = None
         blind_is_golden = False
         if require_truth:
             if not truth_dir.is_dir():
@@ -827,6 +877,8 @@ def validate_bundle(
                             blind_traces_obj = parsed_truth
                         elif isinstance(parsed_truth, ProtoLexiconTruthFile):
                             blind_proto_obj = parsed_truth
+                        elif isinstance(parsed_truth, BranchRulesTruthFile):
+                            blind_rules_obj = parsed_truth
                     except Exception as exc:
                         errors.append(f"Invalid truth/{fname}: {exc}")
 
@@ -852,6 +904,7 @@ def validate_bundle(
                         tail_obj = TypologyTailEventsTruthFile.model_validate_json(
                             tail_path.read_text(encoding="utf-8")
                         )
+                        blind_tail_obj = tail_obj
                         if family_id is not None and tail_obj.family_id != family_id:
                             errors.append(
                                 f"truth/typology_tail_events.json family_id ({tail_obj.family_id!r}) != "
@@ -991,6 +1044,27 @@ def validate_bundle(
                             is_fw_row = ("fieldwork" in n_ch) or (has_n and not n_ch)
                             if raw_lid and raw_fid:
                                 blind_leaf_rows.append((raw_lid, raw_fid, toks_r, is_fw_row, has_n))
+                blind_par_csv_rows: list[tuple[str, str, list[str]]] = []
+                solver_par_csv = root / "solver_input" / "cldf" / "paradigms.csv"
+                truth_par_ety = cldf_truth_dir / "paradigms_etymons.csv"
+                if solver_par_csv.is_file():
+                    raw_lid_by_pid: dict[str, str] = {}
+                    if truth_par_ety.is_file():
+                        with truth_par_ety.open("r", encoding="utf-8", newline="") as fh:
+                            for erow in csv.DictReader(fh):
+                                pid_e = str(erow.get("ID") or "").strip()
+                                rlid_e = str(erow.get("Raw_Language_ID") or "").strip()
+                                if pid_e and rlid_e:
+                                    raw_lid_by_pid[pid_e] = rlid_e
+                    with solver_par_csv.open("r", encoding="utf-8", newline="") as fh:
+                        for prow in csv.DictReader(fh):
+                            pid_p = str(prow.get("ID") or "").strip()
+                            raw_lid_p = raw_lid_by_pid.get(
+                                pid_p, str(prow.get("Language_ID") or "").strip()
+                            )
+                            toks_p = str(prow.get("Segments") or "").split()
+                            if raw_lid_p and pid_p and toks_p:
+                                blind_par_csv_rows.append((raw_lid_p, pid_p, toks_p))
                 _validate_iter3_truth_invariants(
                     proto_lex_truth=blind_proto_obj,
                     paradigms_truth=blind_paradigms_obj,
@@ -999,6 +1073,9 @@ def validate_bundle(
                     leaf_form_rows=blind_leaf_rows,
                     errors=errors,
                     is_golden_fixture=blind_is_golden,
+                    paradigm_csv_rows=blind_par_csv_rows,
+                    branch_rules_truth=blind_rules_obj,
+                    tail_events_truth=blind_tail_obj,
                 )
 
         if family_id is not None and root.name != family_id:
@@ -1390,10 +1467,12 @@ def validate_bundle(
                     par_table = None
                 if manifest is not None and manifest.has_paradigms_table and par_table is None:
                     errors.append("Manifest declares has_paradigms_table=True but paradigms.csv is missing")
+                std_par_csv_rows: list[tuple[str, str, list[str]]] = []
                 if par_table is not None:
                     checked_files.append("cldf/paradigms.csv")
                     for row_idx, row in enumerate(par_table, start=2):
                         pid = str(row.get("ID") or f"row-{row_idx}").strip()
+                        par_lid = str(row.get("Language_ID") or "").strip()
                         raw_par_form = str(row.get("Form") or "")
                         if not raw_par_form:
                             errors.append(f"paradigms.csv row {row_idx} ({pid!r}) has empty Form")
@@ -1413,6 +1492,9 @@ def validate_bundle(
                         segs = _as_token_list(row.get("Segments"))
                         if not segs:
                             errors.append(f"paradigms.csv row {row_idx} ({pid!r}) has empty Segments")
+                        else:
+                            if par_lid:
+                                std_par_csv_rows.append((par_lid, pid, segs))
                         for tok_idx, tok in enumerate(segs, start=1):
                             try:
                                 validate_cldf_segment_token(tok)
@@ -1542,6 +1624,7 @@ def validate_bundle(
     events_truth: EventsTruthFile | None = None
     paradigms_truth: ParadigmTableTruth | None = None
     traces_truth: DerivationTracesTruthFile | None = None
+    tail_events_truth: TypologyTailEventsTruthFile | None = None
     truth_rel = manifest.truth_dir if manifest is not None else "truth"
     if truth_rel is None:
         if require_truth:
@@ -1605,6 +1688,7 @@ def validate_bundle(
                     tail_parsed = TypologyTailEventsTruthFile.model_validate_json(
                         tail_path.read_text(encoding="utf-8")
                     )
+                    tail_events_truth = tail_parsed
                     if family_id is not None and tail_parsed.family_id != family_id:
                         errors.append(
                             f"{rel_tail} family_id ({tail_parsed.family_id!r}) != "
@@ -2054,6 +2138,9 @@ def validate_bundle(
                 manifest is not None
                 and str(getattr(manifest.preset, "value", manifest.preset)) == "golden_fixture"
             ),
+            paradigm_csv_rows=std_par_csv_rows if "std_par_csv_rows" in locals() else (),
+            branch_rules_truth=branch_rules_truth,
+            tail_events_truth=tail_events_truth,
         )
 
     return BundleValidationReport(

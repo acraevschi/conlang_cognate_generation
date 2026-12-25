@@ -724,13 +724,15 @@ def sample_miller_nicely_confusion(
     inventory: Sequence[str] | None = None,
     noise_level: NoiseLevel | None = None,
     allowed_targets: Collection[str] | None = None,
+    strict_in_inventory: bool = False,
 ) -> str:
     """Sample a strictly single-dimension perceptually confusable canonical BIPA segment.
 
     Restricts segmental fieldwork slips strictly to **in-inventory** single-dimension targets
     whenever ``inventory`` is supplied (and obeys ``allowed_targets`` e.g. licensed codas in
-    ``TONAL_SINOSPHERE``). Only falls back outside ``inventory`` if ``inventory`` is ``None``
-    or contains zero valid single-dimension neighbors for ``symbol``.
+    ``TONAL_SINOSPHERE``). When ``strict_in_inventory=True`` (used by leaf fieldwork
+    transcription), NEVER escapes outside ``inventory`` — returns ``canon`` unchanged if zero
+    valid in-inventory single-dimension neighbors exist.
     """
     _ = noise_level
     canon = validate_bipa_token(symbol, allow_chao_tone=False)
@@ -761,11 +763,13 @@ def sample_miller_nicely_confusion(
 
     candidates: list[str] = []
     if inventory is not None:
-        # Iter-3 RC5: Strictly prefer in-inventory single-dimension targets (zero OOV phantom phonemes!).
+        # Iter-3 RC5 / Iter-8 SP-Bug5: Strictly in-inventory single-dimension targets.
         candidates = _valid_in_inventory_miller_nicely_neighbors(
             canon, inventory, allowed_targets=allowed_targets
         )
         if not candidates:
+            if strict_in_inventory:
+                return canon
             # Standalone fallback when caller passes a single isolated symbol with 0 in-inventory neighbors.
             candidates = list(dict.fromkeys(curated))
     else:
@@ -1491,7 +1495,7 @@ def _apply_transcription_slip_to_form(
     tone_domain: ToneDomain | None = None,
     tone_realization_map: Mapping[str, str] | None = None,
     checked_tone_categories: Collection[str] = (),
-) -> tuple[WordForm, str, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+) -> tuple[WordForm, str, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None:
     """Apply one fieldwork transcription slip (closed-inventory tone slip or single-dim in-inventory Miller-Nicely)."""
     safe_fid = sanitize_id_fragment(new_form_id)
     merged_channels = tuple(
@@ -1597,6 +1601,10 @@ def _apply_transcription_slip_to_form(
         slot_idx, _slot_allowed, neigh = pool_slots[int(rng.integers(0, len(pool_slots)))]
         old_slot = form.slots[slot_idx]
         confused_sym = neigh[int(rng.integers(0, len(neigh)))]
+    elif inventory is not None:
+        # Iter-8 SP-Bug5: Strictly in-inventory leaf fieldwork slips ONLY — disable all OOV
+        # `_is_allowed_oov_transcriptional_variant` / curated escapes when inventory is supplied.
+        return None
     else:
         slot_idx = int(rng.integers(0, len(form.slots)))
         old_slot = form.slots[slot_idx]
@@ -1607,10 +1615,12 @@ def _apply_transcription_slip_to_form(
         confused_sym = sample_miller_nicely_confusion(
             old_slot.symbol,
             rng,
-            inventory=inventory,
+            inventory=None,
             noise_level=noise_level,
             allowed_targets=(allowed_codas if is_coda_c else None),
         )
+        if confused_sym == old_slot.symbol:
+            return None
     new_sid = f"S_{safe_fid}_ns_{slot_idx}"
 
     new_slots = list(form.slots)
@@ -1745,7 +1755,7 @@ def apply_leaf_transcription_noise(
                 continue
 
             new_fid = f"F_{sanitize_id_fragment(form.variety_id)}_{sanitize_id_fragment(cid)}_ln{step_order}_{f_idx}"
-            noisy_form, slip_note, src_sids, tgt_sids, src_tids, tgt_tids = _apply_transcription_slip_to_form(
+            slip_res = _apply_transcription_slip_to_form(
                 form,
                 new_form_id=new_fid,
                 inventory=inventory,
@@ -1758,6 +1768,10 @@ def apply_leaf_transcription_noise(
                 tone_realization_map=tone_realization_map,
                 checked_tone_categories=checked_tone_categories,
             )
+            if slip_res is None:
+                new_cit_forms.append(form)
+                continue
+            noisy_form, slip_note, src_sids, tgt_sids, src_tids, tgt_tids = slip_res
             new_cit_forms.append(noisy_form)
             changed_citation = True
             affected_forms.append(noisy_form.form_id)
@@ -1803,14 +1817,7 @@ def apply_leaf_transcription_noise(
                             f"F_{sanitize_id_fragment(c.form.variety_id)}_"
                             f"{sanitize_id_fragment(cid)}_{sanitize_id_fragment(c.cell_id)}_ln{step_order}"
                         )
-                        (
-                            noisy_cell_form,
-                            cell_slip_note,
-                            c_src_sids,
-                            c_tgt_sids,
-                            c_src_tids,
-                            c_tgt_tids,
-                        ) = _apply_transcription_slip_to_form(
+                        cell_slip_res = _apply_transcription_slip_to_form(
                             c.form,
                             new_form_id=cell_fid,
                             inventory=inventory,
@@ -1821,7 +1828,19 @@ def apply_leaf_transcription_noise(
                             segment_counts=leaf_seg_counts,
                             tone_domain=tone_domain,
                             tone_realization_map=tone_realization_map,
+                            checked_tone_categories=checked_tone_categories,
                         )
+                        if cell_slip_res is None:
+                            rebuilt_cells.append(c)
+                            continue
+                        (
+                            noisy_cell_form,
+                            cell_slip_note,
+                            c_src_sids,
+                            c_tgt_sids,
+                            c_src_tids,
+                            c_tgt_tids,
+                        ) = cell_slip_res
                         rebuilt_cells.append(c.model_copy(update={"form": noisy_cell_form}))
                         changed_non_cit_cell = True
                         affected_forms.append(noisy_cell_form.form_id)

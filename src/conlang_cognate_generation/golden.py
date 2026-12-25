@@ -749,6 +749,8 @@ def _apply_rule_to_lexicons(
         caused_merger=caused_merger,
         caused_split=caused_split,
         inventory_segments=inventory_segments,
+        syllable_grammar=grammar,
+        tone_map=tone_map,
     )
     if rule.rule_id == "R_WEST_PALATALIZE":
         rule_truth = rule_truth.model_copy(

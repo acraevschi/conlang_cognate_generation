@@ -1430,11 +1430,26 @@ def apply_rule_to_form(
     # --- Dispatch Tonogenesis / Registrogenesis directly to prosody engine ---
     if rule.operation is RuleOperation.TONOGENESIS_CODA:
         effective_tmap = dict(tmap) if tmap else dict(build_stage1_tone_map(p_cfg))
+        eff_reg_coda = (
+            inventory.tone_regime
+            if (inventory is not None and inventory.tone_regime is not ToneRegime.ATONAL)
+            else (
+                ToneRegime.SIMPLE
+                if (
+                    "H" in effective_tmap
+                    and "A" not in effective_tmap
+                    and "B" not in effective_tmap
+                    and "C" not in effective_tmap
+                )
+                else ToneRegime.COMPLEX
+            )
+        )
         return apply_coda_tonogenesis_to_form(
             base_form,
             tone_map=effective_tmap,
             prosody_cfg=p_cfg,
             grammar=gram,
+            target_regime=eff_reg_coda,
             inventory=inventory,
             branch_id=branch_id,
             event_id=ev_id,
@@ -7502,7 +7517,9 @@ def _build_candidates_for_family(
                     description="",
                 )
                 cand_nct, _, _ = regenerate_rule_dsl_and_description(
-                    cand_nct, inventory_segments=inventory.all_active_segments
+                    cand_nct,
+                    inventory_segments=inventory.all_active_segments,
+                    syllable_grammar=grammar,
                 )
                 append_cand(cand_nct, max(1e-4, float(entry.weight)) * 18.0 * s_mult)
 
@@ -7847,7 +7864,9 @@ def _build_candidates_for_family(
                 description="",
             )
             cand_lift, _, _ = regenerate_rule_dsl_and_description(
-                cand_lift, inventory_segments=inventory.all_active_segments
+                cand_lift,
+                inventory_segments=inventory.all_active_segments,
+                syllable_grammar=grammar,
             )
             append_cand(cand_lift, raw_w * s_mult * 1.4)
 
@@ -9209,13 +9228,17 @@ def sample_next_sound_rule(
     )
 
     # B5.1 + #277 Q2: Precompute same-branch executed rule signatures for duplicate/redundancy gating.
-    active_segs_for_dsl = inventory.all_active_segments
+    active_segs_for_dsl_t = tuple(
+        sorted(inventory.active_segment_set | pre_c_frozen | pre_v_frozen)
+    )
     prior_dsl_last_idx: dict[tuple[RuleOperation, str], int] = {}
     last_anaptyxis_idx = -1
     branch_had_stressed_lengthening = False
     for idx_ex, prev_r in enumerate(executed_rules):
-        p_dsl_inv, _ = compile_rule_dsl_projection(prev_r, inventory_segments=active_segs_for_dsl)
-        p_dsl_raw, _ = compile_rule_dsl_projection(prev_r)
+        p_dsl_inv, _ = compile_rule_dsl_projection(
+            prev_r, inventory_segments=active_segs_for_dsl_t, syllable_grammar=gram
+        )
+        p_dsl_raw, _ = compile_rule_dsl_projection(prev_r, syllable_grammar=gram)
         prior_dsl_last_idx[(prev_r.operation, p_dsl_inv)] = idx_ex
         prior_dsl_last_idx[(prev_r.operation, p_dsl_raw)] = idx_ex
         if _is_interconsonantal_vowel_anaptyxis(prev_r):
@@ -9243,8 +9266,10 @@ def sample_next_sound_rule(
                 return 0.0, "duplicate_branch_anaptyxis"
             return 0.30, None
 
-        c_dsl_inv, _ = compile_rule_dsl_projection(cand_r, inventory_segments=active_segs_for_dsl)
-        c_dsl_raw, _ = compile_rule_dsl_projection(cand_r)
+        c_dsl_inv, _ = compile_rule_dsl_projection(
+            cand_r, inventory_segments=active_segs_for_dsl_t, syllable_grammar=gram
+        )
+        c_dsl_raw, _ = compile_rule_dsl_projection(cand_r, syllable_grammar=gram)
         prev_idx = max(
             prior_dsl_last_idx.get((cand_r.operation, c_dsl_inv), -1),
             prior_dsl_last_idx.get((cand_r.operation, c_dsl_raw), -1),
@@ -9316,7 +9341,9 @@ def sample_next_sound_rule(
                     syllable_position="onset",
                 )
                 rescoped, _, _ = regenerate_rule_dsl_and_description(
-                    rescoped, inventory_segments=inventory.all_active_segments
+                    rescoped,
+                    inventory_segments=active_segs_for_dsl_t,
+                    syllable_grammar=gram,
                 )
                 dup_m_re, _ = _branch_duplicate_weight_or_reject(rescoped)
                 if (
@@ -9382,7 +9409,9 @@ def sample_next_sound_rule(
                     )
                 if narrowed is not None:
                     narrowed, _, _ = regenerate_rule_dsl_and_description(
-                        narrowed, inventory_segments=inventory.all_active_segments
+                        narrowed,
+                        inventory_segments=active_segs_for_dsl_t,
+                        syllable_grammar=gram,
                     )
                     dup_m_nr, _ = _branch_duplicate_weight_or_reject(narrowed)
                     if (
@@ -10015,17 +10044,18 @@ def adapt_rule_for_recipient_branch(
     lexical_words: Sequence[tuple[str, ...]] = (),
     recipient_forms: Sequence[WordForm] = (),
     candidate_forms: Sequence[WordForm] | None = None,
+    syllable_grammar: SyllabificationGrammar | None = None,
 ) -> ExecutableSoundRule | None:
     """Adapt a regular segmental ``ExecutableSoundRule`` for a recipient branch.
 
     Used by both *Sprachbund* areal sound-change diffusion (#6) and post-split
     dialect-continuum linkage (#7):
     - Rejects tone-CTMC rules (``TONOGENESIS_CODA``, ``REGISTROGENESIS_ONSET``).
-    - Verifies ``rule`` matches ``>= 1`` live segment in
-      ``recipient_inventory.all_active_segments`` (and in ``lexical_words`` when supplied).
-    - Recomputes ``explicit_mapping`` over ``recipient_inventory.all_active_segments``
+    - Verifies ``rule`` matches ``>= 1`` live segment in the recipient's complete
+      live attested union (``core ∪ marginal ∪ live forms/words``).
+    - Recomputes ``explicit_mapping`` over the complete live attested segment union
       for natural-class / feature-delta ``SUBSTITUTE`` rules so all matching recipient
-      segments participate cleanly.
+      segments (including marginal phonemes) participate cleanly.
     - Enforces PHOIBLE upper-quantile homeostasis and unconditioned deletion/merger
       floors strictly on native-core ``recipient_inventory.size``.
     """
@@ -10033,19 +10063,39 @@ def adapt_rule_for_recipient_branch(
     if op in (RuleOperation.TONOGENESIS_CODA, RuleOperation.REGISTROGENESIS_ONSET):
         return None
 
-    active_segs = recipient_inventory.all_active_segments
+    # Iter-8 SP-Bug4: Build complete live attested segment union (core U marginal U live forms/words).
+    live_seg_set: set[str] = set(recipient_inventory.active_segment_set)
+    for wf_ad in recipient_forms:
+        for sl_ad in wf_ad.slots:
+            sym_ad = _fast_canon(sl_ad.symbol)
+            if is_known_bipa_segment(sym_ad):
+                live_seg_set.add(sym_ad)
+    if candidate_forms:
+        for wf_ad in candidate_forms:
+            for sl_ad in wf_ad.slots:
+                sym_ad = _fast_canon(sl_ad.symbol)
+                if is_known_bipa_segment(sym_ad):
+                    live_seg_set.add(sym_ad)
+    for w_ad in lexical_words:
+        for raw_ad in w_ad:
+            sym_ad = _fast_canon(raw_ad)
+            if is_known_bipa_segment(sym_ad):
+                live_seg_set.add(sym_ad)
+
+    active_segs = tuple(sorted(live_seg_set))
     if not active_segs:
         return None
-    active_set = recipient_inventory.active_segment_set
+    active_set = frozenset(active_segs)
+    eff_gram_ad = syllable_grammar if syllable_grammar is not None else SyllabificationGrammar()
 
     p_cfg = config.phonology
     min_c = int(p_cfg.homeostasis_min_consonants)
     min_v = int(p_cfg.homeostasis_min_vowels)
     max_inv = int(p_cfg.homeostasis_max_inventory)
 
-    # 1. Match live targets against recipient's active (core + marginal) segments.
+    # 1. Match live targets against recipient's complete active (core + marginal + attested) segments.
     if op is RuleOperation.VOWEL_HARMONY:
-        active_vowels = recipient_inventory.all_active_vowels
+        active_vowels = tuple(s for s in active_segs if _fast_fv(s)["syllabic"] == "+")
         if len(active_vowels) < 2:
             return None
         matching_targets = tuple(
@@ -10193,7 +10243,8 @@ def adapt_rule_for_recipient_branch(
         if vh_pole is not None:
             if not any(
                 _fast_fv(v)[rule.harmony_feature] == vh_pole
-                for v in recipient_inventory.all_active_vowels
+                for v in active_segs
+                if _fast_fv(v)["syllabic"] == "+"
             ):
                 return None
         h_map_recip = _compute_vowel_harmony_mapping(rule, matching_targets, pole=vh_pole)
@@ -10231,7 +10282,7 @@ def adapt_rule_for_recipient_branch(
                 recipient_inventory,
                 recipient_forms,
                 config,
-                SyllabificationGrammar(),
+                eff_gram_ad,
                 strict_tail=True,
                 candidate_forms=candidate_forms,
             )
@@ -10433,10 +10484,11 @@ def adapt_rule_for_recipient_branch(
         if not (set(new_explicit) & active_set):
             return None
 
-    # Re-sync description and DSL projection against recipient's filtered inventory/mapping.
+    # Re-sync description and DSL projection against recipient's complete live segment union.
     adapted_synced, _, _ = regenerate_rule_dsl_and_description(
         adapted_candidate,
-        inventory_segments=recipient_inventory.all_active_segments,
+        inventory_segments=active_segs,
+        syllable_grammar=syllable_grammar,
     )
     return adapted_synced
 
@@ -10451,6 +10503,7 @@ def build_identical_vowel_coalesce_rule(
     inventory_segments: Iterable[str] = (),
     min_forms: int = 2,
     rule_id: str | None = None,
+    syllable_grammar: SyllabificationGrammar | None = None,
 ) -> ExecutableSoundRule | None:
     """Build an explicit logged ``COALESCE`` rule (e.g. ``i i > iː``) when ``>= min_forms`` forms
     contain adjacent identical vowels within a ``+``-delimited prosodic domain (`#286 RCD.4c`).
@@ -10532,8 +10585,16 @@ def build_identical_vowel_coalesce_rule(
         description=f"Identical hiatus vowel coalescence: {v_target} {v_target} > {v_out}",
     )
     synced, _, _ = regenerate_rule_dsl_and_description(
-        cand_rule, inventory_segments=(inv_set | {v_target, v_out}) if inv_set else None
+        cand_rule,
+        inventory_segments=(inv_set | {v_target, v_out}) if inv_set else None,
+        syllable_grammar=syllable_grammar,
     )
+    # Iter-8 SP-Bug2: Reject 0-hit companion _coal rules right at proposal time.
+    if not any(
+        apply_rule_to_form(f, synced, grammar=syllable_grammar, _emit_edges=False)[2]
+        for f in forms
+    ):
+        return None
     return synced
 
 
@@ -10656,14 +10717,72 @@ def _multislot_pred_to_dsl_atom(
     return base_atom, refs
 
 
+def _format_syllable_position_anchor(
+    anchor: Literal["onset", "coda"],
+    syllable_grammar: SyllabificationGrammar | None = None,
+) -> str:
+    """Format ``@onset`` / ``@coda`` with optional non-default onset-splitting grammar overrides.
+
+    When ``syllable_grammar`` is ``None`` or matches the universal default
+    (``max_onset=2, allow_medial_glide=True, medial_glide_only=False, sonority_sequencing=True``),
+    returns plain ``@onset`` / ``@coda`` unchanged. Otherwise emits ONLY the non-default
+    parameter(s), e.g. ``@coda[max_onset=1]`` or ``@onset[max_onset=1,allow_medial_glide=false]``,
+    making every exported ``dsl_projection`` 100% self-contained for stateless ``ForwardRuleEngine``.
+    """
+    if syllable_grammar is None:
+        return f"@{anchor}"
+    params: list[str] = []
+    if syllable_grammar.max_onset != 2:
+        params.append(f"max_onset={syllable_grammar.max_onset}")
+    if not syllable_grammar.allow_medial_glide:
+        params.append("allow_medial_glide=false")
+    if syllable_grammar.medial_glide_only:
+        params.append("medial_glide_only=true")
+    if not syllable_grammar.sonority_sequencing:
+        params.append("sonority_sequencing=false")
+    if not params:
+        return f"@{anchor}"
+    return f"@{anchor}[{','.join(params)}]"
+
+
+def _resolve_tonogenesis_coda_dsl_tone(
+    tgt_syms: Sequence[str],
+    *,
+    tone_map: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve the surface Chao tone token emitted on ``TONOGENESIS_CODA: ... & TONE:=<val>``."""
+    if tone_map:
+        cleaned = {
+            str(k): str(v).strip()
+            for k, v in tone_map.items()
+            if str(v).strip()
+        }
+        if "H" in cleaned and "A" not in cleaned and "B" not in cleaned and "C" not in cleaned:
+            return cleaned["H"]
+        tgt_set = set(tgt_syms)
+        if tgt_set and tgt_set <= {"h", "ɦ"} and "C" in cleaned:
+            return cleaned["C"]
+        if "B" in cleaned:
+            return cleaned["B"]
+        if "C" in cleaned:
+            return cleaned["C"]
+        if "H" in cleaned:
+            return cleaned["H"]
+        if cleaned:
+            return cleaned[sorted(cleaned)[0]]
+    return "⁵⁵"
+
+
 def _dsl_environment_parts(
     rule: ExecutableSoundRule,
     inventory_segments: Iterable[str] | None = None,
+    *,
+    syllable_grammar: SyllabificationGrammar | None = None,
 ) -> tuple[str, str, list[str]]:
     """Build ``(left_str, right_str, referenced_class_ids)`` for rule environments.
 
     Emits multi-slot ``L _ R``, outer ``#`` anchors, and space-separated ``@stressed``,
-    ``@unstressed``, ``@onset``, and ``@coda`` modifiers compatible with downstream DSL parsing.
+    ``@unstressed``, ``@onset[...]``, and ``@coda[...]`` modifiers compatible with downstream DSL parsing.
     """
     refs: list[str] = []
     left_tokens: list[str] = []
@@ -10714,15 +10833,17 @@ def _dsl_environment_parts(
             right_tokens.append("$VOWEL")
             refs.append("VOWEL")
     elif pos == "coda":
+        coda_tok = _format_syllable_position_anchor("coda", syllable_grammar)
         if right_tokens and right_tokens[-1] == "#":
-            right_tokens.insert(-1, "@coda")
+            right_tokens.insert(-1, coda_tok)
         else:
-            right_tokens.append("@coda")
+            right_tokens.append(coda_tok)
     elif pos == "onset":
+        onset_tok = _format_syllable_position_anchor("onset", syllable_grammar)
         if right_tokens and right_tokens[-1] == "#":
-            right_tokens.insert(-1, "@onset")
+            right_tokens.insert(-1, onset_tok)
         else:
-            right_tokens.append("@onset")
+            right_tokens.append(onset_tok)
     elif pos == "stressed":
         if right_tokens and right_tokens[-1] == "#":
             right_tokens.insert(-1, "@stressed")
@@ -10740,9 +10861,13 @@ def _dsl_environment_parts(
 def _format_dsl_environment(
     rule: ExecutableSoundRule,
     inventory_segments: Iterable[str] | None = None,
+    *,
+    syllable_grammar: SyllabificationGrammar | None = None,
 ) -> tuple[str, list[str]]:
     """Build optional `` / LEFT _ RIGHT`` suffix and collect any referenced class IDs."""
-    left_str, right_str, refs = _dsl_environment_parts(rule, inventory_segments=inventory_segments)
+    left_str, right_str, refs = _dsl_environment_parts(
+        rule, inventory_segments=inventory_segments, syllable_grammar=syllable_grammar
+    )
     if not left_str and not right_str:
         return "", refs
     left_part = f"{left_str} " if left_str else ""
@@ -10753,13 +10878,40 @@ def _format_dsl_environment(
 def compile_rule_dsl_projection(
     rule: ExecutableSoundRule,
     inventory_segments: Iterable[str] | None = None,
+    *,
+    syllable_grammar: SyllabificationGrammar | None = None,
+    tone_map: Mapping[str, str] | None = None,
 ) -> tuple[str, tuple[str, ...]]:
     """Compile an ``ExecutableSoundRule`` into ``(dsl_projection, referenced_class_ids)``."""
     refs: list[str] = []
-    env_str, env_refs = _format_dsl_environment(rule, inventory_segments=inventory_segments)
+    env_str, env_refs = _format_dsl_environment(
+        rule, inventory_segments=inventory_segments, syllable_grammar=syllable_grammar
+    )
 
     if rule.operation is RuleOperation.TONOGENESIS_CODA:
-        return "{ʔ, h} > Ø / _ #", ()
+        if rule.target_symbols:
+            tgt_syms = tuple(
+                dict.fromkeys(canonicalize_bipa_token(s) for s in rule.target_symbols)
+            )
+        elif inventory_segments is not None:
+            inv_canon = {canonicalize_bipa_token(s) for s in inventory_segments}
+            present_laryng = tuple(s for s in ("ʔ", "h", "ɦ") if s in inv_canon)
+            tgt_syms = present_laryng if present_laryng else ("ʔ", "h")
+        else:
+            tgt_syms = ("ʔ", "h")
+        lhs_t = "{" + ", ".join(tgt_syms) + "}"
+        if env_str:
+            tono_env_str = env_str
+            tono_refs = tuple(dict.fromkeys(env_refs))
+        else:
+            coda_tok = _format_syllable_position_anchor("coda", syllable_grammar)
+            tono_env_str = f" / _ {coda_tok}"
+            tono_refs = ()
+        emitted_tone = _resolve_tonogenesis_coda_dsl_tone(tgt_syms, tone_map=tone_map)
+        return (
+            f"TONOGENESIS_CODA: {lhs_t} > Ø{tono_env_str} & TONE:={emitted_tone}",
+            tono_refs,
+        )
 
     if rule.operation is RuleOperation.REGISTROGENESIS_ONSET:
         reg_map: dict[str, str] = {}
@@ -10769,19 +10921,27 @@ def compile_rule_dsl_projection(
                 for k, v in rule.explicit_mapping.items()
                 if canonicalize_bipa_token(k) != canonicalize_bipa_token(v)
             }
+            if inventory_segments is not None:
+                extra_reg = build_registrogenesis_onset_mapping(
+                    inventory_segments,
+                    aspirate_devoiced=rule.aspirate_devoiced,
+                )
+                for k, v in extra_reg.items():
+                    reg_map.setdefault(k, v)
         elif inventory_segments is not None:
             reg_map = build_registrogenesis_onset_mapping(
                 inventory_segments,
                 aspirate_devoiced=rule.aspirate_devoiced,
             )
+        onset_tok = _format_syllable_position_anchor("onset", syllable_grammar)
         if reg_map:
             lhs_keys_r = sorted(reg_map.keys())
             rhs_vals_r = [reg_map[k] for k in lhs_keys_r]
             lhs_r = "{" + ", ".join(lhs_keys_r) + "}"
             rhs_r = "{" + ", ".join(rhs_vals_r) + "}"
-            return f"REGISTROGENESIS_ONSET: {lhs_r} > {rhs_r} / _ @onset & REGISTER:=L", ()
+            return f"REGISTROGENESIS_ONSET: {lhs_r} > {rhs_r} / _ {onset_tok} & REGISTER:=L", ()
         return (
-            "REGISTROGENESIS_ONSET: $VOICED_OBSTRUENT > $VOICELESS_OBSTRUENT / _ @onset & REGISTER:=L",
+            f"REGISTROGENESIS_ONSET: $VOICED_OBSTRUENT > $VOICELESS_OBSTRUENT / _ {onset_tok} & REGISTER:=L",
             ("VOICED_OBSTRUENT", "VOICELESS_OBSTRUENT"),
         )
 
@@ -10803,7 +10963,7 @@ def compile_rule_dsl_projection(
             rule.target_predicate, rule.target_symbols, inventory_segments=inventory_segments
         )
         left_str, right_str, ep_env_refs = _dsl_environment_parts(
-            rule, inventory_segments=inventory_segments
+            rule, inventory_segments=inventory_segments, syllable_grammar=syllable_grammar
         )
         if anchor:
             refs.extend(anchor_refs)
@@ -11084,6 +11244,9 @@ def compile_rule_dsl_projection(
 def regenerate_rule_dsl_and_description(
     rule: ExecutableSoundRule,
     inventory_segments: Iterable[str] | None = None,
+    *,
+    syllable_grammar: SyllabificationGrammar | None = None,
+    tone_map: Mapping[str, str] | None = None,
 ) -> tuple[ExecutableSoundRule, str, tuple[str, ...]]:
     """Re-compile ``dsl_projection`` and synchronize ``rule.rule_family`` & ``rule.description``.
 
@@ -11093,7 +11256,12 @@ def regenerate_rule_dsl_and_description(
     Returns ``(updated_rule, dsl_projection, referenced_class_ids)``.
     """
     synced_fam = classify_rule_family_from_mapping(rule)
-    dsl, refs = compile_rule_dsl_projection(rule, inventory_segments=inventory_segments)
+    dsl, refs = compile_rule_dsl_projection(
+        rule,
+        inventory_segments=inventory_segments,
+        syllable_grammar=syllable_grammar,
+        tone_map=tone_map,
+    )
     if rule.operation is RuleOperation.VOWEL_HARMONY:
         h_feat = rule.harmony_feature or "back"
         pole = vowel_harmony_trigger_pole(rule)
@@ -11118,6 +11286,8 @@ def to_chronological_rule_truth(
     caused_split: bool = False,
     caused_tonogenesis: bool | None = None,
     inventory_segments: Iterable[str] | None = None,
+    syllable_grammar: SyllabificationGrammar | None = None,
+    tone_map: Mapping[str, str] | None = None,
     areal_source_branch_id: str | None = None,
     areal_source_rule_id: str | None = None,
     linkage_group_id: str | None = None,
@@ -11127,19 +11297,25 @@ def to_chronological_rule_truth(
     eff_explicit = dict(rule.explicit_mapping)
     if (
         rule.operation is RuleOperation.REGISTROGENESIS_ONSET
-        and not eff_explicit
         and inventory_segments is not None
     ):
-        eff_explicit = build_registrogenesis_onset_mapping(
+        extra_reg = build_registrogenesis_onset_mapping(
             inventory_segments,
             aspirate_devoiced=rule.aspirate_devoiced,
         )
+        for k_reg, v_reg in extra_reg.items():
+            eff_explicit.setdefault(k_reg, v_reg)
     rule_for_dsl = (
         replace(rule, explicit_mapping=eff_explicit)
         if eff_explicit != rule.explicit_mapping
         else rule
     )
-    dsl, ref_classes = compile_rule_dsl_projection(rule_for_dsl, inventory_segments=inventory_segments)
+    dsl, ref_classes = compile_rule_dsl_projection(
+        rule_for_dsl,
+        inventory_segments=inventory_segments,
+        syllable_grammar=syllable_grammar,
+        tone_map=tone_map,
+    )
     is_tono = (
         caused_tonogenesis
         if caused_tonogenesis is not None

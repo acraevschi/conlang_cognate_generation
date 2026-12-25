@@ -156,6 +156,7 @@ from conlang_cognate_generation.phonology.rules import (
     adapt_rule_for_recipient_branch,
     apply_rule_to_form,
     compile_phoneme_classes_file,
+    compile_rule_dsl_projection,
     drift_clade_rule_propensities,
     sample_family_rule_propensities,
     sample_next_sound_rule,
@@ -395,6 +396,7 @@ def _call_build_identical_vowel_coalesce_rule(
     time_from_root_ky: float = 0.0,
     inventory_segments: Iterable[str] = (),
     min_forms: int = 2,
+    syllable_grammar: SyllabificationGrammar | None = None,
 ) -> ExecutableSoundRule | None:
     """Delegate to ``phonology.rules.build_identical_vowel_coalesce_rule`` when available (RCD.4c)."""
     import conlang_cognate_generation.phonology.rules as _rules_mod
@@ -412,6 +414,8 @@ def _call_build_identical_vowel_coalesce_rule(
     }
     if "min_forms" in sig_params:
         kwargs["min_forms"] = min_forms
+    if "syllable_grammar" in sig_params:
+        kwargs["syllable_grammar"] = syllable_grammar
     return fn(forms, **kwargs)
 
 
@@ -603,18 +607,38 @@ def _call_phono_regenerate_rule(
     rule: ExecutableSoundRule,
     *,
     inventory_segments: Iterable[str] | None = None,
+    syllable_grammar: SyllabificationGrammar | None = None,
+    tone_map: Mapping[str, str] | None = None,
 ) -> ExecutableSoundRule:
     """Delegate to ``phonology.rules.regenerate_rule_dsl_and_description`` when available."""
     import conlang_cognate_generation.phonology.rules as _rules_mod
 
     fn = getattr(_rules_mod, "regenerate_rule_dsl_and_description", None)
     if fn is not None:
-        res = fn(rule, inventory_segments=inventory_segments)
+        sig_params = inspect.signature(fn).parameters
+        kwargs: dict[str, Any] = {"inventory_segments": inventory_segments}
+        if "syllable_grammar" in sig_params:
+            kwargs["syllable_grammar"] = syllable_grammar
+        if "tone_map" in sig_params:
+            kwargs["tone_map"] = tone_map
+        res = fn(rule, **kwargs)
         if isinstance(res, tuple) and res and isinstance(res[0], ExecutableSoundRule):
             return res[0]
         if isinstance(res, ExecutableSoundRule):
             return res
     return rule
+
+
+def _collect_live_active_segments(
+    core_lexicon: Mapping[str, LexemeEntry],
+    inventory: PhonemeInventory,
+    *,
+    exclude_fieldwork: bool = True,
+) -> set[str]:
+    """Return complete live attested segment union (``core ∪ marginal ∪ core_lexicon ∪ live paradigm cells``)."""
+    return set(inventory.active_segment_set) | _collect_core_and_cell_segments(
+        core_lexicon, exclude_fieldwork=exclude_fieldwork
+    )
 
 
 def _collect_core_and_cell_segments(
@@ -4489,6 +4513,7 @@ def _run_track_a_vertical_spine(
         bid = st.edge.branch_id
         safe_bid = _cldf_frag(bid)
         pre_segments = st.inventory.segment_set
+        pre_active_segments = _collect_live_active_segments(st.core_lexicon, st.inventory)
         ev_id = f"EVT_SC_{safe_bid}_{st.step_order:04d}"
         old_core_snapshot = st.core_lexicon
         is_tono_pre = rule.operation in (
@@ -4689,7 +4714,11 @@ def _run_track_a_vertical_spine(
             caused_merger=caused_merger,
             caused_split=caused_split,
             caused_tonogenesis=is_tono_rule,
-            inventory_segments=pre_segments | st.inventory.active_segment_set,
+            inventory_segments=(
+                pre_active_segments | _collect_live_active_segments(st.core_lexicon, st.inventory)
+            ),
+            syllable_grammar=st.grammar,
+            tone_map=(active_tone_map if is_tono_rule else None),
             areal_source_branch_id=areal_source_branch_id,
             areal_source_rule_id=areal_source_rule_id,
             linkage_group_id=linkage_group_id,
@@ -4773,7 +4802,13 @@ def _run_track_a_vertical_spine(
         st.rule_counter += 1
         st.step_order += 1
 
-        if record_for_areal and rule_mutated and not is_tono_rule and not _is_detached_escape_subrule(rule):
+        if (
+            record_for_areal
+            and rule_mutated
+            and aff_fids
+            and not is_tono_rule
+            and not _is_detached_escape_subrule(rule)
+        ):
             recent_branch_rules.append((t_ev, bid, st.edge.parent_id, rule))
 
         # #3 Syllable-template grammar drift after coda deletion or vowel syncope.
@@ -4913,6 +4948,8 @@ def _run_track_a_vertical_spine(
                     adapt_kwargs_sib["recipient_forms"] = sib_forms
                 if "candidate_forms" in adapt_sig_sib:
                     adapt_kwargs_sib["candidate_forms"] = sib_all_live_forms
+                if "syllable_grammar" in adapt_sig_sib:
+                    adapt_kwargs_sib["syllable_grammar"] = sib_st.grammar
                 adapted = adapt_rule_for_recipient_branch(
                     rule,
                     sib_st.inventory,
@@ -4924,7 +4961,11 @@ def _run_track_a_vertical_spine(
                 if adapted is None:
                     continue
                 adapted = _call_phono_regenerate_rule(
-                    adapted, inventory_segments=sib_st.inventory.segment_set
+                    adapted,
+                    inventory_segments=_collect_live_active_segments(
+                        sib_st.core_lexicon, sib_st.inventory
+                    ),
+                    syllable_grammar=sib_st.grammar,
                 )
                 sib_forms = tuple(entry.citation_forms[0] for entry in sib_st.core_lexicon.values())
                 check_h_kwargs_sib: dict[str, Any] = {}
@@ -5003,8 +5044,11 @@ def _run_track_a_vertical_spine(
                     rule_index=st.rule_counter,
                     step_order=st.step_order,
                     time_from_root_ky=t_coal,
-                    inventory_segments=st.inventory.active_segment_set,
+                    inventory_segments=_collect_live_active_segments(
+                        st.core_lexicon, st.inventory
+                    ),
                     min_forms=2,
+                    syllable_grammar=st.grammar,
                 )
                 if coal_rule is not None:
                     ok_coal, _ = _validate_candidate_rule_on_branch(
@@ -5335,6 +5379,8 @@ def _run_track_a_vertical_spine(
                                     adapt_kwargs_areal["recipient_forms"] = core_forms_sample
                                 if "candidate_forms" in adapt_sig_areal:
                                     adapt_kwargs_areal["candidate_forms"] = all_live_areal
+                                if "syllable_grammar" in adapt_sig_areal:
+                                    adapt_kwargs_areal["syllable_grammar"] = st.grammar
                                 adapted = adapt_rule_for_recipient_branch(
                                     donor_rule,
                                     st.inventory,
@@ -5346,7 +5392,11 @@ def _run_track_a_vertical_spine(
                                 if adapted is None:
                                     continue
                                 adapted = _call_phono_regenerate_rule(
-                                    adapted, inventory_segments=st.inventory.segment_set
+                                    adapted,
+                                    inventory_segments=_collect_live_active_segments(
+                                        st.core_lexicon, st.inventory
+                                    ),
+                                    syllable_grammar=st.grammar,
                                 )
                                 check_h_kwargs_areal: dict[str, Any] = {}
                                 if "candidate_forms" in inspect.signature(_check_homeostasis_and_activity).parameters:
@@ -5606,7 +5656,8 @@ def _run_track_a_vertical_spine(
                         )
                         if len(plan.inventory.tone_categories) > len(st.inventory.tone_categories):
                             reg_exp_map = _call_build_registrogenesis_mapping(
-                                st.inventory.consonants, asp_flag
+                                sorted(_collect_live_active_segments(st.core_lexicon, st.inventory)),
+                                asp_flag,
                             )
                             reg_rule = ExecutableSoundRule(
                                 rule_id=f"R_{safe_bid}_{st.rule_counter:04d}_reg",
@@ -6396,7 +6447,10 @@ def _run_track_a_vertical_spine(
                 target_regime=target_reg,
                 branch_id=bid,
             )
-            reg_exp_map2 = _call_build_registrogenesis_mapping(st.inventory.consonants, asp)
+            reg_exp_map2 = _call_build_registrogenesis_mapping(
+                sorted(_collect_live_active_segments(st.core_lexicon, st.inventory)),
+                asp,
+            )
             rule = ExecutableSoundRule(
                 rule_id=f"R_{safe_bid}_{st.rule_counter:04d}_reg",
                 rule_family=RuleFamily.PROSODY_TONOGENESIS,
@@ -6696,6 +6750,7 @@ def _replay_chronological(
     realized_node_grammar_out: dict[str, SyllabificationGrammar] | None = None,
     node_promoted_core_out: dict[str, set[str]] | None = None,
     dropped_zero_hit_rules_out: dict[str, list[str]] | None = None,
+    recompiled_rule_truths_out: dict[tuple[str, str], ChronologicalRuleTruth] | None = None,
 ) -> tuple[
     dict[str, dict[str, LexemeEntry]],
     dict[str, PhonemeInventory],
@@ -6783,6 +6838,124 @@ def _replay_chronological(
             tone_targets_map=t_targets,
         )
 
+    def _with_tonal_metadata_from(
+        base_inv: PhonemeInventory,
+        tone_src: PhonemeInventory | None,
+        *,
+        tone_map_override: Mapping[str, str] | None = None,
+    ) -> PhonemeInventory:
+        if tone_src is None:
+            return base_inv
+        return base_inv.with_tonal_state(
+            is_tonal=tone_src.is_tonal,
+            tone_categories=tone_src.tone_categories,
+            tone_realization_map=(
+                dict(tone_map_override)
+                if tone_map_override is not None
+                else dict(tone_src.tone_realization_map)
+            ),
+            tone_regime=tone_src.tone_regime,
+            tone_domain=tone_src.tone_domain,
+            affix_tone_policy=tone_src.affix_tone_policy,
+            sandhi_regime=tone_src.sandhi_regime,
+            checked_tone_categories=tone_src.checked_tone_categories,
+            checked_opening_map=dict(tone_src.checked_opening_map),
+        )
+
+    def _recompute_replay_inventory(
+        st: _ActiveBranchState,
+        *,
+        tone_source_inv: PhonemeInventory | None = None,
+        c_trans: Collection[tuple[str, str]] = (),
+        preserve_prev_segments: bool = False,
+        exclude_fieldwork: bool = True,
+        precomputed_live_syms: set[str] | None = None,
+    ) -> PhonemeInventory:
+        """Strictly derived Track-B/C inventory over live ``core_lexicon ∪ live paradigm cells``.
+
+        Iter-8 SP-Bug2+5: Never copies Track-A ``act.post_inventory`` or ``rec.end_inventory``
+        consonants/vowels, preventing dropped 0-hit Track-A rules from leaking ghost phonemes
+        into Track C. Preserves live marginal / promoted-core partitions and copies ONLY tonal
+        metadata from ``tone_source_inv`` when provided.
+        """
+        live_syms = (
+            precomputed_live_syms
+            if precomputed_live_syms is not None
+            else _collect_core_and_cell_segments(
+                st.core_lexicon, exclude_fieldwork=exclude_fieldwork
+            )
+        )
+        if st.promoted_core_segments:
+            st.promoted_core_segments = (st.promoted_core_segments & live_syms) | {
+                dst
+                for src, dst in c_trans
+                if src in st.promoted_core_segments and dst in live_syms
+            }
+        prev_m_set = st.inventory.marginal_segment_set
+        kept_marginal = (
+            (prev_m_set & live_syms)
+            | {dst for src, dst in c_trans if src in prev_m_set and dst in live_syms}
+        )
+        kept_marginal = kept_marginal - st.promoted_core_segments
+
+        cons: set[str] = set(st.inventory.consonants) if preserve_prev_segments else set()
+        vows: set[str] = set(st.inventory.vowels) if preserve_prev_segments else set()
+        for sym in live_syms:
+            if sym in kept_marginal:
+                continue
+            if _fast_fv(sym)["syllabic"] == "+":
+                vows.add(sym)
+            else:
+                cons.add(sym)
+        for sym in st.promoted_core_segments & live_syms:
+            if _fast_fv(sym)["syllabic"] == "+":
+                vows.add(sym)
+            else:
+                cons.add(sym)
+
+        core_all = cons | vows
+        final_marginal = kept_marginal - core_all
+        marg_cons = tuple(sorted(s for s in final_marginal if _fast_fv(s)["syllabic"] != "+"))
+        marg_vows = tuple(sorted(s for s in final_marginal if _fast_fv(s)["syllabic"] == "+"))
+
+        if not cons:
+            cons = set(st.inventory.consonants)
+        if not vows:
+            vows = set(st.inventory.vowels)
+
+        tone_meta = tone_source_inv if tone_source_inv is not None else st.inventory
+        if not tone_meta.is_tonal:
+            return PhonemeInventory(
+                consonants=tuple(sorted(cons)),
+                vowels=tuple(sorted(vows)),
+                is_tonal=False,
+                tone_categories=(),
+                tone_realization_map={},
+                tone_regime=ToneRegime.ATONAL,
+                tone_domain=ToneDomain.NONE,
+                affix_tone_policy=tone_meta.affix_tone_policy,
+                sandhi_regime=SandhiRegime.NONE,
+                checked_tone_categories=(),
+                checked_opening_map={},
+                marginal_consonants=marg_cons,
+                marginal_vowels=marg_vows,
+            )
+        return PhonemeInventory(
+            consonants=tuple(sorted(cons)),
+            vowels=tuple(sorted(vows)),
+            is_tonal=True,
+            tone_categories=tone_meta.tone_categories,
+            tone_realization_map=dict(tone_meta.tone_realization_map),
+            tone_regime=tone_meta.tone_regime,
+            tone_domain=tone_meta.tone_domain,
+            affix_tone_policy=tone_meta.affix_tone_policy,
+            sandhi_regime=tone_meta.sandhi_regime,
+            checked_tone_categories=tone_meta.checked_tone_categories,
+            checked_opening_map=dict(tone_meta.checked_opening_map),
+            marginal_consonants=marg_cons,
+            marginal_vowels=marg_vows,
+        )
+
     _spawn_children(phylogeny.root_id)
 
     for slice_idx in range(len(time_grid) - 1):
@@ -6835,7 +7008,19 @@ def _replay_chronological(
                     )
                     ext_triples_rep: list[tuple[str, str, str]] | None = [] if record_truth else None
                     ext_cids_rep: list[str] | None = [] if record_truth else None
-                    prev_marginal = st.inventory.marginal_segments
+                    # Iter-8 SP-Bug4: Capture complete live pre-rule attested segment union
+                    # (core U marginal U core_lexicon U live paradigm cells) BEFORE applying rule
+                    # (only needed when record_truth=True for DSL recompilation).
+                    pre_rule_live_segs = (
+                        _collect_live_active_segments(st.core_lexicon, st.inventory)
+                        if record_truth
+                        else set()
+                    )
+                    post_tone_only_inv = (
+                        _with_tonal_metadata_from(st.inventory, act.post_inventory)
+                        if (is_tono and act.post_inventory is not None)
+                        else None
+                    )
                     new_core, c_edges, n_edges, aff_cids, aff_fids, skip_cids, c_trans = (
                         _apply_rule_to_lexicon(
                             st.core_lexicon,
@@ -6846,7 +7031,7 @@ def _replay_chronological(
                             branch_id=bid,
                             event_id=ev_id,
                             active_inventory=st.inventory,
-                            post_tone_inventory=(act.post_inventory if is_tono else None),
+                            post_tone_inventory=post_tone_only_inv,
                             prosody_cfg_override=st.prosody_cfg,
                             concept_profiles=concept_profiles,
                             diffusion_master_seed=diff_seed,
@@ -6880,94 +7065,82 @@ def _replay_chronological(
                             )
                         )
                     st.core_lexicon = new_core
-                    if act.post_inventory is not None:
-                        pre_segs = st.inventory.segment_set
-                        rule_mutated = bool(aff_fids) or (
-                            act.post_inventory.segment_set != pre_segs
-                        )
-                        if rule_mutated:
-                            st.had_phonological_mutation = True
-                        if (not enable_borrowing) or config.borrowing.nativize_segments:
-                            upd_inv = act.post_inventory
-                            if st.promoted_core_segments or prev_marginal:
-                                clean_syms = {
-                                    canonicalize_bipa_token(s.symbol)
-                                    for ent in st.core_lexicon.values()
-                                    for f in ent.citation_forms
-                                    if not _is_fieldwork_or_legacy_noise(f)
-                                    for s in f.slots
-                                }
-                                if st.promoted_core_segments:
-                                    kept_promoted = (st.promoted_core_segments & clean_syms) | {
-                                        dst
-                                        for src, dst in c_trans
-                                        if src in st.promoted_core_segments and dst in clean_syms
-                                    }
-                                    st.promoted_core_segments = set(kept_promoted)
-                                    extra_core = sorted(kept_promoted - upd_inv.segment_set)
-                                    if extra_core:
-                                        upd_inv = upd_inv.with_updated_segments(add=extra_core)
-                                if prev_marginal:
-                                    prev_m_set = set(prev_marginal)
-                                    kept_marginal = (
-                                        (prev_m_set & clean_syms)
-                                        | {
-                                            dst
-                                            for src, dst in c_trans
-                                            if src in prev_m_set and dst in clean_syms
-                                        }
-                                    ) - upd_inv.segment_set
-                                    if kept_marginal:
-                                        upd_inv = upd_inv.with_marginal_segments(
-                                            add=sorted(kept_marginal)
-                                        )
-                            st.inventory = upd_inv
-                        else:
-                            base_inv = act.post_inventory if rule_mutated else st.inventory
-                            if prev_marginal:
-                                base_inv = base_inv.with_marginal_segments(add=prev_marginal)
-                            st.inventory = _refresh_inventory_from_lexicon(
-                                base_inv,
-                                st.core_lexicon,
-                                preserve_prev_segments=True,
-                                is_tonal=act.post_inventory.is_tonal,
-                                tone_categories=act.post_inventory.tone_categories,
-                                tone_realization_map=act.post_inventory.tone_realization_map,
-                                tone_regime=act.post_inventory.tone_regime,
-                                tone_domain=act.post_inventory.tone_domain,
-                                affix_tone_policy=act.post_inventory.affix_tone_policy,
-                                sandhi_regime=act.post_inventory.sandhi_regime,
-                                checked_tone_categories=act.post_inventory.checked_tone_categories,
-                                checked_opening_map=act.post_inventory.checked_opening_map,
-                            )
-                        st.templates = evolve_paradigm_templates_by_rule(
-                            st.templates,
-                            act.rule,
-                            inventory=st.inventory,
-                            grammar=st.grammar,
-                            prosody_cfg=st.prosody_cfg,
-                            tone_map=st.inventory.tone_realization_map or None,
-                            stress_system=st.prosody_cfg.stress_system,
-                            live_lexemes=st.core_lexicon,
-                        )
-                        if is_tono or _templates_have_oov_segments(
-                            st.templates, st.inventory.segment_set
-                        ):
-                            _sync_replay_templates(st)
-                    else:
-                        st.templates = evolve_paradigm_templates_by_rule(
-                            st.templates,
-                            act.rule,
-                            inventory=st.inventory,
-                            grammar=st.grammar,
-                            prosody_cfg=st.prosody_cfg,
-                            tone_map=st.inventory.tone_realization_map or None,
-                            stress_system=st.prosody_cfg.stress_system,
-                            live_lexemes=st.core_lexicon,
-                        )
+                    rule_mutated = bool(aff_fids)
+                    if rule_mutated:
+                        st.had_phonological_mutation = True
+                    post_live_syms = _collect_core_and_cell_segments(
+                        st.core_lexicon, exclude_fieldwork=True
+                    )
+                    # Iter-8 SP-Bug2: Strictly derived Track-C inventory (zero Track-A post_inventory overwrites!).
+                    st.inventory = _recompute_replay_inventory(
+                        st,
+                        tone_source_inv=(act.post_inventory if is_tono else None),
+                        c_trans=c_trans,
+                        preserve_prev_segments=not rule_mutated,
+                        precomputed_live_syms=post_live_syms,
+                    )
+                    st.templates = evolve_paradigm_templates_by_rule(
+                        st.templates,
+                        act.rule,
+                        inventory=st.inventory,
+                        grammar=st.grammar,
+                        prosody_cfg=st.prosody_cfg,
+                        tone_map=st.inventory.tone_realization_map or None,
+                        stress_system=st.prosody_cfg.stress_system,
+                        live_lexemes=st.core_lexicon,
+                    )
+                    if is_tono or _templates_have_oov_segments(
+                        st.templates, st.inventory.segment_set
+                    ):
+                        _sync_replay_templates(st)
                     if record_truth:
+                        # Iter-8 SP-Bug1+3+4: Recompile dsl_projection (and explicit_mapping for
+                        # registrogenesis) against Track C's complete live pre/post segment union,
+                        # active st.grammar, and active tone_map!
+                        rule_dsl_segs = (
+                            pre_rule_live_segs
+                            | post_live_syms
+                            | set(st.inventory.active_segment_set)
+                        )
+                        eff_rule_for_dsl = act.rule
+                        eff_explicit_map: dict[str, str] | None = None
+                        if act.rule.operation is RuleOperation.REGISTROGENESIS_ONSET:
+                            reg_exp_tc = dict(act.rule.explicit_mapping)
+                            for k_rg, v_rg in _call_build_registrogenesis_mapping(
+                                sorted(rule_dsl_segs), bool(act.rule.aspirate_devoiced)
+                            ).items():
+                                reg_exp_tc.setdefault(k_rg, v_rg)
+                            if reg_exp_tc != act.rule.explicit_mapping:
+                                eff_explicit_map = reg_exp_tc
+                                eff_rule_for_dsl = replace(act.rule, explicit_mapping=reg_exp_tc)
+                        recomp_dsl, recomp_refs = compile_rule_dsl_projection(
+                            eff_rule_for_dsl,
+                            inventory_segments=rule_dsl_segs,
+                            syllable_grammar=st.grammar,
+                            tone_map=(tmap if is_tono else None),
+                        )
+                        if recompiled_rule_truths_out is not None and act.rule_truth is not None:
+                            rt_upd: dict[str, Any] = {
+                                "dsl_projection": recomp_dsl,
+                                "referenced_class_ids": recomp_refs,
+                                "affected_form_count": len(aff_fids),
+                            }
+                            if eff_explicit_map is not None:
+                                rt_upd["explicit_mapping"] = eff_explicit_map
+                            if (
+                                act.rule_truth.dsl_projection
+                                and act.rule_truth.dsl_projection in act.rule_truth.description
+                                and recomp_dsl != act.rule_truth.dsl_projection
+                            ):
+                                rt_upd["description"] = act.rule_truth.description.replace(
+                                    act.rule_truth.dsl_projection, recomp_dsl
+                                )
+                            recompiled_rule_truths_out[(bid, act.rule.rule_id)] = (
+                                act.rule_truth.model_copy(update=rt_upd)
+                            )
                         all_edges.extend(c_edges)
                         ev_details = dict(act.rule_event_details or {})
+                        ev_details["dsl_projection"] = recomp_dsl
                         ev_details["affected_form_count"] = len(aff_fids)
                         all_events.append(
                             SimulationEventTruth(
@@ -7008,6 +7181,13 @@ def _replay_chronological(
                     merged_into = details.get("merged_into")
                     demoted = bool(details.get("demoted_to_simple", False))
                     new_tmap = dict(act.tone_map_snapshot or {})
+                    post_tone_td = (
+                        _with_tonal_metadata_from(
+                            st.inventory, act.post_inventory, tone_map_override=new_tmap
+                        )
+                        if act.post_inventory is not None
+                        else None
+                    )
                     st.core_lexicon, td_edges, aff_cids, aff_fids = _apply_tone_drift_map_to_lexicon(
                         st.core_lexicon,
                         tone_map=new_tmap,
@@ -7017,23 +7197,13 @@ def _replay_chronological(
                         grammar=st.grammar,
                         branch_id=bid,
                         event_id=ev_id,
-                        post_inventory=act.post_inventory,
+                        post_inventory=post_tone_td,
                         prosody_cfg_override=st.prosody_cfg,
                         demoted_to_simple=demoted,
                         record_edges=record_truth,
                     )
-                    if act.post_inventory is not None:
-                        st.inventory = st.inventory.with_tonal_state(
-                            is_tonal=act.post_inventory.is_tonal,
-                            tone_categories=act.post_inventory.tone_categories,
-                            tone_realization_map=new_tmap,
-                            tone_regime=act.post_inventory.tone_regime,
-                            tone_domain=act.post_inventory.tone_domain,
-                            affix_tone_policy=act.post_inventory.affix_tone_policy,
-                            sandhi_regime=act.post_inventory.sandhi_regime,
-                            checked_tone_categories=act.post_inventory.checked_tone_categories,
-                            checked_opening_map=act.post_inventory.checked_opening_map,
-                        )
+                    if post_tone_td is not None:
+                        st.inventory = post_tone_td
                         _sync_replay_templates(st)
                     if record_truth:
                         all_edges.extend(td_edges)
@@ -7158,7 +7328,7 @@ def _replay_chronological(
                 elif act.kind == "clade_affixation":
                     assert act.morph_subkey is not None
                     rng_m = seeds.branch_generator("morphology", bid, subkey=act.morph_subkey)
-                    aff_inv = act.post_inventory if act.post_inventory is not None else st.inventory
+                    aff_inv = st.inventory
                     t_targets = _build_tone_targets_map(
                         aff_inv.tone_realization_map, st.prosody_cfg.max_targets_per_tbu
                     )
@@ -7415,7 +7585,9 @@ def _replay_chronological(
                     if act.paradigm_post_templates is not None:
                         prev_tmpls = st.templates
                         st.templates = act.paradigm_post_templates
-                        pf_inv = act.post_inventory if act.post_inventory is not None else st.inventory
+                        if _templates_have_oov_segments(st.templates, st.inventory.segment_set):
+                            _sync_replay_templates(st)
+                        pf_inv = st.inventory
                         t_targets = _build_tone_targets_map(
                             pf_inv.tone_realization_map, st.prosody_cfg.max_targets_per_tbu
                         )
@@ -7500,6 +7672,9 @@ def _replay_chronological(
                             )
                             if not any(f.is_loan for f in st.core_lexicon[cid_r].citation_forms):
                                 st.borrowed_concepts.discard(cid_r)
+                        st.inventory = _recompute_replay_inventory(
+                            st, preserve_prev_segments=True
+                        )
 
         # 2. Contemporaneous horizontal borrowing across active branches in [t_start, t_end].
         if enable_borrowing and config.borrowing.enabled and len(active) >= 2:
@@ -7721,133 +7896,40 @@ def _replay_chronological(
                 )
 
             # Freeze systemic phoneme inventory + promote marginal loan phonemes at K-threshold
-            # strictly BEFORE sporadic and leaf transcription noise (B4: 0 noise inventory leaks).
-            pre_end_segs = st.inventory.segment_set
-            if clean_node_inv is not None and child_id in clean_node_inv:
-                st.inventory = clean_node_inv[child_id]
-                if clean_node_promoted_core is not None and child_id in clean_node_promoted_core:
-                    st.promoted_core_segments = set(clean_node_promoted_core[child_id])
-                else:
-                    st.promoted_core_segments = set(
-                        st.inventory.segment_set - rec.end_inventory.segment_set
-                    )
-            else:
-                if (not enable_borrowing) or config.borrowing.nativize_segments:
-                    base_end_inv = rec.end_inventory
-                    if enable_borrowing or st.promoted_core_segments or st.inventory.marginal_segments:
-                        clean_syms = {
-                            canonicalize_bipa_token(s.symbol)
-                            for ent in st.core_lexicon.values()
-                            for f in ent.citation_forms
-                            if not _is_fieldwork_or_legacy_noise(f)
-                            for s in f.slots
-                        }
-                        if st.promoted_core_segments:
-                            kept_promoted = st.promoted_core_segments & clean_syms
-                            st.promoted_core_segments = set(kept_promoted)
-                            extra_core = sorted(kept_promoted - base_end_inv.segment_set)
-                            if extra_core:
-                                base_end_inv = base_end_inv.with_updated_segments(add=extra_core)
-                        if st.inventory.marginal_segments:
-                            kept_margs = sorted(
-                                (st.inventory.marginal_segment_set & clean_syms)
-                                - base_end_inv.segment_set
-                            )
-                            if kept_margs:
-                                base_end_inv = base_end_inv.with_marginal_segments(add=kept_margs)
-                        if enable_borrowing:
-                            extra_clean_loan = sorted(
-                                clean_syms
-                                - base_end_inv.segment_set
-                                - base_end_inv.marginal_segment_set
-                            )
-                            if extra_clean_loan:
-                                base_end_inv = base_end_inv.with_updated_segments(
-                                    add=extra_clean_loan
-                                )
-                                st.promoted_core_segments.update(extra_clean_loan)
-                else:
-                    base_seed_inv = (
-                        rec.end_inventory if st.had_phonological_mutation else st.inventory
-                    )
-                    if st.inventory.marginal_segments:
-                        base_seed_inv = base_seed_inv.with_marginal_segments(
-                            add=st.inventory.marginal_segments
-                        )
-                    base_end_inv = _refresh_inventory_from_lexicon(
-                        base_seed_inv,
-                        st.core_lexicon,
-                        rec.end_latent_pool,
-                        preserve_prev_segments=True,
-                        is_tonal=st.inventory.is_tonal,
-                        tone_categories=st.inventory.tone_categories,
-                        tone_realization_map=st.inventory.tone_realization_map,
-                        tone_regime=st.inventory.tone_regime,
-                        tone_domain=st.inventory.tone_domain,
-                        affix_tone_policy=st.inventory.affix_tone_policy,
-                        sandhi_regime=st.inventory.sandhi_regime,
-                        checked_tone_categories=st.inventory.checked_tone_categories,
-                        checked_opening_map=st.inventory.checked_opening_map,
-                    )
-
-                # Promote marginal loan phonemes attested in >= K clean core citation forms.
-                if base_end_inv.marginal_segments:
-                    k_thresh = int(config.borrowing.marginal_phonologization_threshold)
-                    marg_set = base_end_inv.marginal_segment_set
-                    marg_counts: dict[str, int] = {m: 0 for m in marg_set}
-                    for entry in st.core_lexicon.values():
-                        for wf in entry.citation_forms:
-                            if _is_fieldwork_or_legacy_noise(wf):
-                                continue
-                            f_syms = {canonicalize_bipa_token(s.symbol) for s in wf.slots}
-                            for m in f_syms & marg_set:
-                                marg_counts[m] += 1
-                    promoted = tuple(
-                        sorted(m for m, cnt in marg_counts.items() if cnt >= k_thresh)
-                    )
-                    dropped_unatt = tuple(
-                        sorted(m for m, cnt in marg_counts.items() if cnt == 0)
-                    )
-                    if promoted or dropped_unatt:
-                        base_end_inv = base_end_inv.with_marginal_segments(
-                            remove=dropped_unatt,
-                            promote_to_core=promoted,
-                        )
-                        st.promoted_core_segments.update(promoted)
-                st.inventory = base_end_inv
-
-            if (
-                enable_noise
-                and config.noise.level is not NoiseLevel.STERILE
-                and (
-                    config.noise.lexical_diffusion_exception_rate > 0.0
-                    or config.noise.sporadic_irregularity_rate > 0.0
-                )
-            ):
-                # Retain living phonemes surviving via lexical diffusion (non-fieldwork forms):
-                # >= 2 forms -> core inventory; 1 relic form -> marginal_segments.
-                active_segs_now = st.inventory.active_segment_set
-                diff_counts: dict[str, int] = {}
-                for ent_d in st.core_lexicon.values():
-                    for f_d in ent_d.citation_forms:
-                        if _is_fieldwork_or_legacy_noise(f_d):
+            # strictly BEFORE sporadic and leaf transcription noise (Iter-8 SP-Bug2+5: derived
+            # purely from live Track-B/C core_lexicon U live paradigm cells; ZERO Track-A
+            # rec.end_inventory / rec.end_latent_pool / clean_node_inv ghost-phoneme overwrites!).
+            _ = (clean_node_inv, clean_node_promoted_core)
+            base_end_inv = _recompute_replay_inventory(
+                st,
+                preserve_prev_segments=not st.had_phonological_mutation,
+            )
+            # Promote marginal loan phonemes attested in >= K clean core citation forms
+            # and prune any marginal phoneme no longer attested in st.core_lexicon.
+            if base_end_inv.marginal_segments:
+                k_thresh = int(config.borrowing.marginal_phonologization_threshold)
+                marg_set = base_end_inv.marginal_segment_set
+                marg_counts: dict[str, int] = {m: 0 for m in marg_set}
+                for entry in st.core_lexicon.values():
+                    for wf in entry.citation_forms:
+                        if _is_fieldwork_or_legacy_noise(wf):
                             continue
-                        f_syms_d = {
-                            (
-                                s.symbol
-                                if s.symbol in BIPA_INVENTORY
-                                else canonicalize_bipa_token(s.symbol)
-                            )
-                            for s in f_d.slots
-                        }
-                        for sym in f_syms_d - active_segs_now:
-                            diff_counts[sym] = diff_counts.get(sym, 0) + 1
-                extra_diff_core = sorted(sym for sym, cnt in diff_counts.items() if cnt >= 2)
-                extra_diff_marg = sorted(sym for sym, cnt in diff_counts.items() if cnt == 1)
-                if extra_diff_core:
-                    st.inventory = st.inventory.with_updated_segments(add=extra_diff_core)
-                if extra_diff_marg:
-                    st.inventory = st.inventory.with_marginal_segments(add=extra_diff_marg)
+                        f_syms = {canonicalize_bipa_token(s.symbol) for s in wf.slots}
+                        for m in f_syms & marg_set:
+                            marg_counts[m] += 1
+                promoted = tuple(
+                    sorted(m for m, cnt in marg_counts.items() if cnt >= k_thresh)
+                )
+                dropped_unatt = tuple(
+                    sorted(m for m, cnt in marg_counts.items() if cnt == 0)
+                )
+                if promoted or dropped_unatt:
+                    base_end_inv = base_end_inv.with_marginal_segments(
+                        remove=dropped_unatt,
+                        promote_to_core=promoted,
+                    )
+                    st.promoted_core_segments.update(promoted)
+            st.inventory = base_end_inv
 
             if _templates_have_oov_segments(st.templates, st.inventory.segment_set):
                 _sync_replay_templates(st)
@@ -7878,6 +7960,21 @@ def _replay_chronological(
             if pre_fieldwork_node_core_out is not None:
                 pre_fieldwork_node_core_out[child_id] = dict(st.core_lexicon)
 
+            # Iter-8 SP-Bug5: Refresh/prune leaf st.inventory strictly from live attested
+            # core_lexicon U live paradigm cells (excluding latent_pool, matching exported
+            # node_inventories U node_marginal_inventories 100%) immediately BEFORE fieldwork noise!
+            if st.edge.is_terminal:
+                parent_inv_leaf = node_inv.get(st.edge.parent_id)
+                st.inventory = _build_exported_node_inventory(
+                    st.inventory,
+                    st.core_lexicon,
+                    k_thresh=int(config.borrowing.marginal_phonologization_threshold),
+                    had_phonological_mutation=st.had_phonological_mutation,
+                    parent_exported_core=(
+                        parent_inv_leaf.segment_set if parent_inv_leaf is not None else None
+                    ),
+                )
+
             if enable_noise and config.noise.level is not NoiseLevel.STERILE:
                 ln_events_to_sync: list[SimulationEventTruth] = []
                 ln_edges_to_sync: list[DerivationEdge] = []
@@ -7890,7 +7987,7 @@ def _replay_chronological(
                         step_order=st.step_cursor,
                         time_from_root_ky=st.edge.t_end_ky,
                         rng=rng_ln,
-                        inventory=st.inventory.all_segments,
+                        inventory=st.inventory.all_active_segments,
                         respect_existing_noise=True,
                         syllabify_fn=_end_syllabify,
                         slip_non_citation_paradigm_cells=bool(config.morphology.export_paradigms),
@@ -8342,6 +8439,7 @@ def simulate_family(
     pre_fieldwork_node_core: dict[str, dict[str, LexemeEntry]] = {}
     realized_node_grammar: dict[str, SyllabificationGrammar] = dict(track_a_node_grammar)
     dropped_zero_hit_rules: dict[str, list[str]] = {}
+    recompiled_rule_truths: dict[tuple[str, str], ChronologicalRuleTruth] = {}
 
     if not is_borrowing and not is_noisy:
         realized_node_core = track_a_node_core
@@ -8392,6 +8490,7 @@ def simulate_family(
             pre_fieldwork_node_core_out=pre_fieldwork_node_core,
             realized_node_grammar_out=realized_node_grammar,
             dropped_zero_hit_rules_out=dropped_zero_hit_rules,
+            recompiled_rule_truths_out=recompiled_rule_truths,
         )
         clean_export_node_core = realized_node_core
         clean_export_node_inv = realized_node_inv
@@ -8427,6 +8526,7 @@ def simulate_family(
             pre_fieldwork_node_core_out=pre_fieldwork_node_core,
             realized_node_grammar_out=realized_node_grammar,
             dropped_zero_hit_rules_out=dropped_zero_hit_rules,
+            recompiled_rule_truths_out=recompiled_rule_truths,
         )
         clean_export_node_core = track_a_node_core
         clean_export_node_inv = track_a_node_inv
@@ -8491,6 +8591,7 @@ def simulate_family(
             pre_fieldwork_node_core_out=pre_fieldwork_node_core,
             realized_node_grammar_out=realized_node_grammar,
             dropped_zero_hit_rules_out=dropped_zero_hit_rules,
+            recompiled_rule_truths_out=recompiled_rule_truths,
         )
         if config.oracle.enabled and config.oracle.compute_level_ii:
             lf_node_core, _, _, _, _ = _replay_chronological(
@@ -8597,6 +8698,7 @@ def simulate_family(
                 if ev.rule_id not in dropped_zero_hit_rules.get(ev.branch_id, ()):
                     dropped_zero_hit_rules.setdefault(ev.branch_id, []).append(ev.rule_id)
 
+    dropped_rule_ids: set[str] = {rid for _, rid in dropped_rule_keys}
     if dropped_rule_keys:
         realized_events = [
             ev
@@ -8608,6 +8710,19 @@ def simulate_family(
             for rext in realized_rule_extensions
             if (rext.branch_id, rext.rule_id) not in dropped_rule_keys
         ]
+        # Iter-8 SP-Bug2: Strip dangling areal_source_rule_id / areal_source_branch_id
+        # from surviving EVT_SC events whose donor rule became 0-hit and was dropped in Track C.
+        cleaned_events: list[SimulationEventTruth] = []
+        for ev in realized_events:
+            src_rid_ev = ev.details.get("areal_source_rule_id")
+            if isinstance(src_rid_ev, str) and src_rid_ev in dropped_rule_ids:
+                upd_d = dict(ev.details)
+                upd_d.pop("areal_source_rule_id", None)
+                upd_d.pop("areal_source_branch_id", None)
+                cleaned_events.append(ev.model_copy(update={"details": upd_d}))
+            else:
+                cleaned_events.append(ev)
+        realized_events = cleaned_events
 
     # Executable rules & family-wide phoneme classes.
     executable_rules_by_branch: dict[str, tuple[ExecutableSoundRule, ...]] = {
@@ -8623,12 +8738,24 @@ def simulate_family(
         for edge in phylogeny.preorder_edges()
         for rule in executable_rules_by_branch[edge.branch_id]
     ]
-    all_rule_truths: list[ChronologicalRuleTruth] = [
-        rt
-        for edge in phylogeny.preorder_edges()
-        for rt in branch_records[edge.branch_id].rule_truths
-        if (edge.branch_id, rt.rule_id) not in dropped_rule_keys
-    ]
+    all_rule_truths: list[ChronologicalRuleTruth] = []
+    for edge in phylogeny.preorder_edges():
+        bid_e = edge.branch_id
+        for rt in branch_records[bid_e].rule_truths:
+            if (bid_e, rt.rule_id) in dropped_rule_keys:
+                continue
+            rt_eff = recompiled_rule_truths.get((bid_e, rt.rule_id), rt)
+            if (
+                rt_eff.areal_source_rule_id is not None
+                and rt_eff.areal_source_rule_id in dropped_rule_ids
+            ):
+                rt_eff = rt_eff.model_copy(
+                    update={
+                        "areal_source_rule_id": None,
+                        "areal_source_branch_id": None,
+                    }
+                )
+            all_rule_truths.append(rt_eff)
 
     # Iter-5 RCD.4a: Include every segmental token observed in leaf forms & leaf paradigms
     # (including leaf fieldwork slips) in truth/full_phoneme_classes.json so
@@ -8727,13 +8854,21 @@ def simulate_family(
         rule_extensions=sorted_exts,
     )
 
-    # Iter-4 #277 Q3: Assemble truth/typology_tail_events.json (tail events, leaf tags,
-    # family-level N00 phoneme recoverability report, and per-branch rule/entropy diagnostics).
+    # Iter-4 #277 Q3 + Iter-8 SP-Bug2: Assemble truth/typology_tail_events.json (pruning any
+    # dropped 0-hit rule IDs from tail-event rule_ids and dropping empty tail events so zero
+    # dangling rule IDs exist anywhere in truth/).
     all_tail_events: list[TypologyTailEventRecord] = []
     branch_diags: dict[str, dict[str, Any]] = {}
     for edge in phylogeny.preorder_edges():
         rec_t = branch_records[edge.branch_id]
-        all_tail_events.extend(rec_t.tail_events)
+        for tev in rec_t.tail_events:
+            if dropped_rule_ids:
+                pruned_rids = tuple(rid for rid in tev.rule_ids if rid not in dropped_rule_ids)
+                if not pruned_rids:
+                    continue
+                if pruned_rids != tev.rule_ids:
+                    tev = tev.model_copy(update={"rule_ids": pruned_rids})
+            all_tail_events.append(tev)
         hard_rej = sum(v for k, v in rec_t.rejection_reasons.items() if not k.startswith("soft_tail:"))
         soft_rej = sum(v for k, v in rec_t.rejection_reasons.items() if k.startswith("soft_tail:"))
         dropped_for_b = tuple(dropped_zero_hit_rules.get(edge.branch_id, ()))
