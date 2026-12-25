@@ -26,6 +26,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 import hashlib
 import inspect
 import json
@@ -87,6 +88,7 @@ from conlang_cognate_generation.lexicon.replacement import (
     _clone_form_for_concept,
     _extract_stem_only_form,
     _resolve_active_modal_citation_cell,
+    build_pool_shift_replacement_forms,
     trigger_lexical_replacement,
 )
 from conlang_cognate_generation.morphology.innovations import (
@@ -1231,43 +1233,220 @@ class _ActiveBranchState:
     promoted_core_segments: set[str] = field(default_factory=set)
     had_phonological_mutation: bool = False
     active_citation_cell_by_pos: dict[PartOfSpeech, str] = field(default_factory=dict)
+    latent_pool: dict[str, LexemeEntry] = field(default_factory=dict)
+
+
+def _nativize_segments_to_active_inventory(
+    segments: Sequence[str],
+    inventory: PhonemeInventory,
+    *,
+    allowed_codas: Collection[str] | None = None,
+    grammar: SyllabificationGrammar | None = None,
+) -> tuple[str, ...]:
+    """Deterministically nativize any OOV segment outside ``inventory.active_segment_set`` (zero RNG)."""
+    active_set = inventory.active_segment_set
+    if all(canonicalize_bipa_token(s) in active_set for s in segments):
+        return tuple(segments)
+    from conlang_cognate_generation.phonology.features import feature_distance
+
+    inv_cons = tuple(sorted(inventory.consonants))
+    inv_vows = tuple(sorted(inventory.vowels))
+    inv_all = tuple(sorted(active_set))
+    coda_pool = (
+        tuple(c for c in inv_cons if c in allowed_codas)
+        if allowed_codas is not None
+        else ()
+    )
+    out: list[str] = []
+    n_seg = len(segments)
+    for idx, sym in enumerate(segments):
+        c = canonicalize_bipa_token(sym)
+        if c in active_set:
+            out.append(sym)
+            continue
+        is_v = _fast_fv(c)["syllabic"] == "+"
+        is_coda_pos = (not is_v) and idx == n_seg - 1 and n_seg >= 2
+        if is_coda_pos and coda_pool:
+            pool = coda_pool
+        else:
+            pool = (
+                inv_vows
+                if (is_v and inv_vows)
+                else (inv_cons if (not is_v and inv_cons) else inv_all)
+            )
+        if (
+            (not is_v)
+            and idx == 0
+            and grammar is not None
+            and not grammar.allow_initial_geminates
+        ):
+            non_gem = tuple(cand for cand in pool if _fast_fv(cand)["long"] != "+")
+            if non_gem:
+                pool = non_gem
+        out.append(min(pool, key=lambda cand: (feature_distance(c, cand), cand)))
+    return tuple(out)
+
+
+def _nativize_entry_oov_to_active_inventory(
+    entry: LexemeEntry,
+    inventory: PhonemeInventory,
+    *,
+    allowed_codas: Collection[str] | None = None,
+    grammar: SyllabificationGrammar | None = None,
+    syllabify_fn: Any = None,
+) -> LexemeEntry:
+    """Replace any slot symbol outside ``inventory.active_segment_set`` with its nearest attested phoneme."""
+    active_set = inventory.active_segment_set
+    bipa_contains = BIPA_INVENTORY.__contains__
+
+    def _form_has_oov(form: WordForm) -> bool:
+        for s in form.slots:
+            sym = s.symbol
+            tok = sym if bipa_contains(sym) else canonicalize_bipa_token(sym)
+            if tok not in active_set:
+                return True
+        return False
+
+    has_any = any(_form_has_oov(f) for f in entry.citation_forms) or (
+        entry.paradigm is not None and any(_form_has_oov(c.form) for c in entry.paradigm.cells)
+    )
+    if not has_any:
+        return entry
+
+    from conlang_cognate_generation.phonology.features import feature_distance
+
+    inv_cons = tuple(sorted(inventory.consonants))
+    inv_vows = tuple(sorted(inventory.vowels))
+    inv_all = tuple(sorted(active_set))
+    coda_pool = (
+        tuple(c for c in inv_cons if c in allowed_codas)
+        if allowed_codas is not None
+        else ()
+    )
+
+    def _nearest(sym: str, *, is_coda: bool = False, is_initial: bool = False) -> str:
+        c = canonicalize_bipa_token(sym)
+        if c in active_set:
+            return sym
+        is_v = _fast_fv(c)["syllabic"] == "+"
+        if (not is_v) and is_coda and coda_pool:
+            pool = coda_pool
+        else:
+            pool = (
+                inv_vows
+                if (is_v and inv_vows)
+                else (inv_cons if (not is_v and inv_cons) else inv_all)
+            )
+        if (
+            (not is_v)
+            and is_initial
+            and grammar is not None
+            and not grammar.allow_initial_geminates
+        ):
+            non_gem = tuple(cand for cand in pool if _fast_fv(cand)["long"] != "+")
+            if non_gem:
+                pool = non_gem
+        return min(pool, key=lambda cand: (feature_distance(c, cand), cand))
+
+    def _fix_form(form: WordForm) -> WordForm:
+        if not _form_has_oov(form):
+            return form
+        coda_sids: set[str] = set()
+        if coda_pool:
+            syl_f = form if form.syllables else syllabify_word(form, grammar=grammar)
+            for syl in syl_f.syllables:
+                coda_sids.update(syl.coda_slot_ids)
+        new_slots = tuple(
+            s.model_copy(
+                update={
+                    "symbol": _nearest(
+                        s.symbol,
+                        is_coda=(s.slot_id in coda_sids),
+                        is_initial=(idx_s == 0),
+                    )
+                }
+            )
+            for idx_s, s in enumerate(form.slots)
+        )
+        fixed = form.model_copy(update={"slots": new_slots, "syllables": ()})
+        if syllabify_fn is not None:
+            fixed = syllabify_fn(fixed)
+        elif grammar is not None:
+            fixed = syllabify_word(fixed, grammar=grammar)
+        return fixed
+
+    new_cits = tuple(_fix_form(f) for f in entry.citation_forms)
+    new_par = entry.paradigm
+    if new_par is not None:
+        new_cells = tuple(
+            c.model_copy(update={"form": _fix_form(c.form)}) for c in new_par.cells
+        )
+        new_par = new_par.model_copy(update={"cells": new_cells})
+    return entry.model_copy(update={"citation_forms": new_cits, "paradigm": new_par})
 
 
 def _attested_core_segments_split(
     lexicon: Mapping[str, LexemeEntry],
     inventory: PhonemeInventory,
+    *,
+    exclude_all_noise: bool = True,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Return ``(attested_consonants, attested_vowels)`` currently attested in ``lexicon`` (core + live paradigm cells).
 
     Deterministic (0 RNG draws) so sporadic mutations, cls_archaic metaphony, and paradigm
-    feature evolution never resurrect unattested pool/extinct segments.
+    feature evolution never resurrect unattested pool/extinct segments. When ``exclude_all_noise``
+    is True (default), prefers segments attested on clean (``not form.has_noise``) forms so
+    lexical-diffusion or sporadic survivors on noisy words never leak into clean words'
+    paradigm metaphony or phonotactic repair (preserving B1 CRN invariance), falling back to
+    all non-fieldwork forms if no clean segment of a class remains.
     """
     bipa_contains = BIPA_INVENTORY.__contains__
-    attested: set[str] = set()
-    add = attested.add
-    for ent in lexicon.values():
-        for cf in ent.citation_forms:
-            if cf.noise_channels and "fieldwork" in cf.noise_channels:
-                continue
-            for sl in cf.slots:
-                sym = sl.symbol
-                add(sym if bipa_contains(sym) else canonicalize_bipa_token(sym))
-        par = ent.paradigm
-        if par is not None:
-            for pc in par.cells:
-                pf = pc.form
-                if pf.noise_channels and "fieldwork" in pf.noise_channels:
+    inv_c = inventory.consonants
+    inv_v = inventory.vowels
+
+    def _scan_remaining(skip_all_noise: bool) -> set[str]:
+        remaining = set(inv_c) | set(inv_v)
+        discard = remaining.discard
+        for ent in lexicon.values():
+            for cf in ent.citation_forms:
+                if skip_all_noise:
+                    if cf.has_noise:
+                        continue
+                elif cf.noise_channels and "fieldwork" in cf.noise_channels:
                     continue
-                for sl in pf.slots:
+                for sl in cf.slots:
                     sym = sl.symbol
-                    add(sym if bipa_contains(sym) else canonicalize_bipa_token(sym))
-    att_c = tuple(
-        c for c in inventory.consonants if (c if bipa_contains(c) else canonicalize_bipa_token(c)) in attested
-    )
-    att_v = tuple(
-        v for v in inventory.vowels if (v if bipa_contains(v) else canonicalize_bipa_token(v)) in attested
-    )
-    return (att_c or inventory.consonants), (att_v or inventory.vowels)
+                    discard(sym if bipa_contains(sym) else canonicalize_bipa_token(sym))
+                if not remaining:
+                    return remaining
+            par = ent.paradigm
+            if par is not None:
+                for pc in par.cells:
+                    pf = pc.form
+                    if skip_all_noise:
+                        if pf.has_noise:
+                            continue
+                    elif pf.noise_channels and "fieldwork" in pf.noise_channels:
+                        continue
+                    for sl in pf.slots:
+                        sym = sl.symbol
+                        discard(sym if bipa_contains(sym) else canonicalize_bipa_token(sym))
+                    if not remaining:
+                        return remaining
+        return remaining
+
+    rem = _scan_remaining(exclude_all_noise)
+    if not rem:
+        return inv_c, inv_v
+    att_c = tuple(c for c in inv_c if c not in rem)
+    att_v = tuple(v for v in inv_v if v not in rem)
+    if exclude_all_noise and (not att_c or not att_v):
+        rem_fb = _scan_remaining(False)
+        if not att_c:
+            att_c = tuple(c for c in inv_c if c not in rem_fb)
+        if not att_v:
+            att_v = tuple(v for v in inv_v if v not in rem_fb)
+    return (att_c or inv_c), (att_v or inv_v)
 
 
 def _replay_live_lexical_replacement_event(
@@ -1292,12 +1471,20 @@ def _replay_live_lexical_replacement_event(
     edges to match Track C's realized surface. Uses only isolated deterministic child RNGs
     if fallback draws are ever needed so downstream Track-C RNG streams have 0 drift.
     """
+    mech = str(ev_r.details.get("mechanism") or "")
+    # Iter-17 SP-17.2b: Always pop Track A's promoted source_pool_id from Track C's live
+    # latent_pool — including when same_branch_borrowed_concepts returns early below — so
+    # Track C's st.latent_pool keys remain 100% synchronized with Track A's latent_pool.
+    source_pool_id_raw = ev_r.details.get("source_pool_id")
+    popped_pool_entry: LexemeEntry | None = None
+    if mech == "pool_shift" and isinstance(source_pool_id_raw, str) and source_pool_id_raw:
+        popped_pool_entry = st.latent_pool.pop(source_pool_id_raw, None)
+
     if cid_r in st.same_branch_borrowed_concepts:
         return None
 
     live_entry = st.core_lexicon.get(cid_r)
     live_old = live_entry.citation_forms[0] if live_entry is not None else None
-    mech = str(ev_r.details.get("mechanism") or "")
     target_pos = live_entry.pos if live_entry is not None else ta_entry.pos
     variety_id = st.edge.child_id
     safe_vid = sanitize_id_fragment(variety_id)
@@ -1377,23 +1564,100 @@ def _replay_live_lexical_replacement_event(
             )
         return ent_out, tuple(tc_edges)
 
+    if mech == "pool_shift" and popped_pool_entry is not None:
+        assert isinstance(source_pool_id_raw, str)
+        _, att_v = _get_attested_cv()
+        src_pool_form = popped_pool_entry.citation_forms[0]
+        proto_pool_etymon_id = src_pool_form.etymon_id
+        new_primary_ps, new_paradigm_ps = build_pool_shift_replacement_forms(
+            popped_pool_entry,
+            target_concept_id=cid_r,
+            target_pos=target_pos,
+            variety_id=variety_id,
+            step_order=ev_r.step_order,
+            core_lexicon=st.core_lexicon,
+            vowels=att_v,
+            paradigm_templates=(st.templates if use_paradigms else None),
+            affix_tone_policy=eff_policy,
+            tone_realization_map=eff_tone_map,
+            tone_targets_map=t_targets,
+            checked_tone_categories=eff_checked,
+            tone_domain=eff_domain,
+            grammar=st.grammar,
+            syllabify_fn=branch_syllabify,
+            active_citation_cell_by_pos=st.active_citation_cell_by_pos or None,
+        )
+        ta_primary_fid = ta_entry.citation_forms[0].form_id
+        if new_primary_ps.form_id != ta_primary_fid:
+            new_primary_ps = new_primary_ps.model_copy(update={"form_id": ta_primary_fid})
+            if new_paradigm_ps is not None:
+                new_paradigm_ps = new_paradigm_ps.model_copy(
+                    update={
+                        "cells": tuple(
+                            cell.model_copy(update={"form": new_primary_ps})
+                            if cell.cell_id == new_paradigm_ps.citation_cell_id
+                            else cell
+                            for cell in new_paradigm_ps.cells
+                        )
+                    }
+                )
+        rebuilt_entry_ps, ps_tc_edges = _finalize_entry(new_primary_ps, new_paradigm_ps)
+        final_primary_ps = rebuilt_entry_ps.citation_forms[0]
+        upd_det_ps = dict(ev_r.details)
+        if live_old is not None:
+            upd_det_ps["old_etymon_id"] = live_old.etymon_id
+        upd_det_ps["proto_pool_etymon_id"] = proto_pool_etymon_id
+        upd_det_ps["retained_synonym"] = len(rebuilt_entry_ps.citation_forms) > 1
+        upd_ev_ps = ev_r.model_copy(
+            update={
+                "affected_form_ids": (final_primary_ps.form_id,),
+                "details": upd_det_ps,
+            }
+        )
+        ps_eid = next(
+            (e.edge_id for e in ev_edges if e.tag is EdgeTag.SEM_SHIFT),
+            f"E_{safe_bid}_{ev_r.step_order}_SEMSHIFT_{safe_cid}",
+        )
+        rebuilt_edges_ps = (
+            DerivationEdge(
+                edge_id=ps_eid,
+                branch_id=bid,
+                event_id=ev_r.event_id,
+                tag=EdgeTag.SEM_SHIFT,
+                source_form_id=src_pool_form.form_id,
+                target_form_id=final_primary_ps.form_id,
+                source_slot_ids=tuple(s.slot_id for s in src_pool_form.slots),
+                target_slot_ids=tuple(s.slot_id for s in final_primary_ps.slots),
+                note=f"pool_shift:{source_pool_id_raw}->{cid_r}:etymon={proto_pool_etymon_id}",
+            ),
+        )
+        return rebuilt_entry_ps, upd_ev_ps, rebuilt_edges_ps + ps_tc_edges
+
     if mech == "compound":
         left_cid = ev_r.details.get("left_source_concept_id")
         right_cid = ev_r.details.get("right_source_concept_id")
         if not isinstance(left_cid, str) or not isinstance(right_cid, str):
             return None
-        # Only rebuild from live core_lexicon when both components are core concepts;
-        # if a required core concept is absent, keep live Track-C entry and skip cleanly.
+        # Iter-17 SP-17.2b: Resolve core components from st.core_lexicon AND POOL_* components
+        # from Track C's live st.latent_pool so pool-component compounds never import Track-A-only segments.
         left_is_pool = left_cid.startswith("POOL_")
         right_is_pool = right_cid.startswith("POOL_")
-        if not left_is_pool and left_cid not in st.core_lexicon:
+        live_left = (
+            st.latent_pool.get(left_cid)
+            if left_is_pool
+            else st.core_lexicon.get(left_cid)
+        )
+        live_right = (
+            st.latent_pool.get(right_cid)
+            if right_is_pool
+            else st.core_lexicon.get(right_cid)
+        )
+        if not left_is_pool and live_left is None:
             return None
-        if not right_is_pool and right_cid not in st.core_lexicon:
+        if not right_is_pool and live_right is None:
             return None
-        if not left_is_pool and not right_is_pool:
+        if live_left is not None and live_right is not None:
             _, att_v = _get_attested_cv()
-            live_left = st.core_lexicon[left_cid]
-            live_right = st.core_lexicon[right_cid]
             live_left_form = live_left.citation_forms[0]
             live_right_form = live_right.citation_forms[0]
             cmpd_etymon = str(
@@ -1661,11 +1925,23 @@ def _replay_live_lexical_replacement_event(
                     d_morph = deriv_m_ta.model_copy(update={"morph_id": d_mid})
                     d_slot_map: dict[str, str] = {}
                     d_slots: list[SegSlot] = []
-                    for d_i, ds in enumerate(ta_d_slots):
+                    nat_d_syms = _nativize_segments_to_active_inventory(
+                        tuple(ds.symbol for ds in ta_d_slots),
+                        st.inventory,
+                        allowed_codas=(
+                            SINOSPHERE_ALLOWED_CODAS
+                            if config.preset is PresetName.TONAL_SINOSPHERE
+                            else None
+                        ),
+                        grammar=st.grammar,
+                    )
+                    for d_i, (ds, nat_sym) in enumerate(zip(ta_d_slots, nat_d_syms, strict=True)):
                         nsid = f"S_{safe_sfid}_d{d_i}"
                         d_slot_map[ds.slot_id] = nsid
                         d_slots.append(
-                            ds.model_copy(update={"slot_id": nsid, "morph_id": d_mid})
+                            ds.model_copy(
+                                update={"slot_id": nsid, "morph_id": d_mid, "symbol": nat_sym}
+                            )
                         )
                     join_b = BoundarySlot(
                         boundary_id=f"B_{safe_sfid}_deriv",
@@ -1814,9 +2090,23 @@ def _replay_live_lexical_replacement_event(
         )
         return rebuilt_entry, upd_ev_c, rebuilt_edges_c + colex_tc_edges
 
-    # Non-core-source replacement (pool_shift / coinage / pool-component compound):
-    # keep Track A's new stem/paradigm, but ALWAYS retain LIVE Track-C synonyms when synonymy fired.
-    rebuilt_entry, noncore_tc_edges = _finalize_entry(ta_entry.citation_forms[0], ta_entry.paradigm)
+    # Non-core-source replacement (coinage / legacy pool fallback when root_pool is absent):
+    # defensively nativize any Track-A-only OOV segments outside st.inventory.active_segment_set
+    # and ALWAYS retain LIVE Track-C synonyms when synonymy fired.
+    safe_ta_entry = _nativize_entry_oov_to_active_inventory(
+        ta_entry,
+        st.inventory,
+        allowed_codas=(
+            SINOSPHERE_ALLOWED_CODAS
+            if config.preset is PresetName.TONAL_SINOSPHERE
+            else None
+        ),
+        grammar=st.grammar,
+        syllabify_fn=branch_syllabify,
+    )
+    rebuilt_entry, noncore_tc_edges = _finalize_entry(
+        safe_ta_entry.citation_forms[0], safe_ta_entry.paradigm
+    )
     is_diverged = (
         live_old is not None
         and (
@@ -1857,6 +2147,7 @@ def _replay_live_lexical_replacement_event(
 # ---------------------------------------------------------------------------
 
 
+@lru_cache(maxsize=8192)
 def _cldf_frag(raw: str) -> str:
     cleaned = raw.replace("->", "_to_")
     cleaned = _CLDF_SAFE_RE.sub("_", cleaned).strip("_")
@@ -1923,6 +2214,27 @@ def _rule_could_apply(rule: ExecutableSoundRule, form: WordForm) -> bool:
     return True
 
 
+_SIM_OBJ_NEW = object.__new__
+_SIM_OBJ_SETATTR = object.__setattr__
+
+
+def _fast_copy_model(obj: Any, **updates: Any) -> Any:
+    """Fast immutable clone of a validated frozen ``SynthPhyloModel`` updating named fields."""
+    m = _SIM_OBJ_NEW(type(obj))
+    d = obj.__dict__.copy()
+    d.update(updates)
+    _SIM_OBJ_SETATTR(m, "__dict__", d)
+    fset = obj.__pydantic_fields_set__
+    _SIM_OBJ_SETATTR(
+        m,
+        "__pydantic_fields_set__",
+        fset if updates.keys() <= fset else (fset | updates.keys()),
+    )
+    _SIM_OBJ_SETATTR(m, "__pydantic_extra__", None)
+    _SIM_OBJ_SETATTR(m, "__pydantic_private__", None)
+    return m
+
+
 def _retag_word_form(
     form: WordForm,
     *,
@@ -1930,11 +2242,10 @@ def _retag_word_form(
     form_id: str,
 ) -> WordForm:
     """Clone ``form`` onto a new ``(variety_id, form_id)`` preserving slots/morphs/tones/syllables."""
-    return form.model_copy(
-        update={
-            "form_id": _cldf_frag(form_id),
-            "variety_id": _cldf_frag(variety_id),
-        }
+    return _fast_copy_model(
+        form,
+        form_id=_cldf_frag(form_id),
+        variety_id=_cldf_frag(variety_id),
     )
 
 
@@ -1953,42 +2264,32 @@ def _clone_lexeme_for_variety(
         cit_form: WordForm | None = None
         for cell in par.cells:
             cell_fid = f"F_{vid}_{cid}_{_cldf_frag(cell.cell_id)}"
-            cform = _retag_word_form(cell.form, variety_id=vid, form_id=cell_fid)
-            new_cells.append(cell.model_copy(update={"form": cform}))
+            cform = _fast_copy_model(cell.form, form_id=cell_fid, variety_id=vid)
+            new_cells.append(_fast_copy_model(cell, form=cform))
             if cell.cell_id == par.citation_cell_id:
                 cit_form = cform
-        new_par = par.model_copy(
-            update={
-                "paradigm_id": f"PAR_{vid}_{cid}",
-                "variety_id": vid,
-                "cells": tuple(new_cells),
-            }
+        new_par = _fast_copy_model(
+            par,
+            paradigm_id=f"PAR_{vid}_{cid}",
+            variety_id=vid,
+            cells=tuple(new_cells),
         )
         assert cit_form is not None
         extra_syns = tuple(
-            _retag_word_form(
-                f,
-                variety_id=vid,
-                form_id=f"F_{vid}_{cid}_syn{idx}",
-            )
+            _fast_copy_model(f, form_id=f"F_{vid}_{cid}_syn{idx}", variety_id=vid)
             for idx, f in enumerate(entry.citation_forms[1:], start=1)
         )
-        return entry.model_copy(
-            update={
-                "citation_forms": (cit_form,) + extra_syns,
-                "paradigm": new_par,
-            }
+        return _fast_copy_model(
+            entry,
+            citation_forms=(cit_form,) + extra_syns,
+            paradigm=new_par,
         )
 
     new_cits = tuple(
-        _retag_word_form(
-            f,
-            variety_id=vid,
-            form_id=f"F_{vid}_{cid}_{idx}",
-        )
+        _fast_copy_model(f, form_id=f"F_{vid}_{cid}_{idx}", variety_id=vid)
         for idx, f in enumerate(entry.citation_forms)
     )
-    return entry.model_copy(update={"citation_forms": new_cits})
+    return _fast_copy_model(entry, citation_forms=new_cits)
 
 
 def _clone_lexicon_for_variety(
@@ -2038,8 +2339,8 @@ def _ensure_unique_form_ids_for_variety(
                     cform = cell.form
                     new_cells.append(cell)
                 else:
-                    cform = cell.form.model_copy(update={"form_id": fid, "variety_id": vid})
-                    new_cells.append(cell.model_copy(update={"form": cform}))
+                    cform = _fast_copy_model(cell.form, form_id=fid, variety_id=vid)
+                    new_cells.append(_fast_copy_model(cell, form=cform))
                     cells_changed = True
                 if cell.cell_id == par.citation_cell_id:
                     cit_form = cform
@@ -2048,12 +2349,11 @@ def _ensure_unique_form_ids_for_variety(
             if not cells_changed and par.paradigm_id == exp_pid and par.variety_id == vid:
                 new_par = par
             else:
-                new_par = par.model_copy(
-                    update={
-                        "paradigm_id": exp_pid,
-                        "variety_id": vid,
-                        "cells": tuple(new_cells),
-                    }
+                new_par = _fast_copy_model(
+                    par,
+                    paradigm_id=exp_pid,
+                    variety_id=vid,
+                    cells=tuple(new_cells),
                 )
             extra_syns: list[WordForm] = []
             syns_changed = False
@@ -2062,7 +2362,7 @@ def _ensure_unique_form_ids_for_variety(
                 if syn.form_id == sfid and syn.variety_id == vid:
                     extra_syns.append(syn)
                 else:
-                    extra_syns.append(syn.model_copy(update={"form_id": sfid, "variety_id": vid}))
+                    extra_syns.append(_fast_copy_model(syn, form_id=sfid, variety_id=vid))
                     syns_changed = True
             if (
                 new_par is par
@@ -2071,11 +2371,10 @@ def _ensure_unique_form_ids_for_variety(
             ):
                 out[cid] = entry
             else:
-                out[cid] = entry.model_copy(
-                    update={
-                        "citation_forms": (cit_form,) + tuple(extra_syns),
-                        "paradigm": new_par,
-                    }
+                out[cid] = _fast_copy_model(
+                    entry,
+                    citation_forms=(cit_form,) + tuple(extra_syns),
+                    paradigm=new_par,
                 )
         else:
             new_cits: list[WordForm] = []
@@ -2085,9 +2384,9 @@ def _ensure_unique_form_ids_for_variety(
                 if form.form_id == fid and form.variety_id == vid:
                     new_cits.append(form)
                 else:
-                    new_cits.append(form.model_copy(update={"form_id": fid, "variety_id": vid}))
+                    new_cits.append(_fast_copy_model(form, form_id=fid, variety_id=vid))
                     cits_changed = True
-            out[cid] = entry if not cits_changed else entry.model_copy(update={"citation_forms": tuple(new_cits)})
+            out[cid] = entry if not cits_changed else _fast_copy_model(entry, citation_forms=tuple(new_cits))
     return out
 
 
@@ -3361,7 +3660,7 @@ def _apply_rule_to_lexicon(
                             record_extension_cid=cid,
                             is_primary_citation=is_cit,
                         )
-                        new_cells_list.append(cell.model_copy(update={"form": cform}))
+                        new_cells_list.append(_fast_copy_model(cell, form=cform))
                         entry_changed = True
                         affected_fids.append(cform.form_id)
                         if is_cit:
@@ -3382,11 +3681,10 @@ def _apply_rule_to_lexicon(
                         affected_fids.append(sform.form_id)
                     else:
                         new_syns.append(syn)
-                updated[cid] = entry.model_copy(
-                    update={
-                        "citation_forms": (new_cit_form,) + tuple(new_syns),
-                        "paradigm": par.model_copy(update={"cells": tuple(new_cells_list)}),
-                    }
+                updated[cid] = _fast_copy_model(
+                    entry,
+                    citation_forms=(new_cit_form,) + tuple(new_syns),
+                    paradigm=_fast_copy_model(par, cells=tuple(new_cells_list)),
                 )
             else:
                 updated[cid] = entry
@@ -3437,18 +3735,17 @@ def _apply_rule_to_lexicon(
                 new_par = entry.paradigm
                 if new_par is not None:
                     cit_form = new_cits[0]
-                    new_par = new_par.model_copy(
-                        update={
-                            "cells": tuple(
-                                cell.model_copy(update={"form": cit_form})
-                                if cell.cell_id == new_par.citation_cell_id
-                                else cell
-                                for cell in new_par.cells
-                            )
-                        }
+                    new_par = _fast_copy_model(
+                        new_par,
+                        cells=tuple(
+                            _fast_copy_model(cell, form=cit_form)
+                            if cell.cell_id == new_par.citation_cell_id
+                            else cell
+                            for cell in new_par.cells
+                        ),
                     )
-                updated[cid] = entry.model_copy(
-                    update={"citation_forms": tuple(new_cits), "paradigm": new_par}
+                updated[cid] = _fast_copy_model(
+                    entry, citation_forms=tuple(new_cits), paradigm=new_par
                 )
             else:
                 updated[cid] = entry
@@ -3459,6 +3756,67 @@ def _apply_rule_to_lexicon(
             skipped_cids.append(cid)
 
     return updated, rule_edges, noise_edges, affected_cids, affected_fids, skipped_cids, transitions
+
+
+def _prune_t0_tone_categories(
+    inv_in: PhonemeInventory,
+    core_lex: Mapping[str, LexemeEntry],
+    pool_lex: Mapping[str, LexemeEntry],
+) -> tuple[tuple[str, ...], dict[str, str], tuple[str, ...], dict[str, str]]:
+    """Prune 0-token unattested t=0 tone categories across core citations, paradigm cells, and pool.
+
+    Preserves regime minimum (``>= 3`` for ``ToneRegime.COMPLEX``, ``>= 1`` for ``ToneRegime.SIMPLE``)
+    and remaps any orphaned ``checked_opening_map`` targets to the first surviving smooth category.
+    """
+    keep_tone_cats = inv_in.tone_categories
+    keep_tone_map = dict(inv_in.tone_realization_map)
+    keep_checked_cats = inv_in.checked_tone_categories
+    keep_checked_map = dict(inv_in.checked_opening_map)
+    if not inv_in.is_tonal or not inv_in.tone_categories:
+        return keep_tone_cats, keep_tone_map, keep_checked_cats, keep_checked_map
+
+    t_cnt: Counter[str] = Counter()
+    for lex in (core_lex, pool_lex):
+        for ent in lex.values():
+            for cf in ent.citation_forms:
+                for tn in cf.tones:
+                    if tn.tone_category is not None:
+                        t_cnt[tn.tone_category] += 1
+            if ent.paradigm is not None:
+                for pc in ent.paradigm.cells:
+                    for tn in pc.form.tones:
+                        if tn.tone_category is not None:
+                            t_cnt[tn.tone_category] += 1
+
+    surviving_cats = tuple(c for c in inv_in.tone_categories if t_cnt[c] > 0)
+    min_tone_cats = (
+        3
+        if inv_in.tone_regime is ToneRegime.COMPLEX
+        else (1 if inv_in.tone_regime is ToneRegime.SIMPLE else 0)
+    )
+    if (
+        len(surviving_cats) < len(inv_in.tone_categories)
+        and len(surviving_cats) >= min_tone_cats
+    ):
+        surv_set = set(surviving_cats)
+        keep_tone_cats = surviving_cats
+        keep_tone_map = {
+            k: v for k, v in inv_in.tone_realization_map.items() if k in surv_set
+        }
+        keep_checked_cats = tuple(
+            c for c in inv_in.checked_tone_categories if c in surv_set
+        )
+        smooth_surv = [c for c in keep_tone_cats if c not in keep_checked_cats]
+        fallback_smooth = smooth_surv[0] if smooth_surv else keep_tone_cats[0]
+        keep_checked_map = {
+            k: (v if (v in surv_set and v not in keep_checked_cats) else fallback_smooth)
+            for k, v in inv_in.checked_opening_map.items()
+            if k in surv_set
+        }
+        for chk_k in keep_checked_cats:
+            if chk_k not in keep_checked_map:
+                keep_checked_map[chk_k] = fallback_smooth
+    return keep_tone_cats, keep_tone_map, keep_checked_cats, keep_checked_map
 
 
 def _collect_attested_tone_categories(
@@ -6846,6 +7204,7 @@ def _run_track_a_vertical_spine(
                 if chosen_td is not None:
                     _execute_tone_drift_or_merger(st, t_ev, chosen_td)
         elif channel == "tone_merger":
+            live_tone_cats_tm = _collect_attested_tone_categories(st.core_lexicon)
             tm_res = apply_tone_merger(
                 (),
                 st.inventory,
@@ -6853,6 +7212,7 @@ def _run_track_a_vertical_spine(
                 rng=rng_pros,
                 grammar=st.grammar,
                 branch_id=bid,
+                attested_categories=live_tone_cats_tm,
             )
             _execute_tone_drift_or_merger(st, t_ev, tm_res)
         elif channel in ("tonoexodus", "direct_tone_collapse"):
@@ -7089,6 +7449,8 @@ def _replay_chronological(
     time_grid: Sequence[float],
     enable_borrowing: bool,
     enable_noise: bool,
+    root_pool: Mapping[str, LexemeEntry] | None = None,
+    node_pool_out: dict[str, dict[str, LexemeEntry]] | None = None,
     family_rule_rate_per_ky: float | None = None,
     branch_b100: Mapping[str, float] | None = None,
     clean_node_inv: Mapping[str, PhonemeInventory] | None = None,
@@ -7132,6 +7494,11 @@ def _replay_chronological(
     diffusion_rate_scale = min(1.0, 1.0 / expected_rules_per_path)
 
     node_core: dict[str, dict[str, LexemeEntry]] = {phylogeny.root_id: root_core}
+    node_pool_tc: dict[str, dict[str, LexemeEntry]] = {
+        phylogeny.root_id: dict(root_pool) if root_pool is not None else {}
+    }
+    if node_pool_out is not None:
+        node_pool_out[phylogeny.root_id] = node_pool_tc[phylogeny.root_id]
     if pre_fieldwork_node_core_out is not None:
         pre_fieldwork_node_core_out[phylogeny.root_id] = root_core
     if realized_node_grammar_out is not None:
@@ -7164,6 +7531,9 @@ def _replay_chronological(
                 edge=child_edge,
                 core_lexicon=_clone_lexicon_for_variety(
                     node_core[parent_id], variety_id=child_edge.child_id
+                ),
+                latent_pool=_clone_lexicon_for_variety(
+                    node_pool_tc[parent_id], variety_id=child_edge.child_id
                 ),
                 inventory=node_inv[parent_id],
                 templates=node_templates[parent_id],
@@ -7376,6 +7746,16 @@ def _replay_chronological(
                         if record_truth
                         else set()
                     )
+                    pre_rule_pool_segs = (
+                        _collect_core_and_cell_segments(st.latent_pool, exclude_fieldwork=True)
+                        if (
+                            record_truth
+                            and st.latent_pool
+                            and act.rule.explicit_mapping
+                            and act.rule.operation is not RuleOperation.REGISTROGENESIS_ONSET
+                        )
+                        else set()
+                    )
                     post_tone_only_inv = (
                         _with_tonal_metadata_from(st.inventory, act.post_inventory)
                         if (is_tono and act.post_inventory is not None)
@@ -7415,6 +7795,24 @@ def _replay_chronological(
                         if dropped_zero_hit_rules_out is not None:
                             dropped_zero_hit_rules_out.setdefault(bid, []).append(act.rule.rule_id)
                         continue
+                    # Iter-17 SP-17.2a: Evolve Track C's live latent_pool strictly AFTER the 0-hit
+                    # drop gate using Track A's exact deterministic zero-RNG call (no diffusion seed,
+                    # evolve_paradigms=False, record_edges=False).
+                    if st.latent_pool:
+                        st.latent_pool, _, _, _, _, _, _ = _apply_rule_to_lexicon(
+                            st.latent_pool,
+                            act.rule,
+                            config=config,
+                            grammar=st.grammar,
+                            tone_map=tmap,
+                            branch_id=bid,
+                            event_id=f"{ev_id}_pool",
+                            active_inventory=st.inventory,
+                            post_tone_inventory=post_tone_only_inv,
+                            prosody_cfg_override=st.prosody_cfg,
+                            evolve_paradigms=False,
+                            record_edges=False,
+                        )
                     if (
                         record_truth
                         and ext_triples_rep is not None
@@ -7482,6 +7880,50 @@ def _replay_chronological(
                             if reg_exp_tc != act.rule.explicit_mapping:
                                 eff_explicit_map = reg_exp_tc
                                 eff_rule_for_dsl = replace(act.rule, explicit_mapping=reg_exp_tc)
+                        elif act.rule.explicit_mapping:
+                            # Iter-17 SP-17.2c: Prune phantom explicit_mapping arms (e.g. tʲ > tʰʲ
+                            # from an earlier rule dropped on Track C) against Track C's live
+                            # core/paradigm segments U pre-rule latent_pool segments, splitting
+                            # multi-segment COALESCE keys ("t+j" / "t j") across every token.
+                            valid_lhs_segs = {
+                                canonicalize_bipa_token(s)
+                                for s in (rule_dsl_segs | pre_rule_pool_segs)
+                            }
+
+                            def _lhs_key_attested(raw_key: str) -> bool:
+                                if "+" in raw_key:
+                                    parts = [p.strip() for p in raw_key.split("+") if p.strip()]
+                                elif " " in raw_key:
+                                    parts = [p.strip() for p in raw_key.split() if p.strip()]
+                                else:
+                                    parts = [raw_key.strip()] if raw_key.strip() else []
+                                return bool(parts) and all(
+                                    canonicalize_bipa_token(p) in valid_lhs_segs for p in parts
+                                )
+
+                            filtered_map = {
+                                k: v
+                                for k, v in act.rule.explicit_mapping.items()
+                                if _lhs_key_attested(k)
+                            }
+                            if 0 < len(filtered_map) < len(act.rule.explicit_mapping):
+                                eff_explicit_map = filtered_map
+                                new_target_syms = (
+                                    tuple(
+                                        s
+                                        for s in act.rule.target_symbols
+                                        if canonicalize_bipa_token(s) in valid_lhs_segs
+                                    )
+                                    if act.rule.target_symbols
+                                    else act.rule.target_symbols
+                                )
+                                if act.rule.target_symbols and not new_target_syms:
+                                    new_target_syms = act.rule.target_symbols
+                                eff_rule_for_dsl = replace(
+                                    act.rule,
+                                    explicit_mapping=filtered_map,
+                                    target_symbols=new_target_syms,
+                                )
                         recomp_dsl, recomp_refs = compile_rule_dsl_projection(
                             eff_rule_for_dsl,
                             inventory_segments=rule_dsl_segs,
@@ -7528,6 +7970,8 @@ def _replay_chronological(
                                     and not act.rule.target_symbols
                                 ):
                                     rt_upd["target_symbols"] = tuple(eff_explicit_map.keys())
+                                elif eff_rule_for_dsl.target_symbols != act.rule.target_symbols:
+                                    rt_upd["target_symbols"] = eff_rule_for_dsl.target_symbols
                             elif (
                                 act.rule.operation is RuleOperation.REGISTROGENESIS_ONSET
                                 and not act.rule_truth.target_symbols
@@ -7538,6 +7982,7 @@ def _replay_chronological(
                                 )
                             if (
                                 act.rule_truth.dsl_projection
+                                and act.rule_truth.description
                                 and act.rule_truth.dsl_projection in act.rule_truth.description
                                 and recomp_dsl != act.rule_truth.dsl_projection
                             ):
@@ -7615,6 +8060,21 @@ def _replay_chronological(
                         demoted_to_simple=demoted,
                         record_edges=record_truth,
                     )
+                    if st.latent_pool:
+                        st.latent_pool, _, _, _ = _apply_tone_drift_map_to_lexicon(
+                            st.latent_pool,
+                            tone_map=new_tmap,
+                            merged_from=str(merged_from) if merged_from is not None else None,
+                            merged_into=str(merged_into) if merged_into is not None else None,
+                            config=config,
+                            grammar=st.grammar,
+                            branch_id=bid,
+                            event_id=f"{ev_id}_pool",
+                            post_inventory=post_tone_td,
+                            prosody_cfg_override=st.prosody_cfg,
+                            demoted_to_simple=demoted,
+                            record_edges=False,
+                        )
                     if post_tone_td is not None:
                         st.inventory = post_tone_td
                         _sync_replay_templates(st)
@@ -7650,6 +8110,15 @@ def _replay_chronological(
                         event_id=ev_id,
                         record_edges=record_truth,
                     )
+                    if st.latent_pool:
+                        st.latent_pool, _, _, _ = _apply_tonoexodus_to_lexicon(
+                            st.latent_pool,
+                            stress_system=st.prosody_cfg.stress_system,
+                            grammar=st.grammar,
+                            branch_id=bid,
+                            event_id=f"{ev_id}_pool",
+                            record_edges=False,
+                        )
                     st.inventory = st.inventory.with_tonal_state(
                         is_tonal=False,
                         tone_categories=(),
@@ -7742,6 +8211,10 @@ def _replay_chronological(
                         st.core_lexicon, aff_cids, aff_fids = _resyllabify_lexicon(
                             st.core_lexicon, st.grammar, st.prosody_cfg.stress_system
                         )
+                        if st.latent_pool:
+                            st.latent_pool, _, _ = _resyllabify_lexicon(
+                                st.latent_pool, st.grammar, st.prosody_cfg.stress_system
+                            )
                         if record_truth:
                             ev_details = dict(raw_details)
                             ev_details["previous_max_onset"] = prev_max_onset
@@ -7779,6 +8252,20 @@ def _replay_chronological(
                         config.morphology.profile is MorphologyProfile.ISOLATING
                         or config.preset is PresetName.TONAL_SINOSPHERE
                     )
+                    aff_segs_rep = (
+                        _nativize_segments_to_active_inventory(
+                            act.affix_segments,
+                            aff_inv,
+                            allowed_codas=(
+                                SINOSPHERE_ALLOWED_CODAS
+                                if config.preset is PresetName.TONAL_SINOSPHERE
+                                else None
+                            ),
+                            grammar=st.grammar,
+                        )
+                        if act.affix_segments is not None
+                        else None
+                    )
                     res = apply_clade_affixation(
                         st.core_lexicon,
                         concept_profiles,
@@ -7790,7 +8277,7 @@ def _replay_chronological(
                         rng=rng_m,
                         priors=priors,
                         role=act.affix_role,
-                        affix_segments=act.affix_segments,
+                        affix_segments=aff_segs_rep,
                         target_concept_ids=act.affix_target_concept_ids,
                         tone_realization_map=aff_inv.tone_realization_map or None,
                         tone_targets_map=t_targets,
@@ -8498,7 +8985,9 @@ def _replay_chronological(
 
             if enable_noise and config.noise.level is not NoiseLevel.STERILE:
                 rng_sp = seeds.branch_generator("noise", bid, subkey="sporadic")
-                att_c_sp, att_v_sp = _attested_core_segments_split(st.core_lexicon, st.inventory)
+                att_c_sp, att_v_sp = _attested_core_segments_split(
+                    st.core_lexicon, st.inventory, exclude_all_noise=False
+                )
                 sp_res = apply_sporadic_branch_mutation(
                     st.core_lexicon,
                     config.noise,
@@ -8604,6 +9093,9 @@ def _replay_chronological(
                         ev if mapped_fids == ev.affected_form_ids else ev.model_copy(update={"affected_form_ids": mapped_fids})
                     )
             node_core[child_id] = st.core_lexicon
+            node_pool_tc[child_id] = st.latent_pool
+            if node_pool_out is not None:
+                node_pool_out[child_id] = st.latent_pool
             node_inv[child_id] = st.inventory
             node_templates[child_id] = st.templates
             node_prosody_cfg[child_id] = st.prosody_cfg
@@ -8839,6 +9331,8 @@ def simulate_family(
         inv_in: PhonemeInventory,
         core_lex: Mapping[str, LexemeEntry],
         pool_lex: Mapping[str, LexemeEntry],
+        *,
+        prune_tones: bool = True,
     ) -> tuple[PhonemeInventory, dict[str, LexemeEntry], Counter[str]]:
         c_cnt: Counter[str] = Counter()
         for ent_c in core_lex.values():
@@ -8878,18 +9372,29 @@ def simulate_family(
                 }
             )
         ) or inv_in.vowels
+
+        if prune_tones:
+            keep_tone_cats, keep_tone_map, keep_checked_cats, keep_checked_map = (
+                _prune_t0_tone_categories(inv_in, core_lex, pool_lex)
+            )
+        else:
+            keep_tone_cats = inv_in.tone_categories
+            keep_tone_map = dict(inv_in.tone_realization_map)
+            keep_checked_cats = inv_in.checked_tone_categories
+            keep_checked_map = dict(inv_in.checked_opening_map)
+
         pruned_inv = PhonemeInventory(
             consonants=keep_c,
             vowels=keep_v,
             is_tonal=inv_in.is_tonal,
-            tone_categories=inv_in.tone_categories,
-            tone_realization_map=dict(inv_in.tone_realization_map),
+            tone_categories=keep_tone_cats,
+            tone_realization_map=keep_tone_map,
             tone_regime=inv_in.tone_regime,
             tone_domain=inv_in.tone_domain,
             affix_tone_policy=inv_in.affix_tone_policy,
             sandhi_regime=inv_in.sandhi_regime,
-            checked_tone_categories=inv_in.checked_tone_categories,
-            checked_opening_map=dict(inv_in.checked_opening_map),
+            checked_tone_categories=keep_checked_cats,
+            checked_opening_map=keep_checked_map,
         )
         dropped_from_pool = {
             s for s, cnt in p_cnt.items() if cnt > 0 and s not in pruned_inv.segment_set
@@ -8907,7 +9412,7 @@ def simulate_family(
         return pruned_inv, pruned_pool, c_cnt
 
     root_inventory, init_pool_pruned, init_core_counts = _prune_t0_inventory_and_pool(
-        root_inventory, init_lex.core_lexicon, init_lex.latent_pool
+        root_inventory, init_lex.core_lexicon, init_lex.latent_pool, prune_tones=False
     )
     if init_pool_pruned is not init_lex.latent_pool:
         init_lex = init_lex.model_copy(update={"latent_pool": init_pool_pruned})
@@ -9046,6 +9551,7 @@ def simulate_family(
             grammar=root_grammar,
             root_inventory=root_inventory,
             root_core=root_core,
+            root_pool=root_pool,
             root_templates=root_templates,
             concept_profiles=concept_profiles,
             branch_records=branch_records,
@@ -9081,6 +9587,7 @@ def simulate_family(
             grammar=root_grammar,
             root_inventory=root_inventory,
             root_core=root_core,
+            root_pool=root_pool,
             root_templates=root_templates,
             concept_profiles=concept_profiles,
             branch_records=branch_records,
@@ -9114,6 +9621,7 @@ def simulate_family(
             grammar=root_grammar,
             root_inventory=root_inventory,
             root_core=root_core,
+            root_pool=root_pool,
             root_templates=root_templates,
             concept_profiles=concept_profiles,
             branch_records=branch_records,
@@ -9146,6 +9654,7 @@ def simulate_family(
             grammar=root_grammar,
             root_inventory=root_inventory,
             root_core=root_core,
+            root_pool=root_pool,
             root_templates=root_templates,
             concept_profiles=concept_profiles,
             branch_records=branch_records,
@@ -9174,6 +9683,7 @@ def simulate_family(
                 grammar=root_grammar,
                 root_inventory=root_inventory,
                 root_core=root_core,
+                root_pool=root_pool,
                 root_templates=root_templates,
                 concept_profiles=concept_profiles,
                 branch_records=branch_records,

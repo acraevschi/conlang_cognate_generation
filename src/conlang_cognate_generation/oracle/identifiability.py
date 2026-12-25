@@ -197,7 +197,7 @@ def _clone_slot_symbol(slot: SegSlot, symbol: str) -> SegSlot:
     d = slot.__dict__.copy()
     d["symbol"] = symbol
     _OBJ_SETATTR(m, "__dict__", d)
-    _OBJ_SETATTR(m, "__pydantic_fields_set__", slot.__pydantic_fields_set__.copy())
+    _OBJ_SETATTR(m, "__pydantic_fields_set__", slot.__pydantic_fields_set__)
     _OBJ_SETATTR(m, "__pydantic_extra__", None)
     _OBJ_SETATTR(m, "__pydantic_private__", None)
     return m
@@ -213,16 +213,28 @@ def _clone_form(
     """Fast zero-copy Pydantic v2 clone of an already-validated ``WordForm``."""
     m = _OBJ_NEW(WordForm)
     d = form.__dict__.copy()
-    fset = form.__pydantic_fields_set__.copy()
+    fset = form.__pydantic_fields_set__
+    need_copy = False
     if slots is not None:
         d["slots"] = slots
-        fset.add("slots")
+        if "slots" not in fset:
+            need_copy = True
     if tones is not None:
         d["tones"] = tones
-        fset.add("tones")
+        if "tones" not in fset:
+            need_copy = True
     if syllables is not None:
         d["syllables"] = syllables
-        fset.add("syllables")
+        if "syllables" not in fset:
+            need_copy = True
+    if need_copy:
+        fset = fset.copy()
+        if slots is not None:
+            fset.add("slots")
+        if tones is not None:
+            fset.add("tones")
+        if syllables is not None:
+            fset.add("syllables")
     _OBJ_SETATTR(m, "__dict__", d)
     _OBJ_SETATTR(m, "__pydantic_fields_set__", fset)
     _OBJ_SETATTR(m, "__pydantic_extra__", None)

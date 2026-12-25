@@ -582,7 +582,7 @@ def _fast_derived_syllable(
             "heavy": heavy,
         },
     )
-    _OBJ_SETATTR(m, "__pydantic_fields_set__", _DERIVED_SYL_FIELDS_SET.copy())
+    _OBJ_SETATTR(m, "__pydantic_fields_set__", _DERIVED_SYL_FIELDS_SET)
     _OBJ_SETATTR(m, "__pydantic_extra__", None)
     _OBJ_SETATTR(m, "__pydantic_private__", None)
     return m
@@ -604,9 +604,12 @@ def _fast_update_word_form_syllables(
         d = form.__dict__.copy()
         d["syllables"] = derived_tuple
         _OBJ_SETATTR(m, "__dict__", d)
-        fset = form.__pydantic_fields_set__.copy()
-        fset.add("syllables")
-        _OBJ_SETATTR(m, "__pydantic_fields_set__", fset)
+        fset = form.__pydantic_fields_set__
+        _OBJ_SETATTR(
+            m,
+            "__pydantic_fields_set__",
+            fset if "syllables" in fset else (fset | {"syllables"}),
+        )
         _OBJ_SETATTR(m, "__pydantic_extra__", None)
         _OBJ_SETATTR(m, "__pydantic_private__", None)
         return m

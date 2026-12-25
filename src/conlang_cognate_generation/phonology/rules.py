@@ -1699,7 +1699,7 @@ def _clone_slot_symbol_rules(slot: SegSlot, new_sym: str) -> SegSlot:
     d = slot.__dict__.copy()
     d["symbol"] = new_sym
     _RULES_OBJ_SETATTR(m, "__dict__", d)
-    _RULES_OBJ_SETATTR(m, "__pydantic_fields_set__", slot.__pydantic_fields_set__.copy())
+    _RULES_OBJ_SETATTR(m, "__pydantic_fields_set__", slot.__pydantic_fields_set__)
     _RULES_OBJ_SETATTR(m, "__pydantic_extra__", None)
     _RULES_OBJ_SETATTR(m, "__pydantic_private__", None)
     return m
@@ -1715,14 +1715,15 @@ def _clone_form_rules(
     """Fast immutable clone of a validated ``WordForm`` updating ``form_id``, ``slots``, and optional ``tones``."""
     m = _RULES_OBJ_NEW(WordForm)
     d = form.__dict__.copy()
-    fset = form.__pydantic_fields_set__.copy()
+    fset = form.__pydantic_fields_set__
     d["form_id"] = form_id
     d["slots"] = slots
-    fset.add("form_id")
-    fset.add("slots")
     if tones is not None:
         d["tones"] = tones
-        fset.add("tones")
+        if "tones" not in fset or "form_id" not in fset or "slots" not in fset:
+            fset = fset | {"form_id", "slots", "tones"}
+    elif "form_id" not in fset or "slots" not in fset:
+        fset = fset | {"form_id", "slots"}
     _RULES_OBJ_SETATTR(m, "__dict__", d)
     _RULES_OBJ_SETATTR(m, "__pydantic_fields_set__", fset)
     _RULES_OBJ_SETATTR(m, "__pydantic_extra__", None)

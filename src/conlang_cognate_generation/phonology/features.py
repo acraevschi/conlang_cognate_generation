@@ -214,11 +214,15 @@ class FeatureVector:
                 f"FeatureVector requires {len(FEATURE_NAMES)} values, got {len(self.values)}"
             )
 
-    def __getitem__(self, feature: str) -> FeatureValue:
-        return self.values[FEATURE_INDEX[feature]]
+    def __getitem__(
+        self, feature: str, _idx: dict[str, int] = FEATURE_INDEX
+    ) -> FeatureValue:
+        return self.values[_idx[feature]]
 
-    def get(self, feature: str) -> FeatureValue:
-        return self.values[FEATURE_INDEX[feature]]
+    def get(
+        self, feature: str, _idx: dict[str, int] = FEATURE_INDEX
+    ) -> FeatureValue:
+        return self.values[_idx[feature]]
 
     def as_dict(self) -> dict[str, FeatureValue]:
         return {name: self.values[idx] for idx, name in enumerate(FEATURE_NAMES)}
@@ -233,11 +237,14 @@ class FeatureVector:
             vals[FEATURE_INDEX[key]] = val
         return FeatureVector(tuple(vals))
 
-    def matches(self, bundle: Mapping[str, FeatureValue]) -> bool:
+    def matches(
+        self,
+        bundle: Mapping[str, FeatureValue],
+        _idx: dict[str, int] = FEATURE_INDEX,
+    ) -> bool:
         vals = self.values
-        idx_map = FEATURE_INDEX
         for key, expected in bundle.items():
-            if vals[idx_map[key]] != expected:
+            if vals[_idx[key]] != expected:
                 return False
         return True
 

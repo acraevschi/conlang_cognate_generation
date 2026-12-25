@@ -44,10 +44,10 @@ _DEFAULT_INITIAL_TONE_LABELS: Final[tuple[str, ...]] = (
     "B",
     "C",
     "D",
-    "A1",
-    "A2",
-    "B1",
-    "B2",
+    "E",
+    "F",
+    "G",
+    "K",
 )
 _FALLBACK_LEVEL_CHAO_TONES: Final[tuple[str, ...]] = (
     "⁵",
@@ -1380,9 +1380,12 @@ def sample_proto_inventory(
                 tone_categories = ("H", "L")
                 tone_realization_map = {"H": high_chao, "L": low_chao}
             else:
+                smooth_label_pool = tuple(
+                    lbl for lbl in _DEFAULT_INITIAL_TONE_LABELS if not lbl.startswith("D")
+                )
                 labels = tuple(
-                    _DEFAULT_INITIAL_TONE_LABELS[i]
-                    if i < len(_DEFAULT_INITIAL_TONE_LABELS)
+                    smooth_label_pool[i]
+                    if i < len(smooth_label_pool)
                     else f"T{i + 1}"
                     for i in range(explicit_count)
                 )
@@ -1442,12 +1445,6 @@ def sample_proto_inventory(
             if max_t == 1:
                 k_tones = min(k_tones, 5)
 
-        labels = tuple(
-            _DEFAULT_INITIAL_TONE_LABELS[i]
-            if i < len(_DEFAULT_INITIAL_TONE_LABELS)
-            else f"T{i + 1}"
-            for i in range(k_tones)
-        )
         sampled_chaos = _sample_distinct_chao_contours(
             priors,
             k_tones,
@@ -1455,18 +1452,31 @@ def sample_proto_inventory(
             rng=rng,
             allow_3digit=(k_tones >= 4 and max_t >= 3),
         )
-        tone_categories = labels
-        tone_realization_map = {cat: sampled_chaos[idx] for idx, cat in enumerate(labels)}
 
-        # If obstruent stops exist in the consonant inventory, grammar allows codas
-        # (grammar is None or grammar.max_coda >= 1), and category "D" is present, reserve
-        # "D" for checked syllables with a short/level 2-digit Chao tone (may share pitch
-        # numerals like '⁵⁵' with smooth categories since the stop coda distinguishes them).
+        # If obstruent stops exist in the consonant inventory and grammar allows codas
+        # (grammar is None or grammar.max_coda >= 1), permit checked category "D" with a
+        # short/level 2-digit Chao tone (may share pitch numerals like '⁵⁵' with smooth
+        # categories since the stop coda distinguishes them). Otherwise exclude "D" from
+        # root category labels so open-syllable/non-checked inventories never emit a zombie "D".
         has_obstruent_stops = any(
             get_feature_vector(c)["sonorant"] == "-" and get_feature_vector(c)["continuant"] == "-"
             for c in selected_c
         )
         allows_codas = grammar is None or grammar.max_coda >= 1
+        label_pool = (
+            _DEFAULT_INITIAL_TONE_LABELS
+            if (has_obstruent_stops and allows_codas)
+            else tuple(lbl for lbl in _DEFAULT_INITIAL_TONE_LABELS if not lbl.startswith("D"))
+        )
+        labels = tuple(
+            label_pool[i]
+            if i < len(label_pool)
+            else f"T{i + 1}"
+            for i in range(k_tones)
+        )
+        tone_categories = labels
+        tone_realization_map = {cat: sampled_chaos[idx] for idx, cat in enumerate(labels)}
+
         if has_obstruent_stops and allows_codas and "D" in tone_realization_map:
             cur_d = tone_realization_map["D"]
             needs_level_fix = (

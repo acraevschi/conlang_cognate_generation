@@ -1401,6 +1401,136 @@ def _resolve_active_modal_citation_cell(
     return updated_par, cit_cell.form
 
 
+def build_pool_shift_replacement_forms(
+    pool_entry: LexemeEntry,
+    *,
+    target_concept_id: str,
+    target_pos: PartOfSpeech,
+    variety_id: str,
+    step_order: int,
+    core_lexicon: Mapping[str, LexemeEntry],
+    vowels: Sequence[str],
+    paradigm_templates: ParadigmTemplateSet | None = None,
+    affix_tone_policy: AffixTonePolicy = AffixTonePolicy.TONELESS,
+    tone_realization_map: Mapping[str, str] | None = None,
+    tone_targets_map: Mapping[str, tuple[ToneLevel, ...]] | None = None,
+    checked_tone_categories: Sequence[str] = (),
+    tone_domain: ToneDomain | None = None,
+    grammar: SyllabificationGrammar | None = None,
+    syllabify_fn: SyllabifyFn | None = None,
+    active_citation_cell_by_pos: Mapping[PartOfSpeech, str] | None = None,
+) -> tuple[WordForm, InflectionalParadigm | None]:
+    """Deterministically build ``(new_primary_form, new_paradigm)`` for a ``pool_shift`` promotion (zero RNG).
+
+    Shared by Track A (`replace_single_concept`) and Track B/C (`_replay_live_lexical_replacement_event`)
+    so Track C promotes its own live co-evolved ``latent_pool`` entry identically to Track A.
+    """
+    src_pool_form = pool_entry.citation_forms[0]
+    proto_pool_etymon_id = src_pool_form.etymon_id
+    safe_vid = sanitize_id_fragment(variety_id)
+    safe_cid = sanitize_id_fragment(target_concept_id)
+
+    if pool_entry.paradigm is not None and pool_entry.pos is target_pos:
+        # Preserve the co-evolved paradigm directly under the new concept_id,
+        # repairing any max_onset/max_coda seam violations under the active grammar.
+        cloned_cells: list[ParadigmCell] = []
+        for cell in pool_entry.paradigm.cells:
+            cfid = f"F_{safe_vid}_{safe_cid}_{sanitize_id_fragment(cell.cell_id)}_ps{step_order}"
+            cform = _clone_form_for_concept(
+                cell.form,
+                new_form_id=cfid,
+                variety_id=variety_id,
+                concept_id=target_concept_id,
+                syllabify_fn=syllabify_fn,
+            )
+            if grammar is not None and find_phonotactic_violations(
+                cform.slots, cform.boundaries, grammar
+            ):
+                cform = repair_form_phonotactic_violations(
+                    cform,
+                    grammar,
+                    available_vowels=vowels,
+                    tone_realization_map=tone_realization_map,
+                    tone_targets_map=tone_targets_map,
+                    checked_tone_categories=checked_tone_categories,
+                    tone_domain=tone_domain,
+                    syllabify_fn=syllabify_fn,
+                )
+            cloned_cells.append(cell.model_copy(update={"form": cform}))
+        new_paradigm = InflectionalParadigm(
+            paradigm_id=validate_safe_identifier(
+                f"PAR_{safe_vid}_{safe_cid}_ps{step_order}",
+                field_name="paradigm_id",
+            ),
+            variety_id=variety_id,
+            concept_id=target_concept_id,
+            pos=target_pos,
+            stem_etymon_id=proto_pool_etymon_id,
+            citation_cell_id=pool_entry.paradigm.citation_cell_id,
+            cells=tuple(cloned_cells),
+        )
+        new_paradigm, new_primary_form = _resolve_active_modal_citation_cell(
+            core_lexicon,
+            target_pos,
+            new_paradigm,
+            active_citation_cell_by_pos=active_citation_cell_by_pos,
+        )
+        return new_primary_form, new_paradigm
+
+    if paradigm_templates is not None:
+        stem_only = _extract_stem_only_form(
+            src_pool_form,
+            new_form_id=f"F_{safe_vid}_{safe_cid}_pstem{step_order}",
+            variety_id=variety_id,
+            concept_id=target_concept_id,
+            paradigm=pool_entry.paradigm,
+        )
+        new_paradigm = inflect_stem(
+            stem_only,
+            paradigm_templates.for_pos(target_pos),
+            variety_id=variety_id,
+            concept_id=target_concept_id,
+            form_id_prefix=f"F_{safe_vid}_{safe_cid}_ps{step_order}",
+            available_vowels=vowels,
+            affix_tone_policy=affix_tone_policy,
+            tone_realization_map=tone_realization_map,
+            tone_targets_map=tone_targets_map,
+            checked_tone_categories=checked_tone_categories,
+            tone_domain=tone_domain,
+            grammar=grammar,
+            syllabify_fn=syllabify_fn,
+        )
+        new_paradigm, new_primary_form = _resolve_active_modal_citation_cell(
+            core_lexicon,
+            target_pos,
+            new_paradigm,
+            active_citation_cell_by_pos=active_citation_cell_by_pos,
+        )
+        return new_primary_form, new_paradigm
+
+    new_primary_form = _clone_form_for_concept(
+        src_pool_form,
+        new_form_id=f"F_{safe_vid}_{safe_cid}_ps{step_order}",
+        variety_id=variety_id,
+        concept_id=target_concept_id,
+        syllabify_fn=syllabify_fn,
+    )
+    if grammar is not None and find_phonotactic_violations(
+        new_primary_form.slots, new_primary_form.boundaries, grammar
+    ):
+        new_primary_form = repair_form_phonotactic_violations(
+            new_primary_form,
+            grammar,
+            available_vowels=vowels,
+            tone_realization_map=tone_realization_map,
+            tone_targets_map=tone_targets_map,
+            checked_tone_categories=checked_tone_categories,
+            tone_domain=tone_domain,
+            syllabify_fn=syllabify_fn,
+        )
+    return new_primary_form, None
+
+
 def replace_single_concept(
     target_concept_id: str,
     core_lexicon: Mapping[str, LexemeEntry],
@@ -1976,101 +2106,24 @@ def replace_single_concept(
         src_pool_form = pool_entry.citation_forms[0]
         proto_pool_etymon_id = src_pool_form.etymon_id
 
-        if pool_entry.paradigm is not None and pool_entry.pos is old_entry.pos:
-            # Preserve the co-evolved paradigm directly under the new concept_id,
-            # repairing any max_onset/max_coda seam violations under the active grammar.
-            cloned_cells: list[ParadigmCell] = []
-            for cell in pool_entry.paradigm.cells:
-                cfid = f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_{sanitize_id_fragment(cell.cell_id)}_ps{step_order}"
-                cform = _clone_form_for_concept(
-                    cell.form,
-                    new_form_id=cfid,
-                    variety_id=variety_id,
-                    concept_id=target_concept_id,
-                    syllabify_fn=syllabify_fn,
-                )
-                if grammar is not None and find_phonotactic_violations(
-                    cform.slots, cform.boundaries, grammar
-                ):
-                    cform = repair_form_phonotactic_violations(
-                        cform,
-                        grammar,
-                        available_vowels=vowels,
-                        tone_realization_map=eff_tone_map,
-                        tone_targets_map=tone_targets_map,
-                        checked_tone_categories=eff_checked,
-                        tone_domain=eff_domain,
-                        syllabify_fn=syllabify_fn,
-                    )
-                cloned_cells.append(cell.model_copy(update={"form": cform}))
-            new_paradigm = InflectionalParadigm(
-                paradigm_id=validate_safe_identifier(
-                    f"PAR_{sanitize_id_fragment(variety_id)}_{safe_cid}_ps{step_order}",
-                    field_name="paradigm_id",
-                ),
-                variety_id=variety_id,
-                concept_id=target_concept_id,
-                pos=old_entry.pos,
-                stem_etymon_id=proto_pool_etymon_id,
-                citation_cell_id=pool_entry.paradigm.citation_cell_id,
-                cells=tuple(cloned_cells),
-            )
-            new_paradigm, new_primary_form = _resolve_active_modal_citation_cell(
-                new_core,
-                old_entry.pos,
-                new_paradigm,
-                active_citation_cell_by_pos=active_citation_cell_by_pos,
-            )
-        elif paradigm_templates is not None:
-            stem_only = _extract_stem_only_form(
-                src_pool_form,
-                new_form_id=f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_pstem{step_order}",
-                variety_id=variety_id,
-                concept_id=target_concept_id,
-                paradigm=pool_entry.paradigm,
-            )
-            new_paradigm = inflect_stem(
-                stem_only,
-                paradigm_templates.for_pos(old_entry.pos),
-                variety_id=variety_id,
-                concept_id=target_concept_id,
-                form_id_prefix=f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_ps{step_order}",
-                available_vowels=vowels,
-                affix_tone_policy=eff_policy,
-                tone_realization_map=eff_tone_map,
-                tone_targets_map=tone_targets_map,
-                checked_tone_categories=eff_checked,
-                tone_domain=eff_domain,
-                grammar=grammar,
-                syllabify_fn=syllabify_fn,
-            )
-            new_paradigm, new_primary_form = _resolve_active_modal_citation_cell(
-                new_core,
-                old_entry.pos,
-                new_paradigm,
-                active_citation_cell_by_pos=active_citation_cell_by_pos,
-            )
-        else:
-            new_primary_form = _clone_form_for_concept(
-                src_pool_form,
-                new_form_id=f"F_{sanitize_id_fragment(variety_id)}_{safe_cid}_ps{step_order}",
-                variety_id=variety_id,
-                concept_id=target_concept_id,
-                syllabify_fn=syllabify_fn,
-            )
-            if grammar is not None and find_phonotactic_violations(
-                new_primary_form.slots, new_primary_form.boundaries, grammar
-            ):
-                new_primary_form = repair_form_phonotactic_violations(
-                    new_primary_form,
-                    grammar,
-                    available_vowels=vowels,
-                    tone_realization_map=eff_tone_map,
-                    tone_targets_map=tone_targets_map,
-                    checked_tone_categories=eff_checked,
-                    tone_domain=eff_domain,
-                    syllabify_fn=syllabify_fn,
-                )
+        new_primary_form, new_paradigm = build_pool_shift_replacement_forms(
+            pool_entry,
+            target_concept_id=target_concept_id,
+            target_pos=old_entry.pos,
+            variety_id=variety_id,
+            step_order=step_order,
+            core_lexicon=new_core,
+            vowels=vowels,
+            paradigm_templates=paradigm_templates,
+            affix_tone_policy=eff_policy,
+            tone_realization_map=eff_tone_map,
+            tone_targets_map=tone_targets_map,
+            checked_tone_categories=eff_checked,
+            tone_domain=eff_domain,
+            grammar=grammar,
+            syllabify_fn=syllabify_fn,
+            active_citation_cell_by_pos=active_citation_cell_by_pos,
+        )
 
         edges.append(
             DerivationEdge(
@@ -2476,6 +2529,7 @@ def trigger_lexical_replacement(
 __all__ = [
     "LexicalReplacementResult",
     "ReplacementMechanism",
+    "build_pool_shift_replacement_forms",
     "compute_coupled_replacement_rate",
     "compute_effective_shift_probabilities",
     "compute_mean_segment_length",

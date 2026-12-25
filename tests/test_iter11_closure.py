@@ -15,7 +15,7 @@ Verifies every Iter-11 `#322` consensus invariant:
 5. `CR-B2`: Citation-scoped `RuleExtensionRecord` (`citation_affected_concept_ids`,
    `citation_extension_triples` with independent `seen` set) and `COMP_LEN`/`COAL` sub-edge dedup.
 6. `CR-B4`: Self-contained `TONOGENESIS_CODA` (`& AFFIX_TONE:=toneless`) & `REGISTROGENESIS_ONSET`
-   (`& TONE_SPLIT_H:={...} & TONE_SPLIT_L:={...}`) DSL clauses + 10-key
+   (`& TONE_SPLIT_H:={...} & TONE_SPLIT_L:={...}`) DSL clauses + 14-key
    `node_tone_constraint_configs` on `ProtoLexiconTruthFile` & `tone_constraint_config_json` in events.
 """
 
@@ -982,7 +982,7 @@ def test_cr_b4_tonogenesis_registrogenesis_dsl_and_tone_constraint_configs(tmp_p
     assert dn_h == {"Ø": "⁵⁵"}
     assert dn_l == {"Ø": "¹¹"}
 
-    # (c) 10-key build_tone_constraint_config & end-to-end bundle export check:
+    # (c) 14-key build_tone_constraint_config & end-to-end bundle export check:
     expected_keys = {
         "float_dock_direction",
         "max_targets_per_tbu",
@@ -994,6 +994,10 @@ def test_cr_b4_tonogenesis_registrogenesis_dsl_and_tone_constraint_configs(tmp_p
         "checked_opening_map",
         "checked_opening_chao_map",
         "checked_chao_tones",
+        "tone_regime",
+        "tone_domain",
+        "enforce_checked_syllable_licensing",
+        "enforce_ocp_and_sandhi",
     }
     inv_test = PhonemeInventory(
         consonants=("p", "t", "k", "m", "n"),

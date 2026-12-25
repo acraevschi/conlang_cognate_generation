@@ -95,6 +95,14 @@ DEFAULT_STAGE2_TARGETS: Final[dict[str, tuple[ToneLevel, ...]]] = {
     "C2": ("M", "L"),
     "D1": ("H",),
     "D2": ("L",),
+    "E1": ("H", "M"),
+    "E2": ("L",),
+    "F1": ("H",),
+    "F2": ("L", "H"),
+    "G1": ("M",),
+    "G2": ("L",),
+    "K1": ("H", "L"),
+    "K2": ("L", "M"),
     "H1": ("H",),
     "H2": ("M", "H"),
     "L1": ("M", "L"),
@@ -112,6 +120,14 @@ DEFAULT_STAGE2_CHAO: Final[dict[str, str]] = {
     "C2": "³¹",
     "D1": "⁴⁴",
     "D2": "²²",
+    "E1": "⁵³",
+    "E2": "¹¹",
+    "F1": "⁴⁵",
+    "F2": "²⁴",
+    "G1": "³³",
+    "G2": "¹²",
+    "K1": "⁴²",
+    "K2": "²³",
     "H1": "⁵⁵",
     "H2": "³⁵",
     "L1": "³¹",
@@ -4011,8 +4027,14 @@ def apply_tone_merger(
     grammar: SyllabificationGrammar | None = None,
     branch_id: str = "branch",
     event_id: str = "ev_tone_merger",
+    attested_categories: Iterable[str] | None = None,
 ) -> TonogenesisResult:
-    """Merge two acoustically close tone categories; demotes ``3 -> 2`` to ``SIMPLE`` and ``<=2`` to ``ATONAL``."""
+    """Merge two acoustically close tone categories; demotes ``3 -> 2`` to ``SIMPLE`` and ``<=2`` to ``ATONAL``.
+
+    When ``attested_categories`` is supplied, restricts candidate pairs strictly to attested
+    categories (triggering ``tonoexodus`` when ``len(att_set) == 2`` and returning a skipped
+    result when ``len(att_set) < 2``) so unattested 0-token categories never trigger phantom mergers.
+    """
     if not inventory.is_tonal or not inventory.tone_categories:
         return TonogenesisResult(
             stage="tone_merger",
@@ -4024,7 +4046,30 @@ def apply_tone_merger(
         )
 
     cats = list(inventory.tone_categories)
-    if len(cats) <= 2:
+    att_set: set[str] | None = None
+    if attested_categories is not None:
+        att_set = set(attested_categories) & set(cats)
+        if len(att_set) < 2:
+            return TonogenesisResult(
+                stage="tone_merger",
+                forms=tuple(forms),
+                inventory=inventory,
+                edges=(),
+                affected_form_count=0,
+                details={"skipped": True, "reason": "insufficient_attested_tone_categories"},
+            )
+        if len(att_set) == 2:
+            return apply_tonoexodus(
+                forms,
+                inventory,
+                prosody_cfg,
+                rng=rng,
+                grammar=grammar,
+                branch_id=branch_id,
+                event_id=event_id,
+                reason="final_contrast_merger",
+            )
+    elif len(cats) <= 2:
         return apply_tonoexodus(
             forms,
             inventory,
@@ -4039,8 +4084,19 @@ def apply_tone_merger(
     local_rng = rng if rng is not None else np.random.default_rng(0)
     tone_map = inventory.copy_tone_map()
     max_t = int(prosody_cfg.max_targets_per_tbu)
+    # Match apply_intraword_tone_constraints checked-category resolution so checked/smooth
+    # partitioning never disagrees between merger selection and post-merge constraint enforcement.
     checked_set = set(inventory.checked_tone_categories) & set(cats)
-    smooth_cats_all = [c for c in cats if c not in checked_set]
+    if (
+        not checked_set
+        and inventory.tone_regime is ToneRegime.COMPLEX
+        and not inventory.checked_opening_map
+        and len(tone_map) >= 3
+    ):
+        checked_set = {c for c in cats if _is_checked_tone_category_name(c)}
+    smooth_cats_all = [
+        c for c in cats if c not in checked_set and (att_set is None or c in att_set)
+    ]
     enforce_checked_cap = bool(
         prosody_cfg.enforce_checked_syllable_licensing
         or prosody_cfg.enforce_contour_crowding_simplification
@@ -4067,6 +4123,8 @@ def apply_tone_merger(
     for i in range(len(cats)):
         for j in range(i + 1, len(cats)):
             c_a, c_b = cats[i], cats[j]
+            if att_set is not None and (c_a not in att_set or c_b not in att_set):
+                continue
             same_checked = (c_a in checked_set) == (c_b in checked_set)
             if len(checked_set) >= 2 and not same_checked:
                 continue
@@ -4088,6 +4146,8 @@ def apply_tone_merger(
         for i in range(len(cats)):
             for j in range(i + 1, len(cats)):
                 c_a, c_b = cats[i], cats[j]
+                if att_set is not None and (c_a not in att_set or c_b not in att_set):
+                    continue
                 ch_a = tone_map.get(c_a, "³³" if max_t >= 2 else "³")
                 ch_b = tone_map.get(c_b, "³³" if max_t >= 2 else "³")
                 dist = chao_tone_distance(ch_a, ch_b)
@@ -4326,6 +4386,7 @@ def apply_tone_contour_drift(
             grammar=grammar,
             branch_id=branch_id,
             event_id=event_id,
+            attested_categories=attested_categories,
         )
 
     if attested_categories is not None:
@@ -4997,7 +5058,7 @@ def build_tone_constraint_config(
     inventory: PhonemeInventory,
     prosody_cfg: ProsodyToneConfig,
 ) -> dict[str, Any]:
-    """Build the standardized 10-key JSON-serializable tone-constraint config dict (CR-B4)."""
+    """Build the standardized 14-key JSON-serializable tone-constraint config dict (CR-B4 / SP-17.1c)."""
     tmap = dict(inventory.tone_realization_map) if inventory.is_tonal else {}
     checked_cats = list(inventory.checked_tone_categories) if inventory.is_tonal else []
     checked_open_map = (
@@ -5048,6 +5109,10 @@ def build_tone_constraint_config(
         "checked_opening_map": checked_open_map,
         "checked_opening_chao_map": dict(sorted(checked_open_chao_map.items())),
         "checked_chao_tones": checked_chao_tones,
+        "tone_regime": inventory.tone_regime.value,
+        "tone_domain": inventory.tone_domain.value,
+        "enforce_checked_syllable_licensing": bool(prosody_cfg.enforce_checked_syllable_licensing),
+        "enforce_ocp_and_sandhi": bool(prosody_cfg.enforce_ocp_and_sandhi),
     }
 
 
