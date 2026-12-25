@@ -713,21 +713,44 @@ def syllabify_word(
     return _fast_update_word_form_syllables(form, derived_all_tuple)
 
 
-def primary_stressed_syllable_index(form: WordForm) -> int | None:
-    """Return the 0-based ``syllable_index`` of the first stressed syllable in ``form``, or ``None``."""
-    for syl in form.syllables:
+def _is_final_stress_system(stress_system: str | StressSystem | None) -> bool:
+    """Return True iff ``stress_system`` denotes word-final stress (rightmost compound head)."""
+    if stress_system is None:
+        return False
+    return getattr(stress_system, "value", stress_system) == "final"
+
+
+def primary_stressed_syllable_index(
+    form: WordForm,
+    stress_system: str | StressSystem | None = None,
+) -> int | None:
+    """Return the 0-based ``syllable_index`` of the primary stressed syllable in ``form``, or ``None``.
+
+    For multi-domain ``+`` compounds, selects the rightmost stressed domain when
+    ``stress_system == "final"`` (matching ``cldf_writer.apply_stress_mark_to_form_tokens``)
+    and the leftmost stressed domain otherwise (default ``None`` preserves leftmost behavior).
+    """
+    syls = reversed(form.syllables) if _is_final_stress_system(stress_system) else form.syllables
+    for syl in syls:
         if syl.stressed:
             return int(syl.syllable_index)
     return None
 
 
-def primary_stressed_vowel_index(form: WordForm) -> int | None:
+def primary_stressed_vowel_index(
+    form: WordForm,
+    stress_system: str | StressSystem | None = None,
+) -> int | None:
     """Return the 0-based ordinal among syllabic vowel slots of the primary stressed nucleus, or ``None``.
 
     Invariant to hiatus (``VV`` = 2 syllables) vs. diphthong (``VV`` = 1 syllable) conventions.
+    For multi-domain ``+`` compounds, selects the rightmost stressed domain when
+    ``stress_system == "final"`` (matching ``cldf_writer.apply_stress_mark_to_form_tokens``)
+    and the leftmost stressed domain otherwise (default ``None`` preserves leftmost behavior).
     """
     stressed_sid: str | None = None
-    for syl in form.syllables:
+    syls = reversed(form.syllables) if _is_final_stress_system(stress_system) else form.syllables
+    for syl in syls:
         if syl.stressed and syl.nucleus_slot_ids:
             stressed_sid = syl.nucleus_slot_ids[0]
             break

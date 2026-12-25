@@ -16,6 +16,7 @@ from conlang_cognate_generation.export.cldf_writer import (
     compute_cldf_dataset_sha256,
 )
 from conlang_cognate_generation.phonology.syllable import (
+    StressSystem,
     primary_stressed_syllable_index,
     primary_stressed_vowel_index,
 )
@@ -102,6 +103,7 @@ def build_proto_form_truth(
     *,
     validity_by_view: Sequence[ViewValidityRecord] = (),
     gold_evidence_kind: GoldEvidenceKind = GoldEvidenceKind.SYNTHETIC,
+    stress_system: str | StressSystem | None = None,
 ) -> ProtoFormTruth:
     """Convert an internal-node ``WordForm`` into a validated ``ProtoFormTruth``.
 
@@ -131,8 +133,12 @@ def build_proto_form_truth(
         etymon_id=form.etymon_id,
         gold_evidence_kind=gold_evidence_kind,
         validity_by_view=tuple(validity_by_view),
-        stressed_syllable_index=primary_stressed_syllable_index(form),
-        stressed_vowel_index=primary_stressed_vowel_index(form),
+        stressed_syllable_index=primary_stressed_syllable_index(
+            form, stress_system=stress_system
+        ),
+        stressed_vowel_index=primary_stressed_vowel_index(
+            form, stress_system=stress_system
+        ),
     )
 
 

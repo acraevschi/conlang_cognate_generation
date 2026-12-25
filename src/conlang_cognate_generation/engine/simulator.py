@@ -9293,9 +9293,12 @@ def simulate_family(
 
     proto_forms_list: list[ProtoFormTruth] = []
     for nid in phylogeny.internal_node_ids:
+        node_stress = track_a_node_stress.get(nid)
         for cid in sorted(node_forms_by_node[nid]):
             primary_form = node_forms_by_node[nid][cid][0]
-            proto_forms_list.append(build_proto_form_truth(primary_form))
+            proto_forms_list.append(
+                build_proto_form_truth(primary_form, stress_system=node_stress)
+            )
 
     node_geo_truth = (
         geography.to_geography_truth()

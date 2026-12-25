@@ -8859,7 +8859,10 @@ def _build_candidates_for_family(
         np_mult = tension.nasal_place_cand_mult if tension is not None else 1.0
         va_mult = tension.voicing_assim_cand_mult if tension is not None else 1.0
         live_c_set_as = set(live_c)
-        # Targeted nasal place assimilation (n/ŋ > m / _ LABIAL, n/m > ŋ / _ DORSAL, m/ŋ > n / _ CORONAL).
+        # Targeted nasal place assimilation before homorganic obstruents:
+        #   n/ŋ > m / _ [+labial, -sonorant, -syllabic]
+        #   n/m > ŋ / _ [+back, +dorsal, -sonorant, -syllabic]  (excludes palatals c/ɟ/ç/j/ɲ/ʎ & w)
+        #   m/ŋ > n / _ [+coronal, -sonorant, -syllabic]
         for dst_nas, src_cands, trig_cls, desc_np in (
             ("m", ("n", "ŋ"), "LABIAL", "Regressive labial nasal place assimilation"),
             ("ŋ", ("n", "m"), "DORSAL", "Regressive velar nasal place assimilation"),
@@ -8871,7 +8874,10 @@ def _build_candidates_for_family(
             if not live_srcs:
                 continue
             trig_bundle = dict(STANDARD_NATURAL_CLASSES[trig_cls])
+            trig_bundle["syllabic"] = "-"
             trig_bundle["sonorant"] = "-"
+            if trig_cls == "DORSAL":
+                trig_bundle["back"] = "+"
             if not any(_fast_matches(c, trig_bundle) for c in live_c):
                 continue
             np_map = {s: dst_nas for s in live_srcs}
@@ -8884,7 +8890,7 @@ def _build_candidates_for_family(
                     target_predicate=dict(STANDARD_NATURAL_CLASSES["NASAL"]),
                     target_symbols=live_srcs,
                     explicit_mapping=np_map,
-                    right_context_predicate=dict(STANDARD_NATURAL_CLASSES[trig_cls]),
+                    right_context_predicate=dict(trig_bundle),
                     allow_nearest_fallback=False,
                     description=desc_np,
                 ),
