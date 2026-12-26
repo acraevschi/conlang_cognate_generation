@@ -375,6 +375,32 @@ _SHELL_CSS = r"""
       padding-right: 0.65rem;
     }
   }
+
+  /* Unicode- & IPA-safe monospace stack and semantic Chao tone superscripts */
+  #wt-shell .font-mono,
+  #wt-shell code,
+  #wt-topbar .font-mono,
+  #wt-qr-dialog .font-mono,
+  .wt1-svg-mono,
+  #wt-shell svg text[font-family="monospace"] {
+    font-family: "JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono", "Source Code Pro", "Consolas", "Liberation Mono", ui-monospace, monospace;
+  }
+  .chao-tone {
+    font-size: 0.72em;
+    line-height: 0;
+    position: relative;
+    vertical-align: baseline;
+    top: -0.42em;
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    margin-inline-start: 0.02em;
+    margin-inline-end: 0.05em;
+  }
+  .chao-tone-svg {
+    font-size: 0.75em;
+    font-weight: 600;
+  }
 """
 
 _SHELL_JS_TEMPLATE = r"""

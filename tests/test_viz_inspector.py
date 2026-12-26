@@ -3884,8 +3884,8 @@ def test_v21_wals_tails_compound_stress_citation_firings_and_tonal_categories(
           'Complex contour tone',
           'Omnisyllabic contour',
           'Right-dominant sandhi',
-          'A1 ²¹',
-          'D1 ³³',
+          'A1 <sup class="chao-tone">21</sup>',
+          'D1 <sup class="chao-tone">33</sup>',
           '1 cit / 3 full firings (1/3 concepts)',
           '0 cit / 2 full firings (2 concepts)',
           'paradigm-only',
@@ -3927,6 +3927,370 @@ def test_v21_wals_tails_compound_stress_citation_firings_and_tonal_categories(
         res = subprocess.run([str(jsc), "-e", harness], capture_output=True, text=True)
         assert res.returncode == 0, f"JSC v21 audit failed:\nstdout={res.stdout}\nstderr={res.stderr}"
         assert "OK_V21_JSC_AUDIT" in res.stdout
+
+
+def test_chao_tone_superscript_rendering_and_xss_safety(
+    golden_bundle_dir: Path, tmp_path: Path
+) -> None:
+    """Verify Chao tone runs [¹²³⁴⁵]+ render as semantic <sup class='chao-tone'>1-5</sup>
+    with zero syllable dots, zero raw visible Chao digits, and strict attribute/XSS hygiene.
+    """
+    payload = extract_family_view_payload(golden_bundle_dir)
+
+    # Inject CONCEPT_043-style multi-syllable contour form (*i⁴⁵ga⁵⁵be³¹) + rules/tones/oracle/recon
+    fam = json.loads(json.dumps(payload))
+    fam["concepts"].append(
+        {
+            "id": "CONCEPT_043",
+            "name": "CONCEPT_043",
+            "root_etymon_id": "ETY_ROOT_043",
+            "root_blind_cog_id": "COG_0043",
+            "has_loan": False,
+            "has_sem_shift": False,
+            "has_compound": False,
+            "has_paradigm": False,
+            "has_noise": False,
+        }
+    )
+    fam["forms"]["CONCEPT_043"] = {
+        "N00": [
+            {
+                "form_id": "F_N00_CONCEPT_043_citation",
+                "node_id": "N00",
+                "is_leaf": False,
+                "form": "i⁴⁵ga⁵⁵be³¹",
+                "tokens": ["i", "⁴⁵", "g", "a", "⁵⁵", "b", "e", "³¹"],
+                "slices": [
+                    {
+                        "start": 1,
+                        "end": 8,
+                        "role": "root",
+                        "etymon": "ETY_ROOT_043",
+                        "blind_cog": "COG_0043",
+                        "doubt": False,
+                    }
+                ],
+                "etymon_id": "ETY_ROOT_043",
+                "blind_cog_id": "COG_0043",
+                "badges": ["TRANSPHON"],
+            }
+        ],
+        "N01": [
+            {
+                "form_id": "F_N01_CONCEPT_043_citation",
+                "node_id": "N01",
+                "is_leaf": False,
+                "form": "i⁴⁵ga⁵⁵be³¹",
+                "tokens": ["i", "⁴⁵", "g", "a", "⁵⁵", "b", "e", "³¹"],
+                "slices": [{"start": 1, "end": 8, "role": "root"}],
+                "etymon_id": "ETY_ROOT_043",
+                "blind_cog_id": "COG_0043",
+                "badges": [],
+            }
+        ],
+        "L01": [
+            {
+                "form_id": "F_L01_CONCEPT_043_citation",
+                "node_id": "L01",
+                "is_leaf": True,
+                "form": "i⁴⁵ka⁵⁵pe³¹",
+                "stress_marked_form": "ˈi⁴⁵ka⁵⁵pe³¹",
+                "tokens": ["i", "⁴⁵", "k", "a", "⁵⁵", "p", "e", "³¹"],
+                "stressed_token_index": 0,
+                "slices": [{"start": 1, "end": 8, "role": "root"}],
+                "etymon_id": "ETY_ROOT_043",
+                "blind_cog_id": "COG_0043",
+                "badges": [],
+            }
+        ],
+    }
+    fam["derivation_steps"]["CONCEPT_043"] = [
+        {
+            "branch_id": "N00->N01",
+            "event_id": "EV_TONE_43",
+            "time_ky": 0.45,
+            "tag": "TONE_DRIFT",
+            "rule_dsl": "TONE:=⁵⁵ · H: ⁵⁵ > ⁵⁵/³¹ · u n ³⁵ > ũ ³⁵",
+            "before_form": "i⁴⁵ga⁵⁵be³¹",
+            "after_form": "i⁴⁵ka⁵⁵pe³¹",
+            "summary": "Tone drift ⁴⁵ → ⁵⁵ and checked D1 ³³",
+            "raw_note": "tone_drift:⁴⁵>⁵⁵",
+            "src_form": "i⁴⁵ga⁵⁵be³¹",
+            "dst_form": "i⁴⁵ka⁵⁵pe³¹",
+            "affects_citation": True,
+        }
+    ]
+    # Add Chao-bearing rule + sample + tone categories on N00->N01 / L01
+    fam["branch_rules"].setdefault("N00->N01", []).append(
+        {
+            "rule_id": "R_TONE_CHAO",
+            "step_order": 99,
+            "time_ky": 0.5,
+            "family": "prosody_tonogenesis",
+            "dsl": "TONE:=⁵⁵ · u n ³⁵ > ũ ³⁵",
+            "affected": 4,
+            "tonogenesis": True,
+            "delta": {},
+            "classes": [],
+            "extension": {
+                "firing_count": 1,
+                "concept_count": 1,
+                "citation_firing_count": 1,
+                "citation_concept_count": 1,
+                "samples_scope": "citation",
+                "paradigm_only": False,
+                "samples": [
+                    {"concept_id": "CONCEPT_043", "before": "i⁴⁵ga⁵⁵be³¹", "after": "i⁴⁵ka⁵⁵pe³¹"}
+                ],
+            },
+        }
+    )
+    for n in fam["tree"]["nodes"]:
+        if n["id"] == "L01":
+            n["tones"] = {"A": "⁵⁵", "B": "⁴⁵", "D1": "³³"}
+            n["attested_tone_categories"] = [
+                {"category": "A", "chao": "⁵⁵"},
+                {"category": "B", "chao": "⁴⁵"},
+                {"category": "D1", "chao": "³³", "checked": True},
+            ]
+    # Add Tab 5 reconstruction entry with Chao tones in forms, rules, forward pred, and borrowings
+    fam["reconstructions"] = [
+        {
+            "submission_id": "run_chao_test",
+            "label": "ChaoTestRun",
+            "has_eval_report": False,
+            "leaf_mapping": [{"blind_id": "B01", "true_id": "L01"}],
+            "matched_node_map": {"M00": "N00", "B01": "L01"},
+            "true_to_model_node_map": {"N00": "M00", "L01": "B01"},
+            "compressed_branch_paths": {"M00->B01": ["N00->N01"]},
+            "internal_nodes_order": [
+                {
+                    "key": "M00|N00",
+                    "kind": "matched",
+                    "model_node_id": "M00",
+                    "true_node_id": "N00",
+                    "label": "M00↔N00",
+                    "is_root": True,
+                }
+            ],
+            "model_tree": {
+                "nodes": [
+                    {"id": "M00", "is_root": True, "is_leaf": False, "is_matched": True, "matched_true_id": "N00", "cladogram_x": 0, "y_order": 0},
+                    {"id": "B01", "is_root": False, "is_leaf": True, "is_matched": True, "matched_true_id": "L01", "cladogram_x": 1, "y_order": 0},
+                ],
+                "branches": [
+                    {
+                        "id": "M00->B01",
+                        "parent_id": "M00",
+                        "child_id": "B01",
+                        "x_start": 0,
+                        "x_end": 1,
+                        "rule_count": 1,
+                        "matched_rule_count": 1,
+                        "matched_true_path": ["N00->N01"],
+                        "forward_exact_rate": 1.0,
+                        "forward_evaluated_count": 1,
+                        "r07_findings": [],
+                    }
+                ],
+                "max_cladogram_x": 1,
+            },
+            "branch_rules": {
+                "M00->B01": [
+                    {
+                        "rule_id": "MR1",
+                        "step_order": 1,
+                        "dsl": "H: ⁵⁵ > ⁵⁵/³¹",
+                        "operation": "tone_split",
+                        "affected_count": 1,
+                        "matched_true_rule": {
+                            "true_branch": "N00->N01",
+                            "true_rule_id": "R_TONE_CHAO",
+                            "true_dsl": "TONE:=⁵⁵ · u n ³⁵ > ũ ³⁵",
+                            "similarity": 0.95,
+                        },
+                        "examples": [
+                            {"concept_id": "CONCEPT_043", "before": "i⁴⁵ga⁵⁵be³¹", "after": "i⁴⁵ka⁵⁵pe³¹"}
+                        ],
+                    }
+                ]
+            },
+            "concepts": {
+                "CONCEPT_043": {
+                    "has_exact": True,
+                    "node_comparisons": {
+                        "M00|N00": {
+                            "status": "exact",
+                            "gt_form": "i⁴⁵ga⁵⁵be³¹",
+                            "gt_tokens": ["i", "⁴⁵", "g", "a", "⁵⁵", "b", "e", "³¹"],
+                            "model_form": "i⁴⁵ga⁵⁵be³¹",
+                            "model_tokens": ["i", "⁴⁵", "g", "a", "⁵⁵", "b", "e", "³¹"],
+                            "oracle_validity": "validated_target",
+                        }
+                    },
+                    "leaf_annotations": {
+                        "L01": {
+                            "blind_leaf_id": "B01",
+                            "forward_pred_form": "i⁴⁵ka⁵⁵pe³¹",
+                            "forward_exact": True,
+                            "model_cluster_id": "cg_043",
+                        }
+                    },
+                }
+            },
+            "borrowings_comparison": [
+                {
+                    "id": "b1",
+                    "concept_id": "CONCEPT_043",
+                    "blind_leaf_id": "B01",
+                    "true_leaf_id": "L01",
+                    "surface_form": "i⁴⁵ka⁵⁵pe³¹",
+                    "status": "confirmed",
+                    "donor": "B02",
+                    "verdict": "tp",
+                    "gt_is_loan": True,
+                }
+            ],
+            "gt_loans": [
+                {
+                    "concept_id": "CONCEPT_043",
+                    "true_leaf_id": "L01",
+                    "blind_leaf_id": "B01",
+                    "surface_form": "i⁴⁵ka⁵⁵pe³¹",
+                    "donor": "L02",
+                }
+            ],
+            "semantic_shifts_comparison": {"model_shifts": [], "gt_shifts": []},
+            "telemetry": {"run_id": "chao-test-run", "finalized": True},
+            "scorecard": {"phylogeny": {}, "proto": {}, "rules": {}, "cognacy_morphology": {}, "borrowing": {}},
+        }
+    ]
+
+    html_text = render_family_inspector_html(fam, antigravity_ui=True)
+    _assert_antigravity_token_hygiene(html_text)
+    assert ".chao-tone {" in html_text
+    assert ".chao-tone-svg {" in html_text
+    assert '"JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono"' in html_text
+
+    jsc = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+    if jsc.is_file():
+        import subprocess
+        from conlang_cognate_generation.viz.html_renderer import _APP_SCRIPT_JS
+
+        app_p = tmp_path / "app_chao.js"
+        pay_p = tmp_path / "pay_chao.json"
+        app_p.write_text(_APP_SCRIPT_JS, encoding="utf-8")
+        pay_p.write_text(json.dumps(fam, ensure_ascii=False), encoding="utf-8")
+
+        harness = f"""
+        const appSrc = read({str(app_p)!r});
+        const fam = JSON.parse(read({str(pay_p)!r}));
+        new Function(appSrc);
+
+        globalThis.window = globalThis;
+        globalThis.addEventListener = function() {{}};
+        globalThis.getComputedStyle = function() {{ return {{ getPropertyValue() {{ return '#3b82f6'; }} }}; }};
+        globalThis.document = {{
+          title: 'Chao Tone JSC Audit',
+          readyState: 'complete',
+          documentElement: {{ style: {{ setProperty() {{}} }}, getAttribute() {{ return 'dark'; }} }},
+          getElementById() {{ return null; }},
+          querySelectorAll() {{ return []; }},
+          addEventListener() {{}},
+        }};
+        eval(appSrc.replace(
+          "  boot();",
+          "  globalThis.__SP_CHAO__ = {{ state, initFamilyDefaults, esc, formatChaoSup, escHtmlWithTones, escSvgWithTones, renderPhyloTab, renderConceptTab, renderParadigmTab, renderOracleTab, renderReconstructionTab }};"
+        ));
+        const app = globalThis.__SP_CHAO__;
+        app.state.families = [fam];
+        app.initFamilyDefaults(fam);
+        app.state.selectedBranchId = 'N00->N01';
+        app.state.selectedNodeId = 'L01';
+        app.state.selectedConceptId = 'CONCEPT_043';
+        app.state.traceTargetNodeId = 'L01';
+        app.state.showTechIds = true;
+        app.state.reconSelectedConceptId = 'CONCEPT_043';
+
+        function assertCleanRenderedHtml(label, htmlStr) {{
+          // 1. Zero <sup or &lt;sup inside ANY HTML attribute
+          const attrRe = /\\b(?:title|aria-label|value|data-[a-z0-9-]+)="([^"]*)"/gi;
+          let m;
+          while ((m = attrRe.exec(htmlStr)) !== null) {{
+            if (m[1].includes('<sup') || m[1].includes('&lt;sup')) {{
+              throw new Error(label + ': <sup> leaked into attribute: ' + m[0]);
+            }}
+          }}
+          // 2. Strip tags, <option> bodies, and SVG <title> bodies, then assert zero raw [¹²³⁴⁵] in visible HTML text
+          const visible = htmlStr
+            .replace(/<option\\b[^>]*>[\\s\\S]*?<\\/option>/gi, '')
+            .replace(/<title\\b[^>]*>[\\s\\S]*?<\\/title>/gi, '')
+            .replace(/<[^>]+>/g, ' ');
+          if (/[¹²³⁴⁵]/.test(visible)) {{
+            const hit = visible.match(/.{{0,25}}[¹²³⁴⁵]+.{{0,25}}/);
+            throw new Error(label + ': Unconverted raw Chao digit in visible text: ' + (hit ? hit[0] : ''));
+          }}
+        }}
+
+        const tab1 = app.renderPhyloTab(fam);
+        const tab2 = app.renderConceptTab(fam);
+        const tab3 = app.renderParadigmTab(fam);
+        const tab4 = app.renderOracleTab(fam);
+        const tab5 = app.renderReconstructionTab(fam);
+
+        assertCleanRenderedHtml('Tab1', tab1);
+        assertCleanRenderedHtml('Tab2', tab2);
+        assertCleanRenderedHtml('Tab3', tab3);
+        assertCleanRenderedHtml('Tab4', tab4);
+        assertCleanRenderedHtml('Tab5', tab5);
+
+        // Exact CONCEPT_043 sequence with ZERO syllable dots
+        const expectedN00 = '*i<sup class="chao-tone">45</sup>ga<sup class="chao-tone">55</sup>be<sup class="chao-tone">31</sup>';
+        if (!tab2.includes(expectedN00)) {{
+          throw new Error('Tab 2 missing exact CONCEPT_043 N00 surface form: ' + expectedN00);
+        }}
+        if (!tab5.includes(expectedN00)) {{
+          throw new Error('Tab 5 missing exact CONCEPT_043 N00 proto-form: ' + expectedN00);
+        }}
+        // Morpheme chip must contain the exact sequence without syllable dots
+        const expectedChip = 'i<sup class="chao-tone">45</sup>ga<sup class="chao-tone">55</sup>be<sup class="chao-tone">31</sup>';
+        if (!tab2.includes(expectedChip)) {{
+          throw new Error('Tab 2 missing exact CONCEPT_043 morpheme chip: ' + expectedChip);
+        }}
+        if (tab2.includes('i<sup class="chao-tone">45</sup>·ga') || tab2.includes('i<sup class="chao-tone">45</sup>.ga')) {{
+          throw new Error('Tab 2 unexpectedly inserted syllable dots!');
+        }}
+
+        // Verify rule DSL, samples, and tone category badges in Tab 1
+        for (const marker of [
+          'TONE:=<sup class="chao-tone">55</sup>',
+          'u n <sup class="chao-tone">35</sup> &gt; ũ <sup class="chao-tone">35</sup>',
+          'B <sup class="chao-tone">45</sup>',
+          'D1 <sup class="chao-tone">33</sup>',
+        ]) {{
+          if (!tab1.includes(marker)) throw new Error('Tab 1 missing Chao marker: ' + marker);
+        }}
+
+        // Verify XSS + Chao combination escapes script/img cleanly
+        const xssOut = app.escHtmlWithTones('<img src=x onerror=alert(1)>⁴⁵');
+        if (xssOut !== '&lt;img src=x onerror=alert(1)&gt;<sup class="chao-tone">45</sup>') {{
+          throw new Error('Unexpected XSS+Chao output: ' + xssOut);
+        }}
+
+        // Verify SVG helper produces balanced <tspan> elements
+        const svgOut = app.escSvgWithTones('*i⁴⁵ga⁵⁵be³¹');
+        const openT = (svgOut.match(/<tspan\\b/g) || []).length;
+        const closeT = (svgOut.match(/<\\/tspan>/g) || []).length;
+        if (openT !== closeT || !svgOut.includes('<tspan class="chao-tone-svg" dy="-0.36em">45</tspan>')) {{
+          throw new Error('Unbalanced or malformed SVG Chao output: ' + svgOut);
+        }}
+
+        print('OK_CHAO_JSC_AUDIT');
+        """
+        res = subprocess.run([str(jsc), "-e", harness], capture_output=True, text=True)
+        assert res.returncode == 0, f"JSC Chao audit failed:\nstdout={res.stdout}\nstderr={res.stderr}"
+        assert "OK_CHAO_JSC_AUDIT" in res.stdout
+
 
 
 

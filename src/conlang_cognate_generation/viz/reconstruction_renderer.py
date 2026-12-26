@@ -485,8 +485,8 @@ _RECON_TAB_JS = r"""
             '    <span class="font-mono text-[11px] text-[var(--muted-foreground)]">' + esc(f.check_kind) + '</span>' +
             ratePill +
             '  </div>' +
-            '  <div class="text-[var(--foreground)]">' + esc(f.summary) + '</div>' +
-            (f.remediation ? '<div class="text-[11px] text-[var(--muted-foreground)]">' + esc(f.remediation) + '</div>' : '') +
+            '  <div class="text-[var(--foreground)]">' + escHtmlWithTones(f.summary) + '</div>' +
+            (f.remediation ? '<div class="text-[11px] text-[var(--muted-foreground)]">' + escHtmlWithTones(f.remediation) + '</div>' : '') +
             '</div>'
           );
         }).join('') +
@@ -561,13 +561,13 @@ _RECON_TAB_JS = r"""
             const extHtml = extSamples.length
               ? '<div class="flex flex-wrap gap-1 pt-0.5">' + extSamples.map(ex => (
                   '<span class="px-1.5 py-0.5 rounded bg-[var(--content)] border border-[var(--card-border)] font-mono text-[11px] text-[var(--muted-foreground)]">' +
-                  esc(ex.concept_id) + ': <span class="text-[var(--foreground)]">' + esc(ex.before) + ' → ' + esc(ex.after) + '</span></span>'
+                  esc(ex.concept_id) + ': <span class="text-[var(--foreground)]">' + escHtmlWithTones(ex.before) + ' → ' + escHtmlWithTones(ex.after) + '</span></span>'
                 )).join('') + (Number(ext.firing_count || 0) > extSamples.length ? '<span class="text-[11px] font-mono text-[var(--muted-foreground)] self-center">+' + esc(Number(ext.firing_count) - extSamples.length) + ' more</span>' : '') + '</div>'
               : '';
             return (
               '<div class="p-2 rounded border ' + (recHit ? 'border-[var(--success)]' : 'border-[var(--card-border)]') + ' bg-[var(--card)] space-y-1">' +
               '  <div class="flex flex-wrap items-center justify-between gap-1.5">' +
-              '    <span class="font-mono text-xs font-semibold text-[var(--foreground)]">#' + esc(r.step_order) + ' · ' + esc(r.dsl) + '</span>' +
+              '    <span class="font-mono text-xs font-semibold text-[var(--foreground)]">#' + esc(r.step_order) + ' · ' + escHtmlWithTones(r.dsl) + '</span>' +
               '    <span class="font-mono text-[11px] text-[var(--muted-foreground)]">t=' + fmtNum(r.time_ky, 2) + ' ky · ' + esc(humanRuleFamily(r.family)) + ' · ' + esc(r.affected) + ' forms</span>' +
               '  </div>' +
               (flags.length ? '<div class="flex flex-wrap gap-1">' + flags.join(' ') + '</div>' : '') +
@@ -617,7 +617,7 @@ _RECON_TAB_JS = r"""
       const r07Banner = r07List.length
         ? r07List.map(f => (
             '<div class="p-2 rounded border border-[var(--warning)] bg-[var(--card)] text-[11px] text-[var(--warning)]">' +
-            '  <strong>R07:</strong> ' + esc(f.summary) +
+            '  <strong>R07:</strong> ' + escHtmlWithTones(f.summary) +
             '</div>'
           )).join('')
         : '';
@@ -632,16 +632,16 @@ _RECON_TAB_JS = r"""
             const exHtml = exList.length
               ? '<div class="flex flex-wrap gap-1 pt-0.5">' + exList.map(ex => (
                   '<span class="px-1.5 py-0.5 rounded bg-[var(--content)] border border-[var(--card-border)] font-mono text-[11px] text-[var(--muted-foreground)]">' +
-                  esc(ex.concept_id) + ': <span class="text-[var(--foreground)]">' + esc(ex.before) + ' → ' + esc(ex.after) + '</span></span>'
+                  esc(ex.concept_id) + ': <span class="text-[var(--foreground)]">' + escHtmlWithTones(ex.before) + ' → ' + escHtmlWithTones(ex.after) + '</span></span>'
                 )).join('') + (Number(r.affected_count || 0) > exList.length ? '<span class="text-[11px] font-mono text-[var(--muted-foreground)] self-center">+' + esc(Number(r.affected_count) - exList.length) + ' more</span>' : '') + '</div>'
               : '';
             return (
               '<div class="p-2 rounded border ' + (mt ? 'border-[var(--success)]' : 'border-[var(--card-border)]') + ' bg-[var(--card)] space-y-1">' +
               '  <div class="flex flex-wrap items-center justify-between gap-1.5">' +
-              '    <span class="font-mono text-xs font-semibold text-[var(--foreground)]">' + esc(r.rule_id) + ' (#' + esc(r.step_order) + ') · ' + esc(r.dsl) + '</span>' +
+              '    <span class="font-mono text-xs font-semibold text-[var(--foreground)]">' + esc(r.rule_id) + ' (#' + esc(r.step_order) + ') · ' + escHtmlWithTones(r.dsl) + '</span>' +
               '    <span class="font-mono text-[11px] text-[var(--muted-foreground)]">' + esc(r.operation) + ' · ' + esc(r.affected_count) + ' forms</span>' +
               '  </div>' +
-              (mt ? '<div class="flex flex-wrap items-center gap-1.5">' + matchPill + (mt.true_dsl ? '<span class="font-mono text-[11px] text-[var(--success)]">GT: ' + esc(mt.true_dsl) + '</span>' : '') + '</div>' : '') +
+              (mt ? '<div class="flex flex-wrap items-center gap-1.5">' + matchPill + (mt.true_dsl ? '<span class="font-mono text-[11px] text-[var(--success)]">GT: ' + escHtmlWithTones(mt.true_dsl) + '</span>' : '') + '</div>' : '') +
               exHtml +
               '</div>'
             );
@@ -785,17 +785,17 @@ _RECON_TAB_JS = r"""
       const rootCell =
         '<div class="font-mono text-xs flex items-center gap-1">' +
         compactStatusIcon(rComp.status) +
-        '<span class="text-[var(--muted-foreground)]">*' + esc(rComp.gt_form || '—') + '</span>' +
+        '<span class="text-[var(--muted-foreground)]">*' + escHtmlWithTones(rComp.gt_form || '—') + '</span>' +
         '<span class="text-[var(--muted-foreground)]">/</span>' +
-        '<span class="font-semibold text-[var(--foreground)]">' + (rComp.model_form ? ('*' + esc(rComp.model_form)) : '—') + '</span>' +
+        '<span class="font-semibold text-[var(--foreground)]">' + (rComp.model_form ? ('*' + escHtmlWithTones(rComp.model_form)) : '—') + '</span>' +
         '</div>';
 
       const subCell = subCol
         ? '<td class="py-1.5 px-2 whitespace-nowrap font-mono text-xs">' +
           compactStatusIcon(sComp && sComp.status) + ' ' +
-          '<span class="text-[var(--muted-foreground)]">*' + esc((sComp && sComp.gt_form) || '—') + '</span>' +
+          '<span class="text-[var(--muted-foreground)]">*' + escHtmlWithTones((sComp && sComp.gt_form) || '—') + '</span>' +
           '<span class="text-[var(--muted-foreground)]">/</span>' +
-          '<span class="font-semibold text-[var(--foreground)]">' + (sComp && sComp.model_form ? ('*' + esc(sComp.model_form)) : '—') + '</span>' +
+          '<span class="font-semibold text-[var(--foreground)]">' + (sComp && sComp.model_form ? ('*' + escHtmlWithTones(sComp.model_form)) : '—') + '</span>' +
           '</td>'
         : '';
 
@@ -839,15 +839,15 @@ _RECON_TAB_JS = r"""
               : pillHtml(ncol.true_node_id + ' (GT only)', 'var(--muted-foreground)', 'True clade missing from model tree'));
 
         const gtHtml = nc.gt_form
-          ? '<div class="font-mono text-xs font-bold text-[var(--foreground)]">*' + esc(nc.gt_form) + '</div>' +
-            '<div class="font-mono text-[11px] text-[var(--muted-foreground)]">' + esc((nc.gt_tokens || []).join(' ')) + '</div>'
+          ? '<div class="font-mono text-xs font-bold text-[var(--foreground)]">*' + escHtmlWithTones(nc.gt_form) + '</div>' +
+            '<div class="font-mono text-[11px] text-[var(--muted-foreground)]">' + escHtmlWithTones((nc.gt_tokens || []).join(' ')) + '</div>'
           : '<span class="text-xs text-[var(--muted-foreground)]">—</span>';
 
         const modHtml = nc.model_form
-          ? '<div class="font-mono text-xs font-bold text-[var(--foreground)]">*' + esc(nc.model_form) +
+          ? '<div class="font-mono text-xs font-bold text-[var(--foreground)]">*' + escHtmlWithTones(nc.model_form) +
             (Number(nc.candidates_count || 0) > 1 ? ' <span class="text-[10px] font-normal text-[var(--muted-foreground)]">(' + esc(nc.candidates_count) + ' cands)</span>' : '') +
             '</div>' +
-            '<div class="font-mono text-[11px] text-[var(--muted-foreground)]">' + esc((nc.model_tokens || []).join(' ')) + '</div>'
+            '<div class="font-mono text-[11px] text-[var(--muted-foreground)]">' + escHtmlWithTones((nc.model_tokens || []).join(' ')) + '</div>'
           : '<span class="text-xs text-[var(--muted-foreground)]">—</span>';
 
         const oraHtml = nc.oracle_validity
@@ -887,7 +887,7 @@ _RECON_TAB_JS = r"""
 
         const morphHtml = f
           ? '<div class="font-mono text-xs font-bold text-[var(--foreground)]">' + renderFormSurfaceHtml(f, true) + '</div>' +
-            '<div class="mt-0.5">' + renderMorphTokens(f.tokens, f.slices, true, f.stressed_token_index) + '</div>' +
+            '<div class="mt-0.5">' + renderMorphTokens(f.tokens, f.slices, true, f.stressed_token_index, f.secondary_stressed_token_indices) + '</div>' +
             (Array.isArray(la.morpheme_boundaries) && la.morpheme_boundaries.length
               ? '<div class="mt-0.5 font-mono text-[10px] text-[var(--chart-2)]">Model bounds: [' + esc(la.morpheme_boundaries.join(', ')) + ']</div>'
               : '')
@@ -895,7 +895,7 @@ _RECON_TAB_JS = r"""
 
         const fwdHtml = la.forward_pred_form
           ? '<span class="font-mono text-xs ' + (la.forward_exact === true ? 'text-[var(--success)] font-semibold' : 'text-[var(--warning)]') + '">' +
-            (la.forward_exact === true ? '✓ ' : '≠ ') + esc(la.forward_pred_form) + '</span>'
+            (la.forward_exact === true ? '✓ ' : '≠ ') + escHtmlWithTones(la.forward_pred_form) + '</span>'
           : '<span class="text-xs text-[var(--muted-foreground)]">—</span>';
 
         const gtCog = f ? (f.etymon_id || f.blind_cog_id || '—') : '—';
@@ -1098,7 +1098,7 @@ _RECON_TAB_JS = r"""
             '  <td class="py-1.5 px-2 font-mono font-semibold text-[var(--foreground)] whitespace-nowrap">' + esc(b.id) + '</td>' +
             '  <td class="py-1.5 px-2 font-mono whitespace-nowrap">' +
             '    <button type="button" data-recon-select-cid="' + esc(b.concept_id) + '" class="underline text-[var(--link)]">' + esc(b.concept_id) + '</button>' +
-            '    <span class="ml-1 text-[11px] text-[var(--muted-foreground)]">Blind ' + esc(b.blind_leaf_id) + ' (True ' + esc(b.true_leaf_id) + ') · ' + esc(b.surface_form) + '</span>' +
+            '    <span class="ml-1 text-[11px] text-[var(--muted-foreground)]">Blind ' + esc(b.blind_leaf_id) + ' (True ' + esc(b.true_leaf_id) + ') · ' + escHtmlWithTones(b.surface_form) + '</span>' +
             '  </td>' +
             '  <td class="py-1.5 px-2 font-mono text-[11px] whitespace-nowrap">' + esc(b.status + ' ← ' + donorDisp + (b.after_rule ? (' after ' + b.after_rule) : '')) + '</td>' +
             '  <td class="py-1.5 px-2 whitespace-nowrap">' + pillHtml(vLbl, vCol, b.gt_is_loan ? ('GT Loan from ' + (b.gt_donor || 'contact')) : 'Inherited in ground truth') + '</td>' +
@@ -1130,7 +1130,7 @@ _RECON_TAB_JS = r"""
             '    <button type="button" data-recon-select-cid="' + esc(l.concept_id) + '" class="underline text-[var(--link)]">' + esc(l.concept_id) + '</button>' +
             '    <span class="ml-1 text-[11px] text-[var(--muted-foreground)]">True ' + esc(l.true_leaf_id) + ' (Blind ' + esc(l.blind_leaf_id) + ')</span>' +
             '  </td>' +
-            '  <td class="py-1 px-2 font-mono font-semibold text-[var(--foreground)] whitespace-nowrap">' + esc(l.surface_form) + '</td>' +
+            '  <td class="py-1 px-2 font-mono font-semibold text-[var(--foreground)] whitespace-nowrap">' + escHtmlWithTones(l.surface_form) + '</td>' +
             '  <td class="py-1 px-2 font-mono text-[11px] text-[var(--muted-foreground)] whitespace-nowrap">' + esc(donorTxt + ' · ' + stratum) + '</td>' +
             '  <td class="py-1 px-2 whitespace-nowrap">' + (l.matched_model_id ? pillHtml(l.matched_model_id + ' (' + l.matched_model_status + ')', 'var(--success)', 'Flagged by solver') : '<span class="text-[11px] font-mono text-[var(--muted-foreground)]">Missed (FN)</span>') + '</td>' +
             '</tr>'

@@ -2709,6 +2709,8 @@ def render_part1_js() -> str:
         "  'use strict';\n"
         f"  const DATA = {data_json};\n"
         r"""
+  const CHAO_DIGIT_MAP = { '¹': '1', '²': '2', '³': '3', '⁴': '4', '⁵': '5' };
+
   function esc(val) {
     if (val === null || val === undefined) return '';
     return String(val)
@@ -2719,8 +2721,21 @@ def render_part1_js() -> str:
       .replace(/'/g, '&#39;');
   }
 
+  function formatChaoSup(escapedHtml) {
+    if (!escapedHtml) return '';
+    return String(escapedHtml).replace(/[¹²³⁴⁵]+/g, run => {
+      let digits = '';
+      for (let i = 0; i < run.length; i++) digits += CHAO_DIGIT_MAP[run[i]] || run[i];
+      return '<sup class="chao-tone">' + digits + '</sup>';
+    });
+  }
+
+  function escHtmlWithTones(val) {
+    return formatChaoSup(esc(val));
+  }
+
   function fmtInline(val) {
-    return esc(val).replace(/`([^`]+)`/g, '<span class="font-mono">$1</span>');
+    return formatChaoSup(esc(val).replace(/`([^`]+)`/g, '<span class="font-mono">$1</span>'));
   }
 
   function run() {
@@ -2760,14 +2775,14 @@ def render_part1_js() -> str:
         if (!row) return;
         if (ch1Mode === 'comparative') {
           cell.innerHTML =
-            '<span class="wt1-proto-chip wt1-proto-ok">' + esc(row.gold_ppn) + '</span>' +
-            '<span class="wt1-proto-note">' + esc(row.comp_tag) + '</span>';
+            '<span class="wt1-proto-chip wt1-proto-ok">' + escHtmlWithTones(row.gold_ppn) + '</span>' +
+            '<span class="wt1-proto-note">' + escHtmlWithTones(row.comp_tag) + '</span>';
         } else {
           const v = row.majority_verdict;
           const vCls = v === 'ok_coincidental' ? 'wt1-proto-ok' : (v === 'tie' ? 'wt1-proto-tie' : 'wt1-proto-bad');
           cell.innerHTML =
-            '<span class="wt1-proto-chip ' + vCls + '">' + esc(row.majority_guess) + '</span>' +
-            '<span class="wt1-proto-note">' + esc(row.majority_tag) + '</span>';
+            '<span class="wt1-proto-chip ' + vCls + '">' + escHtmlWithTones(row.majority_guess) + '</span>' +
+            '<span class="wt1-proto-note">' + escHtmlWithTones(row.majority_tag) + '</span>';
         }
       });
 
@@ -2880,10 +2895,10 @@ def render_part1_js() -> str:
       if (nameEl) nameEl.textContent = t.title;
       if (roleEl) roleEl.textContent = t.role;
       if (inLbl) inLbl.textContent = 'Input: ' + t.in_label;
-      if (inChips) inChips.innerHTML = (t.in_chips || []).map(c => '<span class="wt1-mini-chip font-mono">' + esc(c) + '</span>').join('');
+      if (inChips) inChips.innerHTML = (t.in_chips || []).map(c => '<span class="wt1-mini-chip font-mono">' + escHtmlWithTones(c) + '</span>').join('');
       if (opEl) opEl.textContent = t.op_label;
       if (outLbl) outLbl.textContent = 'Output: ' + t.out_label;
-      if (outChips) outChips.innerHTML = (t.out_chips || []).map(c => '<span class="wt1-mini-chip wt1-mini-chip-ok font-mono">' + esc(c) + '</span>').join('');
+      if (outChips) outChips.innerHTML = (t.out_chips || []).map(c => '<span class="wt1-mini-chip wt1-mini-chip-ok font-mono">' + escHtmlWithTones(c) + '</span>').join('');
       if (capEl) capEl.innerHTML = fmtInline(t.caption);
     }
     root.querySelectorAll('[data-wt1-tool]').forEach(btn => {

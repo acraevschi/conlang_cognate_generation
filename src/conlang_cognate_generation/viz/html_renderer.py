@@ -484,6 +484,28 @@ _RESPONSIVE_CSS = r"""
       align-items: center;
     }
   }
+
+  /* Unicode- & IPA-safe monospace stack and semantic Chao tone superscripts */
+  #sp-shell .font-mono,
+  #sp-shell code {
+    font-family: "JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono", "Source Code Pro", "Consolas", "Liberation Mono", ui-monospace, monospace;
+  }
+  .chao-tone {
+    font-size: 0.72em;
+    line-height: 0;
+    position: relative;
+    vertical-align: baseline;
+    top: -0.42em;
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    margin-inline-start: 0.02em;
+    margin-inline-end: 0.05em;
+  }
+  .chao-tone-svg {
+    font-size: 0.75em;
+    font-weight: 600;
+  }
 </style>
 """
 
@@ -540,6 +562,8 @@ _APP_SCRIPT_JS = r"""
     tabUserChanged: false
   };
 
+  const CHAO_DIGIT_MAP = { '¹': '1', '²': '2', '³': '3', '⁴': '4', '⁵': '5' };
+
   function esc(str) {
     if (str === null || str === undefined) return '';
     return String(str)
@@ -548,6 +572,46 @@ _APP_SCRIPT_JS = r"""
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
+  }
+
+  function formatChaoSup(escapedHtml) {
+    if (!escapedHtml) return '';
+    return String(escapedHtml).replace(/[¹²³⁴⁵]+/g, run => {
+      let digits = '';
+      for (let i = 0; i < run.length; i++) digits += CHAO_DIGIT_MAP[run[i]] || run[i];
+      return '<sup class="chao-tone">' + digits + '</sup>';
+    });
+  }
+
+  function escHtmlWithTones(str) {
+    return formatChaoSup(esc(str));
+  }
+
+  function formatChaoSvg(escapedSvgText) {
+    if (!escapedSvgText) return '';
+    const s = String(escapedSvgText);
+    if (!/[¹²³⁴⁵]/.test(s)) return s;
+    const parts = s.split(/([¹²³⁴⁵]+)/);
+    let out = '';
+    let shiftedUp = false;
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (!p) continue;
+      if (/^[¹²³⁴⁵]+$/.test(p)) {
+        let digits = '';
+        for (let j = 0; j < p.length; j++) digits += CHAO_DIGIT_MAP[p[j]] || p[j];
+        out += '<tspan class="chao-tone-svg"' + (shiftedUp ? '' : ' dy="-0.36em"') + '>' + digits + '</tspan>';
+        shiftedUp = true;
+      } else {
+        out += shiftedUp ? ('<tspan dy="0.27em">' + p + '</tspan>') : p;
+        shiftedUp = false;
+      }
+    }
+    return out;
+  }
+
+  function escSvgWithTones(str) {
+    return formatChaoSvg(esc(str));
   }
 
   function cssVar(name, fallback) {
@@ -1104,7 +1168,7 @@ _APP_SCRIPT_JS = r"""
     const chips = shown.map(it => {
       const lbl = it.chao ? (it.cat + ' ' + it.chao) : it.cat;
       const tip = 'Attested tone category ' + it.cat + (it.chao ? (' → ' + it.chao) : '') + (it.checked ? ' (checked syllable)' : '');
-      return '<span title="' + esc(tip) + '" class="inline-block px-1.5 py-0.5 rounded text-[11px] font-mono border border-[var(--chart-4)] text-[var(--chart-4)] bg-[var(--content)]">' + esc(lbl) + (it.checked ? '<sup class="ml-0.5 opacity-80">D</sup>' : '') + '</span>';
+      return '<span title="' + esc(tip) + '" class="inline-block px-1.5 py-0.5 rounded text-[11px] font-mono border border-[var(--chart-4)] text-[var(--chart-4)] bg-[var(--content)]">' + escHtmlWithTones(lbl) + (it.checked ? '<sup class="ml-0.5 opacity-80">D</sup>' : '') + '</span>';
     });
     if (items.length > limit) {
       chips.push('<span class="text-[11px] font-mono text-[var(--muted-foreground)]">+' + esc(items.length - limit) + '</span>');
@@ -1114,11 +1178,11 @@ _APP_SCRIPT_JS = r"""
 
   function renderPrimaryStressText(text) {
     const str = String(text || '');
-    if (!str.includes('ˈ') && !str.includes('ˌ')) return esc(str);
+    if (!str.includes('ˈ') && !str.includes('ˌ')) return escHtmlWithTones(str);
     return str.split(/([ˈˌ])/).map(part => {
       if (part === 'ˈ') return '<span class="text-[var(--chart-5)] font-bold" title="Primary stress">ˈ</span>';
       if (part === 'ˌ') return '<span class="text-[var(--chart-3)] font-bold" title="Secondary stress">ˌ</span>';
-      return esc(part);
+      return escHtmlWithTones(part);
     }).join('');
   }
 
@@ -1265,27 +1329,27 @@ _APP_SCRIPT_JS = r"""
         const tok = entry.tok;
         const ti = entry.idx;
         if (isChaoTone(tok)) {
-          return '<span class="text-[0.95em] font-semibold opacity-95 ml-[0.5px]">' + esc(tok) + '</span>';
+          return formatChaoSup(esc(tok));
         }
         const tokStr = String(tok || '');
         if (tokStr.startsWith('ˈ')) {
-          return '<span class="text-[var(--chart-5)] font-bold" title="Primary stress">ˈ</span>' + esc(tokStr.slice(1));
+          return '<span class="text-[var(--chart-5)] font-bold" title="Primary stress">ˈ</span>' + escHtmlWithTones(tokStr.slice(1));
         }
         if (tokStr.startsWith('ˌ')) {
-          return '<span class="text-[var(--chart-3)] font-bold" title="Secondary stress">ˌ</span>' + esc(tokStr.slice(1));
+          return '<span class="text-[var(--chart-3)] font-bold" title="Secondary stress">ˌ</span>' + escHtmlWithTones(tokStr.slice(1));
         }
         if (hasExplicitStressIdx && ti === stressIdxNum) {
-          return '<span class="text-[var(--chart-5)] font-bold" title="Primary stress">ˈ</span>' + esc(tokStr);
+          return '<span class="text-[var(--chart-5)] font-bold" title="Primary stress">ˈ</span>' + escHtmlWithTones(tokStr);
         }
         if (secStressSet.has(ti)) {
-          return '<span class="text-[var(--chart-3)] font-bold" title="Secondary stress">ˌ</span>' + esc(tokStr);
+          return '<span class="text-[var(--chart-3)] font-bold" title="Secondary stress">ˌ</span>' + escHtmlWithTones(tokStr);
         }
-        return esc(tokStr);
+        return escHtmlWithTones(tokStr);
       }).join('');
 
       return (
         '<span title="' + esc(tipParts.join(' · ')) + '" ' +
-        'class="inline-flex items-baseline px-2 py-0.5 rounded-md text-xs font-mono font-semibold border whitespace-nowrap" ' +
+        'class="inline-block px-2 py-0.5 rounded-md text-xs font-mono font-semibold border whitespace-nowrap" ' +
         'style="color:' + col + ';border-color:color-mix(in srgb, ' + col + ' 45%, transparent);background:color-mix(in srgb, ' + col + ' 10%, transparent);">' +
         innerHtml +
         '</span>'
@@ -1306,7 +1370,7 @@ _APP_SCRIPT_JS = r"""
     const col = colorVar || 'var(--border)';
     const txtCol = colorVar || 'var(--muted-foreground)';
     const titleAttr = titleText ? (' title="' + esc(titleText) + '"') : '';
-    return '<span' + titleAttr + ' class="inline-block px-1.5 py-0.5 rounded text-[11px] font-mono border bg-[var(--content)]" style="border-color:' + col + ';color:' + txtCol + ';">' + esc(text) + '</span>';
+    return '<span' + titleAttr + ' class="inline-block px-1.5 py-0.5 rounded text-[11px] font-mono border bg-[var(--content)]" style="border-color:' + col + ';color:' + txtCol + ';">' + escHtmlWithTones(text) + '</span>';
   }
 
   function parseMarginalList(rawVal) {
@@ -2575,7 +2639,7 @@ _APP_SCRIPT_JS = r"""
           const deltaStr = Object.entries(r.delta || {}).map(([k, v]) => v + k).join(', ');
           const classHints = (r.classes || []).map(cid => {
             const mem = (classMap[cid] || []).slice(0, 10).join(' ');
-            return '<span class="text-xs text-[var(--muted-foreground)] font-mono break-words">$' + esc(cid) + '={' + esc(mem) + '}</span>';
+            return '<span class="text-xs text-[var(--muted-foreground)] font-mono break-words">$' + esc(cid) + '={' + escHtmlWithTones(mem) + '}</span>';
           }).join(' ');
           const extSamples = (ext && Array.isArray(ext.samples)) ? ext.samples : [];
           const extScopeTotal = (ext && ext.samples_scope === 'citation' && ext.citation_firing_count !== undefined && ext.citation_firing_count !== null)
@@ -2592,7 +2656,7 @@ _APP_SCRIPT_JS = r"""
                 '<button type="button" data-jump-concept="' + esc(ex.concept_id) + '" data-jump-node="' + esc(targetNodeForJump) + '" ' +
                 'title="Trace ' + esc(ex.concept_id) + ' in Tab 2 (' + esc(ex.before) + ' → ' + esc(ex.after) + ')" ' +
                 'class="sp-btn px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--card-border)] hover:bg-[var(--accent)] font-mono text-[11px] text-[var(--muted-foreground)]">' +
-                esc(ex.concept_id) + ': <span class="text-[var(--foreground)] font-semibold">' + esc(ex.before) + ' → ' + esc(ex.after) + '</span></button>'
+                esc(ex.concept_id) + ': <span class="text-[var(--foreground)] font-semibold">' + escHtmlWithTones(ex.before) + ' → ' + escHtmlWithTones(ex.after) + '</span></button>'
               )).join('') +
               (extScopeTotal > extSamples.length
                 ? '<span class="text-[11px] font-mono text-[var(--muted-foreground)]">+' + esc(extScopeTotal - extSamples.length) + ' more</span>'
@@ -2602,7 +2666,7 @@ _APP_SCRIPT_JS = r"""
           return (
             '<div class="p-2.5 rounded border border-[var(--card-border)] bg-[var(--content)] space-y-1 min-w-0">' +
             '  <div class="flex flex-wrap items-center justify-between gap-2 min-w-0">' +
-            '    <span class="font-mono text-xs font-semibold text-[var(--foreground)] break-words min-w-0">#' + esc(r.step_order) + ' · ' + esc(r.dsl) + '</span>' +
+            '    <span class="font-mono text-xs font-semibold text-[var(--foreground)] break-words min-w-0">#' + esc(r.step_order) + ' · ' + escHtmlWithTones(r.dsl) + '</span>' +
             '    <span class="text-xs font-mono text-[var(--muted-foreground)]">t=' + fmtNum(r.time_ky, 2) + ' ky · ' + esc(humanRuleFamily(r.family)) + ' · ' + esc(r.affected) + ' forms</span>' +
             '  </div>' +
             (deltaStr || flags.length ? '<div class="flex flex-wrap items-center gap-1.5 text-xs">' + (deltaStr ? '<span class="font-mono text-[var(--code-foreground)]">Δ[' + esc(deltaStr) + ']</span>' : '') + flags.join(' ') + '</div>' : '') +
@@ -2628,7 +2692,7 @@ _APP_SCRIPT_JS = r"""
             '<div class="flex flex-wrap items-center justify-between gap-2 text-xs">' +
             '  <div class="flex flex-wrap items-center gap-1.5">' +
             reasonPill +
-            '    <span class="font-mono text-[var(--foreground)]">' + esc(pe.summary || 'Prosodic / syllable reanalysis') + '</span>' +
+            '    <span class="font-mono text-[var(--foreground)]">' + escHtmlWithTones(pe.summary || 'Prosodic / syllable reanalysis') + '</span>' +
             '  </div>' +
             '  <span class="font-mono text-[11px] text-[var(--muted-foreground)]">t=' + fmtNum(pe.time_ky, 2) + ' ky' + (affCnt > 0 ? (' · ' + esc(affCnt) + ' concepts') : '') + '</span>' +
             '</div>'
@@ -2696,11 +2760,11 @@ _APP_SCRIPT_JS = r"""
             const psReasonPill = renderProsodyReasonPill(det.reason);
             evKindHtml = '<span class="px-1.5 py-0.5 rounded font-semibold border ' + badgeColorClass('PROSODY_SHIFT') + '">' + esc(humanTag('PROSODY_SHIFT')) + '</span>' +
               (psReasonPill ? ' ' + psReasonPill : '') +
-              (e.summary ? ' <span class="text-[var(--muted-foreground)]">' + esc(e.summary) + '</span>' : '');
+              (e.summary ? ' <span class="text-[var(--muted-foreground)]">' + escHtmlWithTones(e.summary) + '</span>' : '');
           } else if (e.kind === 'morphology' && (evOp === 'paradigm_feature_gain' || evOp === 'paradigm_feature_loss' || evOp === 'paradigm_class_split')) {
             const mTag = evOp === 'paradigm_feature_gain' ? 'CELL_GAIN' : (evOp === 'paradigm_feature_loss' ? 'CELL_LOSS' : 'CLASS_SPLIT');
             evKindHtml = '<span class="px-1.5 py-0.5 rounded font-semibold border ' + badgeColorClass(mTag) + '">' + esc(humanTag(mTag)) + '</span>' +
-              (e.summary ? ' <span class="text-[var(--muted-foreground)]">' + esc(e.summary) + '</span>' : '');
+              (e.summary ? ' <span class="text-[var(--muted-foreground)]">' + escHtmlWithTones(e.summary) + '</span>' : '');
           } else {
             evKindHtml = '<span class="font-medium text-[var(--foreground)]">' + esc(humanEventKind(e.kind)) +
               (e.donor_node_id ? ' <span class="font-mono text-[var(--muted-foreground)]">(from ' + esc(e.donor_node_id) + ')</span>' : '') + '</span>';
@@ -2715,7 +2779,7 @@ _APP_SCRIPT_JS = r"""
       : '<p class="text-xs text-[var(--muted-foreground)]">No non-phonological events on this branch.</p>';
 
     const invHtml = (selNode && selNode.inventory && selNode.inventory.length)
-      ? selNode.inventory.map(p => '<span class="inline-block px-1.5 py-0.5 rounded text-xs font-mono border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)]">' + esc(p) + '</span>').join(' ')
+      ? selNode.inventory.map(p => '<span class="inline-block px-1.5 py-0.5 rounded text-xs font-mono border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)]">' + escHtmlWithTones(p) + '</span>').join(' ')
       : '<span class="text-xs text-[var(--muted-foreground)]">Inventory not recorded.</span>';
 
     const selAttestedTones = (selNode && Array.isArray(selNode.attested_tone_categories)) ? selNode.attested_tone_categories : [];
@@ -2724,7 +2788,7 @@ _APP_SCRIPT_JS = r"""
     const tonesHtml = selAttestedTones.length
       ? renderAttestedToneChips(selNode, 0)
       : (tonesEntries.length
-          ? tonesEntries.map(([k, v]) => '<span class="inline-block px-2 py-0.5 rounded text-xs font-mono border border-[var(--chart-4)] text-[var(--chart-4)]">' + esc(k + ' → ' + v) + '</span>').join(' ')
+          ? tonesEntries.map(([k, v]) => '<span class="inline-block px-2 py-0.5 rounded text-xs font-mono border border-[var(--chart-4)] text-[var(--chart-4)]">' + escHtmlWithTones(k + ' → ' + v) + '</span>').join(' ')
           : '<span class="text-xs text-[var(--muted-foreground)]">Non-tonal (atonal)</span>');
 
     const rawToneMetaEntries = (selNode && selNode.tone_meta) ? Object.entries(selNode.tone_meta) : [];
@@ -2980,7 +3044,7 @@ _APP_SCRIPT_JS = r"""
           const blindTag = n.blind_id ? (' <span class="text-[11px] text-[var(--muted-foreground)]">(Blind ' + esc(n.blind_id) + ')</span>') : '';
           const psCellHtml = bPs.length
             ? '<div class="flex flex-wrap items-center gap-1">' + bPs.map(ps => (
-                renderProsodyReasonPill(ps.reason) + ' <span class="font-mono text-[11px] text-[var(--foreground)]">' + esc(ps.summary) + '</span>'
+                renderProsodyReasonPill(ps.reason) + ' <span class="font-mono text-[11px] text-[var(--foreground)]">' + escHtmlWithTones(ps.summary) + '</span>'
               )).join(' ') + '</div>'
             : '<span class="text-xs text-[var(--muted-foreground)]">—</span>';
           const toneRegimeHtml = renderToneRegimePills(n);
@@ -3589,8 +3653,8 @@ _APP_SCRIPT_JS = r"""
                 const techHtml = (state.showTechIds && !state.presentationMode)
                   ? '<div class="mt-1 pt-1 border-t border-[var(--card-border)] text-[11px] font-mono text-[var(--muted-foreground)] break-all space-y-0.5">' +
                     '<div>event=' + esc(st.event_id) + ' · tag=' + esc(st.tag) + (st.synthesized ? ' · synthesized' : '') + '</div>' +
-                    (st.src_form || st.dst_form ? '<div>' + esc(st.src_form || '—') + ' → ' + esc(st.dst_form || '—') + '</div>' : '') +
-                    (st.raw_note ? '<div>raw: ' + esc(st.raw_note) + '</div>' : '') +
+                    (st.src_form || st.dst_form ? '<div>' + escHtmlWithTones(st.src_form || '—') + ' → ' + escHtmlWithTones(st.dst_form || '—') + '</div>' : '') +
+                    (st.raw_note ? '<div>raw: ' + escHtmlWithTones(st.raw_note) + '</div>' : '') +
                     '</div>'
                   : '';
 
@@ -3604,9 +3668,9 @@ _APP_SCRIPT_JS = r"""
                   (cellsNote ? '<span class="px-1.5 py-0.5 rounded bg-[var(--secondary)] text-[var(--muted-foreground)] text-[11px]">' + esc(cellsNote) + '</span>' : '') +
                   (stepPills.length ? stepPills.join(' ') : '') +
                   '  </div>' +
-                  (st.rule_dsl ? '<div class="font-mono text-xs text-[var(--code-foreground)] break-words">' + esc(st.rule_dsl) + '</div>' : '') +
+                  (st.rule_dsl ? '<div class="font-mono text-xs text-[var(--code-foreground)] break-words">' + escHtmlWithTones(st.rule_dsl) + '</div>' : '') +
                   arrowHtml +
-                  (summaryText ? '<div class="text-[var(--muted-foreground)] break-words">' + esc(summaryText) + '</div>' : '') +
+                  (summaryText ? '<div class="text-[var(--muted-foreground)] break-words">' + escHtmlWithTones(summaryText) + '</div>' : '') +
                   techHtml +
                   '</div>'
                 );
@@ -4131,16 +4195,16 @@ _APP_SCRIPT_JS = r"""
       const vCol = isVal ? 'var(--success)' : (selCell.v === 'underdetermined' ? 'var(--error)' : 'var(--warning)');
 
       const altsHtml = (selCell.ta && selCell.ta.length)
-        ? selCell.ta.map(a => '<span class="inline-block px-2 py-0.5 rounded text-xs font-mono border border-[var(--error)] text-[var(--error)]">*' + esc(a) + '</span>').join(' ')
+        ? selCell.ta.map(a => '<span class="inline-block px-2 py-0.5 rounded text-xs font-mono border border-[var(--error)] text-[var(--error)]">*' + escHtmlWithTones(a) + '</span>').join(' ')
         : '<span class="text-xs text-[var(--muted-foreground)]">None — uniquely determined under the true sound-law cascade.</span>';
 
       const slotsRows = (selCell.slots || []).map(sl => (
         '<tr class="border-b border-[var(--card-border)] text-xs font-mono">' +
         '  <td class="py-1 px-2">#' + esc(sl[0]) + '</td>' +
-        '  <td class="py-1 px-2 font-semibold text-[var(--foreground)]">' + esc(sl[1]) + '</td>' +
+        '  <td class="py-1 px-2 font-semibold text-[var(--foreground)]">' + escHtmlWithTones(sl[1]) + '</td>' +
         '  <td class="py-1 px-2">' + esc(sl[2]) + '</td>' +
         '  <td class="py-1 px-2 font-sans text-[var(--muted-foreground)]" title="' + esc(sl[3]) + '">' + esc(humanFailureMode(sl[3])) + '</td>' +
-        '  <td class="py-1 px-2">' + esc((sl[4] || []).join(', ')) + (Number(sl[2]) > (sl[4] || []).length ? ' …' : '') + '</td>' +
+        '  <td class="py-1 px-2">' + escHtmlWithTones((sl[4] || []).join(', ')) + (Number(sl[2]) > (sl[4] || []).length ? ' …' : '') + '</td>' +
         '</tr>'
       )).join('');
 
@@ -4158,10 +4222,10 @@ _APP_SCRIPT_JS = r"""
         '<div class="space-y-2.5">' +
         '  <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">' +
         '    <div><span class="text-sm font-mono font-bold text-[var(--foreground)]">' + esc(selRec.node_id + ' × ' + selRec.concept_id) + '</span>' +
-        '      <span class="ml-2 text-xs font-mono text-[var(--muted-foreground)]">True proto-form: *' + esc(trueFormStr) + '</span></div>' +
+        '      <span class="ml-2 text-xs font-mono text-[var(--muted-foreground)]">True proto-form: *' + escHtmlWithTones(trueFormStr) + '</span></div>' +
         '    <span title="' + validityCodeTitle + '" class="px-2 py-0.5 rounded text-xs font-medium border" style="border-color:' + vCol + ';color:' + vCol + ';">' + esc(humanValidityLabel(selCell.v)) + ' (' + esc(selCell.fs) + ' candidate' + (Number(selCell.fs) === 1 ? '' : 's') + ')</span>' +
         '  </div>' +
-        (selCell.note ? '<div class="text-xs text-[var(--muted-foreground)]">' + esc(selCell.note) + '</div>' : '') +
+        (selCell.note ? '<div class="text-xs text-[var(--muted-foreground)]">' + escHtmlWithTones(selCell.note) + '</div>' : '') +
         '  <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">' +
         '    <div class="p-2 rounded border border-[var(--card-border)] bg-[var(--content)] space-y-0.5">' +
         '      <div class="font-semibold text-[var(--foreground)]">Level 0 — Root Cognate Identifiability</div>' +
@@ -4170,8 +4234,8 @@ _APP_SCRIPT_JS = r"""
         '    </div>' +
         '    <div class="p-2 rounded border border-[var(--card-border)] bg-[var(--content)] space-y-0.5">' +
         '      <div class="font-semibold text-[var(--foreground)]">Level II — Automated Baseline Reconstructors</div>' +
-        '      <div class="font-mono text-[var(--muted-foreground)]">CTMC: <span class="text-[var(--foreground)]">*' + esc(selCell.l_tok || '—') + '</span> (P=' + fmtNum(selCell.l_post, 3) + ', NED=' + fmtNum(selCell.l_ned, 2) + ')</div>' +
-        '      <div class="font-mono text-[var(--muted-foreground)]">Parsimony: <span class="text-[var(--foreground)]">*' + esc(selCell.s_tok || '—') + '</span> (NED=' + fmtNum(selCell.s_ned, 2) + ')</div>' +
+        '      <div class="font-mono text-[var(--muted-foreground)]">CTMC: <span class="text-[var(--foreground)]">*' + escHtmlWithTones(selCell.l_tok || '—') + '</span> (P=' + fmtNum(selCell.l_post, 3) + ', NED=' + fmtNum(selCell.l_ned, 2) + ')</div>' +
+        '      <div class="font-mono text-[var(--muted-foreground)]">Parsimony: <span class="text-[var(--foreground)]">*' + escHtmlWithTones(selCell.s_tok || '—') + '</span> (NED=' + fmtNum(selCell.s_ned, 2) + ')</div>' +
         '      <div class="font-mono text-[var(--muted-foreground)]">Hoenigswald=' + fmtNum(selCell.hoen, 3) + ' · Naturalness=' + fmtNum(selCell.nat, 3) + '</div>' +
         '    </div>' +
         '  </div>' +

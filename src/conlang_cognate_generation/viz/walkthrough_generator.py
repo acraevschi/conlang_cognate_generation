@@ -362,13 +362,13 @@ def _ch3_four_tier_svg() -> str:
         '      <text x="212" y="42" text-anchor="middle" font-size="13" font-family="monospace" fill="var(--foreground)">σ₁ [k a]</text>\n'
         "\n"
         '      <rect x="302" y="20" width="124" height="36" rx="6" fill="var(--content)" stroke="var(--chart-6)" stroke-width="1.8" />\n'
-        '      <text x="364" y="42" text-anchor="middle" font-size="13" font-family="monospace" font-weight="700" fill="var(--chart-6)">σ₂ [ˈp a ³³]</text>\n'
+        '      <text x="364" y="42" text-anchor="middle" font-size="13" font-family="monospace" font-weight="700" fill="var(--chart-6)">σ₂ [ˈp a <tspan class="chao-tone-svg" dy="-0.36em">33</tspan><tspan dy="0.27em">]</tspan></text>\n'
         "\n"
         '      <rect x="458" y="20" width="120" height="36" rx="6" fill="var(--content)" stroke="var(--chart-6)" stroke-width="1.5" />\n'
         '      <text x="518" y="42" text-anchor="middle" font-size="13" font-family="monospace" fill="var(--foreground)">σ₃ [t i]</text>\n'
         "\n"
         '      <rect x="353" y="72" width="84" height="32" rx="16" fill="var(--content)" stroke="var(--chart-4)" stroke-width="1.8" />\n'
-        '      <text x="395" y="93" text-anchor="middle" font-size="13" font-weight="700" fill="var(--chart-4)">M (³³)</text>\n'
+        '      <text x="395" y="93" text-anchor="middle" font-size="13" font-weight="700" fill="var(--chart-4)">M (<tspan class="chao-tone-svg" dy="-0.36em">33</tspan><tspan dy="0.27em">)</tspan></text>\n'
         '      <path d="M 395 104 L 395 173" stroke="var(--chart-4)" stroke-width="2" stroke-dasharray="4 3" />\n'
         '      <circle cx="395" cy="175" r="3.5" fill="var(--chart-4)" />\n'
         '      <text x="446" y="93" font-size="12" fill="var(--muted-foreground)">Blocked by opaque +</text>\n'
@@ -1594,6 +1594,8 @@ def render_part2_js() -> str:
         + sb4_json
         + ";\n"
         + """
+  const CHAO_DIGIT_MAP = { '¹': '1', '²': '2', '³': '3', '⁴': '4', '⁵': '5' };
+
   function esc(str) {
     return String(str == null ? '' : str)
       .replace(/&/g, '&amp;')
@@ -1601,6 +1603,46 @@ def render_part2_js() -> str:
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
+  }
+
+  function formatChaoSup(escapedHtml) {
+    if (!escapedHtml) return '';
+    return String(escapedHtml).replace(/[¹²³⁴⁵]+/g, run => {
+      let digits = '';
+      for (let i = 0; i < run.length; i++) digits += CHAO_DIGIT_MAP[run[i]] || run[i];
+      return '<sup class="chao-tone">' + digits + '</sup>';
+    });
+  }
+
+  function escHtmlWithTones(str) {
+    return formatChaoSup(esc(str));
+  }
+
+  function formatChaoSvg(escapedSvgText) {
+    if (!escapedSvgText) return '';
+    const s = String(escapedSvgText);
+    if (!/[¹²³⁴⁵]/.test(s)) return s;
+    const parts = s.split(/([¹²³⁴⁵]+)/);
+    let out = '';
+    let shiftedUp = false;
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (!p) continue;
+      if (/^[¹²³⁴⁵]+$/.test(p)) {
+        let digits = '';
+        for (let j = 0; j < p.length; j++) digits += CHAO_DIGIT_MAP[p[j]] || p[j];
+        out += '<tspan class="chao-tone-svg"' + (shiftedUp ? '' : ' dy="-0.36em"') + '>' + digits + '</tspan>';
+        shiftedUp = true;
+      } else {
+        out += shiftedUp ? ('<tspan dy="0.27em">' + p + '</tspan>') : p;
+        shiftedUp = false;
+      }
+    }
+    return out;
+  }
+
+  function escSvgWithTones(str) {
+    return formatChaoSvg(esc(str));
   }
 
   function syncRangeTrack(el) {
@@ -1789,14 +1831,14 @@ def render_part2_js() -> str:
         }
         return '<span class="wt2-morph-chip" style="border-color:' + m.color + '">' +
           '<span class="text-xs font-sans font-semibold" style="color:' + m.color + '">' + esc(m.role) + '</span>' +
-          '<span>' + esc((m.toks || []).join(' ')) + '</span>' +
+          '<span>' + escHtmlWithTones((m.toks || []).join(' ')) + '</span>' +
           '</span>';
       }).join(' ');
     }
 
     function renderBranchCard(side) {
       const sylChips = (side.syllables || []).map(s =>
-        '<span class="px-2 py-0.5 rounded bg-[var(--secondary)] text-xs font-mono text-[var(--foreground)]">' + esc(s) + '</span>'
+        '<span class="px-2 py-0.5 rounded bg-[var(--secondary)] text-xs font-mono text-[var(--foreground)]">' + escHtmlWithTones(s) + '</span>'
       ).join(' ');
       return (
         '<div class="bg-[var(--content)] border border-[var(--card-border)] rounded-lg p-3.5 space-y-2.5">' +
@@ -1804,12 +1846,12 @@ def render_part2_js() -> str:
         '    <span class="text-xs font-semibold text-[var(--muted-foreground)]">' + esc(side.branch) + '</span>' +
         '    <span class="wt2-edge-badge" style="border-color:' + side.edgeColor + ';color:' + side.edgeColor + '">' + esc(side.edge) + '</span>' +
         '  </div>' +
-        '  <div class="text-lg font-mono font-bold text-[var(--foreground)]">' + esc(side.form) + '</div>' +
-        '  <div class="text-xs font-mono text-[var(--code-foreground)]">' + esc(side.rule) + '</div>' +
+        '  <div class="text-lg font-mono font-bold text-[var(--foreground)]">' + escHtmlWithTones(side.form) + '</div>' +
+        '  <div class="text-xs font-mono text-[var(--code-foreground)]">' + escHtmlWithTones(side.rule) + '</div>' +
         '  <div class="space-y-1.5 pt-1">' +
         '    <div class="text-xs text-[var(--muted-foreground)]">Tiers 1–3 (Segments, Morphs, ToneAuto):</div>' +
         '    <div class="flex flex-wrap items-center gap-1.5">' + renderMorphChips(side.morphs) + '</div>' +
-        '    <div class="text-xs text-[var(--muted-foreground)] pt-1">Tier 4 (Syllables) &amp; Prosody: <strong class="text-[var(--foreground)]">' + esc(side.tone) + '</strong></div>' +
+        '    <div class="text-xs text-[var(--muted-foreground)] pt-1">Tier 4 (Syllables) &amp; Prosody: <strong class="text-[var(--foreground)]">' + escHtmlWithTones(side.tone) + '</strong></div>' +
         '    <div class="flex flex-wrap items-center gap-1.5">' + sylChips + '</div>' +
         '  </div>' +
         '</div>'
@@ -1837,7 +1879,7 @@ def render_part2_js() -> str:
       if (nextBtn) nextBtn.disabled = state.step >= steps.length - 1;
 
       stageEl.innerHTML = renderBranchCard(cur.a) + renderBranchCard(cur.b);
-      noteEl.innerHTML = '<strong class="text-[var(--foreground)]">t = ' + esc(cur.t) + ':</strong> ' + esc(cur.note);
+      noteEl.innerHTML = '<strong class="text-[var(--foreground)]">t = ' + esc(cur.t) + ':</strong> ' + escHtmlWithTones(cur.note);
     }
 
     btnA.addEventListener('click', () => { state.preset = 'tonogenesis'; state.step = 0; render(); });
@@ -1974,7 +2016,7 @@ def render_part2_js() -> str:
         leafSvg +=
           '<path d="M 142 ' + yParent + ' L 142 ' + y + ' L 184 ' + y + '" fill="none" stroke="var(--border)" stroke-width="1.8" />' +
           '<circle cx="184" cy="' + y + '" r="3.5" fill="var(--foreground)" />' +
-          '<text x="192" y="' + (y + 5) + '" font-size="14.5" font-family="monospace" font-weight="700" fill="var(--foreground)">' + esc(lf.id + ': ' + lf.form) + '</text>';
+          '<text x="192" y="' + (y + 5) + '" font-size="14.5" font-family="monospace" font-weight="700" fill="var(--foreground)">' + escSvgWithTones(lf.id + ': ' + lf.form) + '</text>';
       });
 
       svgEl.innerHTML =
@@ -1983,12 +2025,12 @@ def render_part2_js() -> str:
         leafSvg +
         '<rect x="4" y="62" width="98" height="48" rx="6" fill="var(--card)" stroke="' + c.badgeColor + '" stroke-width="2" />' +
         '<text x="53" y="81" text-anchor="middle" font-size="14" font-weight="700" fill="' + c.badgeColor + '">' + esc(c.node) + '</text>' +
-        '<text x="53" y="101" text-anchor="middle" font-size="14.5" font-family="monospace" font-weight="700" fill="var(--foreground)">' + esc(c.root) + '</text>' +
+        '<text x="53" y="101" text-anchor="middle" font-size="14.5" font-family="monospace" font-weight="700" fill="var(--foreground)">' + escSvgWithTones(c.root) + '</text>' +
         '<text x="122" y="34" text-anchor="middle" font-size="14" fill="var(--muted-foreground)">N01</text>' +
         '<text x="122" y="148" text-anchor="middle" font-size="14" fill="var(--muted-foreground)">N02</text>';
 
       const fiberHtml = c.fiber.map(f =>
-        '<span class="px-2 py-0.5 rounded font-mono text-xs font-bold border" style="border-color:' + c.badgeColor + ';color:' + c.badgeColor + '">' + esc(f) + '</span>'
+        '<span class="px-2 py-0.5 rounded font-mono text-xs font-bold border" style="border-color:' + c.badgeColor + ';color:' + c.badgeColor + '">' + escHtmlWithTones(f) + '</span>'
       ).join(' ');
 
       detailEl.innerHTML =
@@ -1997,7 +2039,7 @@ def render_part2_js() -> str:
         '    <span class="text-sm font-bold text-[var(--foreground)]">' + esc(c.title) + '</span>' +
         '    <span class="px-2 py-0.5 rounded text-xs font-mono font-bold border" style="border-color:' + c.badgeColor + ';color:' + c.badgeColor + '">' + esc(c.badge) + '</span>' +
         '  </div>' +
-        '  <div class="text-xs text-[var(--muted-foreground)]">Oracle Mode: <code class="font-mono text-[var(--code-foreground)]">' + esc(c.mode) + '</code></div>' +
+        '  <div class="text-xs text-[var(--muted-foreground)]">Oracle Mode: <code class="font-mono text-[var(--code-foreground)]">' + escHtmlWithTones(c.mode) + '</code></div>' +
         '  <div><div class="text-xs font-medium text-[var(--muted-foreground)] mb-1">Counterfactual Replay Fiber |F|</div><div class="flex flex-wrap gap-1.5">' + fiberHtml + '</div></div>' +
         '  <div class="grid grid-cols-2 gap-2 pt-1">' +
         '    <div class="p-2 rounded border border-[var(--card-border)] bg-[var(--card)]">' +
@@ -2009,7 +2051,7 @@ def render_part2_js() -> str:
         '      <div class="text-xs sm:text-sm font-mono font-bold text-[var(--foreground)]">' + esc(c.tieBound) + '</div>' +
         '    </div>' +
         '  </div>' +
-        '  <p class="text-xs text-[var(--foreground)] leading-relaxed">' + esc(c.explanation) + '</p>' +
+        '  <p class="text-xs text-[var(--foreground)] leading-relaxed">' + escHtmlWithTones(c.explanation) + '</p>' +
         '</div>';
     }
 

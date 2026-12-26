@@ -244,3 +244,121 @@ def test_walkthrough_primary_nav_and_interactive_affordances() -> None:
     assert ".wt2-hood-summary::after" in doc
     assert 'rel="icon"' in doc
 
+
+def test_walkthrough_chao_tone_superscript_rendering(tmp_path: Path) -> None:
+    """Verify Chao tones in walkthrough static SVGs and interactive JS sandboxes render as ASCII 1-5 superscripts."""
+    import subprocess
+    from conlang_cognate_generation.viz.walkthrough_generator import render_part2_js
+    from conlang_cognate_generation.viz.walkthrough_harness import render_part1_js
+
+    doc = render_walkthrough_html(antigravity_ui=True)
+    assert ".chao-tone {" in doc
+    assert ".chao-tone-svg {" in doc
+    assert '"JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono"' in doc
+    assert '<tspan class="chao-tone-svg" dy="-0.36em">33</tspan>' in doc
+    assert "³³" not in doc.split("<script>")[0]  # zero raw Chao ³³ in static HTML/SVG
+
+    jsc = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc")
+    if jsc.is_file():
+        p1_js = tmp_path / "wt_p1.js"
+        p2_js = tmp_path / "wt_p2.js"
+        p1_js.write_text(render_part1_js(), encoding="utf-8")
+        p2_js.write_text(render_part2_js(), encoding="utf-8")
+
+        harness = f"""
+        const p1Src = read({str(p1_js)!r});
+        const p2Src = read({str(p2_js)!r});
+        new Function(p1Src);
+        new Function(p2Src);
+
+        // Execute Part II Sandboxes 2 & 4 with a minimal mock DOM and verify Chao tone rendering
+        function mkEl(id) {{
+          return {{
+            id,
+            dataset: {{}},
+            style: {{ setProperty() {{}} }},
+            classList: {{ toggle() {{}} }},
+            attributes: {{}},
+            listeners: {{}},
+            innerHTML: '',
+            textContent: '',
+            disabled: false,
+            value: '2.2',
+            min: '0.5',
+            max: '3.5',
+            setAttribute(k, v) {{ this.attributes[k] = String(v); }},
+            getAttribute(k) {{ return this.attributes[k] || null; }},
+            addEventListener(ev, fn) {{ (this.listeners[ev] = this.listeners[ev] || []).push(fn); }},
+            click() {{ (this.listeners.click || []).forEach(fn => fn()); }},
+            focus() {{}},
+          }};
+        }}
+        const els = {{
+          '#wt2-sb2-preset-a': mkEl('wt2-sb2-preset-a'),
+          '#wt2-sb2-preset-b': mkEl('wt2-sb2-preset-b'),
+          '#wt2-sb2-prev': mkEl('wt2-sb2-prev'),
+          '#wt2-sb2-next': mkEl('wt2-sb2-next'),
+          '#wt2-sb2-stage': mkEl('wt2-sb2-stage'),
+          '#wt2-sb2-note': mkEl('wt2-sb2-note'),
+          '#wt2-sb4-tablist': mkEl('wt2-sb4-tablist'),
+          '#wt2-sb4-panel': mkEl('wt2-sb4-panel'),
+          '#wt2-sb4-svg': mkEl('wt2-sb4-svg'),
+          '#wt2-sb4-detail': mkEl('wt2-sb4-detail'),
+        }};
+        const sb2Steps = [0, 1, 2, 3].map(i => {{ const e = mkEl('s' + i); e.setAttribute('data-sb2-step', String(i)); return e; }});
+        const sb4Tabs = [0, 1, 2, 3].map(i => {{ const e = mkEl('t' + i); e.setAttribute('data-sb4-tab', String(i)); return e; }});
+        const root = {{
+          dataset: {{}},
+          querySelector(sel) {{ return els[sel] || null; }},
+          querySelectorAll(sel) {{
+            if (sel === '[data-sb2-step]') return sb2Steps;
+            if (sel === '[data-sb4-tab]') return sb4Tabs;
+            return [];
+          }},
+        }};
+        globalThis.document = {{
+          readyState: 'complete',
+          getElementById(id) {{ return id === 'wt2-root' ? root : null; }},
+          addEventListener() {{}},
+        }};
+        eval(p2Src);
+
+        // Step through both Sandbox 2 presets and verify <sup class="chao-tone"> with zero raw Chao digits
+        for (const presetBtn of [els['#wt2-sb2-preset-a'], els['#wt2-sb2-preset-b']]) {{
+          presetBtn.click();
+          for (const stBtn of sb2Steps) {{
+            stBtn.click();
+            const combined = els['#wt2-sb2-stage'].innerHTML + ' ' + els['#wt2-sb2-note'].innerHTML;
+            if (/[¹²³⁴⁵]/.test(combined.replace(/<[^>]+>/g, ' '))) {{
+              throw new Error('Raw Chao tone leaked in Sandbox 2: ' + combined);
+            }}
+          }}
+        }}
+        // Confirm preset-a step 2 has <sup class="chao-tone">55</sup> and preset-b step 0 has <sup class="chao-tone">33</sup>
+        els['#wt2-sb2-preset-a'].click();
+        sb2Steps[2].click();
+        if (!els['#wt2-sb2-stage'].innerHTML.includes('<sup class="chao-tone">55</sup>')) {{
+          throw new Error('Sandbox 2 tonogenesis missing <sup class="chao-tone">55</sup>');
+        }}
+        els['#wt2-sb2-preset-b'].click();
+        sb2Steps[0].click();
+        if (!els['#wt2-sb2-stage'].innerHTML.includes('<sup class="chao-tone">33</sup>')) {{
+          throw new Error('Sandbox 2 fusion missing <sup class="chao-tone">33</sup>');
+        }}
+
+        // Step through Sandbox 4 tabs and verify SVG <tspan class="chao-tone-svg">
+        sb4Tabs[0].click();
+        const sb4Svg = els['#wt2-sb4-svg'].innerHTML;
+        if (!sb4Svg.includes('<tspan class="chao-tone-svg" dy="-0.36em">55</tspan>')) {{
+          throw new Error('Sandbox 4 SVG missing chao-tone-svg tspan: ' + sb4Svg);
+        }}
+        if (/[¹²³⁴⁵]/.test(sb4Svg.replace(/<[^>]+>/g, ' '))) {{
+          throw new Error('Raw Chao tone leaked in Sandbox 4 SVG: ' + sb4Svg);
+        }}
+        print('OK_WT_CHAO_JSC');
+        """
+        res = subprocess.run([str(jsc), "-e", harness], capture_output=True, text=True)
+        assert res.returncode == 0, f"Walkthrough JSC Chao audit failed:\nstdout={res.stdout}\nstderr={res.stderr}"
+        assert "OK_WT_CHAO_JSC" in res.stdout
+
+
